@@ -966,6 +966,21 @@ if(app.arguments().contains("--usage-test")){w.openUsage(app.arguments().value(1
   if(longIndex>=0){const int tall=longIndex/columns;const int normal=cell.height();int tallHeight=0;
    for(int row=0;row<count;++row){const auto r=g->visualRect(g->model()->index(row,0));if(row/columns==tall){tallHeight=r.height();valid=valid&&r.height()>normal;}else valid=valid&&r.height()==normal;}
    valid=valid&&tallHeight<=normal+2*QFontMetrics(g->font()).lineSpacing();
+   // Exercise native hit-testing, extended keyboard selection and MIME drag
+   // identity across the tall row rather than implementing custom navigation.
+   if(longIndex+columns<count){
+    const auto anchor=g->model()->index(longIndex,0),next=g->model()->index(longIndex+columns,0);
+    g->scrollTo(anchor);g->setFocus();g->selectionModel()->setCurrentIndex(anchor,QItemSelectionModel::ClearAndSelect);QApplication::processEvents();
+    QKeyEvent down(QEvent::KeyPress,Qt::Key_Down,Qt::ShiftModifier);QApplication::sendEvent(g,&down);
+    QKeyEvent up(QEvent::KeyRelease,Qt::Key_Down,Qt::ShiftModifier);QApplication::sendEvent(g,&up);
+    QApplication::processEvents();
+    valid=valid&&g->currentIndex()==next&&g->selectionModel()->isSelected(anchor)&&g->selectionModel()->isSelected(next);
+    std::unique_ptr<QMimeData> drag(g->model()->mimeData(g->selectionModel()->selectedIndexes()));
+    const auto urls=drag->urls();valid=valid&&std::any_of(urls.begin(),urls.end(),[&](const QUrl&url){return url.fileName()==anchor.data().toString();})
+      &&std::any_of(urls.begin(),urls.end(),[&](const QUrl&url){return url.fileName()==next.data().toString();});
+    const auto end=g->model()->index(count-1,0);g->scrollTo(end,QAbstractItemView::PositionAtBottom);QApplication::processEvents();
+    const auto visible=g->visualRect(end);valid=valid&&g->viewport()->rect().intersects(visible)&&g->indexAt(visible.center())==end;
+   }else valid=false;
   }
  }
  if(!valid){fprintf(stderr,"GRID count=%d viewport=%d columns=%d cell=%dx%d base=%d\n",count,g->viewport()->width(),columns,cell.width(),cell.height(),base);for(int n=0;n<count;++n){const auto r=g->visualRect(g->model()->index(n,0));fprintf(stderr,"%d %d,%d %dx%d\n",n,r.x(),r.y(),r.width(),r.height());}app.exit(8);return;}
