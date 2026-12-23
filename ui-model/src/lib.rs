@@ -47,3 +47,49 @@ pub unsafe extern "C" fn myfm_read_prefix(
     }
     n
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        ffi::CString,
+        fs,
+        os::unix::{ffi::OsStrExt, fs::symlink},
+        path::PathBuf,
+    };
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    #[test]
+    fn bounded_mime_prefix_refuses_symlink_fifo_and_directory() {
+        let parent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.tmp");
+        fs::create_dir_all(&parent).unwrap();
+        let id = format!(
+            "mime-prefix-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let f = Fixture(parent.join(id));
+        fs::create_dir(&f.0).unwrap();
+        let regular = f.0.join("regular");
+        fs::write(&regular, b"owned mime fixture").unwrap();
+        let link = f.0.join("link");
+        symlink(&regular, &link).unwrap();
+        let fifo = f.0.join("fifo");
+        let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let mut out = [0u8; 5];
+        let mut read = |path: &std::path::Path| {
+            let raw = path.as_os_str().as_bytes();
+            unsafe { myfm_read_prefix(raw.as_ptr(), raw.len(), out.as_mut_ptr(), out.len()) }
+        };
+        assert_eq!(read(&link), 0);
+        assert_eq!(read(&fifo), 0);
+        assert_eq!(read(&f.0), 0);
+        assert_eq!(read(&regular), 5);
+        assert_eq!(&out, b"owned");
+    }
+}
