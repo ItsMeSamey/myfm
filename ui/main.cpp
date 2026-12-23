@@ -1074,8 +1074,8 @@ if(app.arguments().contains("--pending-rename-test"))QTimer::singleShot(900,&w,[
 });
 if(app.arguments().contains("--pending-tab-history-test")){
  auto*g=w.findChild<QListView*>("fileGrid");auto*address=w.findChild<QLineEdit*>("locationEditor");auto*tabs=w.findChild<QTabBar*>();
- QAction*edit=nullptr,*newTab=nullptr,*back=nullptr,*forward=nullptr;for(auto*a:w.actions()){const auto k=a->shortcut();if(k==QKeySequence("Ctrl+L"))edit=a;if(k==QKeySequence("Ctrl+T"))newTab=a;if(k==QKeySequence("Alt+Left"))back=a;if(k==QKeySequence("Alt+Right"))forward=a;}
- if(!g||!address||!tabs||!edit||!newTab||!back||!forward)return 117;
+ QAction*edit=nullptr,*newTab=nullptr,*back=nullptr,*forward=nullptr;for(auto*a:w.findChildren<QAction*>()){const auto k=a->shortcut();if(k==QKeySequence("Ctrl+L"))edit=a;if(k==QKeySequence("Ctrl+T"))newTab=a;if(k==QKeySequence("Alt+Left"))back=a;if(k==QKeySequence("Alt+Right"))forward=a;}
+ if(!g||!address||!tabs||!edit||!newTab||!back||!forward){fprintf(stderr,"PENDING_TAB widgets %d %d %d actions %d %d %d %d\n",bool(g),bool(address),bool(tabs),bool(edit),bool(newTab),bool(back),bool(forward));return 117;}
  const auto a=app.arguments().value(1),b=app.arguments().value(2),c=app.arguments().value(3),d=app.arguments().value(4),missing=app.arguments().value(5);
  auto rows=[g](const QString&name){return g->model()->match(g->model()->index(0,0),Qt::DisplayRole,name,1,Qt::MatchExactly);};
  auto at=[g,address,rows](const QString&p,const QString&leaf){const auto r=rows(leaf);return address->text()==p&&!r.isEmpty()&&(g->model()->flags(r.first())&Qt::ItemIsEditable);};
