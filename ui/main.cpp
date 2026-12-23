@@ -17,6 +17,9 @@
 #include <memory>
 #include <utility>
 #include <tuple>
+#include <cmath>
+#include <vector>
+#include <algorithm>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -80,26 +83,41 @@ static QIcon mimeIcon(const QMimeType&type){
  QIcon icon;for(auto root:QIcon::themeSearchPaths()){auto candidate=root+"/"+QIcon::themeName()+"/mimetypes/64/"+name+".svg";if(QFileInfo::exists(candidate)){icon=QIcon(candidate);break;}}
  if(icon.isNull())icon=themed(name,themed(type.genericIconName(),themed("text-plain",QApplication::style()->standardIcon(QStyle::SP_FileIcon))));if(cache.size()<1024)cache.insert(key,icon);return icon;
 }
+static QString kdeIconConfigPath(){
+ return QDir(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)).filePath("kdeglobals");
+}
+static QString configuredIconTheme(const QStringList&roots){
+ // GTK-backed Qt platforms may return a perfectly valid, but different,
+ // system icon theme. An explicit KDE Icons.Theme is the user's Qt/KDE
+ // choice. Prefer it locally only if its theme index actually exists.
+ const auto locations=QStandardPaths::standardLocations(QStandardPaths::GenericConfigLocation);
+ for(const auto&location:locations){
+  QSettings kde(QDir(location).filePath("kdeglobals"),QSettings::IniFormat);
+  const auto name=kde.value("Icons/Theme").toString().trimmed();
+  if(name.isEmpty())continue;
+  if(name=="."||name==".."||name.contains('/')||name.contains('\\'))return {};
+  for(const auto&root:roots)if(QFileInfo(QDir(root).filePath(name+"/index.theme")).isFile())return name;
+  return {}; // Invalid explicit choice: use Qt's native fallback.
+ }
+ return {};
+}
 static void applySystemTheme(){
  ++themeRevision;
- // The platform theme owns QApplication's palette (including selection,
- // inactive, warning and contrast colors). Do not install a manual KDE
- // palette: that would suppress later native palette changes.
- static bool fallbackIconTheme=false;
- if(fallbackIconTheme||QIcon::themeName().isEmpty()){
-  QSettings kde(QDir::homePath()+"/.config/kdeglobals",QSettings::IniFormat);
-  const auto name=kde.value("Icons/Theme").toString();
-  if(!name.isEmpty()){
-   if(QIcon::themeName()!=name)QIcon::setThemeName(name);
-   fallbackIconTheme=true;
-  }else if(fallbackIconTheme){
-   QIcon::setThemeName(QString());fallbackIconTheme=false;
-  }
- }
+ // The platform theme owns QApplication's palette. Never install a
+ // manual palette; a local icon theme choice must not suppress live colors.
  QStringList roots=QIcon::themeSearchPaths();
  for(auto root:QStandardPaths::locateAll(QStandardPaths::GenericDataLocation,"icons",QStandardPaths::LocateDirectory))if(!roots.contains(root))roots<<root;
  if(!roots.contains("/usr/share/icons"))roots<<"/usr/share/icons";
  if(roots!=QIcon::themeSearchPaths())QIcon::setThemeSearchPaths(roots);
+ static bool configuredOverride=false;
+ const auto configured=configuredIconTheme(roots);
+ if(!configured.isEmpty()){
+  if(QIcon::themeName()!=configured)QIcon::setThemeName(configured);
+  configuredOverride=true;
+ }else if(configuredOverride){
+  QIcon::setThemeName(QString());
+  configuredOverride=false;
+ }
 }
 static void liveActionIcon(QAction*action,const QString&name,int fallback=-1){
  action->setProperty("myfmIconName",name);action->setProperty("myfmIconFallback",fallback);
@@ -574,6 +592,11 @@ class Window:public QMainWindow{
    side->setIconSize(QSize(next.sideIcon,next.sideIcon));side->doItemsLayout();
   }else if(side->iconSize()!=QSize(next.sideIcon,next.sideIcon))side->setIconSize(QSize(next.sideIcon,next.sideIcon));
  }
+ void watchThemeConfig(){
+  const auto config=kdeIconConfigPath(),folder=QFileInfo(config).absolutePath();
+  if(QFileInfo(config).isFile()&&!themeWatcher.files().contains(config))themeWatcher.addPath(config);
+  if(QFileInfo(folder).isDir()&&!themeWatcher.directories().contains(folder))themeWatcher.addPath(folder);
+ }
  void queueThemeRefresh(){if(shuttingDown)return;if(visualExposed)themeDelay.start();else themeDirty=true;}
  void refreshTheme(){
   if(!visualExposed){themeDirty=true;return;}themeDirty=false;applySystemTheme();
@@ -594,7 +617,7 @@ class Window:public QMainWindow{
    tabs->setTabIcon(i,t.usage?themed("view-statistics"):t.path==trashPath?trashIcon():themed(QFileInfo(t.path).fileName()=="Downloads"?"folder-download":"folder"));
    if(auto*button=qobject_cast<QToolButton*>(tabs->tabButton(i,QTabBar::RightSide)))button->setIcon(compactIcon("window-close",style()->standardIcon(QStyle::SP_TitleBarCloseButton)));
   }
-  const auto config=QDir::homePath()+"/.config/kdeglobals";if(!themeWatcher.files().contains(config))themeWatcher.addPath(config);
+  watchThemeConfig();
   if(grid)grid->viewport()->update();if(list)list->viewport()->update();
  }
  void syncExposure(){
@@ -1123,9 +1146,12 @@ public:
  auto*undo=menu->addAction("Undo Last Operation");liveActionIcon(undo,"edit-undo",QStyle::SP_ArrowBack);undo->setShortcut(QKeySequence("Ctrl+Z"));undo->setShortcutContext(Qt::WidgetShortcut);connect(undo,&QAction::triggered,this,[this]{undoLast();});shortcut("Ctrl+Z",[this]{undoLast();});
  auto*renameMenu=menu->addAction("Rename…");liveActionIcon(renameMenu,"edit-rename",QStyle::SP_FileIcon);renameMenu->setShortcut(QKeySequence("F2"));renameMenu->setShortcutContext(Qt::WidgetShortcut);connect(renameMenu,&QAction::triggered,this,[this]{operation("rename");});menu->addSeparator();menu->addAction(h);for(auto*a:menu->actions())if(!a->isSeparator())a->setIconVisibleInMenu(true);
  connect(menu,&QMenu::aboutToShow,this,[this,newFolder,usage,undo,renameMenu,h]{const bool fileMode=!activeUsage(),local=path.startsWith('/');const bool selected=view&&view->selectionModel()->hasSelection();newFolder->setVisible(fileMode);newFolder->setEnabled(fileMode&&local&&!batchActive);usage->setEnabled(local);undo->setEnabled(!undoMoves.isEmpty()&&!undoBusy&&!batchActive);renameMenu->setVisible(fileMode&&local&&selected);renameMenu->setEnabled(fileMode&&local&&selected&&!batchActive);h->setVisible(fileMode);h->setEnabled(fileMode);});
- for(auto x:QList<QPair<QString,QString>>{{"rename","F2"},{"copy","Ctrl+C"},{"cut","Ctrl+X"},{"paste","Ctrl+V"},{"trash","Delete"}})shortcut(x.second,[=,this]{if(x.first=="paste"||(view&&view->selectionModel()->hasSelection()))operation(x.first);});shortcut("Shift+Delete",[this]{if(activeUsage())operation("delete");});for(auto*v:{static_cast<QAbstractItemView*>(grid),static_cast<QAbstractItemView*>(list)}){v->setContextMenuPolicy(Qt::CustomContextMenu);connect(v,&QWidget::customContextMenuRequested,this,[this,v](QPoint p){contextMenu(v,p);});}debounce.setSingleShot(true);debounce.setInterval(150);connect(&watcher,&QFileSystemWatcher::directoryChanged,this,[this](QString p){invalidate(p);if(activeUsage()){watcher.removePath(p);return;}if(p==path){if(visualExposed)debounce.start();else markDirectoryDirty();}else watcher.removePath(p);});trashIconDelay.setSingleShot(true);trashIconDelay.setInterval(200);connect(&trashIconDelay,&QTimer::timeout,this,[this]{updateTrashIcon();});connect(&trashWatcher,&QFileSystemWatcher::directoryChanged,this,[this](QString){queueTrashIcon();if(path==trashPath||trashBrowsePath(path)){if(visualExposed)debounce.start();else markDirectoryDirty();}});connect(&debounce,&QTimer::timeout,this,[this]{refresh();});usageDelay.setSingleShot(true);usageDelay.setInterval(800);connect(&usageDelay,&QTimer::timeout,this,[this]{devices(false);});deviceDelay.setSingleShot(true);deviceDelay.setInterval(350);connect(&deviceDelay,&QTimer::timeout,this,[this]{devices();queueTrashIcon();});auto*udev=new QProcess(this);deviceMonitor=udev;connect(udev,&QProcess::readyReadStandardOutput,this,[this,udev]{udev->readAllStandardOutput();if(visualExposed)deviceDelay.start();else{devicesDirty=true;detectDevicesDirty=true;trashIconDirty=true;}});udev->start("udevadm",{"monitor","--udev","--subsystem-match=block","--subsystem-match=usb"});themeDelay.setSingleShot(true);themeDelay.setInterval(200);auto config=QDir::homePath()+"/.config/kdeglobals";themeWatcher.addPath(config);connect(&themeWatcher,&QFileSystemWatcher::fileChanged,this,[this]{queueThemeRefresh();});connect(&themeDelay,&QTimer::timeout,this,[this]{refreshTheme();});devices();queueTrashIcon();auto args=QCoreApplication::arguments();if(args.size()>1&&args[1]=="--usage")openUsage(args.value(2),true,true);else if(args.size()>1&&!args[1].startsWith("--"))navigate(args[1]);else{QSettings settings("ItsMeSamey","myfm");int count=settings.beginReadArray("tabs");if(count>0){QSignalBlocker block(tabs);tabs->removeTab(0);tabStates.clear();for(int i=0;i<qMin(count,32);++i){settings.setArrayIndex(i);auto p=settings.value("path",QDir::homePath()).toString();if(trashBrowsePath(p))p=trashPath;if(p.startsWith("mtp:/")||(p.startsWith('/')&&!QFileInfo(p).isDir())||(archivePath(p)&&!QFileInfo(archiveOuter(p)).isFile()))p=QDir::homePath();auto h=settings.value("history",QStringList{p}).toStringList();int cursor=qBound(-1,settings.value("pos",0).toInt(),int(h.size())-1);if(h.value(cursor)!=p){const int found=h.lastIndexOf(p);if(found>=0)cursor=found;else{while(h.size()>cursor+1)h.removeLast();h.append(p);cursor=h.size()-1;}}tabStates.append({p,h,cursor,settings.value("scroll",0).toInt(),settings.value("selected").toString()});tabs->addTab(themed(p==trashPath?"user-trash":"folder"),p==trashPath?"Trash":QFileInfo(p).fileName());}settings.endArray();activeTab=qBound(0,settings.value("activeTab",0).toInt(),int(tabStates.size()-1));tabs->setCurrentIndex(activeTab);auto state=tabStates[activeTab];history=state.history;pos=state.pos;restoringTab=true;navigate(state.path,false);}else{settings.endArray();navigate(QDir::homePath());}}}
+ for(auto x:QList<QPair<QString,QString>>{{"rename","F2"},{"copy","Ctrl+C"},{"cut","Ctrl+X"},{"paste","Ctrl+V"},{"trash","Delete"}})shortcut(x.second,[=,this]{if(x.first=="paste"||(view&&view->selectionModel()->hasSelection()))operation(x.first);});shortcut("Shift+Delete",[this]{if(activeUsage())operation("delete");});for(auto*v:{static_cast<QAbstractItemView*>(grid),static_cast<QAbstractItemView*>(list)}){v->setContextMenuPolicy(Qt::CustomContextMenu);connect(v,&QWidget::customContextMenuRequested,this,[this,v](QPoint p){contextMenu(v,p);});}debounce.setSingleShot(true);debounce.setInterval(150);connect(&watcher,&QFileSystemWatcher::directoryChanged,this,[this](QString p){invalidate(p);if(activeUsage()){watcher.removePath(p);return;}if(p==path){if(visualExposed)debounce.start();else markDirectoryDirty();}else watcher.removePath(p);});trashIconDelay.setSingleShot(true);trashIconDelay.setInterval(200);connect(&trashIconDelay,&QTimer::timeout,this,[this]{updateTrashIcon();});connect(&trashWatcher,&QFileSystemWatcher::directoryChanged,this,[this](QString){queueTrashIcon();if(path==trashPath||trashBrowsePath(path)){if(visualExposed)debounce.start();else markDirectoryDirty();}});connect(&debounce,&QTimer::timeout,this,[this]{refresh();});usageDelay.setSingleShot(true);usageDelay.setInterval(800);connect(&usageDelay,&QTimer::timeout,this,[this]{devices(false);});deviceDelay.setSingleShot(true);deviceDelay.setInterval(350);connect(&deviceDelay,&QTimer::timeout,this,[this]{devices();queueTrashIcon();});auto*udev=new QProcess(this);deviceMonitor=udev;connect(udev,&QProcess::readyReadStandardOutput,this,[this,udev]{udev->readAllStandardOutput();if(visualExposed)deviceDelay.start();else{devicesDirty=true;detectDevicesDirty=true;trashIconDirty=true;}});udev->start("udevadm",{"monitor","--udev","--subsystem-match=block","--subsystem-match=usb"});themeDelay.setSingleShot(true);themeDelay.setInterval(200);watchThemeConfig();connect(&themeWatcher,&QFileSystemWatcher::fileChanged,this,[this]{queueThemeRefresh();});connect(&themeWatcher,&QFileSystemWatcher::directoryChanged,this,[this]{const auto config=kdeIconConfigPath();if(QFileInfo(config).isFile()&&!themeWatcher.files().contains(config))queueThemeRefresh();});connect(&themeDelay,&QTimer::timeout,this,[this]{refreshTheme();});devices();queueTrashIcon();auto args=QCoreApplication::arguments();if(args.size()>1&&args[1]=="--usage")openUsage(args.value(2),true,true);else if(args.size()>1&&!args[1].startsWith("--"))navigate(args[1]);else{QSettings settings("ItsMeSamey","myfm");int count=settings.beginReadArray("tabs");if(count>0){QSignalBlocker block(tabs);tabs->removeTab(0);tabStates.clear();for(int i=0;i<qMin(count,32);++i){settings.setArrayIndex(i);auto p=settings.value("path",QDir::homePath()).toString();if(trashBrowsePath(p))p=trashPath;if(p.startsWith("mtp:/")||(p.startsWith('/')&&!QFileInfo(p).isDir())||(archivePath(p)&&!QFileInfo(archiveOuter(p)).isFile()))p=QDir::homePath();auto h=settings.value("history",QStringList{p}).toStringList();int cursor=qBound(-1,settings.value("pos",0).toInt(),int(h.size())-1);if(h.value(cursor)!=p){const int found=h.lastIndexOf(p);if(found>=0)cursor=found;else{while(h.size()>cursor+1)h.removeLast();h.append(p);cursor=h.size()-1;}}tabStates.append({p,h,cursor,settings.value("scroll",0).toInt(),settings.value("selected").toString()});tabs->addTab(themed(p==trashPath?"user-trash":"folder"),p==trashPath?"Trash":QFileInfo(p).fileName());}settings.endArray();activeTab=qBound(0,settings.value("activeTab",0).toInt(),int(tabStates.size()-1));tabs->setCurrentIndex(activeTab);auto state=tabStates[activeTab];history=state.history;pos=state.pos;restoringTab=true;navigate(state.path,false);}else{settings.endArray();navigate(QDir::homePath());}}}
 };
-int main(int argc,char**argv){if(argc==2&&QByteArray(argv[1])=="--version"){puts("myfm 0.1.0");return 0;}QApplication app(argc,argv);app.setStyle(new SharpMenuStyle(QStyleFactory::create(app.style()->objectName())));QImageReader::setAllocationLimit(64);app.setApplicationName("myfm");if(app.arguments().contains("--model-pref-race-test"))return modelPreferenceRaceFixture(app);const auto launchArgs=app.arguments();bool testLaunch=false;for(const auto&arg:launchArgs)if(arg.endsWith("-test")||arg=="--self-test")testLaunch=true;if(!testLaunch&&launchArgs.value(1)=="--usage"&&UsageIpc::forward(launchArgs.value(2)))return 0;applySystemTheme();app.setStyleSheet("QDialog,QMainWindow{background:palette(window);color:palette(window-text);} QPushButton{background:palette(button);color:palette(button-text);border:1px solid palette(mid);border-radius:5px;padding:3px 8px;} QPushButton:hover{background:palette(midlight);} QPushButton:disabled{color:palette(placeholder-text);} QPlainTextEdit,QTextEdit,QListWidget{background:palette(base);color:palette(text);border:1px solid palette(mid);border-radius:4px;} QProgressBar{border:1px solid palette(mid);border-radius:4px;text-align:center;} QProgressBar::chunk{background:palette(highlight);border-radius:3px;}  QTabBar::tab{background:palette(button);border:1px solid palette(mid);padding:3px 8px;margin-right:2px;border-top-left-radius:3px;border-top-right-radius:3px;} QTabBar::tab:selected{background:palette(midlight);border-bottom:1px solid palette(midlight);} QTabBar::tab:!selected{margin-top:2px;} QTabBar::close-button{width:14px;height:14px;} QToolBar{spacing:2px;padding:2px;border:0;border-bottom:1px solid palette(mid);} QWidget#breadcrumbs{background:palette(base);border-radius:4px;} QWidget#breadcrumbs QToolButton{padding:2px 6px;border:0;background:transparent;} QWidget#breadcrumbs QToolButton:hover{background:transparent;} QToolButton{padding:2px 4px;border-radius:5px;} QToolButton:hover{background:palette(midlight);} QLineEdit{padding:3px;border:1px solid palette(mid);border-radius:5px;} QTreeView,QListView{border:0;outline:0;} QListView::item{border-radius:0;padding:0;} QListView::indicator{border:0;} QTreeView::item{padding:1px 2px;} QTreeView#trashList::item{padding:1px 2px;margin:0;border:0;} QTreeWidget#placesSidebar{background:palette(window);padding:0;border:0;} QTreeWidget#placesSidebar::item{padding:0;margin:0;border:0;} QTreeWidget#placesSidebar::branch{background:transparent;image:none;border:0;} QHeaderView::section{padding:3px;border:0;border-bottom:1px solid palette(mid);background:palette(window);} QSplitter::handle{background:palette(window);} QSplitter::handle:horizontal{width:6px;} QSplitter::handle:hover{background:palette(midlight);} QScrollArea{border:0;} QStatusBar{border-top:1px solid palette(midlight);}");QStringList filenameFixtures;
+int main(int argc,char**argv){if(argc==2&&QByteArray(argv[1])=="--version"){puts("myfm 0.1.0");return 0;}QApplication app(argc,argv);app.setStyle(new SharpMenuStyle(QStyleFactory::create(app.style()->objectName())));QImageReader::setAllocationLimit(64);app.setApplicationName("myfm");if(app.arguments().contains("--model-pref-race-test"))return modelPreferenceRaceFixture(app);const auto launchArgs=app.arguments();bool testLaunch=false;for(const auto&arg:launchArgs)if(arg.endsWith("-test")||arg=="--self-test")testLaunch=true;if(!testLaunch&&launchArgs.value(1)=="--usage"&&UsageIpc::forward(launchArgs.value(2)))return 0;const auto nativeIconTheme=QIcon::themeName();QImage nativeIconProbe;
+if(app.arguments().contains("--icon-theme-test")&&qEnvironmentVariable("MYFM_PRIVATE_ICON_TEST")=="1")
+ nativeIconProbe=compactIcon("go-home").pixmap(20,20).toImage();
+applySystemTheme();app.setStyleSheet("QDialog,QMainWindow{background:palette(window);color:palette(window-text);} QPushButton{background:palette(button);color:palette(button-text);border:1px solid palette(mid);border-radius:5px;padding:3px 8px;} QPushButton:hover{background:palette(midlight);} QPushButton:disabled{color:palette(placeholder-text);} QPlainTextEdit,QTextEdit,QListWidget{background:palette(base);color:palette(text);border:1px solid palette(mid);border-radius:4px;} QProgressBar{border:1px solid palette(mid);border-radius:4px;text-align:center;} QProgressBar::chunk{background:palette(highlight);border-radius:3px;}  QTabBar::tab{background:palette(button);border:1px solid palette(mid);padding:3px 8px;margin-right:2px;border-top-left-radius:3px;border-top-right-radius:3px;} QTabBar::tab:selected{background:palette(midlight);border-bottom:1px solid palette(midlight);} QTabBar::tab:!selected{margin-top:2px;} QTabBar::close-button{width:14px;height:14px;} QToolBar{spacing:2px;padding:2px;border:0;border-bottom:1px solid palette(mid);} QWidget#breadcrumbs{background:palette(base);border-radius:4px;} QWidget#breadcrumbs QToolButton{padding:2px 6px;border:0;background:transparent;} QWidget#breadcrumbs QToolButton:hover{background:transparent;} QToolButton{padding:2px 4px;border-radius:5px;} QToolButton:hover{background:palette(midlight);} QLineEdit{padding:3px;border:1px solid palette(mid);border-radius:5px;} QTreeView,QListView{border:0;outline:0;} QListView::item{border-radius:0;padding:0;} QListView::indicator{border:0;} QTreeView::item{padding:1px 2px;} QTreeView#trashList::item{padding:1px 2px;margin:0;border:0;} QTreeWidget#placesSidebar{background:palette(window);padding:0;border:0;} QTreeWidget#placesSidebar::item{padding:0;margin:0;border:0;} QTreeWidget#placesSidebar::branch{background:transparent;image:none;border:0;} QHeaderView::section{padding:3px;border:0;border-bottom:1px solid palette(mid);background:palette(window);} QSplitter::handle{background:palette(window);} QSplitter::handle:horizontal{width:6px;} QSplitter::handle:hover{background:palette(midlight);} QScrollArea{border:0;} QStatusBar{border-top:1px solid palette(midlight);}");QStringList filenameFixtures;
 if(app.arguments().contains("--filename-test")){
  auto dir=QDir(app.arguments().value(1)).canonicalPath();
  auto scratch=QDir(QCoreApplication::applicationDirPath()+"/../.tmp").canonicalPath();
@@ -1151,6 +1177,62 @@ if(app.arguments().contains("--rename-ui-test")){
  file.write("inline rename acceptance");
 }
 Window w;std::unique_ptr<UsageIpc> usageIpc;if(!testLaunch||app.arguments().contains("--usage-ipc-test"))usageIpc=std::make_unique<UsageIpc>([&w](QString p){w.openUsage(p,true);w.show();w.raise();w.activateWindow();},&w);w.show();
+if(app.arguments().contains("--icon-theme-test"))QTimer::singleShot(500,&w,[&]{
+ if(qEnvironmentVariable("MYFM_PRIVATE_ICON_TEST")!="1"||QFileInfo(kdeIconConfigPath()).absolutePath()!=qEnvironmentVariable("MYFM_TEST_ICON_CONFIG_DIR")){app.exit(220);return;}
+ auto*side=w.findChild<QTreeWidget*>("placesSidebar");auto*places=side?side->topLevelItem(0):nullptr;
+ if(!places||!places->childCount()){app.exit(221);return;}
+ auto*home=places->child(0);
+ const auto linear=[](double v){return v<=.04045?v/12.92:std::pow((v+.055)/1.055,2.4);};
+ const auto luminance=[&](QColor c){return .2126*linear(c.redF())+.7152*linear(c.greenF())+.0722*linear(c.blueF());};
+ auto contrastImage=[&](const QImage&image,QColor bg){
+  const auto pix=image.convertToFormat(QImage::Format_ARGB32);
+  std::vector<double> ratios;
+  const auto back=luminance(bg);
+  for(int y=0;y<pix.height();++y)for(int x=0;x<pix.width();++x){
+   const auto c=pix.pixelColor(x,y);if(c.alpha()<180)continue;
+   const auto a=c.alphaF();
+   const auto blend=QColor::fromRgbF(c.redF()*a+bg.redF()*(1-a),c.greenF()*a+bg.greenF()*(1-a),c.blueF()*a+bg.blueF()*(1-a));
+   const auto lum=luminance(blend);ratios.push_back((qMax(back,lum)+.05)/(qMin(back,lum)+.05));
+  }
+  if(ratios.empty())return 0.;
+  std::nth_element(ratios.begin(),ratios.begin()+ratios.size()/2,ratios.end());return ratios[ratios.size()/2];
+ };
+ auto contrast=[&](QColor bg){return contrastImage(home->icon(0).pixmap(side->iconSize(),side->devicePixelRatioF()).toImage(),bg);};
+ auto settle=[](int ms){QEventLoop loop;QTimer::singleShot(ms,&loop,&QEventLoop::quit);loop.exec();};
+ const auto writeTheme=[](const QString &theme){
+  QSaveFile file(kdeIconConfigPath());
+  if(!file.open(QIODevice::WriteOnly))return false;
+  const auto bytes=QByteArray("[Icons]\nTheme=")+theme.toUtf8()+"\n";
+  return file.write(bytes)==bytes.size()&&file.commit();
+ };
+ const auto verify=[&](const QString &expected,const QColor &bg){
+  const auto ratio=contrast(bg);
+  fprintf(stderr,"ICON_THEME native=%s selected=%s palette=%s icon=%d sampleContrast=%.3f\n",qPrintable(nativeIconTheme),qPrintable(QIcon::themeName()),qPrintable(bg.name()),side->iconSize().width(),ratio);
+  return QIcon::themeName()==expected&&ratio>=3.;
+ };
+ const auto initial=qEnvironmentVariable("MYFM_TEST_ICON_INITIAL_THEME","breeze-dark");
+ const bool initialDark=initial=="breeze-dark",native=qEnvironmentVariableIntValue("MYFM_TEST_NATIVE_ICON_PALETTE")!=0;
+ const QColor nativeBackground=side->palette().color(QPalette::Window);
+ if(native&&((luminance(nativeBackground)<.35)!=initialDark)){app.exit(222);return;}
+ const QColor dark=initialDark&&native?nativeBackground:QColor("#242629");
+ const QColor light=!initialDark&&native?nativeBackground:QColor("#eff0f1");
+ const auto initialBackground=initialDark?dark:light;
+ fprintf(stderr,"ICON_THEME native pre-override Contrast=%.3f\n",contrastImage(nativeIconProbe,initialBackground));
+ if(!verify(initial,initialBackground)){app.exit(223);return;}
+ const auto alternate=initialDark?QStringLiteral("breeze"):QStringLiteral("breeze-dark");
+ if(!writeTheme(alternate)){app.exit(224);return;}
+ auto originalPalette=qApp->palette(),fixturePalette=originalPalette;
+ fixturePalette.setColor(QPalette::Window,initialDark?light:dark);qApp->setPalette(fixturePalette);
+ settle(450);
+ if(side->palette().color(QPalette::Window)!=(initialDark?light:dark)||!verify(alternate,side->palette().color(QPalette::Window))){app.exit(225);return;}
+ // Invalid configuration must not become a forced missing theme.
+ if(!writeTheme("myfm-fixture-nonexistent-icon-theme")){app.exit(226);return;}settle(450);
+ if(QIcon::themeName()=="myfm-fixture-nonexistent-icon-theme"||QIcon::themeName()!=nativeIconTheme){app.exit(227);return;}
+ if(!QFile::remove(kdeIconConfigPath())){app.exit(228);return;}settle(450);
+ if(!writeTheme(initial)){app.exit(229);return;}qApp->setPalette(originalPalette);settle(450);
+ if(!verify(initial,initialBackground)){app.exit(230);return;}
+ fprintf(stderr,"ICON_THEME PASS actual sidebar pixmap dark/light, invalid fallback and atomic config recreation\n");app.exit(0);
+});
 if(app.arguments().contains("--chrome-scale-test"))QTimer::singleShot(800,&w,[&]{
  auto*side=w.findChild<QTreeWidget*>("placesSidebar");auto*toolbar=w.findChild<QToolBar*>();auto*menu=w.findChild<QToolButton*>("mainMenuButton");auto*split=w.findChild<QSplitter*>("placesSplitter");
  if(!side||!toolbar||!menu||!split){app.exit(205);return;}
@@ -1175,8 +1257,8 @@ if(app.arguments().contains("--chrome-scale-test"))QTimer::singleShot(800,&w,[&]
  };
  if(!check(900,620,"normal")||!check(320,620,"narrow")||!check(1120,620,"wide")){app.exit(207);return;}
  if(QIcon::themeName().startsWith("breeze")&&QDir("/usr/share/icons/"+QIcon::themeName()).exists()){
-  const auto home=compactIconSource("go-home",24),docs=compactIconSource("folder-documents",24);
-  if(!home.contains("/24/")||!docs.contains("/24/")||home==docs){app.exit(208);return;}
+  const auto home=compactIconSource("go-home",22),docs=compactIconSource("folder-documents",22);
+  if(!home.contains("/22/")||!docs.contains("/22/")||home==docs){app.exit(208);return;}
  }
  const auto initialIcon=side->iconSize().width(),initialToolbar=toolbar->iconSize().width();
  auto palette=qApp->palette();const QColor windowProbe(31,48,66),highlightProbe(96,111,126);
