@@ -11,3 +11,5 @@ HEADERS += ui/dialog_size.hpp
 HEADERS += ui/directory_model_abi.hpp
 LIBS += $$PWD/target/release/libmyfm_ui.a -ldl -lpthread -lm
 PRE_TARGETDEPS += $$PWD/target/release/libmyfm_ui.a
+
+QMAKE_LFLAGS += -Wl,--gc-sections
