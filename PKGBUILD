@@ -2,7 +2,7 @@
 pkgname=itsmesamey.myfm
 conflicts=('myfm')
 pkgver=0.1.0
-pkgrel=3
+pkgrel=4
 pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
@@ -21,7 +21,7 @@ check(){
  cargo test --locked --offline
  local sandbox; sandbox=$(mktemp -d "$startdir/.tmp/pkg-test.XXXXXX")
  export MYFM_TEST_TRASH_HOME_ONLY=1 XDG_CONFIG_HOME="$sandbox/config" XDG_STATE_HOME="$sandbox/state" XDG_DATA_HOME="$sandbox/data" XDG_CACHE_HOME="$sandbox/cache" QT_QPA_PLATFORM=offscreen
- for t in core icons devices archive search search_session usage rename rename_record batch batch_undo progress progress_dirs undo undo_copy trash trash_state undo_trash mtp_uri mtp_protocol mtp_session ui_layout ui_archive ui_mtp_mock ui_interactions ui_clipboard ui_model ui_model_mixed ui_trash ui_trash_activation; do python "tests/$t.py"; done
+ for t in core icons devices archive search search_session usage rename rename_record batch batch_undo progress progress_dirs undo undo_copy trash trash_state undo_trash mtp_uri mtp_protocol mtp_session ui_layout ui_archive ui_mtp_mock ui_interactions ui_clipboard ui_model ui_model_mixed ui_trash ui_trash_activation ui_places; do python "tests/$t.py"; done
  rm -rf -- "$sandbox"
 }
 package(){

@@ -223,20 +223,43 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
     }
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
+// Semantic device artwork belongs with the storage metadata, not a Qt
+// guess based solely on whether a partition is currently mounted.
+fn device_icon(path: &str, kind: &str, transport: &str, rotational: Option<bool>,
+               removable: bool, mount: &str) -> &'static str {
+    if mount == "/" { return "drive-harddisk-root"; }
+    if kind == "rom" { return "drive-optical"; }
+    if kind == "crypt" { return "drive-harddisk-encrypted"; }
+    if transport == "mmc" || path.starts_with("/dev/mmcblk") {
+        return "media-flash-sd-mmc";
+    }
+    if transport == "usb" {
+        return if rotational == Some(true) { "drive-harddisk-usb" }
+            else { "drive-removable-media-usb-pendrive" };
+    }
+    if removable { "drive-removable-media" } else { "drive-harddisk" }
+}
+fn block_bool(v: &Value) -> Option<bool> {
+    v.as_bool().or_else(|| v.as_u64().map(|n| n != 0))
+        .or_else(|| match v.as_str()? { "0" => Some(false), "1" => Some(true), _ => None })
+}
 fn device_list() -> Result<Vec<Value>, String> {
     let raw = run(
         "lsblk",
         &[
             "-J",
             "-o",
-            "PATH,TYPE,FSTYPE,LABEL,SIZE,MOUNTPOINTS,RM,TRAN",
+            "PATH,TYPE,FSTYPE,LABEL,SIZE,MOUNTPOINTS,RM,TRAN,ROTA",
         ],
     )?;
     let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    fn walk(v: &Value, out: &mut Vec<Value>, inherited_removable:bool, home:&Path) {
+    fn walk(v: &Value, out: &mut Vec<Value>, inherited_removable:bool,
+            inherited_transport:&str, inherited_rotational:Option<bool>, home:&Path) {
         if let Some(a) = v.as_array() {
             for d in a {
-                let removable=inherited_removable||d["rm"].as_bool().unwrap_or(false)||d["tran"].as_str()==Some("usb");
+                let transport=d["tran"].as_str().filter(|s|!s.is_empty()).unwrap_or(inherited_transport);
+                let rotational=block_bool(&d["rota"]).or(inherited_rotational);
+                let removable=inherited_removable||block_bool(&d["rm"]).unwrap_or(false)||transport=="usb";
                 let fs = d["fstype"].as_str().unwrap_or("");
                 if !fs.is_empty()
                     && !matches!(
@@ -267,14 +290,14 @@ fn device_list() -> Result<Vec<Value>, String> {
                     } else {
                         (0, 0, 0)
                     };
-                    out.push(json!({"total":total,"used":used,"available":available,"path":d["path"],"label":d["label"].as_str().filter(|s|!s.is_empty()).map(str::to_owned).unwrap_or_else(||if mount=="/"{"Root".into()}else{format!("{} Drive",d["size"].as_str().unwrap_or(""))}),"removable":removable,"size":d["size"],"mount":mount,"protected":d["mountpoints"].as_array().is_some_and(|a|a.iter().filter_map(Value::as_str).any(|m|matches!(m,"/"|"/boot"|"/boot/efi"|"/home"|"/usr"|"/var")||(!m.is_empty()&&home.starts_with(Path::new(m)))))}));
+                    out.push(json!({"total":total,"used":used,"available":available,"path":d["path"],"label":d["label"].as_str().filter(|s|!s.is_empty()).map(str::to_owned).unwrap_or_else(||if mount=="/"{"Root".into()}else{format!("{} Drive",d["size"].as_str().unwrap_or(""))}),"removable":removable,"size":d["size"],"mount":mount,"icon":device_icon(d["path"].as_str().unwrap_or(""),d["type"].as_str().unwrap_or(""),transport,rotational,removable,mount),"protected":d["mountpoints"].as_array().is_some_and(|a|a.iter().filter_map(Value::as_str).any(|m|matches!(m,"/"|"/boot"|"/boot/efi"|"/home"|"/usr"|"/var")||(!m.is_empty()&&home.starts_with(Path::new(m)))))}));
                 }
-                walk(&d["children"], out,removable,home);
+                walk(&d["children"], out,removable,transport,rotational,home);
             }
         }
     }
     let mut out = Vec::new();
-    walk(&v["blockdevices"], &mut out,false,&PathBuf::from(env::var_os("HOME").unwrap_or_default()));
+    walk(&v["blockdevices"], &mut out,false,"",None,&PathBuf::from(env::var_os("HOME").unwrap_or_default()));
     Ok(out)
 }
 fn devices() -> Result<(), String> {
@@ -729,5 +752,22 @@ fn main() -> ExitCode {
             eprintln!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod device_icon_tests {
+    use super::*;
+    #[test]
+    fn device_artwork_tracks_media_not_just_mount_state() {
+        assert_eq!(device_icon("/dev/nvme0n1p5","part","nvme",Some(false),false,"/"),"drive-harddisk-root");
+        assert_eq!(device_icon("/dev/sda1","part","usb",Some(false),true,""),"drive-removable-media-usb-pendrive");
+        assert_eq!(device_icon("/dev/sda1","part","usb",Some(true),true,"/mnt/backup"),"drive-harddisk-usb");
+        assert_eq!(device_icon("/dev/mmcblk0p1","part","",None,true,""),"media-flash-sd-mmc");
+        assert_eq!(device_icon("/dev/sr0","rom","sata",None,true,""),"drive-optical");
+        assert_eq!(device_icon("/dev/mapper/private","crypt","sata",Some(true),false,""),"drive-harddisk-encrypted");
+        assert_eq!(device_icon("/dev/sda2","part","sata",Some(true),false,""),"drive-harddisk");
+        assert_eq!(block_bool(&json!("1")),Some(true));
+        assert_eq!(block_bool(&json!(0)),Some(false));
     }
 }
