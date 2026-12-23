@@ -132,19 +132,6 @@ impl Device {
                 "MTP operation failed; no partial listing or automatic transfer retry".into(),
             ));
         }
-        if op == 0 {
-            // Unique, ordinary IDs are a prerequisite for stable handle
-            // admission. Never expose an ambiguous listing from a device.
-            let mut ids = Vec::new();
-            ids.try_reserve_exact(rows.entries.len()).map_err(|_| rejected("Cannot validate MTP directory handles"))?;
-            ids.extend(rows.entries.iter().map(|entry| entry.reserved));
-            ids.sort_unstable();
-            if ids.first() == Some(&0) || ids.last() == Some(&ROOT)
-                || ids.windows(2).any(|pair| pair[0] == pair[1])
-            {
-                return Err(rejected("MTP directory returned invalid or duplicate object handles"));
-            }
-        }
         Ok(rows)
     }
 }
@@ -160,6 +147,10 @@ fn location(uri: &str) -> Option<Vec<u32>> {
     } else {
         Some(ids)
     }
+}
+fn invalid_sorted_ids(ids: &[u32]) -> bool {
+    ids.first()==Some(&0) || ids.last()==Some(&ROOT)
+        || ids.windows(2).any(|pair| pair[0]==pair[1])
 }
 #[derive(Default)]
 struct Admission {
@@ -202,19 +193,23 @@ impl Admission {
             ROOT
         }
     }
-    fn update(&mut self, ids: &[u32], rows: &Rows) {
+    fn update(&mut self, ids: &[u32], rows: &Rows) -> Result<(), (u32, String)> {
+        self.latest = None;
         self.folders.clear();
         self.files.clear();
         if ids.len() == 2 {
             self.storages.clear();
             self.storages
-                .extend(rows.entries.iter().map(|e| e.reserved).filter(|&i| i != 0));
+                .extend(rows.entries.iter().map(|e| e.reserved));
             self.storages.sort_unstable();
-            self.storages.dedup();
+            if invalid_sorted_ids(&self.storages) {
+                self.storages.clear();
+                self.visited.clear();
+                return Err(rejected("MTP directory returned invalid or duplicate object handles"));
+            }
             self.visited
                 .retain(|&(storage, _), _| self.storages.binary_search(&storage).is_ok());
-            self.latest = None;
-            return;
+            return Ok(());
         }
         let storage = ids[2];
         let parent = Self::parent(ids);
@@ -226,8 +221,25 @@ impl Admission {
             }
         }
         self.folders.sort_unstable();
-        self.folders.dedup();
         self.files.sort_unstable_by_key(|entry| entry.0);
+        // Validate using the sorted vectors admission already needs. No
+        // per-listing extra ID arena or second sort just to spot duplicates.
+        let mut file_ids=self.files.iter().map(|entry| entry.0).peekable();
+        let mut cross=false;
+        for &folder in &self.folders {
+            while file_ids.peek().is_some_and(|&file| file<folder) { file_ids.next(); }
+            if file_ids.peek()==Some(&folder) { cross=true; break; }
+        }
+        if invalid_sorted_ids(&self.folders)
+            || self.files.first().is_some_and(|entry| entry.0==0)
+            || self.files.last().is_some_and(|entry| entry.0==ROOT)
+            || self.files.windows(2).any(|pair| pair[0].0==pair[1].0)
+            || cross
+        {
+            self.folders.clear();
+            self.files.clear();
+            return Err(rejected("MTP directory returned invalid or duplicate object handles"));
+        }
         // Remove visited immediate children that disappeared from this listing.
         self.visited.retain(|&(s, child), &mut p| {
             s != storage || p != parent || self.folders.binary_search(&child).is_ok()
@@ -249,6 +261,7 @@ impl Admission {
             }
         }
         self.latest = Some((storage, parent));
+        Ok(())
     }
     fn admitted_size(&self, ids: &[u32]) -> Option<u64> {
         if ids.len() != 4 || !self.latest.is_some_and(|(s, _)| s == ids[2]) {
@@ -452,7 +465,7 @@ pub fn run(mount: &str) -> Result<(), String> {
                             return Err(error);
                         }
                     };
-                    admission.update(&ids, &rows);
+                    admission.update(&ids, &rows)?;
                     Ok(Some(rows))
                 }
                 "get" => {
