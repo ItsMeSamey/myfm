@@ -59,7 +59,7 @@ public:
   const auto keys=shortcut(*m);const int keyWidth=qMax(m->reservedShortcutWidth,QFontMetrics(f).horizontalAdvance(keys));const int right=r.right()-pad-arrowWidth;
   auto titleRect=vr(QRect(left+check+icons,r.top(),qMax(0,right-(left+check+icons)-(keyWidth?keyWidth+12:0)+1),r.height()));
   const int mnemonic=styleHint(SH_UnderlineShortcut,m,w)?Qt::TextShowMnemonic:Qt::TextHideMnemonic;
-  p->drawText(titleRect,Qt::AlignLeading|Qt::AlignVCenter|mnemonic,label(*m));
+  p->drawText(titleRect,int(Qt::AlignLeading|Qt::AlignVCenter)|mnemonic,label(*m));
   if(!keys.isEmpty()){auto k=vr(QRect(right-keyWidth+1,r.top(),keyWidth,r.height()));p->drawText(k,Qt::AlignTrailing|Qt::AlignVCenter,keys);}
   if(m->menuItemType==QStyleOptionMenuItem::SubMenu){const auto a=vr(QRect(r.right()-pad-arrowWidth+1,cy-4,arrowWidth,8));const int sign=m->direction==Qt::RightToLeft?-1:1;const int x=a.center().x();p->setPen(QPen(fg,1.2));p->drawLine(x-2*sign,cy-4,x+2*sign,cy);p->drawLine(x+2*sign,cy,x-2*sign,cy+4);}
   p->restore();
