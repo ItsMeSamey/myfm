@@ -311,10 +311,44 @@ public:
 };
 // Keep native QSplitter drag behavior. Only the small grip is custom
 // painting; no full-height hover highlight or extra layout widget.
+// Pure horizontal split admission: a drag is meaningful only when both
+// panes and the handle fit, and Qt's reported range is positive and legal.
+static constexpr bool placesDragLegal(int width,int sidebar,int files,int handle,int lo,int hi){
+ return width>=0&&sidebar>=0&&files>=0&&handle>=0&&
+  qint64(sidebar)+files+handle<=width&&lo>=sidebar&&hi>lo&&qint64(hi)+files+handle<=width;
+}
+static_assert(!placesDragLegal(240,110,160,6,74,110)); // forced undersize, inverted range
+static_assert(!placesDragLegal(276,110,160,6,110,110)); // exactly minimum, no travel
+static_assert(placesDragLegal(277,110,160,6,110,111));  // one legal pixel
+static_assert(placesDragLegal(320,110,160,6,110,154));
+static_assert(!placesDragLegal(320,110,160,6,0,154));   // collapsed pane not a valid range
+static_assert(!placesDragLegal(320,110,160,6,110,155)); // would clip files
 class PlacesSplitterHandle final:public QSplitterHandle {
+ bool dragAdmitted=false;
+ bool canTravel()const{
+  auto*s=splitter();if(!s||s->count()!=2)return false;
+  // A compositor can forcibly configure a surface below its advertised
+  // minimum. Qt's splitter range may then invert; a rightward drag can
+  // move the handle left. With no physical room, leave the existing
+  // geometry untouched rather than allowing a clipped sidebar to shrink.
+  int lo=0,hi=0;s->getRange(1,&lo,&hi);
+  return placesDragLegal(s->contentsRect().width(),s->widget(0)->minimumWidth(),s->widget(1)->minimumWidth(),s->handleWidth(),lo,hi);
+ }
 public:
  PlacesSplitterHandle(Qt::Orientation orientation,QSplitter*parent):QSplitterHandle(orientation,parent){setObjectName("placesResizeHandle");}
 protected:
+ void mousePressEvent(QMouseEvent*e)override{
+  if(e->button()==Qt::LeftButton){dragAdmitted=canTravel();if(!dragAdmitted){e->accept();return;}}
+  QSplitterHandle::mousePressEvent(e);
+ }
+ void mouseMoveEvent(QMouseEvent*e)override{
+  if(e->buttons().testFlag(Qt::LeftButton)&&(!dragAdmitted||!canTravel())){e->accept();return;}
+  QSplitterHandle::mouseMoveEvent(e);
+ }
+ void mouseReleaseEvent(QMouseEvent*e)override{
+  if(e->button()==Qt::LeftButton){const bool admitted=std::exchange(dragAdmitted,false);if(!admitted){e->accept();return;}}
+  QSplitterHandle::mouseReleaseEvent(e);
+ }
  void paintEvent(QPaintEvent*)override{
   QPainter p(this);p.fillRect(rect(),palette().color(QPalette::Window));
   const int x=width()/2,y=height()/2;auto line=palette().color(QPalette::Mid);line.setAlpha(100);p.setPen(line);
@@ -342,7 +376,7 @@ class PlacesSplitter final:public QSplitter {
 public:
  static constexpr int sideMinimum=110,fileMinimum=160;
  explicit PlacesSplitter(QWidget*parent=nullptr):QSplitter(Qt::Horizontal,parent){
-  setObjectName("placesSplitter");setHandleWidth(6);setChildrenCollapsible(false);
+  setObjectName("placesSplitter");setHandleWidth(6);setChildrenCollapsible(false);setOpaqueResize(true);
  }
  int setPreferredWidth(int width){
   preferred=width<sideMinimum?185:qMin(width,QWIDGETSIZE_MAX-fileMinimum);
@@ -1089,6 +1123,8 @@ if(app.arguments().contains("--narrow-sidebar-test"))QTimer::singleShot(1000,&w,
  {int lo=0,hi=0;split->getRange(1,&lo,&hi);
   fprintf(stderr,"SIDEBAR_BELOW_MIN request=240x400 actual=%dx%d side=%d files=%d range=%d..%d\n",w.width(),w.height(),split->sizes().value(0),split->sizes().value(1),lo,hi);
   if(split->sizes().value(0)<=0||!side->isVisible()){app.exit(196);return;}
+  const auto fixed=split->sizes().value(0);drag(2000);drag(-2000);
+  if(lo>=hi&&split->sizes().value(0)!=fixed){app.exit(204);return;}
  }
  if(!size(320,620)){app.exit(184);return;}
  const auto narrow=split->sizes().value(0);
