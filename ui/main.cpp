@@ -535,7 +535,7 @@ class Window:public QMainWindow{
  struct TrashBrowseRoot{QString stored,identity,label;};QHash<QString,TrashBrowseRoot> trashBrowseRoots;
  struct TrashBrowseTarget{TrashBrowseRoot root;QString token,relative;QStringList parts;};
  struct DeferredTrashPreview{TrashBrowseRoot root;QString relative,name,source;bool symlink=false;quint64 generation=0;};std::optional<DeferredTrashPreview> deferredTrashPreview;
- QTreeWidget *side=nullptr;DeviceDelegate*sidebarDelegate=nullptr;QToolBar*navigationToolbar=nullptr;QToolButton*navigationMenu=nullptr;std::optional<ChromeMetrics> chromeMetrics;bool chromeUpdatePosted=false;
+ QTreeWidget *side=nullptr;DeviceDelegate*sidebarDelegate=nullptr;QToolBar*navigationToolbar=nullptr;QToolButton*navigationMenu=nullptr;std::optional<ChromeMetrics> chromeMetrics;bool chromeUpdatePosted=false;QPalette polishedPalette=qApp->palette();
  QLineEdit *address=nullptr; QStackedWidget *location; QWidget *crumbs=nullptr; QHBoxLayout *crumbLayout; QAction *backAction,*forwardAction,*hiddenAction=nullptr; QTabBar *tabs=nullptr; struct NavigationIntent{QString path;bool record=false;int cursor=-1;};
  struct TabState{QString path;QStringList history;int pos=-1;int scroll=0;QString selected;QPointer<UsagePanel> usage;NavigationIntent intent;};
  struct StoredTab{QString path;QStringList history;int pos,scroll;QString selected;friend bool operator==(const StoredTab&,const StoredTab&)=default;};
@@ -576,7 +576,12 @@ class Window:public QMainWindow{
  }
  void queueThemeRefresh(){if(shuttingDown)return;if(visualExposed)themeDelay.start();else themeDirty=true;}
  void refreshTheme(){
-  if(!visualExposed){themeDirty=true;return;}themeDirty=false;applySystemTheme();refreshSidebarIcons();updateChromeMetrics();
+  if(!visualExposed){themeDirty=true;return;}themeDirty=false;applySystemTheme();
+  // Qt's stylesheet engine retains resolved palette() brushes until repolish.
+  // Reapply unchanged rules only for an actual application palette transition,
+  // not each theme notification; the platform still owns the colors.
+  if(polishedPalette!=qApp->palette()){polishedPalette=qApp->palette();qApp->setStyleSheet(qApp->styleSheet());}
+  refreshSidebarIcons();updateChromeMetrics();
   // Persistent toolbar/menu actions and existing tab icons must follow
   // the new icon theme too; transient menus already resolve on opening.
   for(auto*action:findChildren<QAction*>()){
@@ -1178,7 +1183,8 @@ if(app.arguments().contains("--chrome-scale-test"))QTimer::singleShot(800,&w,[&]
  palette.setColor(QPalette::Window,windowProbe);palette.setColor(QPalette::Highlight,highlightProbe);
  qApp->setPalette(palette);settle(350);
  if(qApp->palette().color(QPalette::Window)!=windowProbe||side->palette().color(QPalette::Window)!=windowProbe||
-    side->palette().color(QPalette::Highlight)!=highlightProbe||toolbar->palette().color(QPalette::Window)!=windowProbe){app.exit(210);return;}
+    side->palette().color(QPalette::Highlight)!=highlightProbe||toolbar->palette().color(QPalette::Highlight)!=highlightProbe){
+  fprintf(stderr,"PALETTE app=%s side=%s sideHighlight=%s toolbarHighlight=%s\n",qPrintable(qApp->palette().color(QPalette::Window).name()),qPrintable(side->palette().color(QPalette::Window).name()),qPrintable(side->palette().color(QPalette::Highlight).name()),qPrintable(toolbar->palette().color(QPalette::Highlight).name()));app.exit(210);return;}
  auto font=qApp->font();if(font.pointSizeF()>0)font.setPointSizeF(font.pointSizeF()*2);else font.setPixelSize(qMax(1,font.pixelSize()*2));
  qApp->setFont(font);settle(150);
  if(!check(900,620,"larger-font")||side->iconSize().width()<=initialIcon||toolbar->iconSize().width()<=initialToolbar){app.exit(209);return;}
