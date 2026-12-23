@@ -8,3 +8,13 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp') as d:
  assert sum(x['allocated'] for x in done)==expected
  assert sum(x['items'] for x in done)==5
  print('Parallel usage scan, hardlink deduplication and symlink accounting passed')
+with tempfile.TemporaryDirectory(dir=root/'.tmp') as d:
+ p=pathlib.Path(d)
+ for i in range(2000):(p/f'file-{i:04}').touch()
+ proc=subprocess.Popen([root/'target/release/myfm-core','usage',p],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+ proc.stdout.close()
+ try:proc.wait(timeout=5)
+ except subprocess.TimeoutExpired:
+  proc.kill();proc.wait();raise AssertionError('disk-usage workers deadlocked after result pipe closed')
+ assert proc.returncode!=0
+print('Disk-usage output cancellation releases bounded worker queues')

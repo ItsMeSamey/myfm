@@ -1,4 +1,4 @@
-use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
+use crate::fuzzy::Ranker;
 use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
@@ -15,7 +15,6 @@ use std::{
 const MAX_RESULTS: usize = 500;
 const MAX_QUERY: usize = 128;
 const MAX_DEPTH: usize = 128;
-const MAX_SCORE_WORK: usize = 268_435_456;
 
 fn glob_match(pattern: &[char], candidate: &str) -> bool {
     // One bounded candidate at a time; no resident filename index.
@@ -55,43 +54,17 @@ fn scan(root: &Path, query: &str, cancelled: impl Fn() -> bool) -> Option<Result
     if query.is_empty() {
         return Some(result);
     }
-    let chars: Vec<char> = query.chars().take(MAX_QUERY + 1).collect();
-    if chars.len() > MAX_QUERY {
+    if query.chars().take(MAX_QUERY + 1).count() > MAX_QUERY {
         result.truncated = true;
         return Some(result);
     }
-    let matcher = SkimMatcherV2::default().smart_case();
     let is_glob = query.contains('*') || query.contains('?');
     let glob: Vec<char> = if is_glob {
         query.to_lowercase().chars().collect()
     } else {
         Vec::new()
     };
-    let sensitive = query.bytes().any(|b| b.is_ascii_uppercase());
-    let mut work = 0usize;
-    let mut score = |text: &str| -> Option<i64> {
-        let mut matched = 0;
-        for c in text.chars() {
-            if matched == chars.len() {
-                break;
-            }
-            if if sensitive {
-                c == chars[matched]
-            } else {
-                c.eq_ignore_ascii_case(&chars[matched])
-            } {
-                matched += 1;
-            }
-        }
-        if matched != chars.len() {
-            return None;
-        }
-        work = work.saturating_add(text.len().saturating_mul(chars.len()));
-        if work > MAX_SCORE_WORK {
-            return None;
-        }
-        matcher.fuzzy_match(text, query)
-    };
+    let mut ranker = Ranker::new(query);
     type Ranked = Reverse<((i32, i64), Reverse<usize>, String, bool)>;
     let mut best: BinaryHeap<Ranked> = BinaryHeap::with_capacity(MAX_RESULTS + 1);
     let mut stack = match fs::read_dir(root) {
@@ -101,12 +74,21 @@ fn scan(root: &Path, query: &str, cancelled: impl Fn() -> bool) -> Option<Result
             return Some(result);
         }
     };
+    // Reuse one joined path buffer, rather than allocating entry.path() for
+    // every rejected filename. Directory iterators own their opened paths.
+    let mut path = root.to_path_buf();
     while !stack.is_empty() {
         if cancelled() {
             return None;
         }
         let Some(entry) = stack.last_mut().unwrap().next() else {
             stack.pop();
+            if stack.len() == 1 {
+                path.clear();
+                path.push(root);
+            } else if !stack.is_empty() {
+                path.pop();
+            }
             continue;
         };
         let Ok(entry) = entry else {
@@ -118,22 +100,34 @@ fn scan(root: &Path, query: &str, cancelled: impl Fn() -> bool) -> Option<Result
             result.errors += 1;
             continue;
         };
-        let path = entry.path();
+        let name = entry.file_name();
+        path.push(&name);
+        let mut descend = false;
         if kind.is_dir() {
             // Never follow symlink directories. Keep only a depth-bounded
             // iterator stack instead of a directory/path list.
             if stack.len() < MAX_DEPTH {
                 match fs::read_dir(&path) {
-                    Ok(it) => stack.push(it),
+                    Ok(it) => {
+                        stack.push(it);
+                        descend = true;
+                    }
                     Err(_) => result.errors += 1,
                 }
             } else {
                 result.truncated = true;
             }
         }
-        let name = entry.file_name();
         let (Some(name), Some(full)) = (name.to_str(), path.to_str()) else {
             result.errors += 1;
+            if !descend {
+                if stack.len() == 1 {
+                    path.clear();
+                    path.push(root);
+                } else {
+                    path.pop();
+                }
+            }
             continue;
         };
         let rank = if is_glob {
@@ -145,24 +139,29 @@ fn scan(root: &Path, query: &str, cancelled: impl Fn() -> bool) -> Option<Result
                 None
             }
         } else {
-            score(name)
-                .map(|s| (2, s))
-                .or_else(|| score(full).map(|s| (1, s)))
+            ranker.rank(name, full)
         };
         if let Some(rank) = rank {
             // Allocate an owned path only when this entry can reach top K.
             let key = (rank, Reverse(result.scanned));
-            if best.len() < MAX_RESULTS || best.peek().is_some_and(|v| key > (v.0.0, v.0.1)) {
+            if best.len() < MAX_RESULTS {
                 best.push(Reverse((rank, key.1, full.to_owned(), kind.is_dir())));
-                if best.len() > MAX_RESULTS {
-                    best.pop();
-                }
+            } else if best.peek().is_some_and(|v| key > (v.0.0, v.0.1)) {
+                *best.peek_mut().unwrap() = Reverse((rank, key.1, full.to_owned(), kind.is_dir()));
+            }
+        }
+        if !descend {
+            if stack.len() == 1 {
+                path.clear();
+                path.push(root);
+            } else {
+                path.pop();
             }
         }
     }
     // The matcher stops scoring when the DP budget is exhausted. Traversal
     // still counts all entries and reports that ranking was truncated.
-    if work > MAX_SCORE_WORK {
+    if ranker.truncated() {
         result.truncated = true;
     }
     if cancelled() {

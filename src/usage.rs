@@ -1,48 +1,65 @@
-use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    fs,
+    fs::{self, DirEntry},
     io::{self, Write},
     os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
-    sync::{Mutex, mpsc},
+    path::Path,
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Usage {
     allocated: u64,
     apparent: u64,
     items: u64,
     errors: u64,
 }
-fn event(id: usize, name: &str, dir: bool, u: &Usage, done: bool) -> Value {
-    json!({"id":id,"name":name,"dir":dir,"allocated":u.allocated,"apparent":u.apparent,"items":u.items,"errors":u.errors,"done":done})
+struct Event {
+    id: usize,
+    name: Arc<str>,
+    dir: bool,
+    usage: Usage,
+    done: bool,
+}
+impl Event {
+    fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        let u = self.usage;
+        write!(out, "{{\"id\":{},\"name\":", self.id)?;
+        serde_json::to_writer(&mut *out, &*self.name)?;
+        writeln!(
+            out,
+            ",\"dir\":{},\"allocated\":{},\"apparent\":{},\"items\":{},\"errors\":{},\"done\":{}}}",
+            self.dir, u.allocated, u.apparent, u.items, u.errors, self.done
+        )
+    }
 }
 fn walk(
-    path: PathBuf,
+    entry: DirEntry,
     device: u64,
     seen: &Mutex<HashSet<(u64, u64)>>,
-    mut report: impl FnMut(&Usage, bool),
+    mut report: impl FnMut(&Usage, bool) -> bool,
 ) {
     let mut u = Usage::default();
     let mut last = Instant::now();
-    // Iterator stack bounds memory by directory depth rather than number of files.
+    let mut since_check = 0;
+    // On Unix DirEntry::metadata stats the directory-relative name without a
+    // fresh path allocation. Only directories need a joined PathBuf to descend.
     let mut stack = Vec::new();
-    let mut next = Some(path);
+    let mut next = Some(entry);
     loop {
-        if let Some(p) = next.take() {
-            match fs::symlink_metadata(&p) {
+        if let Some(e) = next.take() {
+            match e.metadata() {
                 Ok(m) if m.dev() == device => {
                     u.items += 1;
                     if m.is_dir()
                         || m.nlink() <= 1
                         || seen.lock().unwrap().insert((m.dev(), m.ino()))
                     {
-                        u.allocated += m.blocks() * 512;
-                        u.apparent += m.len();
+                        u.allocated = u.allocated.saturating_add(m.blocks().saturating_mul(512));
+                        u.apparent = u.apparent.saturating_add(m.len());
                     }
                     if m.is_dir() {
-                        match fs::read_dir(p) {
+                        match fs::read_dir(e.path()) {
                             Ok(it) => stack.push(it),
                             Err(_) => u.errors += 1,
                         }
@@ -52,9 +69,16 @@ fn walk(
                 Err(_) => u.errors += 1,
             }
         }
-        if last.elapsed() >= Duration::from_millis(100) {
-            report(&u, false);
-            last = Instant::now();
+        since_check += 1;
+        // Avoid a clock syscall (or vDSO read) on every hot metadata result.
+        if since_check >= 64 {
+            since_check = 0;
+            if last.elapsed() >= Duration::from_millis(100) {
+                if !report(&u, false) {
+                    return;
+                }
+                last = Instant::now();
+            }
         }
         loop {
             let Some(it) = stack.last_mut() else {
@@ -63,7 +87,7 @@ fn walk(
             };
             match it.next() {
                 Some(Ok(e)) => {
-                    next = Some(e.path());
+                    next = Some(e);
                     break;
                 }
                 Some(Err(_)) => u.errors += 1,
@@ -77,27 +101,19 @@ fn walk(
 pub fn scan(root: &Path) -> io::Result<()> {
     let device = fs::metadata(root)?.dev();
     let seen = Mutex::new(HashSet::new());
-    // Bounded producer/consumer queue. The root may have millions of files;
-    // never retain all their names and paths while starting the scan.
     let entries = fs::read_dir(root)?;
-    let (tasks, task_rx) = mpsc::sync_channel::<(usize, String, bool, PathBuf)>(64);
-    let queue = Mutex::new(task_rx);
-    let (tx, rx) = mpsc::sync_channel::<Value>(128);
+    // Bounded task and typed-result queues; no per-event JSON maps or path
+    // allocations for ordinary leaves. A failed output drops the receivers
+    // before joining workers, ensuring blocked senders are released.
+    let (tasks, task_rx) = mpsc::sync_channel::<(usize, DirEntry)>(64);
+    let queue = Arc::new(Mutex::new(task_rx));
+    let (tx, rx) = mpsc::sync_channel::<Event>(128);
     let mut out = io::BufWriter::new(io::stdout().lock());
     std::thread::scope(|scope| {
         scope.spawn(move || {
             for (id, e) in entries.enumerate() {
                 let Ok(e) = e else { continue };
-                let Ok(t) = e.file_type() else { continue };
-                if tasks
-                    .send((
-                        id,
-                        e.file_name().to_string_lossy().into_owned(),
-                        t.is_dir(),
-                        e.path(),
-                    ))
-                    .is_err()
-                {
+                if tasks.send((id, e)).is_err() {
                     break;
                 }
             }
@@ -108,31 +124,76 @@ pub fn scan(root: &Path) -> io::Result<()> {
             .clamp(1, 8)
         {
             let tx = tx.clone();
-            let q = &queue;
+            let q = queue.clone();
             let seen = &seen;
             scope.spawn(move || {
                 loop {
-                    let Ok((id, name, dir, path)) = q.lock().unwrap().recv() else {
+                    let Ok((id, entry)) = q.lock().unwrap().recv() else {
                         break;
                     };
-                    if dir
-                        && tx
-                            .send(event(id, &name, dir, &Usage::default(), false))
-                            .is_err()
-                    {
+                    let Ok(kind) = entry.file_type() else {
+                        continue;
+                    };
+                    let dir = kind.is_dir();
+                    let name: Arc<str> = Arc::from(entry.file_name().to_string_lossy().as_ref());
+                    let mut alive = true;
+                    let mut report = |u: &Usage, done| {
+                        alive = tx
+                            .send(Event {
+                                id,
+                                name: name.clone(),
+                                dir,
+                                usage: *u,
+                                done,
+                            })
+                            .is_ok();
+                        alive
+                    };
+                    if dir && !report(&Usage::default(), false) {
                         break;
                     }
-                    walk(path, device, seen, |u, done| {
-                        let _ = tx.send(event(id, &name, dir, u, done));
-                    });
+                    walk(entry, device, seen, report);
+                    if !alive {
+                        break;
+                    }
                 }
             });
         }
         drop(tx);
-        for v in rx {
-            writeln!(out, "{v}")?;
-            out.flush()?;
-        }
-        Ok(())
+        drop(queue);
+        // Flush an initial row immediately and coalesce subsequent small
+        // updates, with a 40ms timeout for sparse streams.
+        let result = (|| {
+            let mut pending = 0;
+            let mut last = Instant::now();
+            loop {
+                match rx.recv_timeout(Duration::from_millis(40)) {
+                    Ok(e) => {
+                        e.write(&mut out)?;
+                        pending += 1;
+                        if pending >= 32
+                            || last.elapsed() >= Duration::from_millis(40)
+                            || (pending == 1 && e.dir && !e.done)
+                        {
+                            out.flush()?;
+                            pending = 0;
+                            last = Instant::now();
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if pending > 0 {
+                            out.flush()?;
+                            pending = 0;
+                            last = Instant::now();
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return out.flush();
+                    }
+                }
+            }
+        })();
+        drop(rx);
+        result
     })
 }

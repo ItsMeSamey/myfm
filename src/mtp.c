@@ -5,21 +5,90 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <errno.h>
+#include <time.h>
 typedef void (*emit_t)(void*,const char*,uint64_t,int64_t,uint32_t,uint32_t);
-int mtp_run(unsigned bus,unsigned dev,unsigned storage,unsigned parent,const char *op,const char *path,emit_t emit,void *ctx){
- LIBMTP_Init();LIBMTP_raw_device_t *raw=NULL;int count=0;
- int r=LIBMTP_Detect_Raw_Devices(&raw,&count);
+/* USB function transitions and the previous MTP close can briefly leave
+ * the interface busy/not enumerated. Retry only acquisition of the exact
+ * endpoint; never retry a get/put after the operation has begun. */
+static void sleep_ms(unsigned ms){struct timespec delay={ms/1000,(long)(ms%1000)*1000000};while(nanosleep(&delay,&delay)<0&&errno==EINTR){}}
+static LIBMTP_mtpdevice_t *open_requested(unsigned bus,unsigned dev){
+ static const unsigned delays_ms[]={0,80,160,320,640};
+ for(unsigned attempt=0;attempt<sizeof delays_ms/sizeof delays_ms[0];++attempt){
+  if(delays_ms[attempt])sleep_ms(delays_ms[attempt]);
+  LIBMTP_raw_device_t *raw=NULL;int count=0;
+  int r=LIBMTP_Detect_Raw_Devices(&raw,&count);
+  if(r){fprintf(stderr,"MTP raw detection attempt %u failed (%d)\n",attempt+1,r);free(raw);continue;}
+  LIBMTP_mtpdevice_t *d=NULL;int found=0;
+  for(int i=0;i<count;i++)if(raw[i].bus_location==bus&&raw[i].devnum==dev){found=1;d=LIBMTP_Open_Raw_Device_Uncached(raw+i);break;}
+  free(raw);if(d)return d;
+  fprintf(stderr,"MTP endpoint acquisition attempt %u: %s\n",attempt+1,found?"device open failed (busy or permission denied)":"requested USB endpoint absent");
+ }
+ return NULL;
+}
+/* PTP Data Expected means the device did not deliver the data phase of
+ * GetObjectHandles. Get_Children supplies an explicit nonnegative count
+ * for empty/success, unlike Get_Files_And_Folders which conflates NULL.
+ * Reopen only this read-only error before collecting any child metadata.
+ * The Rust caller publishes the accumulated rows only on complete success. */
+static int data_expected(LIBMTP_error_t *error){
+ for(;error;error=error->next)if(error->errornumber==LIBMTP_ERROR_PTP_LAYER&&error->error_text&&strstr(error->error_text,"PTP Data Expected"))return 1;
+ return 0;
+}
+static int list_folder(LIBMTP_mtpdevice_t **device,unsigned bus,unsigned dev,unsigned storage,unsigned parent,emit_t emit,void *ctx){
+ for(unsigned attempt=0;attempt<3;++attempt){
+  LIBMTP_mtpdevice_t *d=*device;uint32_t *handles=NULL;
+  int count=LIBMTP_Get_Children(d,storage,parent,&handles);
+  LIBMTP_error_t *error=LIBMTP_Get_Errorstack(d);
+  if(count<0&&data_expected(error)&&attempt<2){
+   free(handles);LIBMTP_Dump_Errorstack(d);fprintf(stderr,"MTP read-only folder listing retry %u after PTP Data Expected\n",attempt+1);
+   LIBMTP_Release_Device(d);*device=NULL;sleep_ms(attempt?350:150);
+   d=open_requested(bus,dev);if(!d)return -1;*device=d;LIBMTP_Clear_Errorstack(d);continue;
+  }
+  if(count<0||(count>0&&!handles)){free(handles);return -1;}
+  for(int i=0;i<count;i++){
+   LIBMTP_file_t *f=LIBMTP_Get_Filemetadata(d,handles[i]);
+   if(!f||f->item_id!=handles[i]||!f->filename){if(f)LIBMTP_destroy_file_t(f);free(handles);fputs("MTP child metadata missing/stale; no listing published\n",stderr);return -1;}
+   emit(ctx,f->filename,f->filesize,f->modificationdate,f->filetype==LIBMTP_FILETYPE_FOLDER,f->item_id);LIBMTP_destroy_file_t(f);
+  }
+  free(handles);return 0;
+ }
+ return -1;
+}
+static int mtp_run_native(unsigned bus,unsigned dev,unsigned storage,unsigned parent,const char *op,const char *path,emit_t emit,void *ctx){
+ LIBMTP_Init();
  if(!strcmp(op,"detect")){
- for(int i=0;i<count;i++){char name[256];snprintf(name,sizeof name,"%s %s",raw[i].device_entry.vendor?raw[i].device_entry.vendor:"USB",raw[i].device_entry.product?raw[i].device_entry.product:"MTP");emit(ctx,name,raw[i].bus_location,raw[i].devnum,1,0);}
- free(raw);return 0;}
- if(r){free(raw);return -1;}
- LIBMTP_mtpdevice_t *d=NULL;for(int i=0;i<count;i++)if(raw[i].bus_location==bus&&raw[i].devnum==dev){d=LIBMTP_Open_Raw_Device_Uncached(raw+i);break;}free(raw);if(!d)return -1;
- r=0;
+  LIBMTP_raw_device_t *raw=NULL;int count=0;
+  int r=LIBMTP_Detect_Raw_Devices(&raw,&count);
+  if(r&&r!=LIBMTP_ERROR_NO_DEVICE_ATTACHED)fprintf(stderr,"MTP raw detection failed (%d)\n",r);
+  for(int i=0;i<count;i++){char name[256];snprintf(name,sizeof name,"%s %s",raw[i].device_entry.vendor?raw[i].device_entry.vendor:"USB",raw[i].device_entry.product?raw[i].device_entry.product:"MTP");emit(ctx,name,raw[i].bus_location,raw[i].devnum,1,0);}
+  free(raw);return 0;
+ }
+ LIBMTP_mtpdevice_t *d=open_requested(bus,dev);if(!d)return -1;
+ int r;
+ /* Opening an uncached device can leave nonfatal probe/metadata warnings.
+  * Attribute only errors raised by the requested operation to its result. */
+ LIBMTP_Clear_Errorstack(d);r=0;
  if(!strcmp(op,"list")){
  if(!storage){r=LIBMTP_Get_Storage(d,LIBMTP_STORAGE_SORTBY_NOTSORTED);if(!r)for(LIBMTP_devicestorage_t*s=d->storage;s;s=s->next)emit(ctx,s->StorageDescription?s->StorageDescription:"Storage",s->MaxCapacity,0,1,s->id);}
- else {LIBMTP_file_t*f=LIBMTP_Get_Files_And_Folders(d,storage,parent);if(!f&&LIBMTP_Get_Errorstack(d))r=-1;while(f){LIBMTP_file_t*n=f->next;emit(ctx,f->filename?f->filename:"Unnamed",f->filesize,f->modificationdate,f->filetype==LIBMTP_FILETYPE_FOLDER,f->item_id);LIBMTP_destroy_file_t(f);f=n;}}
+ else r=list_folder(&d,bus,dev,storage,parent,emit,ctx);
  }else if(!strcmp(op,"get")){int fd=open(path,O_CREAT|O_EXCL|O_WRONLY,0600);if(fd<0)r=-1;else{r=LIBMTP_Get_File_To_File_Descriptor(d,parent,fd,NULL,NULL);close(fd);if(r)unlink(path);}}
  else if(!strcmp(op,"put")){int fd=open(path,O_RDONLY|O_NONBLOCK);struct stat st;if(fd<0||fstat(fd,&st)||!S_ISREG(st.st_mode)){if(fd>=0)close(fd);r=-1;}else{LIBMTP_file_t*f=LIBMTP_new_file_t();const char*name=strrchr(path,'/');f->filename=strdup(name?name+1:path);f->filesize=st.st_size;f->storage_id=storage;f->parent_id=parent==LIBMTP_FILES_AND_FOLDERS_ROOT?0:parent;f->filetype=LIBMTP_FILETYPE_UNKNOWN;r=LIBMTP_Send_File_From_File_Descriptor(d,fd,f,NULL,NULL);LIBMTP_destroy_file_t(f);close(fd);}}
  else r=-1;
- LIBMTP_Release_Device(d);return r;
+ if(d){if(LIBMTP_Get_Errorstack(d))LIBMTP_Dump_Errorstack(d);LIBMTP_Release_Device(d);}return r;
+}
+
+/* This CLI worker reserves stdout for Rust's packed listing/JSON protocol.
+ * libmtp/libusb diagnostics sometimes go to stdout, even when detection
+ * returns no device. Redirect the process-local descriptor only during the
+ * synchronous call, then restore it before Rust emits the response. */
+static int redirect_fd(int from,int to){int r;do{r=dup2(from,to);}while(r<0&&errno==EINTR);return r;}
+int mtp_run(unsigned bus,unsigned dev,unsigned storage,unsigned parent,const char *op,const char *path,emit_t emit,void *ctx){
+ if(fflush(stdout)==EOF)return -1;
+ int saved=fcntl(STDOUT_FILENO,F_DUPFD_CLOEXEC,3);if(saved<0)return -1;
+ if(redirect_fd(STDERR_FILENO,STDOUT_FILENO)<0){close(saved);return -1;}
+ int result=mtp_run_native(bus,dev,storage,parent,op,path,emit,ctx);
+ if(fflush(stdout)==EOF)result=-1;
+ if(redirect_fd(saved,STDOUT_FILENO)<0)result=-1;
+ close(saved);return result;
 }

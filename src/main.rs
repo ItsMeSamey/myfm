@@ -1,6 +1,7 @@
 mod archive;
 mod rename;
 mod search;
+mod fuzzy;
 mod trash;
 mod undo;
 mod usage;
