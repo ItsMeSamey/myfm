@@ -10,6 +10,7 @@ fuzzy-matcher = "=0.3.7"
 lto = "thin"
 strip = true
 
-[lib]
-name = "myfm_ui"
-crate-type = ["staticlib", "rlib"]
+[workspace]
+members = ["ui-model"]
+default-members = [".", "ui-model"]
+resolver = "3"
