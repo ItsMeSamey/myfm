@@ -266,7 +266,7 @@ fn browse_open(dir: i32, path: &Path, directory: bool, relative: bool) -> Result
     // No symlinks in any path component, no magic links, and no crossing a
     // mount boundary beneath the verified root. Fail closed on old kernels.
     let name=std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_|"Invalid Trash path")?;
-    let mut flags=libc::O_RDONLY|libc::O_CLOEXEC|libc::O_NONBLOCK|libc::O_NOFOLLOW;
+    let mut flags=libc::O_PATH|libc::O_CLOEXEC|libc::O_NOFOLLOW;
     if directory {flags|=libc::O_DIRECTORY;}
     let how=BrowseOpenHow{flags:flags as u64,mode:0,resolve:0x02|0x04|if relative{0x01|0x08}else{0}};
     let raw=unsafe{libc::syscall(libc::SYS_openat2,dir,name.as_ptr(),&how,std::mem::size_of::<BrowseOpenHow>())};
@@ -320,9 +320,17 @@ pub fn browse(stored:&str, expected:&str, relative:&str)->Result<(),String>{
     super::write_entries(entries,names).map_err(|e|e.to_string())
 }
 pub fn browse_preview(stored:&str,expected:&str,relative:&str,full:bool)->Result<(),String>{
-    use std::io::{Read,Write};
-    let (entry,file)=open_browse(stored,expected,relative,false)?;
-    let size=file.metadata().map_err(|e|e.to_string())?.size();
+    use std::{io::{Read,Write},os::{fd::AsRawFd,unix::fs::OpenOptionsExt}};
+    let (entry,handle)=open_browse(stored,expected,relative,false)?;
+    // The no-follow O_PATH lookup checked regular-file identity before any
+    // read open. Open only our held descriptor, never a FIFO/device/replaced
+    // pathname; the handle remains alive for the entire bounded read.
+    let metadata=handle.metadata().map_err(|e|e.to_string())?;
+    let file=fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK|libc::O_CLOEXEC)
+        .open(format!("/proc/self/fd/{}",handle.as_raw_fd())).map_err(|e|e.to_string())?;
+    let opened=file.metadata().map_err(|e|e.to_string())?;
+    if !opened.is_file()||opened.dev()!=metadata.dev()||opened.ino()!=metadata.ino(){return Err("No safe preview available".into());}
+    let size=opened.size();
     let cap=if full {32*1024*1024}else{65536};
     if full&&size>cap{return Err("Trash preview is too large".into());}
     let mut bytes=Vec::new();
