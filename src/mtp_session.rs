@@ -217,7 +217,7 @@ impl Admission {
             if e.flags & 1 != 0 {
                 self.folders.push(e.reserved)
             } else {
-                self.files.push(e.reserved)
+                self.files.push((e.reserved, e.size))
             }
         }
         self.folders.sort_unstable();
