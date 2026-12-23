@@ -16,30 +16,56 @@ const MAX_RESULTS: usize = 500;
 const MAX_QUERY: usize = 128;
 const MAX_DEPTH: usize = 128;
 
-fn glob_match(pattern: &[char], candidate: &str) -> bool {
-    // One bounded candidate at a time; no resident filename index.
-    let text: Vec<char> = candidate.to_lowercase().chars().collect();
-    let (mut p, mut t, mut star, mut retry) = (0, 0, None, 0);
-    while t < text.len() {
-        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+// Match against a cloneable scalar cursor. Only the most recent '*' needs a
+// retry point. Keeping it before the next scalar avoids an allocated array
+// of every filename's characters, and '*' must take precedence over a
+// literal '*' in the candidate (which is a legal Unix filename character).
+fn glob_match_units<I: Iterator<Item = char> + Clone>(pattern: &[char], mut text: I) -> bool {
+    let mut p = 0;
+    let mut star: Option<(usize, I)> = None;
+    loop {
+        // Collapse consecutive wildcards. A star can consume zero or more
+        // scalars, including an actual '*' in a filename.
+        while pattern.get(p) == Some(&'*') {
             p += 1;
-            t += 1;
-        } else if p < pattern.len() && pattern[p] == '*' {
-            star = Some(p);
+            if p == pattern.len() {
+                return true; // trailing star absorbs the remaining text
+            }
+            star = Some((p, text.clone()));
+        }
+        let Some(c) = text.next() else {
+            return p == pattern.len();
+        };
+        if pattern.get(p).is_some_and(|&pat| pat == '?' || pat == c) {
             p += 1;
-            retry = t;
-        } else if let Some(last) = star {
-            p = last + 1;
-            retry += 1;
-            t = retry;
+        } else if let Some((after, retry)) = star.as_mut() {
+            if retry.next().is_none() {
+                return false;
+            }
+            p = *after;
+            text = retry.clone();
         } else {
             return false;
         }
     }
-    while p < pattern.len() && pattern[p] == '*' {
-        p += 1;
+}
+
+fn glob_match(pattern: &[char], candidate: &str) -> bool {
+    if candidate.is_ascii() {
+        // Normal filenames need no per-candidate allocation or UTF-8
+        // decoding; '?' still matches exactly one scalar.
+        glob_match_units(
+            pattern,
+            candidate
+                .bytes()
+                .map(|b| char::from(b.to_ascii_lowercase())),
+        )
+    } else {
+        // Preserve string-wide Unicode lowercasing (e.g. final Greek sigma
+        // and expanding dotted I), rather than folding individual chars.
+        let lowered = candidate.to_lowercase();
+        glob_match_units(pattern, lowered.chars())
     }
-    p == pattern.len()
 }
 
 #[derive(Default)]
@@ -64,7 +90,7 @@ fn scan(root: &Path, query: &str, cancelled: impl Fn() -> bool) -> Option<Result
     } else {
         Vec::new()
     };
-    let mut ranker = Ranker::new(query);
+    let mut ranker = (!is_glob).then(|| Ranker::new(query));
     type Ranked = Reverse<((i32, i64), Reverse<usize>, String, bool)>;
     let mut best: BinaryHeap<Ranked> = BinaryHeap::with_capacity(MAX_RESULTS + 1);
     let mut stack = match fs::read_dir(root) {
@@ -77,6 +103,7 @@ fn scan(root: &Path, query: &str, cancelled: impl Fn() -> bool) -> Option<Result
     // Reuse one joined path buffer, rather than allocating entry.path() for
     // every rejected filename. Directory iterators own their opened paths.
     let mut path = root.to_path_buf();
+    let match_full_glob = is_glob && query.contains('/');
     while !stack.is_empty() {
         if cancelled() {
             return None;
@@ -133,13 +160,13 @@ fn scan(root: &Path, query: &str, cancelled: impl Fn() -> bool) -> Option<Result
         let rank = if is_glob {
             if glob_match(&glob, name) {
                 Some((2, 0))
-            } else if query.contains('/') && glob_match(&glob, full) {
+            } else if match_full_glob && glob_match(&glob, full) {
                 Some((1, 0))
             } else {
                 None
             }
         } else {
-            ranker.rank(name, full)
+            ranker.as_mut().unwrap().rank(name, full)
         };
         if let Some(rank) = rank {
             // Allocate an owned path only when this entry can reach top K.
@@ -161,7 +188,7 @@ fn scan(root: &Path, query: &str, cancelled: impl Fn() -> bool) -> Option<Result
     }
     // The matcher stops scoring when the DP budget is exhausted. Traversal
     // still counts all entries and reports that ranking was truncated.
-    if ranker.truncated() {
+    if ranker.as_ref().is_some_and(Ranker::truncated) {
         result.truncated = true;
     }
     if cancelled() {
@@ -253,5 +280,104 @@ pub fn session(root: &Path) -> Result<(), String> {
         // entries visited by this query only, not a retained global index.
         writeln!(out,"{}",json!({"id":id,"indexed":result.scanned,"scanned":result.scanned,"errors":result.errors,"truncated":result.truncated,"results":rows})).map_err(|e|e.to_string())?;
         out.flush().map_err(|e| e.to_string())?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Independent dynamic programming oracle. The production implementation
+    // keeps a single retry cursor; this intentionally uses the full matrix
+    // recurrence so shared implementation mistakes are unlikely.
+    fn reference(pattern: &str, text: &str) -> bool {
+        let chars: Vec<_> = text.to_lowercase().chars().collect();
+        let mut prev = vec![false; chars.len() + 1];
+        prev[0] = true;
+        for p in pattern.to_lowercase().chars() {
+            let mut next = vec![false; chars.len() + 1];
+            if p == '*' {
+                next[0] = prev[0];
+            }
+            for j in 1..=chars.len() {
+                next[j] = if p == '*' {
+                    prev[j] || next[j - 1]
+                } else {
+                    prev[j - 1] && (p == '?' || p == chars[j - 1])
+                };
+            }
+            prev = next;
+        }
+        prev[chars.len()]
+    }
+
+    fn words(alphabet: &[char], depth: usize) -> Vec<String> {
+        let mut out = vec![String::new()];
+        let mut level = vec![String::new()];
+        for _ in 0..depth {
+            level = level
+                .iter()
+                .flat_map(|prefix| alphabet.iter().map(move |&ch| format!("{prefix}{ch}")))
+                .collect();
+            out.extend(level.iter().cloned());
+        }
+        out
+    }
+
+    #[test]
+    fn glob_matches_independent_oracle_with_literal_star_and_question_in_filenames() {
+        let patterns = words(&['a', 'B', '*', '?'], 4);
+        let names = words(&['a', 'b', 'A', '*', '?'], 4);
+        for pattern in &patterns {
+            let lowered: Vec<char> = pattern.to_lowercase().chars().collect();
+            for name in &names {
+                assert_eq!(
+                    glob_match(&lowered, name),
+                    reference(pattern, name),
+                    "pattern={pattern:?}, candidate={name:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn glob_preserves_unicode_lowercase_and_scalar_semantics() {
+        for pattern in [
+            "?",
+            "??",
+            "*a",
+            "?.txt",
+            "*i\u{307}*",
+            "*ς",
+            "*σ",
+            "*/*.txt",
+            "日本*",
+            "📷?.txt",
+            "*.*",
+            "*?*?*",
+        ] {
+            let lowered: Vec<char> = pattern.to_lowercase().chars().collect();
+            for name in [
+                "İ",
+                "Σ",
+                "ΟΣ",
+                "ΟΣΑ",
+                "É.txt",
+                "日本語.txt",
+                "📷a.txt",
+                "x/日本語.txt",
+                "AA",
+                "*ba",
+                "é*a",
+                "",
+                "a/x.TXT",
+            ] {
+                assert_eq!(
+                    glob_match(&lowered, name),
+                    reference(pattern, name),
+                    "pattern={pattern:?}, candidate={name:?}"
+                );
+            }
+        }
     }
 }
