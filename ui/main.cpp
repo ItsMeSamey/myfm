@@ -1143,6 +1143,23 @@ if(app.arguments().contains("--pending-rename-test"))QTimer::singleShot(900,&w,[
  auto*current=start();if(!current){app.exit(115);return;}current->setText("renamed.txt");QKeyEvent enter(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);QApplication::sendEvent(current,&enter);
  QTimer::singleShot(800,&w,[&,source,target]{if(!QFileInfo::exists(QDir(source).filePath("same.txt"))||QFileInfo::exists(QDir(target).filePath("same.txt"))||!QFileInfo::exists(QDir(target).filePath("renamed.txt"))){app.exit(116);return;}fprintf(stderr,"PENDING_RENAME PASS canceled stale editor and normal destination rename\n");app.exit(0);});});
 });
+if(app.arguments().contains("--watcher-location-test"))QTimer::singleShot(900,&w,[&]{
+ auto*g=w.findChild<QListView*>("fileGrid");auto*address=w.findChild<QLineEdit*>("locationEditor");auto*crumbs=w.findChild<QWidget*>("breadcrumbs");QAction*edit=nullptr;for(auto*a:w.actions())if(a->shortcut()==QKeySequence("Ctrl+L"))edit=a;
+ const auto source=QDir(app.arguments().value(1)).canonicalPath(),target=QDir(app.arguments().value(2)).canonicalPath(),scratch=QDir(QCoreApplication::applicationDirPath()+"/../.tmp").canonicalPath();
+ if(!g||!address||!crumbs||!edit||!source.startsWith(scratch+"/")||!target.startsWith(scratch+"/")){app.exit(148);return;}
+ const auto rows=g->model()->match(g->model()->index(0,0),Qt::DisplayRole,QStringLiteral("keep.txt"),1,Qt::MatchExactly);if(rows.isEmpty()){app.exit(149);return;}g->selectionModel()->setCurrentIndex(rows.first(),QItemSelectionModel::ClearAndSelect);
+ QVector<QPointer<QWidget>> widgets;for(auto*child:crumbs->findChildren<QWidget*>(QString(),Qt::FindDirectChildrenOnly))widgets.append(child);if(widgets.isEmpty()){app.exit(150);return;}
+ edit->trigger();address->setText(target);address->setCursorPosition(target.size()/2);const int cursor=address->cursorPosition();
+ QFile changed(QDir(source).filePath("watcher-change.txt"));if(!changed.open(QIODevice::WriteOnly|QIODevice::NewOnly)){app.exit(151);return;}changed.write("owned");changed.close();
+ auto*timer=new QTimer(&w);timer->setInterval(35);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
+ QObject::connect(timer,&QTimer::timeout,&w,[&,g,address,crumbs,edit,source,target,cursor,widgets,timer,elapsed]{
+  if(elapsed->elapsed()>4000){app.exit(152);return;}
+  if(g->model()->match(g->model()->index(0,0),Qt::DisplayRole,QStringLiteral("watcher-change.txt"),1,Qt::MatchExactly).isEmpty())return;
+  const auto current=crumbs->findChildren<QWidget*>(QString(),Qt::FindDirectChildrenOnly);if(!address->isVisible()||address->text()!=target||address->cursorPosition()!=cursor||current.size()!=widgets.size()||!g->selectionModel()->isSelected(g->currentIndex())||g->currentIndex().data().toString()!="keep.txt"){app.exit(153);return;}for(const auto&child:widgets)if(!child||!current.contains(child.data())){app.exit(154);return;}
+  timer->stop();QMetaObject::invokeMethod(address,"returnPressed");
+  QTimer::singleShot(1050,&w,[&,g,address,edit,target,widgets]{if(address->text()!=target||address->isVisible()||g->model()->match(g->model()->index(0,0),Qt::DisplayRole,QStringLiteral("next.txt"),1,Qt::MatchExactly).isEmpty()){app.exit(155);return;}edit->trigger();address->copy();if(QApplication::clipboard()->text()!=target){app.exit(156);return;}fprintf(stderr,"WATCHER_LOCATION PASS retained %lld breadcrumb widgets, editor/cursor/selection and copy/navigation\n",static_cast<long long>(widgets.size()));app.exit(0);});
+ });timer->start();
+});
 if(app.arguments().contains("--pending-tab-history-test")){
  auto*g=w.findChild<QListView*>("fileGrid");auto*address=w.findChild<QLineEdit*>("locationEditor");auto*tabs=w.findChild<QTabBar*>();
  QAction*edit=nullptr,*newTab=nullptr,*back=nullptr,*forward=nullptr;for(auto*a:w.findChildren<QAction*>()){const auto k=a->shortcut();if(k==QKeySequence("Ctrl+L"))edit=a;if(k==QKeySequence("Ctrl+T"))newTab=a;if(k==QKeySequence("Alt+Left"))back=a;if(k==QKeySequence("Alt+Right"))forward=a;}

@@ -16,5 +16,6 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='model-pref-') as d:
  r=subprocess.run([p/'build/myfm',old,new,'--pending-rename-test'],env=env,capture_output=True,text=True,timeout=8);assert r.returncode==0 and 'PENDING_RENAME PASS' in r.stderr,(r.returncode,r.stderr)
  assert (old/'same.txt').read_text()=='old owned identity'
  assert (new/'renamed.txt').read_text()=='new owned identity'
+ r=subprocess.run([p/'build/myfm',old,new,'--watcher-location-test'],env=env,capture_output=True,text=True,timeout=9);assert r.returncode==0 and 'WATCHER_LOCATION PASS' in r.stderr,(r.returncode,r.stderr)
  r=subprocess.run([p/'build/myfm',a,b,c,d,missing,'--pending-tab-history-test'],env=env,capture_output=True,text=True,timeout=22);assert r.returncode==0 and 'PENDING_TAB PASS' in r.stderr,(r.returncode,r.stderr)
 print('Async model preferences, stale-navigation safety, inline rename, pending tab history and failure recovery passed')
