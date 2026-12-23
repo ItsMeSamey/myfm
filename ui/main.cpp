@@ -1081,8 +1081,8 @@ if(app.arguments().contains("--pending-tab-history-test")){
  auto at=[g,address,rows](const QString&p,const QString&leaf){const auto r=rows(leaf);return address->text()==p&&!r.isEmpty()&&(g->model()->flags(r.first())&Qt::ItemIsEditable);};
  auto nav=[address,edit](const QString&p){edit->trigger();address->setText(p);QMetaObject::invokeMethod(address,"returnPressed");};
  auto selectSame=[g,rows]{auto x=rows("same.txt");if(x.isEmpty())return false;g->selectionModel()->setCurrentIndex(x.first(),QItemSelectionModel::ClearAndSelect);return true;};
- auto*timer=new QTimer(&w);timer->setInterval(35);auto stage=std::make_shared<int>(0);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
- QObject::connect(timer,&QTimer::timeout,&w,[&,a,b,c,d,missing,g,tabs,newTab,back,forward,rows,at,nav,selectSame,stage,elapsed,timer]{
+ auto*timer=new QTimer(&w);timer->setInterval(35);auto stage=std::make_shared<int>(0);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();auto backAt=std::make_shared<qint64>(0);const auto marker=QFileInfo(a).absolutePath()+"/fail-back",seen=marker+".seen",invalidate=a+"/invalidate.txt";
+ QObject::connect(timer,&QTimer::timeout,&w,[&,a,b,c,d,missing,g,tabs,newTab,back,forward,rows,at,nav,selectSame,stage,elapsed,timer,backAt,marker,seen,invalidate]{
   if(elapsed->elapsed()>18000){fprintf(stderr,"PENDING_TAB timeout step=%d\n",*stage);app.exit(118);return;}
   switch(*stage){
   case 0:if(at(a,"a.txt")){newTab->trigger();++*stage;}break;
@@ -1097,7 +1097,10 @@ if(app.arguments().contains("--pending-tab-history-test")){
   case 9:if(at(b,"b.txt")){tabs->setCurrentIndex(0);nav(d);++*stage;}break;
   case 10:if(at(d,"d.txt")){if(g->selectionModel()->hasSelection()||!back->isEnabled()||forward->isEnabled()){app.exit(123);return;}back->trigger();++*stage;}break;
   case 11:if(at(a,"a.txt")){if(!forward->isEnabled()||back->isEnabled()){app.exit(124);return;}forward->trigger();++*stage;}break;
-  case 12:if(at(d,"d.txt")){if(forward->isEnabled()||!back->isEnabled()){app.exit(125);return;}fprintf(stderr,"PENDING_TAB PASS resumed intent, fallback selection, exact Back/Forward and rapid supersede\n");timer->stop();app.exit(0);}break;
+  case 12:if(at(d,"d.txt")){if(forward->isEnabled()||!back->isEnabled()){app.exit(125);return;}QFile fail(marker),change(invalidate);if(!fail.open(QIODevice::WriteOnly|QIODevice::NewOnly)||!change.open(QIODevice::WriteOnly|QIODevice::NewOnly)){app.exit(126);return;}fail.close();change.write("owned");change.close();*backAt=elapsed->elapsed();++*stage;}break;
+  case 13:if(elapsed->elapsed()-*backAt>450){back->trigger();++*stage;}break;
+  case 14:if(QFileInfo::exists(seen)&&at(d,"d.txt")){if(!back->isEnabled()||forward->isEnabled()){app.exit(127);return;}QFile::remove(marker);QFile::remove(invalidate);back->trigger();++*stage;}break;
+  case 15:if(at(a,"a.txt")){if(back->isEnabled()||!forward->isEnabled()){app.exit(128);return;}fprintf(stderr,"PENDING_TAB PASS resumed intent, fallback selection, exact Back/Forward, rapid supersede and failed Back retry\n");timer->stop();app.exit(0);}break;
   }
  });timer->start();
 }
