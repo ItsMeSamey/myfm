@@ -33,6 +33,7 @@ pkgbase = itsmesamey.myfm
 	optdepends = ffmpeg: video thumbnails
 	optdepends = poppler: PDF thumbnails
 	optdepends = itsmesamey.myterm: default terminal integration
+	optdepends = polkit: optional native administrator deletion authorization
 	conflicts = myfm
 	options = !debug
 	options = !lto

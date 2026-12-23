@@ -21,6 +21,8 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='trash-activate-') as d:
  result=subprocess.run([root/'build/myfm','trash:/','--trash-activation-test'],env=env,capture_output=True,text=True,timeout=15)
  assert result.returncode==0,(result.returncode,result.stderr)
  assert 'TRASH_ACTIVATION PASS' in result.stderr
+ second=subprocess.run([root/'build/myfm','trash:/','--trash-header-state-test'],env=env,capture_output=True,text=True,timeout=10)
+ assert second.returncode==0 and 'TRASH_HEADER_PERSIST PASS' in second.stderr,(second.returncode,second.stderr)
  assert not list(originals.iterdir())
  assert (files/'trashed.txt').read_text()=='kept in trash'
  assert (files/'trashed-dir'/'child.txt').read_text()=='retained folder contents'
