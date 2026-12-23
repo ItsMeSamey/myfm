@@ -6,4 +6,8 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='usage-nav-') as d:
  r=subprocess.run([root/'build/myfm',folder,'--usage-navigation-test'],env=env,capture_output=True,text=True,timeout=15)
  assert r.returncode==0,(r.returncode,r.stderr)
  assert 'USAGE_NAV PASS' in r.stderr,r.stderr
- print('Native usage tabs: normal navigation, one shared worker, pause/resume and scratch chooser passed')
+ a=p/'context-a';b=p/'context-b';a.mkdir();b.mkdir();(a/'owned-old.txt').write_text('old fixture');(b/'owned-new.txt').write_text('new fixture')
+ r=subprocess.run([root/'build/myfm','--usage',a,b,'--usage-context-scope-test'],env=env,capture_output=True,text=True,timeout=13)
+ assert r.returncode==0 and 'USAGE_CONTEXT PASS' in r.stderr,(r.returncode,r.stderr)
+ assert (a/'owned-old.txt').read_text()=='old fixture' and (b/'owned-new.txt').read_text()=='new fixture'
+ print('Native usage tabs: normal navigation, shared worker, pause/resume, scratch chooser and stale context guard passed')

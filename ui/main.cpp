@@ -1105,6 +1105,29 @@ if(app.arguments().contains("--pending-tab-history-test")){
  });timer->start();
 }
 if(app.arguments().contains("--pending-navigation-test"))QTimer::singleShot(900,&w,[&]{auto*grid=w.findChild<QListView*>("fileGrid");auto*address=w.findChild<QLineEdit*>("locationEditor");if(!grid||!address){app.exit(108);return;}auto rows=grid->model()->match(grid->model()->index(0,0),Qt::DisplayRole,QStringLiteral("keep.txt"),1,Qt::MatchExactly);if(rows.isEmpty()){app.exit(109);return;}grid->selectionModel()->setCurrentIndex(rows.first(),QItemSelectionModel::ClearAndSelect);QAction*edit=nullptr,*del=nullptr;for(auto*a:w.actions()){if(a->shortcut()==QKeySequence("Ctrl+L"))edit=a;if(a->shortcut()==QKeySequence("Delete"))del=a;}if(!edit||!del){app.exit(110);return;}const auto source=QFileInfo(app.arguments().value(1)).absoluteFilePath(),target=QFileInfo(app.arguments().value(2)).absoluteFilePath();edit->trigger();address->setText(target);QMetaObject::invokeMethod(address,"returnPressed");del->trigger();QTimer::singleShot(1200,&w,[&,source,target,address]{if(!QFileInfo::exists(QDir(source).filePath("keep.txt"))||address->text()!=target){fprintf(stderr,"PENDING_NAV stale mutation or destination not committed\n");app.exit(111);return;}fprintf(stderr,"PENDING_NAV PASS retained stale source, committed destination\n");app.exit(0);});});
+if(app.arguments().contains("--usage-context-scope-test")){
+ const auto source=app.arguments().value(2),target=app.arguments().value(3);
+ auto*timer=new QTimer(&w);timer->setInterval(40);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
+ QObject::connect(timer,&QTimer::timeout,&w,[&,source,target,timer,elapsed]{
+  if(elapsed->elapsed()>8000){app.exit(129);return;}auto*tree=w.findChild<QTreeView*>("usageTree");auto*address=w.findChild<QLineEdit*>("locationEditor");if(!tree||!address)return;
+  auto rows=tree->model()->match(tree->model()->index(0,0),Qt::DisplayRole,QStringLiteral("owned-old.txt"),1,Qt::MatchExactly);if(rows.isEmpty())return;
+  QAction*edit=nullptr;for(auto*a:w.actions())if(a->shortcut()==QKeySequence("Ctrl+L"))edit=a;if(!edit){app.exit(130);return;}
+  timer->stop();auto idx=rows.first();tree->scrollTo(idx);tree->selectionModel()->setCurrentIndex(idx,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
+  QTimer::singleShot(100,&w,[&,source,target,address,edit,tree]{
+   auto*menu=qobject_cast<QMenu*>(QApplication::activePopupWidget());if(!menu){app.exit(131);return;}QPointer<QAction> stale;
+   for(auto*a:menu->actions())if(a->text()=="Move to Trash")stale=a;
+   if(!stale||!stale->isEnabled()){menu->close();app.exit(132);return;}
+   edit->trigger();address->setText(target);QMetaObject::invokeMethod(address,"returnPressed");
+   // The menu is a stack object until this nested callback returns. Exercise
+   // its stale action even if the new subscription already closed the popup.
+   if(stale)stale->trigger();menu->close();
+   QTimer::singleShot(1100,&w,[&,source,target,address,tree]{auto rows=tree->model()->match(tree->model()->index(0,0),Qt::DisplayRole,QStringLiteral("owned-new.txt"),1,Qt::MatchExactly);
+    if(address->text()!=target||rows.isEmpty()||!QFileInfo::exists(QDir(source).filePath("owned-old.txt"))||!QFileInfo::exists(QDir(target).filePath("owned-new.txt"))){app.exit(133);return;}
+    fprintf(stderr,"USAGE_CONTEXT PASS stale menu scope refused after navigation\n");app.exit(0);});
+  });
+  QMetaObject::invokeMethod(tree,"customContextMenuRequested",Q_ARG(QPoint,tree->visualRect(idx).center()));
+ });timer->start();
+}
 if(app.arguments().contains("--usage-navigation-test")){
  auto*timer=new QTimer(&w);timer->setInterval(35);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();auto step=std::make_shared<int>(0);const auto root=QFileInfo(app.arguments().value(1)).absoluteFilePath(),child=QDir(root).filePath("child");
  QObject::connect(timer,&QTimer::timeout,&w,[&,timer,elapsed,step,root,child]{
