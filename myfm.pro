@@ -18,3 +18,5 @@ HEADERS += ui/sharp_style.hpp
 
 HEADERS += ui/visual_admission.hpp
 HEADERS += ui/chrome_metrics.hpp
+
+HEADERS += ui/thin_scroll.hpp
