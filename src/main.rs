@@ -1,3 +1,4 @@
+mod archive;
 mod rename;
 mod search;
 mod trash;
@@ -53,11 +54,12 @@ extern "C" fn mtp_emit(
     names.extend_from_slice(bytes);
 }
 fn mtp(op: &str, uri: &str, dest: &str) -> Result<(), String> {
-    let ids: Vec<u32> = uri
-        .trim_start_matches("mtp:/")
-        .split('/')
-        .filter_map(|s| s.parse().ok())
-        .collect();
+    let ids:Vec<u32>=if op=="detect"{Vec::new()}else{
+        let tail=uri.strip_prefix("mtp:/").ok_or("Invalid MTP location")?;
+        let ids=tail.split('/').map(|s|s.parse::<u32>().map_err(|_|"Invalid MTP object id")).collect::<Result<Vec<_>,_>>()?;
+        let minimum=match op{"list"=>2,"get"=>4,"put"=>3,_=>return Err("Invalid MTP operation".into())};
+        if ids.len()<minimum||ids.len()>128||ids[0]==0||ids[1]==0||ids.get(2)==Some(&0){return Err("Invalid MTP location".into())}ids
+    };
     let get = |i: usize, default: u32| ids.get(i).copied().unwrap_or(default);
     let mut data: (Vec<Entry>, Vec<u8>) = (Vec::new(), Vec::new());
     let op = std::ffi::CString::new(op).unwrap();
@@ -229,9 +231,10 @@ fn device_list() -> Result<Vec<Value>, String> {
         ],
     )?;
     let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    fn walk(v: &Value, out: &mut Vec<Value>) {
+    fn walk(v: &Value, out: &mut Vec<Value>, inherited_removable:bool, home:&Path) {
         if let Some(a) = v.as_array() {
             for d in a {
+                let removable=inherited_removable||d["rm"].as_bool().unwrap_or(false)||d["tran"].as_str()==Some("usb");
                 let fs = d["fstype"].as_str().unwrap_or("");
                 if !fs.is_empty()
                     && !matches!(
@@ -262,14 +265,14 @@ fn device_list() -> Result<Vec<Value>, String> {
                     } else {
                         (0, 0, 0)
                     };
-                    out.push(json!({"total":total,"used":used,"available":available,"path":d["path"],"label":d["label"].as_str().filter(|s|!s.is_empty()).map(str::to_owned).unwrap_or_else(||if mount=="/"{"Root".into()}else{format!("{} Drive",d["size"].as_str().unwrap_or(""))}),"removable":d["rm"].as_bool().unwrap_or(false)||d["tran"].as_str()==Some("usb"),"size":d["size"],"mount":mount,"protected":matches!(mount,"/"|"/boot"|"/boot/efi"|"/home"|"/home/a")}));
+                    out.push(json!({"total":total,"used":used,"available":available,"path":d["path"],"label":d["label"].as_str().filter(|s|!s.is_empty()).map(str::to_owned).unwrap_or_else(||if mount=="/"{"Root".into()}else{format!("{} Drive",d["size"].as_str().unwrap_or(""))}),"removable":removable,"size":d["size"],"mount":mount,"protected":d["mountpoints"].as_array().is_some_and(|a|a.iter().filter_map(Value::as_str).any(|m|matches!(m,"/"|"/boot"|"/boot/efi"|"/home"|"/usr"|"/var")||(!m.is_empty()&&home.starts_with(Path::new(m)))))}));
                 }
-                walk(&d["children"], out);
+                walk(&d["children"], out,removable,home);
             }
         }
     }
     let mut out = Vec::new();
-    walk(&v["blockdevices"], &mut out);
+    walk(&v["blockdevices"], &mut out,false,&PathBuf::from(env::var_os("HOME").unwrap_or_default()));
     Ok(out)
 }
 fn devices() -> Result<(), String> {
@@ -506,12 +509,16 @@ fn main() -> ExitCode {
         match arg(1)? {
             "scan" => {
                 let p = arg(2)?;
-                if p.starts_with("mtp:/") {
+                if p.starts_with("archive:/") {
+                    archive::cancellation();archive::scan(p)
+                } else if p.starts_with("mtp:/") {
                     mtp("list", p, "")
                 } else {
                     scan(Path::new(p)).map_err(ioerr)
                 }
             }
+            "archive-member" => {archive::cancellation();archive::member(arg(2)?,Path::new(arg(3)?))},
+            "archive-extract" => {archive::cancellation();archive::extract(arg(2)?,Path::new(arg(3)?))},
             "mtp-detect" => mtp("detect", "", ""),
             "mtp-get" => mtp("get", arg(2)?, arg(3)?),
             "mtp-put" => mtp("put", arg(2)?, arg(3)?),
@@ -520,6 +527,7 @@ fn main() -> ExitCode {
             "bulk-rename-preview" | "bulk-rename" => {
                 rename::run(&a[3..], arg(2)?, arg(1)? == "bulk-rename-preview")
             }
+            "trash-state"=>{trash::state();Ok(())},
             "trash-list" => {
                 trash::list();
                 Ok(())
@@ -548,41 +556,7 @@ fn main() -> ExitCode {
             }
             "mkdir" => fs::create_dir(arg(2)?).map_err(ioerr),
             "search-session" => search::session(Path::new(arg(2)?)),
-            "search" => {
-                let root = arg(2)?;
-                let query = arg(3)?;
-                use fuzzy_matcher::{skim::SkimMatcherV2,FuzzyMatcher};
-                use std::{collections::BinaryHeap,cmp::Reverse};
-                let matcher=SkimMatcherV2::default().smart_case();
-                let pattern:Vec<char>=query.chars().collect();
-                let sensitive=query.bytes().any(|b|b.is_ascii_uppercase());
-                let score_text=|text:&str| {
-                    let mut n=0;
-                    for c in text.chars(){if n==pattern.len(){break;}if if sensitive{c==pattern[n]}else{c.eq_ignore_ascii_case(&pattern[n])}{n+=1;}}
-                    if n==pattern.len(){matcher.fuzzy_match(text,query)}else{None}
-                };
-                let mut stack=vec![std::path::PathBuf::from(root)];
-                let mut best=BinaryHeap::new();
-                while let Some(p)=stack.pop(){
-                    let Ok(entries)=fs::read_dir(p) else {continue};
-                    for e in entries.flatten(){
-                        let Ok(t)=e.file_type() else {continue};
-                        let path=e.path();
-                        if t.is_dir(){stack.push(path.clone());}
-                        let name=e.file_name();
-                        let score=score_text(&name.to_string_lossy()).map(|s|(2,s))
-                            .or_else(||score_text(&path.to_string_lossy()).map(|s|(1,s)));
-                        if let Some(score)=score {
-                            best.push(Reverse((score,path,t.is_dir())));
-                            if best.len()>1000 {best.pop();}
-                        }
-                    }
-                }
-                for Reverse((_,path,dir)) in best.into_sorted_vec(){
-                    println!("{}",json!({"path":path.to_string_lossy(),"dir":dir}));
-                }
-                Ok(())
-            }
+            "search" => search::once(Path::new(arg(2)?),arg(3)?),
             "terminal" => {
                 let term = env::var("TERMINAL").unwrap_or_else(|_| "myterm".into());
                 Command::new(term)
@@ -591,21 +565,7 @@ fn main() -> ExitCode {
                     .map_err(ioerr)?;
                 Ok(())
             }
-            "archive" => {
-                let dest = arg(2)?;
-                let base = arg(3)?;
-                if Path::new(dest).exists() {
-                    return Err("Archive exists".into());
-                }
-                let mut c = Command::new("bsdtar");
-                c.args(["-czf", dest, "-C", base, "--"]);
-                c.args(&a[4..]);
-                if c.status().map_err(ioerr)?.success() {
-                    Ok(())
-                } else {
-                    Err("Archive creation failed".into())
-                }
-            }
+            "archive" => {archive::cancellation();archive::compress(Path::new(arg(2)?),Path::new(arg(3)?),&a[4..])},
             "archive-list" => {
                 let status = Command::new("bsdtar")
                     .args(["-tf", arg(2)?])

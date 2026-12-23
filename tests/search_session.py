@@ -18,6 +18,10 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp') as d:
   one=result(1,'rpt')
   assert any(x['path'].endswith('report.txt') for x in one['results'])
   assert one['indexed']==2505 and not one['truncated']
+  (p/'fresh-report.txt').touch()
+  fresh=result(2,'fresh-report')
+  assert fresh['scanned']==2506 and any(x['path'].endswith('fresh-report.txt') for x in fresh['results'])
+  (p/'fresh-report.txt').unlink()
   two=result(2,'Rpt')
   assert [pathlib.Path(x['path']).name for x in two['results']]==['Report.txt']
   three=result(3,'日本')
@@ -39,6 +43,6 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp') as d:
      break
   else:raise AssertionError('latest query was not answered')
   assert proc.poll() is None
-  print('Persistent Skim search: index reuse, ranking, smart case, Unicode, globs passed')
+  print('On-demand Skim search: fresh filesystem scan, ranking, smart case, Unicode, globs passed')
  finally:
   proc.terminate();proc.wait(timeout=3)

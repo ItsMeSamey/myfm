@@ -56,6 +56,9 @@ fn decode(s: &str) -> Option<PathBuf> {
 fn roots() -> Vec<(PathBuf, Option<PathBuf>)> {
     let uid = unsafe { libc::geteuid() };
     let mut out = vec![(home(), None)];
+    // Test-only isolation of disposable XDG trash, without inspecting any
+    // actual mounted-volume trash or deleting user items.
+    if env::var_os("MYFM_TEST_TRASH_HOME_ONLY").is_some(){return out;}
     if let Ok(s) = fs::read_to_string("/proc/self/mountinfo") {
         for line in s.lines() {
             let Some(raw) = line.split_whitespace().nth(4) else {
@@ -224,4 +227,16 @@ pub fn watch_paths() {
                 .collect::<Vec<_>>()
         )
     );
+}
+
+/// Cheap event-driven empty/full icon state. No retained index and no writes.
+pub fn state(){
+ let mut full=false;let mut watch=Vec::new();let uid=unsafe{libc::geteuid()};
+ for (root,_) in roots(){
+  let info=root.join("info");let files=root.join("files");
+  let valid=|p:&Path|fs::symlink_metadata(p).is_ok_and(|m|m.is_dir()&&m.uid()==uid);
+  if valid(&files)&&valid(&info){watch.extend([files.clone(),info.clone()]);if !full{if let Ok(it)=fs::read_dir(&info){full=it.flatten().any(|e|{let n=e.file_name();n.to_str().and_then(|n|n.strip_suffix(".trashinfo")).is_some_and(|n|e.file_type().is_ok_and(|t|t.is_file())&&fs::symlink_metadata(files.join(n)).is_ok())});}}}
+  else {let mut p=root.as_path();while !p.is_dir(){let Some(parent)=p.parent()else{break};if parent==p{break}p=parent;}if p.is_dir(){watch.push(p.to_path_buf());}}
+ }
+ println!("{}",json!({"full":full,"watch":watch}));
 }

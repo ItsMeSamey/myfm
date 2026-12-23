@@ -1,0 +1,33 @@
+# Maintainer: ItsMeSamey
+pkgname=itsmesamey.myfm
+conflicts=('myfm')
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
+arch=('x86_64')
+url='https://github.com/ItsMeSamey/myfm'
+license=('custom')
+depends=('qt6-base' 'qt6-svg' 'libmtp' 'libarchive' 'glibc' 'libgcc' 'libstdc++' 'coreutils' 'util-linux' 'glib2' 'xdg-utils' 'udisks2' 'systemd' 'xz' 'gzip' 'bzip2' 'zstd' 'hicolor-icon-theme')
+makedepends=('rust' 'gcc' 'make' 'binutils' 'pkgconf')
+checkdepends=('python')
+optdepends=('breeze-icons: KDE Breeze MIME and folder icons' 'ffmpeg: video thumbnails' 'poppler: PDF thumbnails' 'itsmesamey.myterm: default terminal integration')
+options=('!debug' '!lto')
+source=()
+sha256sums=()
+prepare(){ cd "$startdir"; cargo fetch --locked --offline; }
+build(){ cd "$startdir"; cargo build --locked --offline --release; mkdir -p build; cd build; qmake6 ../myfm.pro; make; }
+check(){
+ cd "$startdir"; mkdir -p .tmp
+ cargo test --locked --offline
+ local sandbox; sandbox=$(mktemp -d "$startdir/.tmp/pkg-test.XXXXXX")
+ export MYFM_TEST_TRASH_HOME_ONLY=1 XDG_CONFIG_HOME="$sandbox/config" XDG_STATE_HOME="$sandbox/state" XDG_DATA_HOME="$sandbox/data" XDG_CACHE_HOME="$sandbox/cache" QT_QPA_PLATFORM=offscreen
+ for t in core icons devices archive search search_session usage rename rename_record batch batch_undo progress progress_dirs undo undo_copy trash trash_state undo_trash mtp_uri ui_layout ui_archive ui_mtp_mock ui_interactions ui_clipboard ui_model ui_model_mixed ui_trash; do python "tests/$t.py"; done
+ rm -rf -- "$sandbox"
+}
+package(){
+ cd "$startdir"
+ install -Dm755 build/myfm "$pkgdir/usr/bin/myfm"
+ install -Dm755 target/release/myfm-core "$pkgdir/usr/lib/myfm/myfm-core"
+ install -Dm644 packaging/myfm.desktop "$pkgdir/usr/share/applications/myfm.desktop"
+ install -Dm644 packaging/myfm.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myfm.svg"
+}

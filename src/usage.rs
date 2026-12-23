@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::HashSet,
     fs,
     io::{self, Write},
     os::unix::fs::MetadataExt,
@@ -77,20 +77,31 @@ fn walk(
 pub fn scan(root: &Path) -> io::Result<()> {
     let device = fs::metadata(root)?.dev();
     let seen = Mutex::new(HashSet::new());
-    let mut queue = VecDeque::new();
-    for (id, e) in fs::read_dir(root)?.enumerate() {
-        let e = e?;
-        queue.push_back((
-            id,
-            e.file_name().to_string_lossy().into_owned(),
-            e.file_type()?.is_dir(),
-            e.path(),
-        ));
-    }
-    let queue = Mutex::new(queue);
+    // Bounded producer/consumer queue. The root may have millions of files;
+    // never retain all their names and paths while starting the scan.
+    let entries = fs::read_dir(root)?;
+    let (tasks, task_rx) = mpsc::sync_channel::<(usize, String, bool, PathBuf)>(64);
+    let queue = Mutex::new(task_rx);
     let (tx, rx) = mpsc::sync_channel::<Value>(128);
     let mut out = io::BufWriter::new(io::stdout().lock());
     std::thread::scope(|scope| {
+        scope.spawn(move || {
+            for (id, e) in entries.enumerate() {
+                let Ok(e) = e else { continue };
+                let Ok(t) = e.file_type() else { continue };
+                if tasks
+                    .send((
+                        id,
+                        e.file_name().to_string_lossy().into_owned(),
+                        t.is_dir(),
+                        e.path(),
+                    ))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         for _ in 0..std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
@@ -101,12 +112,13 @@ pub fn scan(root: &Path) -> io::Result<()> {
             let seen = &seen;
             scope.spawn(move || {
                 loop {
-                    let Some((id, name, dir, path)) = q.lock().unwrap().pop_front() else {
+                    let Ok((id, name, dir, path)) = q.lock().unwrap().recv() else {
                         break;
                     };
-                    if tx
-                        .send(event(id, &name, dir, &Usage::default(), false))
-                        .is_err()
+                    if dir
+                        && tx
+                            .send(event(id, &name, dir, &Usage::default(), false))
+                            .is_err()
                     {
                         break;
                     }

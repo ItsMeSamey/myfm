@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=MyFM
+GenericName=File Manager
+Comment=Browse, search and manage files
+Exec=myfm %f
+Icon=myfm
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+StartupNotify=true

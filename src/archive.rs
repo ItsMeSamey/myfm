@@ -1,0 +1,787 @@
+//! Read-only virtual archive paths. Native libarchive streaming; no archive
+//! extraction/index on navigation, even for nested ZIP/tar streams.
+use crate::{Entry, write_entries};
+use std::{
+    collections::{BTreeMap, HashSet},
+    ffi::{CStr, CString, c_char, c_void},
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, OpenOptionsExt},
+        io::AsRawFd,
+    },
+    path::{Path, PathBuf},
+    ptr,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+const EOF: i32 = 1;
+const WARN: i32 = -20;
+const BLOCK: usize = 64 * 1024;
+const MAX_DEPTH: usize = 8;
+const MAX_NESTED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const MAX_EXTRACT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_MEMBER_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const MAX_MEMBERS: usize = 1_000_000;
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+extern "C" fn cancel(_: libc::c_int) {
+    CANCELLED.store(true, Ordering::Relaxed);
+}
+pub fn cancellation() {
+    unsafe {
+        // libarchive converts entry names through libc's C locale. Rust does
+        // not initialize it from the environment; explicitly use UTF-8.
+        libc::setlocale(libc::LC_CTYPE, c"C.UTF-8".as_ptr());
+        libc::signal(libc::SIGTERM, cancel as *const () as libc::sighandler_t);
+    }
+}
+fn check_cancel() -> Result<(), String> {
+    if CANCELLED.load(Ordering::Relaxed) {
+        Err("Archive operation cancelled".into())
+    } else {
+        Ok(())
+    }
+}
+#[link(name = "archive")]
+unsafe extern "C" {
+    fn archive_read_new() -> *mut c_void;
+    fn archive_read_support_filter_all(a: *mut c_void) -> i32;
+    fn archive_read_support_format_all(a: *mut c_void) -> i32;
+    fn archive_read_support_format_raw(a: *mut c_void) -> i32;
+    fn archive_read_open_fd(a: *mut c_void, fd: i32, block: usize) -> i32;
+    fn archive_read_open(
+        a: *mut c_void,
+        data: *mut c_void,
+        open: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
+        read: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut *const c_void) -> isize>,
+        close: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
+    ) -> i32;
+    fn archive_read_free(a: *mut c_void) -> i32;
+    fn archive_read_next_header(a: *mut c_void, e: *mut *mut c_void) -> i32;
+    fn archive_read_data(a: *mut c_void, b: *mut c_void, len: usize) -> isize;
+    fn archive_error_string(a: *mut c_void) -> *const c_char;
+    fn archive_entry_pathname(e: *mut c_void) -> *const c_char;
+    fn archive_entry_filetype(e: *mut c_void) -> libc::mode_t;
+    fn archive_entry_size(e: *mut c_void) -> i64;
+    fn archive_entry_mtime(e: *mut c_void) -> libc::time_t;
+    fn archive_entry_hardlink(e: *mut c_void) -> *const c_char;
+    fn archive_entry_symlink(e: *mut c_void) -> *const c_char;
+}
+
+#[derive(Debug)]
+struct Location {
+    outer: PathBuf,
+    nested: Vec<String>,
+    member: String,
+}
+fn decode(s: &str) -> Result<String, String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    let hex = |v: u8| match v {
+        b'0'..=b'9' => Some(v - b'0'),
+        b'a'..=b'f' => Some(v - b'a' + 10),
+        b'A'..=b'F' => Some(v - b'A' + 10),
+        _ => None,
+    };
+    while i < b.len() {
+        if b[i] == b'%' {
+            let a = hex(*b.get(i + 1).ok_or("Bad archive URI")?).ok_or("Bad archive URI")?;
+            let c = hex(*b.get(i + 2).ok_or("Bad archive URI")?).ok_or("Bad archive URI")?;
+            out.push(a * 16 + c);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    let text = String::from_utf8(out).map_err(|_| "Invalid archive URI encoding")?;
+    if text.contains('\0') {
+        return Err("Invalid archive URI".into());
+    }
+    Ok(text)
+}
+fn safe_name(raw: &str) -> Option<String> {
+    if raw.starts_with('/') || raw.contains('\0') || raw.contains('\\') {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    for p in raw.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => return None,
+            _ => {
+                if !out.is_empty() {
+                    out.push('/')
+                }
+                out.push_str(p)
+            }
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+fn parse(uri: &str) -> Result<Location, String> {
+    let tail = uri
+        .strip_prefix("archive:/")
+        .ok_or("Invalid archive location")?;
+    let mut parts = tail.split("!/");
+    let outer = PathBuf::from(decode(parts.next().ok_or("Invalid archive URI")?)?);
+    if !outer.is_absolute() {
+        return Err("Archive source must be absolute".into());
+    }
+    let mut members = parts.map(decode).collect::<Result<Vec<_>, _>>()?;
+    let member = members.pop().ok_or("Missing archive path separator")?;
+    if members.len() > MAX_DEPTH {
+        return Err("Archive nesting limit reached".into());
+    }
+    for item in &mut members {
+        *item = safe_name(item).ok_or("Unsafe nested archive path")?;
+    }
+    let member = if member.is_empty() {
+        member
+    } else {
+        safe_name(&member).ok_or("Unsafe archive member path")?
+    };
+    Ok(Location {
+        outer,
+        nested: members,
+        member,
+    })
+}
+fn raw_name(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    if [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"]
+        .iter()
+        .any(|s| lower.ends_with(s))
+    {
+        return None;
+    }
+    for suffix in [".gz", ".xz", ".bz2", ".zst"] {
+        if lower.ends_with(suffix) {
+            return Some(name[..name.len() - suffix.len()].to_owned());
+        }
+    }
+    None
+}
+struct Reader {
+    a: *mut c_void,
+    _file: Option<File>,
+    _source: Option<Box<Nested>>,
+    raw: Option<String>,
+    skipped: usize,
+}
+struct Nested {
+    parent: Reader,
+    buf: Box<[u8]>,
+    total: u64,
+    member: String,
+}
+unsafe extern "C" fn read_nested(
+    _: *mut c_void,
+    data: *mut c_void,
+    buffer: *mut *const c_void,
+) -> isize {
+    if CANCELLED.load(Ordering::Relaxed) || data.is_null() || buffer.is_null() {
+        return -1;
+    }
+    let s = unsafe { &mut *data.cast::<Nested>() };
+    let n = unsafe { archive_read_data(s.parent.a, s.buf.as_mut_ptr().cast(), s.buf.len()) };
+    if n < 0 {
+        return n;
+    }
+    s.total = s.total.saturating_add(n as u64);
+    if s.total > MAX_NESTED_BYTES {
+        return -1;
+    }
+    unsafe {
+        *buffer = s.buf.as_ptr().cast();
+    }
+    n
+}
+impl Drop for Reader {
+    fn drop(&mut self) {
+        if !self.a.is_null() {
+            unsafe {
+                archive_read_free(self.a);
+            }
+        }
+    }
+}
+#[derive(Clone)]
+struct Header {
+    path: String,
+    dir: bool,
+    regular: bool,
+    size: u64,
+    time: i64,
+}
+impl Reader {
+    fn new(name: &str) -> Result<Self, String> {
+        let a = unsafe { archive_read_new() };
+        if a.is_null() {
+            return Err("Cannot allocate archive reader".into());
+        }
+        let raw = raw_name(name);
+        let r = Self {
+            a,
+            _file: None,
+            _source: None,
+            raw,
+            skipped: 0,
+        };
+        if unsafe { archive_read_support_filter_all(a) } < WARN
+            || unsafe { archive_read_support_format_all(a) } < WARN
+        {
+            return Err(r.error("Archive support unavailable"));
+        }
+        if r.raw.is_some() && unsafe { archive_read_support_format_raw(a) } < WARN {
+            return Err(r.error("Raw compression unavailable"));
+        }
+        Ok(r)
+    }
+    fn error(&self, fallback: &str) -> String {
+        let p = unsafe { archive_error_string(self.a) };
+        if p.is_null() {
+            fallback.into()
+        } else {
+            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        }
+    }
+    fn local(path: &Path) -> Result<Self, String> {
+        let mut r = Self::new(
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("archive"),
+        )?;
+        let f = File::open(path).map_err(|e| e.to_string())?;
+        if !f.metadata().map_err(|e| e.to_string())?.is_file() {
+            return Err("Archive is not a regular file".into());
+        }
+        // Borrow the descriptor until the archive reader has been freed.
+        let fd = f.as_raw_fd();
+        r._file = Some(f);
+        if unsafe { archive_read_open_fd(r.a, fd, BLOCK) } < WARN {
+            return Err(r.error("Cannot open archive"));
+        }
+        Ok(r)
+    }
+    fn nested(mut self, member: &str) -> Result<Self, String> {
+        self.find(member)?;
+        let mut r = Self::new(member.rsplit('/').next().unwrap_or(member))?;
+        let mut source = Box::new(Nested {
+            parent: self,
+            buf: vec![0; BLOCK].into_boxed_slice(),
+            total: 0,
+            member: member.to_owned(),
+        });
+        let data = (&mut *source as *mut Nested).cast();
+        r._source = Some(source);
+        if unsafe { archive_read_open(r.a, data, None, Some(read_nested), None) } < WARN {
+            return Err(r.error("Cannot open nested archive"));
+        }
+        Ok(r)
+    }
+    fn next(&mut self) -> Result<Option<Header>, String> {
+        loop {
+            check_cancel()?;
+            let mut e = ptr::null_mut();
+            let status = unsafe { archive_read_next_header(self.a, &mut e) };
+            if status == EOF {
+                return Ok(None);
+            }
+            if status != 0 || e.is_null() {
+                return Err(self.error("Cannot read archive entry"));
+            }
+            let name = unsafe { archive_entry_pathname(e) };
+            if name.is_null() {
+                self.skipped += 1;
+                continue;
+            }
+            let Ok(raw) = unsafe { CStr::from_ptr(name) }.to_str() else {
+                self.skipped += 1;
+                continue;
+            };
+            let path = if raw == "data" && self.raw.is_some() {
+                self.raw.clone().unwrap()
+            } else {
+                match safe_name(raw) {
+                    Some(n) => n,
+                    None => {
+                        self.skipped += 1;
+                        continue;
+                    }
+                }
+            };
+            let kind = unsafe { archive_entry_filetype(e) };
+            let dir = kind == libc::S_IFDIR;
+            let regular = kind == libc::S_IFREG
+                && unsafe {
+                    archive_entry_hardlink(e).is_null() && archive_entry_symlink(e).is_null()
+                };
+            if !dir && !regular {
+                self.skipped += 1;
+                continue;
+            }
+            return Ok(Some(Header {
+                path,
+                dir,
+                regular,
+                size: unsafe { archive_entry_size(e) }.max(0) as u64,
+                time: unsafe { archive_entry_mtime(e) } as i64,
+            }));
+        }
+    }
+    fn find(&mut self, name: &str) -> Result<Header, String> {
+        let mut count = 0;
+        while let Some(h) = self.next()? {
+            count += 1;
+            if count > MAX_MEMBERS {
+                return Err("Archive entry limit reached".into());
+            }
+            if h.path == name && h.regular {
+                return Ok(h);
+            }
+        }
+        Err("Archive member not found or not a regular file".into())
+    }
+    fn copy(&mut self, mut out: impl Write, buffer: &mut [u8], limit: u64) -> Result<u64, String> {
+        let mut total = 0u64;
+        loop {
+            check_cancel()?;
+            let n = unsafe { archive_read_data(self.a, buffer.as_mut_ptr().cast(), buffer.len()) };
+            if n < 0 {
+                return Err(self.error("Cannot decode archive member"));
+            }
+            if n == 0 {
+                return Ok(total);
+            }
+            total = total
+                .checked_add(n as u64)
+                .filter(|v| *v <= limit)
+                .ok_or("Expanded archive size limit reached")?;
+            out.write_all(&buffer[..n as usize])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    fn unique_remaining(&mut self, name: &str) -> Result<(), String> {
+        let mut count = 0;
+        while let Some(h) = self.next()? {
+            count += 1;
+            if count > MAX_MEMBERS {
+                return Err("Archive entry limit reached".into());
+            }
+            if h.path == name {
+                return Err("Duplicate archive member".into());
+            }
+        }
+        Ok(())
+    }
+    // Closing the nested reader first ends all callbacks. Its parent then
+    // verifies the rest of the enclosing member (including CRC) and any
+    // duplicate occurrence of the nested source before publication.
+    fn finish(mut self) -> Result<(), String> {
+        if !self.a.is_null() {
+            let status = unsafe { archive_read_free(self.a) };
+            self.a = ptr::null_mut();
+            if status < 0 {
+                return Err("Archive close failed".into());
+            }
+        }
+        if let Some(mut nested) = self._source.take() {
+            nested.parent.copy(
+                io::sink(),
+                &mut nested.buf,
+                MAX_NESTED_BYTES.saturating_sub(nested.total),
+            )?;
+            nested.parent.unique_remaining(&nested.member)?;
+            nested.parent.finish()?;
+        }
+        Ok(())
+    }
+}
+fn reader(l: &Location) -> Result<Reader, String> {
+    let mut r = Reader::local(&l.outer)?;
+    for item in &l.nested {
+        r = r.nested(item)?;
+    }
+    Ok(r)
+}
+
+pub fn scan(uri: &str) -> Result<(), String> {
+    let loc = parse(uri)?;
+    let mut r = reader(&loc)?;
+    let prefix = if loc.member.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", loc.member)
+    };
+    let mut entries: BTreeMap<String, Header> = BTreeMap::new();
+    let mut explicit = HashSet::new();
+    let mut exists = prefix.is_empty();
+    let mut count = 0usize;
+    while let Some(h) = r.next()? {
+        count += 1;
+        if count > MAX_MEMBERS {
+            return Err("Archive entry limit reached".into());
+        }
+        if h.path == loc.member && h.dir {
+            exists = true;
+            continue;
+        }
+        let Some(rest) = h.path.strip_prefix(&prefix) else {
+            continue;
+        };
+        exists = true;
+        if rest.is_empty() {
+            continue;
+        }
+        let (name, implicit) = rest
+            .split_once('/')
+            .map_or((rest, false), |(n, _)| (n, true));
+        if name.is_empty() {
+            continue;
+        }
+        if !implicit && !explicit.insert(name.to_owned()) {
+            return Err("Duplicate archive member".into());
+        }
+        let mut child = h.clone();
+        child.path = name.to_owned();
+        if implicit {
+            child.dir = true;
+            child.regular = false;
+            child.size = 0;
+        }
+        entries
+            .entry(name.to_owned())
+            .and_modify(|o| {
+                if child.dir && !o.dir {
+                    *o = child.clone()
+                }
+            })
+            .or_insert(child);
+    }
+    r.finish()?;
+    if !exists {
+        return Err("Archive directory not found".into());
+    }
+    let mut packed = Vec::with_capacity(entries.len());
+    let mut names = Vec::new();
+    for (name, h) in entries {
+        let n = name.as_bytes();
+        let offset = u32::try_from(names.len()).map_err(|_| "Archive listing too large")?;
+        let len = u32::try_from(n.len()).map_err(|_| "Archive filename too long")?;
+        names.extend_from_slice(n);
+        packed.push(Entry {
+            size: h.size,
+            mtime: h.time,
+            offset,
+            len,
+            flags: u32::from(h.dir),
+            reserved: 0,
+        });
+    }
+    write_entries(packed, names).map_err(|e| e.to_string())
+}
+fn create_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+fn publish(from: &Path, to: &Path) -> Result<(), String> {
+    let from_c = CString::new(from.as_os_str().as_bytes()).map_err(|_| "Invalid staging path")?;
+    let to_c = CString::new(to.as_os_str().as_bytes()).map_err(|_| "Invalid destination path")?;
+    if unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from_c.as_ptr(),
+            libc::AT_FDCWD,
+            to_c.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    } == 0
+    {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if from.is_file()
+        && matches!(
+            err.raw_os_error(),
+            Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+        )
+    {
+        fs::hard_link(from, to).map_err(|e| e.to_string())?;
+        Ok(())
+    } else {
+        Err(err.to_string())
+    }
+}
+struct Stage(PathBuf);
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn resolved_dest(dest: &Path) -> Result<PathBuf, String> {
+    let name = dest.file_name().ok_or("Invalid destination")?;
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(parent.canonicalize().map_err(|e| e.to_string())?.join(name))
+}
+fn available(path: &Path) -> u64 {
+    let Ok(c) = CString::new(path.as_os_str().as_bytes()) else {
+        return 0;
+    };
+    let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::statvfs(c.as_ptr(), st.as_mut_ptr()) } != 0 {
+        return 0;
+    }
+    let st = unsafe { st.assume_init() };
+    (st.f_bavail as u64).saturating_mul(st.f_frsize as u64)
+}
+fn staging(dest: &Path) -> Result<Stage, String> {
+    if dest.symlink_metadata().is_ok() {
+        return Err("Destination exists".into());
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // Pin the canonical parent chosen by the user. The staging tree is fresh
+    // mode 0700, and we never create symlinks/device nodes inside it.
+    let parent = parent.canonicalize().map_err(|e| e.to_string())?;
+    let mut pattern = CString::new(parent.join(".myfm-extract-XXXXXX").as_os_str().as_bytes())
+        .map_err(|_| "Invalid destination")?
+        .into_bytes_with_nul();
+    if unsafe { libc::mkdtemp(pattern.as_mut_ptr().cast()) }.is_null() {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    use std::os::unix::ffi::OsStringExt;
+    Ok(Stage(PathBuf::from(std::ffi::OsString::from_vec(
+        pattern[..pattern.len() - 1].to_vec(),
+    ))))
+}
+pub fn member(uri: &str, dest: &Path) -> Result<(), String> {
+    let dest = resolved_dest(dest)?;
+    let dest = dest.as_path();
+    let loc = parse(uri)?;
+    let mut r = reader(&loc)?;
+    let h = r.find(&loc.member)?;
+    let stage = staging(dest)?;
+    let limit = MAX_MEMBER_BYTES.min(available(&stage.0));
+    if h.size > limit {
+        return Err("Archive member exceeds available space or 8 GiB preview limit".into());
+    }
+    let file = stage.0.join("member");
+    let mut out = create_file(&file).map_err(|e| e.to_string())?;
+    r.copy(&mut out, &mut vec![0; BLOCK], limit)?;
+    out.flush().map_err(|e| e.to_string())?;
+    drop(out);
+    r.unique_remaining(&loc.member)?;
+    r.finish()?;
+    check_cancel()?;
+    publish(&file, dest)
+}
+pub fn extract(uri: &str, dest: &Path) -> Result<(), String> {
+    let dest = resolved_dest(dest)?;
+    let dest = dest.as_path();
+    let loc = parse(uri)?;
+    let mut r = reader(&loc)?;
+    let stage = staging(dest)?;
+    let root = stage.0.join("contents");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .map_err(|e| e.to_string())?;
+    let prefix = if loc.member.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", loc.member)
+    };
+    let mut count = 0usize;
+    let mut found = prefix.is_empty();
+    let mut remaining = MAX_EXTRACT_BYTES.min(available(&stage.0));
+    let mut scratch = vec![0; BLOCK];
+    let mut dirs = HashSet::new();
+    while let Some(h) = r.next()? {
+        count += 1;
+        if count > MAX_MEMBERS {
+            return Err("Archive entry limit reached".into());
+        }
+        if h.path == loc.member && h.dir {
+            found = true;
+            continue;
+        }
+        let Some(rest) = h.path.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        found = true;
+        let path = root.join(rest);
+        if h.dir {
+            if !dirs.insert(path.clone()) {
+                return Err("Duplicate archive directory".into());
+            }
+            fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+        } else if h.regular {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut out = create_file(&path).map_err(|e| e.to_string())?;
+            remaining -= r.copy(&mut out, &mut scratch, remaining)?;
+        }
+    }
+    if r.skipped != 0 {
+        return Err("Archive contains unsafe names or unsupported link/special entries; extraction was not published".into());
+    }
+    r.finish()?;
+    if !found {
+        return Err("Archive directory not found".into());
+    }
+    check_cancel()?;
+    publish(&root, dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn uri_validates_paths() {
+        let p = parse("archive:/%2Ftmp%2Fa.zip!/dir%2Finner.zip!/hello%20world").unwrap();
+        assert_eq!(p.outer, Path::new("/tmp/a.zip"));
+        assert_eq!(p.nested, ["dir/inner.zip"]);
+        assert_eq!(p.member, "hello world");
+        for x in [
+            "archive:/relative!/",
+            "archive:/%2Fa.zip!/%2E%2E%2Fetc",
+            "archive:/%2Fa.zip!/%2Fetc",
+            "archive:/%2Fa.zip!/%00",
+        ] {
+            assert!(parse(x).is_err())
+        }
+    }
+}
+
+/// Create the archive in a private same-directory file, then atomically
+/// publish without overwriting a destination that appeared mid-compression.
+pub fn compress(dest: &Path, base: &Path, names: &[String]) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let dest = resolved_dest(dest)?;
+    let dest = dest.as_path();
+    if names.is_empty() {
+        return Err("No files selected".into());
+    }
+    if dest.exists() {
+        return Err("Archive exists".into());
+    }
+    if !names
+        .iter()
+        .all(|n| safe_name(n).as_deref() == Some(n.as_str()) && !n.contains('/'))
+    {
+        return Err("Invalid archive input name".into());
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent_real = parent.canonicalize().map_err(|e| e.to_string())?;
+    let base_real = base.canonicalize().map_err(|e| e.to_string())?;
+    for n in names {
+        let input = base_real.join(n);
+        if fs::symlink_metadata(&input).is_ok_and(|m| m.is_dir()) && parent_real.starts_with(&input)
+        {
+            return Err("Archive destination cannot be inside a selected directory".into());
+        }
+    }
+    let mut pattern = CString::new(parent.join(".myfm-archive-XXXXXX").as_os_str().as_bytes())
+        .map_err(|_| "Invalid archive destination")?
+        .into_bytes_with_nul();
+    let fd = unsafe { libc::mkstemp(pattern.as_mut_ptr().cast()) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    use std::os::unix::{ffi::OsStringExt, io::FromRawFd};
+    let temp = PathBuf::from(std::ffi::OsString::from_vec(
+        pattern[..pattern.len() - 1].to_vec(),
+    ));
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let tmp = Guard(temp);
+    let file = unsafe { File::from_raw_fd(fd) };
+    let lower = dest.to_string_lossy().to_ascii_lowercase();
+    let mut c = if lower.ends_with(".xz") && !lower.ends_with(".tar.xz")
+        || lower.ends_with(".gz") && !lower.ends_with(".tar.gz")
+        || lower.ends_with(".bz2") && !lower.ends_with(".tar.bz2")
+    {
+        if names.len() != 1
+            || !fs::symlink_metadata(base.join(&names[0])).is_ok_and(|m| m.is_file())
+        {
+            return Err("Single-file compression requires one regular file".into());
+        }
+        let program = if lower.ends_with(".xz") {
+            "xz"
+        } else if lower.ends_with(".gz") {
+            "gzip"
+        } else {
+            "bzip2"
+        };
+        let mut c = Command::new(program);
+        c.args(["-c", "--"])
+            .arg(base.join(&names[0]))
+            .stdout(Stdio::from(file));
+        c
+    } else {
+        drop(file);
+        let mut c = Command::new("bsdtar");
+        c.arg("-c");
+        if lower.ends_with(".zip") {
+            c.arg("--format=zip");
+        } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+            c.arg("-J");
+        } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+            c.arg("-z");
+        } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
+            c.arg("-j");
+        } else if lower.ends_with(".tar.zst") {
+            c.arg("--zstd");
+        } else if !lower.ends_with(".tar") {
+            return Err("Unsupported archive extension".into());
+        }
+        c.arg("-f")
+            .arg(&tmp.0)
+            .arg("-C")
+            .arg(base)
+            .arg("--")
+            .args(names);
+        c
+    };
+    let mut child = c.spawn().map_err(|e| e.to_string())?;
+    loop {
+        if check_cancel().is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Archive operation cancelled".into());
+        }
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => {
+                if !status.success() {
+                    return Err("Archive creation failed".into());
+                }
+                break;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+    check_cancel()?;
+    publish(&tmp.0, dest)
+}

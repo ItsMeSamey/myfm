@@ -1,0 +1,82 @@
+"""Archive virtual directory, nested streaming, safe extraction/compression."""
+import io, os, pathlib, struct, subprocess, tarfile, tempfile, urllib.parse, zipfile, time
+root=pathlib.Path(__file__).resolve().parents[1]
+core=root/'target/release/myfm-core'
+def enc(s):return urllib.parse.quote(str(s),safe='')
+def uri(p,member=''):return 'archive:/'+enc(p)+'!/'+enc(member)
+def command(*args,check=True):return subprocess.run([core,*map(str,args)],capture_output=True,check=check)
+def scan(p):
+ data=command('scan',p).stdout
+ count,=struct.unpack_from('<I',data); names=data[4+32*count:]; rows={}
+ for i in range(count):
+  size,mtime,offset,length,flags,reserved=struct.unpack_from('<QqIIII',data,4+32*i)
+  rows[names[offset:offset+length].decode()]=(bool(flags&1),size)
+ return rows
+with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='archive-') as tmp:
+ d=pathlib.Path(tmp); inner=io.BytesIO()
+ with zipfile.ZipFile(inner,'w',compression=zipfile.ZIP_DEFLATED) as z:
+  z.writestr('deep/nested.txt','nested hello')
+ outer=d/'spaced ! archive.zip'
+ with zipfile.ZipFile(outer,'w',compression=zipfile.ZIP_DEFLATED) as z:
+  z.writestr('dir/inner.zip',inner.getvalue());z.writestr('dir/日本語.txt','日本語');z.writestr('readme.txt','hello');z.writestr('empty/','');z.writestr('../escape','bad');z.writestr('/absolute','bad')
+ assert set(scan(uri(outer)))=={'dir','empty','readme.txt'}
+ assert scan(uri(outer,'empty'))=={}
+ assert set(scan(uri(outer,'dir')))=={'inner.zip','日本語.txt'}
+ nested=uri(outer,'dir/inner.zip')+'!/'
+ assert scan(nested)=={'deep':(True,0)}
+ assert scan(nested+enc('deep'))=={'nested.txt':(False,12)}
+ out=d/'member.txt';command('archive-member',nested+enc('deep/nested.txt'),out);assert out.read_text()=='nested hello'
+ assert command('archive-member',nested+enc('deep/nested.txt'),out,check=False).returncode!=0 and out.read_text()=='nested hello'
+ assert command('archive-extract',uri(outer),d/'unsafe',check=False).returncode!=0 and not (d/'unsafe').exists() and not (d/'escape').exists()
+ safe=d/'safe.zip'
+ with zipfile.ZipFile(safe,'w') as z:z.writestr('dir/日本語.txt','日本語');z.writestr('empty/','')
+ extracted=d/'extracted';command('archive-extract',uri(safe),extracted);assert (extracted/'dir'/'日本語.txt').read_text()=='日本語';assert (extracted/'empty').is_dir()
+ assert command('archive-member',uri(outer,'../escape'),d/'bad',check=False).returncode!=0
+ assert command('scan',uri(outer,'absent'),check=False).returncode!=0
+ empty=d/'empty.zip'
+ with zipfile.ZipFile(empty,'w'):pass
+ assert scan(uri(empty))=={}
+ duplicate=d/'duplicate.zip'
+ with zipfile.ZipFile(duplicate,'w') as z:
+  z.writestr('same','one');z.writestr('same','two')
+ assert command('scan',uri(duplicate),check=False).returncode!=0
+ assert command('archive-member',uri(duplicate,'same'),d/'dup-result',check=False).returncode!=0 and not (d/'dup-result').exists()
+ assert command('archive-extract',uri(duplicate),d/'dup-dir',check=False).returncode!=0 and not (d/'dup-dir').exists()
+ # Corrupt compressed payload fails without publishing partial data.
+ corrupt=d/'corrupt.zip'
+ with zipfile.ZipFile(corrupt,'w',compression=zipfile.ZIP_STORED) as z:z.writestr('corrupt.txt','unique-content-crc')
+ data=corrupt.read_bytes().replace(b'unique-content-crc',b'broken-content-crc')
+ corrupt.write_bytes(data)
+ assert command('archive-member',uri(corrupt,'corrupt.txt'),d/'crc',check=False).returncode!=0 and not (d/'crc').exists()
+ # Fresh private staging excludes symlinks and avoids existing destination.
+ linktar=d/'links.tar'
+ with tarfile.open(linktar,'w') as f:
+  link=tarfile.TarInfo('link');link.type=tarfile.SYMTYPE;link.linkname=str(d);f.addfile(link)
+  info=tarfile.TarInfo('link/inside');info.size=4;f.addfile(info,io.BytesIO(b'safe'))
+ assert command('archive-extract',uri(linktar),d/'links',check=False).returncode!=0 and not (d/'links').exists() and not (d/'inside').exists()
+ # Native tar reader and nested ZIP embedded in compressed tar.
+ tar=d/'fixture.tar.xz'
+ with tarfile.open(tar,'w:xz') as f:
+  info=tarfile.TarInfo('payload.zip');info.size=len(inner.getvalue());f.addfile(info,io.BytesIO(inner.getvalue()))
+ assert 'payload.zip' in scan(uri(tar));assert 'deep' in scan(uri(tar,'payload.zip')+'!/')
+ # Compression output format and no-overwrite publication.
+ src=d/'src';src.mkdir();(src/'file.txt').write_text('abc')
+ for suffix in ('.zip','.tar.gz','.tar.xz','.tar','.tar.zst','.tar.bz2','.xz'):
+  target=d/('new'+suffix);command('archive',target,src,'file.txt');rows=scan(uri(target));assert rows, suffix
+  assert command('archive',target,src,'file.txt',check=False).returncode!=0
+  name=next(iter(rows));dest=d/('result'+suffix);command('archive-member',uri(target,name),dest);assert dest.read_text()=='abc',suffix
+ sev=d/'seven.7z';subprocess.run(['bsdtar','-c','--format=7zip','-f',str(sev),'-C',str(src),'file.txt'],check=True);assert scan(uri(sev))['file.txt']==(False,3)
+ # Cancel while private staging exists, not before the handler is installed.
+ long=d/'long.zip'
+ with zipfile.ZipFile(long,'w',compression=zipfile.ZIP_DEFLATED) as z:
+  with z.open('large.bin','w') as f:
+   block=b'\0'*(1024*1024)
+   for _ in range(128):f.write(block)
+ dest=d/'cancelled'
+ proc=subprocess.Popen([core,'archive-extract',uri(long),dest],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+ deadline=time.monotonic()+3
+ while not list(d.glob('.myfm-extract-*')) and proc.poll() is None and time.monotonic()<deadline:time.sleep(.001)
+ assert list(d.glob('.myfm-extract-*')), 'operation completed before cancellation fixture could observe staging'
+ proc.terminate();proc.communicate(timeout=5)
+ assert proc.returncode!=0 and not dest.exists() and not list(d.glob('.myfm-extract-*'))
+ print('Native archive scan/nested ZIP+tar, Unicode, traversal rejection, safe extraction, 7 compression formats passed')
