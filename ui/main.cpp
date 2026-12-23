@@ -4,6 +4,7 @@
 #include "directory_model_abi.hpp"
 #include "mtp_session.hpp"
 #include "sharp_style.hpp"
+#include "visual_admission.hpp"
 #include <QImageReader>
 #include <QFileSystemModel>
 #include <QCryptographicHash>
@@ -88,10 +89,10 @@ static void applySystemTheme(){++themeRevision;
 class Model:public QAbstractTableModel {
  struct Snapshot { std::shared_ptr<MyfmSnapshot> handle{myfm_snapshot_empty(),myfm_snapshot_drop};QHash<QByteArray,QImage> customImages; };
  struct MimeKey{QString filename;quint64 size;qint64 time;friend bool operator==(const MimeKey&,const MimeKey&)=default;friend size_t qHash(const MimeKey&k,size_t seed=0){return qHashMulti(seed,k.filename,k.size,k.time);}};
- mutable QCache<MimeKey,QString> detectedMime{4096};mutable QSet<MimeKey> mimePending;mutable int mimeInFlight=0;mutable QThreadPool mimePool;mutable QTimer mimeRefill;mutable bool mimeSaturated=false;quint64 mimeEpoch=0;bool retired_=false;
- void refillMime()const{if(mimeSaturated&&!mimeRefill.isActive()&&!retired_)mimeRefill.start();}
+ mutable QCache<MimeKey,QString> detectedMime{4096};mutable QSet<MimeKey> mimePending;mutable int mimeInFlight=0;mutable QThreadPool mimePool;mutable QTimer mimeRefill;mutable bool mimeSaturated=false;quint64 mimeEpoch=0;bool retired_=false;std::shared_ptr<VisualAdmission> visual=std::make_shared<VisualAdmission>();
+ void refillMime()const{if(mimeSaturated&&!mimeRefill.isActive()&&!retired_&&visual->open())mimeRefill.start();}
 
- void requestMime(int oldRow,QString filename,MimeKey key)const{if(retired_||!mutationAllowed||!basePath.startsWith('/')||mimePending.contains(key))return;if(mimeInFlight>=64){mimeSaturated=true;return;}mimePending.insert(key);++mimeInFlight;auto*self=const_cast<Model*>(this);auto*w=new QFutureWatcher<QString>(self);auto epoch=mimeEpoch;auto full=QDir(basePath).filePath(filename);auto raw=QFile::encodeName(filename);connect(w,&QFutureWatcherBase::finished,self,[self,w,key,raw,epoch,oldRow]{auto type=w->result();w->deleteLater();--self->mimeInFlight;if(epoch!=self->mimeEpoch){self->refillMime();return;}self->mimePending.remove(key);self->detectedMime.insert(key,new QString(type));MyfmRow row{};int r=oldRow;if(!self->row(r,row)||rawName(row)!=raw){auto ptr=reinterpret_cast<const uint8_t*>(raw.constData());r=self->transition?myfm_transition_find_name(self->transition,ptr,raw.size()):myfm_snapshot_find_name(self->dataSet.handle.get(),ptr,raw.size());}if(r>=0)emit self->dataChanged(self->index(r,0),self->index(r,0),{Qt::DecorationRole});self->refillMime();});w->setFuture(QtConcurrent::run(&mimePool,[full,filename]{QMimeDatabase db;auto ext=db.mimeTypeForFile(filename,QMimeDatabase::MatchExtension);QByteArray bytes(16384,Qt::Uninitialized);const auto path=QFile::encodeName(full);bytes.resize(myfm_read_prefix(reinterpret_cast<const uint8_t*>(path.constData()),path.size(),reinterpret_cast<uint8_t*>(bytes.data()),bytes.size()));if(bytes.isEmpty())return ext.name();auto content=db.mimeTypeForData(bytes);bool text=content.inherits("text/plain")||content.name()=="application/x-zerosize";if(text&&(ext.inherits("text/plain")||ext.name().startsWith("text/")||QStringList{"application/json","application/xml","application/javascript","application/x-shellscript","application/toml"}.contains(ext.name())))return ext.name();if(content.name()=="application/octet-stream"){if(bytes.contains('\0')&&ext.inherits("text/plain"))return content.name();return ext.name();}return content.name();}));}
+ void requestMime(int oldRow,QString filename,MimeKey key)const{if(retired_||!visual->open()||!mutationAllowed||!basePath.startsWith('/')||mimePending.contains(key))return;if(mimeInFlight>=64){mimeSaturated=true;return;}mimePending.insert(key);++mimeInFlight;auto*self=const_cast<Model*>(this);auto*w=new QFutureWatcher<QString>(self);auto epoch=mimeEpoch;const auto ticket=visual->ticket();auto full=QDir(basePath).filePath(filename);auto raw=QFile::encodeName(filename);connect(w,&QFutureWatcherBase::finished,self,[self,w,key,raw,epoch,oldRow,ticket]{auto type=w->result();w->deleteLater();--self->mimeInFlight;if(epoch!=self->mimeEpoch||!self->visual->admits(ticket)){self->refillMime();return;}self->mimePending.remove(key);self->detectedMime.insert(key,new QString(type));MyfmRow row{};int r=oldRow;if(!self->row(r,row)||rawName(row)!=raw){auto ptr=reinterpret_cast<const uint8_t*>(raw.constData());r=self->transition?myfm_transition_find_name(self->transition,ptr,raw.size()):myfm_snapshot_find_name(self->dataSet.handle.get(),ptr,raw.size());}if(r>=0)emit self->dataChanged(self->index(r,0),self->index(r,0),{Qt::DecorationRole});self->refillMime();});w->setFuture(QtConcurrent::run(&mimePool,[full,filename,gate=visual,ticket]{if(!gate->admits(ticket))return QString();QMimeDatabase db;auto ext=db.mimeTypeForFile(filename,QMimeDatabase::MatchExtension);QByteArray bytes(16384,Qt::Uninitialized);const auto path=QFile::encodeName(full);bytes.resize(myfm_read_prefix(reinterpret_cast<const uint8_t*>(path.constData()),path.size(),reinterpret_cast<uint8_t*>(bytes.data()),bytes.size()));if(bytes.isEmpty())return ext.name();auto content=db.mimeTypeForData(bytes);bool text=content.inherits("text/plain")||content.name()=="application/x-zerosize";if(text&&(ext.inherits("text/plain")||ext.name().startsWith("text/")||QStringList{"application/json","application/xml","application/javascript","application/x-shellscript","application/toml"}.contains(ext.name())))return ext.name();if(content.name()=="application/octet-stream"){if(bytes.contains('\0')&&ext.inherits("text/plain"))return content.name();return ext.name();}return content.name();}));}
  Snapshot dataSet;bool hidden=false;int col=0;Qt::SortOrder order=Qt::AscendingOrder;quint64 revision=0,editEpoch_=0;
  MyfmTransition*transition=nullptr;const Snapshot*pending=nullptr;bool applying=false,sourceLoading=false,mutationAllowed=true;
  struct SortSpec{bool hidden;int column;bool descending;friend bool operator==(const SortSpec&,const SortSpec&)=default;};
@@ -130,8 +131,9 @@ class Model:public QAbstractTableModel {
  void schedule(QByteArray raw,bool parse,std::function<void(bool)> done={}){if(retired_)return;if(!parse&&(sourceLoading||applying))return;auto id=++revision;if(parse)sourceLoading=true;scheduleWork(std::move(raw),dataSet,parse,parse,id,preferences(),std::move(done));}
 
 public:
- explicit Model(QObject*p=nullptr):QAbstractTableModel(p){mimePool.setMaxThreadCount(2);mimeRefill.setSingleShot(true);mimeRefill.setInterval(16);connect(&mimeRefill,&QTimer::timeout,this,[this]{mimeSaturated=false;if(!retired_&&rowCount())emit dataChanged(index(0,0),index(rowCount()-1,0),{Qt::DecorationRole});});}
- void retire(){retired_=true;sourceLoading=false;++revision;++mimeEpoch;mimeRefill.stop();mimePool.clear();for(auto*w:findChildren<QFutureWatcherBase*>())w->disconnect(this);}
+ explicit Model(QObject*p=nullptr):QAbstractTableModel(p){mimePool.setMaxThreadCount(2);mimeRefill.setSingleShot(true);mimeRefill.setInterval(16);connect(&mimeRefill,&QTimer::timeout,this,[this]{mimeSaturated=false;if(!retired_&&visual->open()&&rowCount())emit dataChanged(index(0,0),index(rowCount()-1,0),{Qt::DecorationRole});});}
+ void setExposed(bool exposed){if(!visual->setOpen(exposed))return;if(!exposed){++mimeEpoch;mimePending.clear();mimeRefill.stop();mimeSaturated=false;}}
+ void retire(){visual->setOpen(false);retired_=true;sourceLoading=false;++revision;++mimeEpoch;mimeRefill.stop();mimePool.clear();for(auto*w:findChildren<QFutureWatcherBase*>())w->disconnect(this);}
  void clear(){++revision;++editEpoch_;sourceLoading=false;apply({});}
  quint64 editEpoch()const{return editEpoch_;}
  void cancelPendingLoad(){if(sourceLoading){++revision;sourceLoading=false;}}
@@ -179,7 +181,7 @@ public:
 private:
  mutable QCache<QString,QPixmap> thumbnails{16384};
  mutable QHash<QString,QPersistentModelIndex> pending;mutable int inFlight=0;
- mutable bool refillNeeded=false,refillScheduled=false;
+ mutable bool refillNeeded=false;QTimer refillTimer;std::shared_ptr<VisualAdmission> visual=std::make_shared<VisualAdmission>();
  mutable QThreadPool pool;
  QString directory;
  quint64 epoch=0;QPersistentModelIndex dropTarget;bool retired_=false;
@@ -199,26 +201,18 @@ private:
  }
 public:
  void invalidateLayout(){layoutWidth=-1;rowLines.clear();}
- void setDropTarget(QModelIndex i){if(dropTarget==i)return;auto old=dropTarget;dropTarget=i;if(auto*v=qobject_cast<QListView*>(parent())){if(old.isValid())v->viewport()->update(v->visualRect(old));if(i.isValid())v->viewport()->update(v->visualRect(i));}}
+ void setDropTarget(QModelIndex i){if(dropTarget==i)return;auto old=dropTarget;dropTarget=i;if(auto*v=qobject_cast<QListView*>(parent());v&&visual->open()){if(old.isValid())v->viewport()->update(v->visualRect(old));if(i.isValid())v->viewport()->update(v->visualRect(i));}}
  void setDirectory(QString p){if(directory==p)return;directory=p;++epoch;pending.clear();refillNeeded=false;}
  void invalidate(){++epoch;pending.clear();refillNeeded=false;thumbnails.clear();}
- void retire(){retired_=true;++epoch;refillNeeded=false;pool.clear();for(auto*w:findChildren<QFutureWatcherBase*>())w->disconnect(this);}
+ void setExposed(bool exposed){if(!visual->setOpen(exposed))return;if(!exposed){++epoch;pending.clear();refillNeeded=false;refillTimer.stop();dropTarget={};}}
+ void retire(){visual->setOpen(false);retired_=true;++epoch;refillNeeded=false;refillTimer.stop();pool.clear();for(auto*w:findChildren<QFutureWatcherBase*>())w->disconnect(this);}
 private:
  void scheduleRefill(){
-  if(retired_||!refillNeeded||refillScheduled||inFlight>=32)return;
-  refillScheduled=true;
-  // One delayed broad invalidation only if paint found more distinct visible
-  // thumbnails than the bounded decode window could admit. Coalesce a burst
-  // of completions, while already finished cells become visible immediately.
-  QTimer::singleShot(16,this,[this]{
-   refillScheduled=false;
-   if(retired_||!refillNeeded||inFlight>=32)return;
-   refillNeeded=false;
-   if(auto*v=qobject_cast<QListView*>(parent()))v->viewport()->update();
-  });
+  if(retired_||!visual->open()||!refillNeeded||refillTimer.isActive()||inFlight>=32)return;
+  refillTimer.start();
  }
  void request(QString key,QString path,const QModelIndex&index)const{
- if(retired_)return;
+ if(retired_||!visual->open())return;
  // A same-directory model reset (e.g. a sort) can invalidate the first
  // painted persistent index without changing the thumbnail directory epoch.
  // Keep the newest placeholder's identity so completion still repaints it.
@@ -227,11 +221,11 @@ private:
   return;
  }
  if(inFlight>=32){refillNeeded=true;return;}
- pending.insert(key,QPersistentModelIndex(index));++inFlight;auto id=epoch;
+ pending.insert(key,QPersistentModelIndex(index));++inFlight;auto id=epoch;const auto ticket=visual->ticket();
  auto*self=const_cast<GridDelegate*>(this);auto*w=new QFutureWatcher<QImage>(self);
- connect(w,&QFutureWatcherBase::finished,self,[self,w,key,id]{
+ connect(w,&QFutureWatcherBase::finished,self,[self,w,key,id,ticket]{
   auto im=w->result();w->deleteLater();--self->inFlight;
-  if(id==self->epoch&&!self->retired_){
+  if(id==self->epoch&&!self->retired_&&self->visual->admits(ticket)){
    const auto index=self->pending.take(key);
    auto pix=new QPixmap(im.isNull()?QPixmap():QPixmap::fromImage(im));
    self->thumbnails.insert(key,pix,qMax(1,int(im.sizeInBytes()/1024)));
@@ -247,11 +241,11 @@ private:
   // don't repaint stale cells, but do permit the bounded refill.
   self->scheduleRefill();
  });
- w->setFuture(QtConcurrent::run(&pool,[path]{QFileInfo f(path);if(!f.isFile()||f.isSymLink())return QImage();auto ext=f.suffix().toLower();if(ext=="pdf"||QStringList{"mp4","mkv","webm","mov","avi"}.contains(ext)){QProcess proc;if(ext=="pdf")proc.start("pdftoppm",{"-f","1","-l","1","-scale-to","128","-singlefile","-png",path});else proc.start("ffmpeg",{"-v","error","-nostdin","-threads","1","-i",path,"-frames:v","1","-vf","scale=128:128:force_original_aspect_ratio=decrease","-f","image2pipe","-vcodec","png","-"});if(!proc.waitForFinished(3500)){proc.kill();proc.waitForFinished(100);return QImage();}return QImage::fromData(proc.readAllStandardOutput());}QImageReader reader(path);reader.setAutoTransform(true);auto sz=reader.size();if(!sz.isValid()||sz.width()>30000||sz.height()>30000)return QImage();sz.scale(128,128,Qt::KeepAspectRatio);reader.setScaledSize(sz);return reader.read();}));
+ w->setFuture(QtConcurrent::run(&pool,[path,gate=visual,ticket]{if(!gate->admits(ticket))return QImage();QFileInfo f(path);if(!f.isFile()||f.isSymLink())return QImage();auto ext=f.suffix().toLower();if(ext=="pdf"||QStringList{"mp4","mkv","webm","mov","avi"}.contains(ext)){QProcess proc;if(ext=="pdf")proc.start("pdftoppm",{"-f","1","-l","1","-scale-to","128","-singlefile","-png",path});else proc.start("ffmpeg",{"-v","error","-nostdin","-threads","1","-i",path,"-frames:v","1","-vf","scale=128:128:force_original_aspect_ratio=decrease","-f","image2pipe","-vcodec","png","-"});QElapsedTimer limit;limit.start();while(proc.state()!=QProcess::NotRunning&&gate->admits(ticket)&&limit.elapsed()<3500)proc.waitForFinished(100);if(proc.state()!=QProcess::NotRunning){proc.kill();proc.waitForFinished(100);return QImage();}if(!gate->admits(ticket))return QImage();return QImage::fromData(proc.readAllStandardOutput());}QImageReader reader(path);reader.setAutoTransform(true);auto sz=reader.size();if(!sz.isValid()||sz.width()>30000||sz.height()>30000)return QImage();sz.scale(128,128,Qt::KeepAspectRatio);reader.setScaledSize(sz);return reader.read();}));
  }
 
 public:
- explicit GridDelegate(QObject*p):QStyledItemDelegate(p){pool.setMaxThreadCount(2);}
+ explicit GridDelegate(QObject*p):QStyledItemDelegate(p){pool.setMaxThreadCount(2);refillTimer.setSingleShot(true);refillTimer.setInterval(16);connect(&refillTimer,&QTimer::timeout,this,[this]{if(retired_||!visual->open()||!refillNeeded||inFlight>=32)return;refillNeeded=false;if(auto*v=qobject_cast<QListView*>(parent()))v->viewport()->update();});}
  static QSize cellSize(int size){return {qMax(104,size+32),size+36};}
  static int availableWidth(QListView*v){
   // Qt IconMode reserves the potential vertical scrollbar extent when the
@@ -355,16 +349,17 @@ static QString trashDateLabel(const QDateTime&dt){
 }
 class TrashDelegate final:public QStyledItemDelegate{
  mutable QCache<QString,QPixmap> images{4096};mutable QSet<QString> pending;mutable QThreadPool pool;
- mutable int inflight=0;
+ mutable int inflight=0;mutable bool refillNeeded=false;QTimer refillTimer;std::shared_ptr<VisualAdmission> visual=std::make_shared<VisualAdmission>();
+ void scheduleRefill(){if(visual->open()&&refillNeeded&&inflight<24&&!refillTimer.isActive())refillTimer.start();}
  void request(const QString&key,const QString&path,QPersistentModelIndex index)const{
-  if(key.isEmpty()||pending.contains(key)||inflight>=24)return;
-  pending.insert(key);++inflight;auto*self=const_cast<TrashDelegate*>(this);auto*w=new QFutureWatcher<QImage>(self);
-  connect(w,&QFutureWatcherBase::finished,self,[self,w,key,index]{
-   const auto im=w->result();w->deleteLater();--self->inflight;self->pending.remove(key);
+  if(!visual->open()||key.isEmpty()||pending.contains(key))return;if(inflight>=24){refillNeeded=true;return;}
+  pending.insert(key);++inflight;const auto ticket=visual->ticket();auto*self=const_cast<TrashDelegate*>(this);auto*w=new QFutureWatcher<QImage>(self);
+  connect(w,&QFutureWatcherBase::finished,self,[self,w,key,index,ticket]{
+   const auto im=w->result();w->deleteLater();--self->inflight;if(!self->visual->admits(ticket)){self->scheduleRefill();return;}self->pending.remove(key);
    self->images.insert(key,new QPixmap(im.isNull()?QPixmap():QPixmap::fromImage(im)),qMax(1,int(im.sizeInBytes()/1024)));
-   if(auto*v=qobject_cast<QTreeView*>(self->parent());v&&index.isValid()&&index.data(TrashThumbKeyRole).toString()==key)v->viewport()->update(v->visualRect(index));
+   if(auto*v=qobject_cast<QTreeView*>(self->parent());v&&index.isValid()&&index.data(TrashThumbKeyRole).toString()==key)v->viewport()->update(v->visualRect(index));self->scheduleRefill();
   });
-  w->setFuture(QtConcurrent::run(&pool,[path]{
+  w->setFuture(QtConcurrent::run(&pool,[path,gate=visual,ticket]{if(!gate->admits(ticket))return QImage();
    int fd=::open(QFile::encodeName(path).constData(),O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);if(fd<0)return QImage();
    struct stat st{};QFile file;if(::fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size>32*1024*1024||!file.open(fd,QIODevice::ReadOnly,QFileDevice::AutoCloseHandle)){::close(fd);return QImage();}
    QImageReader reader(&file);reader.setAutoTransform(true);auto size=reader.size();if(!size.isValid()||size.width()>8192||size.height()>8192)return QImage();
@@ -372,9 +367,10 @@ class TrashDelegate final:public QStyledItemDelegate{
   }));
  }
 public:
- explicit TrashDelegate(QObject*p):QStyledItemDelegate(p){pool.setMaxThreadCount(2);}
+ explicit TrashDelegate(QObject*p):QStyledItemDelegate(p){pool.setMaxThreadCount(2);refillTimer.setSingleShot(true);refillTimer.setInterval(16);connect(&refillTimer,&QTimer::timeout,this,[this]{if(!visual->open()||!refillNeeded||inflight>=24)return;refillNeeded=false;if(auto*v=qobject_cast<QTreeView*>(parent()))v->viewport()->update();});}
  bool thumbnailReady(const QModelIndex&i)const{const auto*pix=images.object(i.data(TrashThumbKeyRole).toString());return pix&&!pix->isNull();}
- void retire(){pool.clear();for(auto*w:findChildren<QFutureWatcherBase*>())w->disconnect(this);}
+ void setExposed(bool exposed){if(!visual->setOpen(exposed))return;if(!exposed){pending.clear();refillNeeded=false;refillTimer.stop();}}
+ void retire(){visual->setOpen(false);refillTimer.stop();pool.clear();for(auto*w:findChildren<QFutureWatcherBase*>())w->disconnect(this);}
 
  void paint(QPainter*p,const QStyleOptionViewItem&o,const QModelIndex&i)const override{
   QStyleOptionViewItem opt(o);initStyleOption(&opt,i);
