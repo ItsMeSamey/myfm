@@ -780,7 +780,7 @@ if(app.arguments().contains("--places-ui-test"))QTimer::singleShot(1800,&w,[&]{
  auto*rootItem=static_cast<QTreeWidgetItem*>(nullptr);auto*trashItem=static_cast<QTreeWidgetItem*>(nullptr);
  for(int i=0;i<places->childCount();++i){auto*item=places->child(i);if(item->text(0)=="Root")rootItem=item;if(item->text(0)=="Trash")trashItem=item;}
  if(!rootItem||!trashItem||places->child(0)->icon(0).isNull()||side->visualItemRect(places->child(0)).height()<25){app.exit(93);return;}
- auto*split=w.findChild<QSplitter*>("placesSplitter");auto*grip=w.findChild<QSplitterHandle*>("placesResizeHandle");
+ auto*split=w.findChild<QSplitter*>("placesSplitter");auto*grip=split?split->handle(1):nullptr;
  if(!split||!grip||!grip->isVisible()||grip->width()>7||grip->height()<30){app.exit(108);return;}
  const auto gripImage=grip->grab().toImage();const int gx=gripImage.width()/2,gy=gripImage.height()/2;
  if(gripImage.isNull()||gripImage.pixelColor(gx,gy)==gripImage.pixelColor(0,gy)){app.exit(109);return;}
@@ -799,8 +799,8 @@ if(app.arguments().contains("--places-ui-test"))QTimer::singleShot(1800,&w,[&]{
  if(!toolbar->actions().contains(search)||toolbar->actions().contains(hidden)||!menu->actions().contains(hidden)||qApp->styleSheet().contains("QMenu::item")){app.exit(95);return;}
  auto names=[](QMenu*m){QStringList result;for(auto*a:m->actions())if(!a->isSeparator()&&a->isVisible())result<<a->text();return result;};
  g->clearSelection();QMetaObject::invokeMethod(menu,"aboutToShow",Qt::DirectConnection);
- const auto global=names(menu);
- if(global.contains("Cut")||global.contains("Copy")||global.contains("Paste")||global.contains("Trash")||global.contains("Search")||global.contains("Rename…")||!global.contains("New Folder…")||!global.contains("Live Disk Usage")||!global.contains("Undo Last Operation")){app.exit(96);return;}
+ const auto globalActions=names(menu);
+ if(globalActions.contains("Cut")||globalActions.contains("Copy")||globalActions.contains("Paste")||globalActions.contains("Trash")||globalActions.contains("Search")||globalActions.contains("Rename…")||!globalActions.contains("New Folder…")||!globalActions.contains("Live Disk Usage")||!globalActions.contains("Undo Last Operation")){app.exit(96);return;}
  auto folder=g->model()->match(g->model()->index(0,0),Qt::DisplayRole,"Folder",1,Qt::MatchExactly);
  auto file=g->model()->match(g->model()->index(0,0),Qt::DisplayRole,"example.txt",1,Qt::MatchExactly);
  if(folder.isEmpty()||file.isEmpty()){app.exit(97);return;}
