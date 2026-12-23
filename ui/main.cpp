@@ -247,7 +247,7 @@ private:
 
 public:
  explicit GridDelegate(QObject*p):QStyledItemDelegate(p){pool.setMaxThreadCount(2);refillTimer.setSingleShot(true);refillTimer.setInterval(16);connect(&refillTimer,&QTimer::timeout,this,[this]{if(retired_||!visual->open()||!refillNeeded||inFlight>=32)return;refillNeeded=false;if(auto*v=qobject_cast<QListView*>(parent()))v->viewport()->update();});}
- static QSize cellSize(int size){return {qMax(104,size+32),size+36};}
+ static QSize cellSize(int size){return {qMax(116,size+44),size+36};}
  static int availableWidth(QListView*v){
   // Qt IconMode reserves the potential vertical scrollbar extent when the
   // scrollbar is hidden. Use that same normal-layout width, not the raw
