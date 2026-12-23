@@ -91,9 +91,43 @@ fn mtp(op: &str, uri: &str, dest: &str) -> Result<(), String> {
         Ok(())
     }
 }
+fn standard_folder_icons() -> Vec<(std::path::PathBuf, &'static str)> {
+    let home = std::path::PathBuf::from(env::var_os("HOME").unwrap_or_default());
+    let config = env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"))
+        .join("user-dirs.dirs");
+    let content = fs::read_to_string(config).unwrap_or_default();
+    [
+        ("XDG_DESKTOP_DIR", "Desktop", "user-desktop"),
+        ("XDG_DOCUMENTS_DIR", "Documents", "folder-documents"),
+        ("XDG_DOWNLOAD_DIR", "Downloads", "folder-download"),
+        ("XDG_MUSIC_DIR", "Music", "folder-music"),
+        ("XDG_PICTURES_DIR", "Pictures", "folder-pictures"),
+        ("XDG_VIDEOS_DIR", "Videos", "folder-videos"),
+        ("XDG_TEMPLATES_DIR", "Templates", "folder-templates"),
+        ("XDG_PUBLICSHARE_DIR", "Public", "folder-publicshare"),
+    ]
+    .into_iter()
+    .map(|(key, default, icon)| {
+        let setting = content.lines().find_map(|line| {
+            let (name, value) = line.trim().split_once('=')?;
+            (name == key).then(|| value.trim().trim_matches('"'))
+        });
+        let directory = match setting {
+            Some("$HOME") => home.clone(),
+            Some(value) if value.starts_with("$HOME/") => home.join(&value[6..]),
+            Some(value) if value.starts_with('/') => std::path::PathBuf::from(value),
+            _ => home.join(default),
+        };
+        (directory, icon)
+    })
+    .collect()
+}
 fn scan(path: &Path) -> io::Result<()> {
     let mut names = Vec::new();
     let mut entries = Vec::new();
+    let standard_icons = standard_folder_icons();
     for item in fs::read_dir(path)? {
         let Ok(item) = item else { continue };
         let name = item.file_name();
@@ -144,6 +178,12 @@ fn scan(path: &Path) -> io::Result<()> {
                         }
                     }
                 }
+            }
+        }
+        if directory && icon_len == 0 {
+            if let Some((_, icon)) = standard_icons.iter().find(|(dir, _)| dir == &item.path()) {
+                names.extend_from_slice(icon.as_bytes());
+                icon_len = icon.len() as u32;
             }
         }
         entries.push(Entry {
