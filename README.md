@@ -31,4 +31,6 @@ An Arch package recipe is included (`makepkg --syncdeps` only if you choose to i
 
 Original MyFM code and artwork are licensed under the [MIT License](LICENSE).
 External libraries and system-provided theme icons remain under their
-respective licenses.
+respective licenses. Statically linked Rust crate notices are collected in
+[THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES); packages also include the exact
+build toolchain’s complete compressed Rust standard library copyright notices.

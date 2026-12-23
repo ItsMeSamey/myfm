@@ -2,7 +2,7 @@
 pkgname=itsmesamey.myfm
 conflicts=('myfm')
 pkgver=0.1.0
-pkgrel=17
+pkgrel=18
 pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
@@ -35,4 +35,20 @@ package(){
  install -Dm644 packaging/myfm.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myfm.svg"
  install -Dm644 packaging/myfm-usage.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myfm-usage.svg"
  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+ install -Dm644 THIRD_PARTY_LICENSES "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_LICENSES"
+ # Include the exact build toolchain's full standard-library notices, not
+ # a hand-selected subset. Compression avoids unnecessary installed size.
+ local rust_notice
+ for rust_notice in "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" \
+                    /usr/share/doc/rust/html/COPYRIGHT-library.html \
+                    /usr/share/licenses/rust/COPYRIGHT-library.html; do
+   if [[ -f "$rust_notice" ]]; then
+     gzip -n -9 -c "$rust_notice" > "$pkgdir/usr/share/licenses/$pkgname/RUST-STDLIB-COPYRIGHT.html.gz"
+     break
+   fi
+ done
+ if [[ ! -s "$pkgdir/usr/share/licenses/$pkgname/RUST-STDLIB-COPYRIGHT.html.gz" ]]; then
+   echo "Rust standard library copyright notices not found for the build toolchain" >&2
+   return 1
+ fi
 }
