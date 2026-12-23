@@ -35,7 +35,7 @@ private:
 };
 class UsagePercent final:public QStyledItemDelegate{
 public:using QStyledItemDelegate::QStyledItemDelegate;
- void paint(QPainter*p,const QStyleOptionViewItem&o,const QModelIndex&i)const override{if(i.column()!=2){QStyledItemDelegate::paint(p,o,i);return;}auto opt=o;initStyleOption(&opt,i);opt.text.clear();const auto*style=o.widget?o.widget->style():QApplication::style();style->drawControl(QStyle::CE_ItemViewItem,&opt,p,o.widget);p->save();auto bar=o.rect.adjusted(7,6,-7,-6);auto ratio=qBound(0.,i.data(Qt::UserRole).toDouble(),1.);auto bg=o.palette.mid().color();bg.setAlpha(90);p->fillRect(bar,bg);auto fill=bar;fill.setWidth(qRound(bar.width()*ratio));auto color=o.palette.highlight().color();color.setAlpha(170);p->fillRect(fill,color);p->setPen(o.state&QStyle::State_Selected?o.palette.highlightedText().color():o.palette.text().color());p->drawText(bar,Qt::AlignCenter,i.data().toString());p->restore();}
+ void paint(QPainter*p,const QStyleOptionViewItem&o,const QModelIndex&i)const override{auto opt=o;initStyleOption(&opt,i);const auto*style=o.widget?o.widget->style():QApplication::style();if(i.column()!=2){drawSharpItem(p,opt,style,o.widget);return;}opt.text.clear();drawSharpItem(p,opt,style,o.widget);p->save();auto bar=o.rect.adjusted(7,6,-7,-6);auto ratio=qBound(0.,i.data(Qt::UserRole).toDouble(),1.);auto bg=o.palette.mid().color();bg.setAlpha(90);p->fillRect(bar,bg);auto fill=bar;fill.setWidth(qRound(bar.width()*ratio));auto color=o.palette.highlight().color();color.setAlpha(170);p->fillRect(fill,color);p->setPen(o.state&QStyle::State_Selected?o.palette.highlightedText().color():o.palette.text().color());p->drawText(bar,Qt::AlignCenter,i.data().toString());p->restore();}
 };
 class UsagePanel final:public QWidget{
 public:

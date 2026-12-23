@@ -13,3 +13,5 @@ LIBS += $$PWD/target/release/libmyfm_ui.a -ldl -lpthread -lm
 PRE_TARGETDEPS += $$PWD/target/release/libmyfm_ui.a
 
 QMAKE_LFLAGS += -Wl,--gc-sections
+
+HEADERS += ui/sharp_style.hpp

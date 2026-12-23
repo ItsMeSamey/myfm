@@ -247,21 +247,41 @@ fn block_bool(v: &Value) -> Option<bool> {
     v.as_bool().or_else(|| v.as_u64().map(|n| n != 0))
         .or_else(|| match v.as_str()? { "0" => Some(false), "1" => Some(true), _ => None })
 }
+// "Eject" is whole-media removal, not another spelling of unmount.
+// Only explicitly supported optical/USB roots are eligible; a mounted
+// partition anywhere in that device tree prohibits removal.
+fn mounted_tree(d: &Value) -> bool {
+    d["mountpoints"].as_array().is_none_or(|a| a.iter().filter_map(Value::as_str).any(|m| !m.is_empty()))
+        || d["children"].as_array().is_some_and(|a| a.iter().any(mounted_tree))
+}
+fn removal_kind(d:&Value) -> &'static str {
+    match (d["type"].as_str(),d["tran"].as_str()) {
+        (Some("rom"),_) => "optical",
+        (Some("disk"),Some("usb")) => "usb",
+        _ => "",
+    }
+}
 fn device_list() -> Result<Vec<Value>, String> {
     let raw = run(
         "lsblk",
         &[
             "-J",
+            "--tree", // PATH alone does not request a nested block-device tree.
             "-o",
             "PATH,TYPE,FSTYPE,LABEL,SIZE,MOUNTPOINTS,RM,TRAN,ROTA",
         ],
     )?;
     let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     fn walk(v: &Value, out: &mut Vec<Value>, inherited_removable:bool,
-            inherited_transport:&str, inherited_rotational:Option<bool>, home:&Path) {
+            inherited_transport:&str, inherited_rotational:Option<bool>, home:&Path,
+            remove_target:&str, remove_kind:&str, remove_ready:bool) {
         if let Some(a) = v.as_array() {
             for d in a {
                 let transport=d["tran"].as_str().filter(|s|!s.is_empty()).unwrap_or(inherited_transport);
+                let own_kind=if remove_target.is_empty(){removal_kind(d)}else{""};
+                let (target,kind,ready)=if !own_kind.is_empty(){
+                    (d["path"].as_str().unwrap_or(""),own_kind,!mounted_tree(d))
+                }else{(remove_target,remove_kind,remove_ready)};
                 let rotational=block_bool(&d["rota"]).or(inherited_rotational);
                 let removable=inherited_removable||block_bool(&d["rm"]).unwrap_or(false)||transport=="usb";
                 let fs = d["fstype"].as_str().unwrap_or("");
@@ -294,14 +314,14 @@ fn device_list() -> Result<Vec<Value>, String> {
                     } else {
                         (0, 0, 0)
                     };
-                    out.push(json!({"total":total,"used":used,"available":available,"path":d["path"],"label":d["label"].as_str().filter(|s|!s.is_empty()).map(str::to_owned).unwrap_or_else(||if mount=="/"{"Root".into()}else{format!("{} Drive",d["size"].as_str().unwrap_or(""))}),"removable":removable,"size":d["size"],"mount":mount,"icon":device_icon(d["path"].as_str().unwrap_or(""),d["type"].as_str().unwrap_or(""),transport,rotational,removable,mount),"protected":d["mountpoints"].as_array().is_some_and(|a|a.iter().filter_map(Value::as_str).any(|m|matches!(m,"/"|"/boot"|"/boot/efi"|"/home"|"/usr"|"/var")||(!m.is_empty()&&home.starts_with(Path::new(m)))))}));
+                    out.push(json!({"total":total,"used":used,"available":available,"path":d["path"],"label":d["label"].as_str().filter(|s|!s.is_empty()).map(str::to_owned).unwrap_or_else(||if mount=="/"{"Root".into()}else{format!("{} Drive",d["size"].as_str().unwrap_or(""))}),"removable":removable,"size":d["size"],"filesystem":fs,"mount":mount,"eject_kind":kind,"eject_target":target,"eject_ready":ready&&!target.is_empty()&&!kind.is_empty(),"icon":device_icon(d["path"].as_str().unwrap_or(""),d["type"].as_str().unwrap_or(""),transport,rotational,removable,mount),"protected":d["mountpoints"].as_array().is_some_and(|a|a.iter().filter_map(Value::as_str).any(|m|matches!(m,"/"|"/boot"|"/boot/efi"|"/home"|"/usr"|"/var")||(!m.is_empty()&&home.starts_with(Path::new(m)))))}));
                 }
-                walk(&d["children"], out,removable,transport,rotational,home);
+                walk(&d["children"], out,removable,transport,rotational,home,target,kind,ready);
             }
         }
     }
     let mut out = Vec::new();
-    walk(&v["blockdevices"], &mut out,false,"",None,&PathBuf::from(env::var_os("HOME").unwrap_or_default()));
+    walk(&v["blockdevices"], &mut out,false,"",None,&PathBuf::from(env::var_os("HOME").unwrap_or_default()),"","",false);
     Ok(out)
 }
 fn devices() -> Result<(), String> {
@@ -586,14 +606,30 @@ fn main() -> ExitCode {
                 if !dev.starts_with("/dev/") {
                     return Err("Invalid device".into());
                 }
-                if op == "unmount"
-                    && device_list()?
-                        .iter()
-                        .any(|d| d["path"] == dev && d["protected"] == true)
-                {
-                    return Err("Protected system mount".into());
-                }
+                let devices=device_list()?;
+                let device=devices.iter().find(|d|d["path"]==dev).ok_or_else(||"Device no longer available".to_owned())?;
+                if device["protected"]==true{return Err("Protected system mount".into());}
+                let mounted=device["mount"].as_str().is_some_and(|p|!p.is_empty());
+                if (op=="mount"&&mounted)||(op=="unmount"&&!mounted){return Err("Device mount state changed".into());}
                 print!("{}", run("udisksctl", &[op, "-b", dev])?);
+                Ok(())
+            }
+            "eject" => {
+                let dev=arg(2)?;
+                if !dev.starts_with("/dev/"){return Err("Invalid device".into());}
+                // Re-read current topology just before acting; no UI-supplied
+                // parent device or stale mount state is trusted.
+                let devices=device_list()?;
+                let row=devices.iter().find(|d|d["path"]==dev&&d["eject_ready"]==true&&d["protected"]!=true)
+                    .ok_or_else(||"Unmount all partitions on this removable device before ejecting".to_owned())?;
+                let target=row["eject_target"].as_str().filter(|p|p.starts_with("/dev/")).ok_or_else(||"Invalid removal target".to_owned())?;
+                match row["eject_kind"].as_str(){
+                    Some("usb")=>print!("{}",run("udisksctl",&["power-off","-b",target])?),
+                    // Never let eject itself unmount a filesystem or other
+                    // partitions: the explicit unmount action is separate.
+                    Some("optical")=>print!("{}",run("eject",&["--no-unmount","--no-partitions-unmount","--cdrom",target])?),
+                    _=>return Err("Device does not support safe removal".into()),
+                }
                 Ok(())
             }
             "mkdir" => fs::create_dir(arg(2)?).map_err(ioerr),
