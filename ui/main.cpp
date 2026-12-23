@@ -1116,7 +1116,25 @@ if(app.arguments().contains("--narrow-sidebar-test"))QTimer::singleShot(1000,&w,
  }
  settle(550);
  if(fingerprint()!=committed){app.exit(195);return;}
- fprintf(stderr,"SIDEBAR_NARROW PASS both panes visible, constrained drag, restored preference, no redundant settings writes, keyboard selection\n");
+ // A populated size-analysis table has a large minimumSizeHint even
+ // when hidden. This is the actual old collapse trigger: the file pane
+ // inherited that hint, making the splitter range impossible at 320px.
+ auto*tabbar=w.findChild<QTabBar*>();
+ if(!tabbar){app.exit(197);return;}
+ w.openUsage(app.arguments().value(1),true);settle(450);
+ if(tabbar->count()<2||!size(320,620)){app.exit(198);return;}
+ tabbar->setCurrentIndex(0);settle(300);
+ if(!g->isVisible()||!size(320,620)){app.exit(199);return;}
+ const auto hiddenPageWidth=split->sizes().value(0);
+ drag(2000);settle(500);
+ if(split->sizes().value(0)!=hiddenPageWidth||fingerprint()!=committed||
+    !size(900,620)||split->sizes().value(0)!=chosen){app.exit(200);return;}
+ if(!size(320,620)){app.exit(201);return;}
+ drag(-2000);
+ if(split->sizes().value(0)!=PlacesSplitter::sideMinimum||!side->isVisible()){app.exit(202);return;}
+ drag(24);
+ if(split->sizes().value(0)<=PlacesSplitter::sideMinimum||!side->isVisible()){app.exit(203);return;}
+ fprintf(stderr,"SIDEBAR_NARROW PASS both panes visible, constrained drag, restored preference, no redundant settings writes, keyboard selection, active/hidden usage page\n");
  app.exit(0);
 });
 if(app.arguments().contains("--places-ui-test"))QTimer::singleShot(1800,&w,[&]{
