@@ -1178,6 +1178,21 @@ if(app.arguments().contains("--pending-rename-test"))QTimer::singleShot(900,&w,[
  auto*current=start();if(!current){app.exit(115);return;}current->setText("renamed.txt");QKeyEvent enter(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);QApplication::sendEvent(current,&enter);
  QTimer::singleShot(800,&w,[&,source,target]{if(!QFileInfo::exists(QDir(source).filePath("same.txt"))||QFileInfo::exists(QDir(target).filePath("same.txt"))||!QFileInfo::exists(QDir(target).filePath("renamed.txt"))){app.exit(116);return;}fprintf(stderr,"PENDING_RENAME PASS canceled stale editor and normal destination rename\n");app.exit(0);});});
 });
+if(app.arguments().contains("--comfortable-grid-test"))QTimer::singleShot(1000,&w,[&]{
+ auto*g=w.findChild<QListView*>("fileGrid");if(!g||g->model()->rowCount()!=5||g->iconSize().width()!=64){app.exit(170);return;}
+ QFontMetrics font(g->font());int newlyFit=0,fit=0;QStringList metrics;
+ for(int i=0;i<5;++i){auto name=g->model()->index(i,0).data().toString();const int advance=font.horizontalAdvance(name);metrics<<name+":"+QString::number(advance);if(advance>90&&advance<=102)++newlyFit;if(advance<=102)++fit;}
+ for(int width:{900,1120,680}){
+  w.resize(width,620);QApplication::processEvents();g->doItemsLayout();QApplication::processEvents();
+  const auto first=g->visualRect(g->model()->index(0,0));int columns=1;while(columns<5&&g->visualRect(g->model()->index(columns,0)).y()==first.y())++columns;
+  if(first.width()<116||(width>=900&&(columns!=5||first.width()!=116))||(width==680&&columns>=5)){fprintf(stderr,"COMFORT_GRID bad width %d actual=%d cols=%d\n",width,first.width(),columns);app.exit(171);return;}
+  for(int i=0;i<5;++i){const auto r=g->visualRect(g->model()->index(i,0)),column=g->visualRect(g->model()->index(i%columns,0)),row=g->visualRect(g->model()->index(i/columns*columns,0));if(r.x()!=column.x()||r.width()!=first.width()||r.y()!=row.y()||r.height()!=row.height()){app.exit(172);return;}}
+  if(width>=900&&fit==5&&first.height()!=64+font.lineSpacing()+22){app.exit(173);return;}
+  w.grab().save(QCoreApplication::applicationDirPath()+"/../.tmp/comfortable-grid-"+QString::number(width)+".png");
+  fprintf(stderr,"COMFORT_GRID width=%d viewport=%d cell=%dx%d cols=%d\n",width,g->viewport()->width(),first.width(),first.height(),columns);
+ }
+ fprintf(stderr,"COMFORT_GRID PASS natural folder text widths %s; newly one-line=%d total fit=%d\n",qPrintable(metrics.join("; ")),newlyFit,fit);app.exit(0);
+});
 if(app.arguments().contains("--hidden-ui-test")){
  auto*g=w.findChild<QListView*>("fileGrid");const auto source=app.arguments().value(1),usage=app.arguments().value(2),log=app.arguments().value(3);const auto scratch=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath();
  if(!g||!QFileInfo(scratch).fileName().startsWith("hidden-ui-")||!source.startsWith(scratch+"/")||!usage.startsWith(scratch+"/")||!log.startsWith(scratch+"/"))return 157;
