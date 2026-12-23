@@ -1145,8 +1145,8 @@ if(app.arguments().contains("--pending-rename-test"))QTimer::singleShot(900,&w,[
 });
 if(app.arguments().contains("--watcher-location-test"))QTimer::singleShot(900,&w,[&]{
  auto*g=w.findChild<QListView*>("fileGrid");auto*address=w.findChild<QLineEdit*>("locationEditor");auto*crumbs=w.findChild<QWidget*>("breadcrumbs");QAction*edit=nullptr;for(auto*a:w.actions())if(a->shortcut()==QKeySequence("Ctrl+L"))edit=a;
- const auto source=QDir(app.arguments().value(1)).canonicalPath(),target=QDir(app.arguments().value(2)).canonicalPath(),scratch=QDir(QCoreApplication::applicationDirPath()+"/../.tmp").canonicalPath();
- if(!g||!address||!crumbs||!edit||!source.startsWith(scratch+"/")||!target.startsWith(scratch+"/")){app.exit(148);return;}
+ const auto source=QDir(app.arguments().value(1)).canonicalPath(),target=QDir(app.arguments().value(2)).canonicalPath(),scratch=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath();
+ if(!g||!address||!crumbs||!edit||!QFileInfo(scratch).fileName().startsWith("model-pref-")||!source.startsWith(scratch+"/")||!target.startsWith(scratch+"/")){app.exit(148);return;}
  const auto rows=g->model()->match(g->model()->index(0,0),Qt::DisplayRole,QStringLiteral("keep.txt"),1,Qt::MatchExactly);if(rows.isEmpty()){app.exit(149);return;}g->selectionModel()->setCurrentIndex(rows.first(),QItemSelectionModel::ClearAndSelect);
  QVector<QPointer<QWidget>> widgets;for(auto*child:crumbs->findChildren<QWidget*>(QString(),Qt::FindDirectChildrenOnly))widgets.append(child);if(widgets.isEmpty()){app.exit(150);return;}
  edit->trigger();address->setText(target);address->setCursorPosition(target.size()/2);const int cursor=address->cursorPosition();
