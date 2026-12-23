@@ -6,6 +6,7 @@ mod trash;
 mod undo;
 mod usage;
 mod mtp_session;
+mod usage_shared;
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -550,6 +551,7 @@ fn main() -> ExitCode {
             "mtp-put" => mtp("put", arg(2)?, arg(3)?),
             "devices" => devices(),
             "usage" => usage::scan(Path::new(arg(2)?)).map_err(ioerr),
+            "usage-session" => usage_shared::session().map_err(ioerr),
             "bulk-rename-preview" | "bulk-rename" => {
                 rename::run(&a[3..], arg(2)?, arg(1)? == "bulk-rename-preview")
             }

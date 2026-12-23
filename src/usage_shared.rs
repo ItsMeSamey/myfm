@@ -1,0 +1,2481 @@
+//! One RAM-only usage tree, owned by a single scheduler. Workers enumerate
+//! directory chunks; a path has one cursor regardless of subscribers.
+//! No global hardlink attribution: bytes are deduplicated within each view.
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    ffi::{CString, OsStr, OsString},
+    fs::{self, File, Metadata, ReadDir},
+    io::{self, BufRead, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant},
+};
+
+type Id = u32;
+const NONE: Id = u32::MAX;
+const MAX_CACHE: usize = 64 * 1024 * 1024;
+const MAX_SUBS: usize = 64;
+const MAX_DEPTH: usize = 256;
+const CHUNK: usize = 256;
+const PROTOCOL: u64 = 1;
+const ROW_BATCH: usize = 256;
+const MAX_CURSORS: usize = 32;
+const DIR: u16 = 1;
+const LINK: u16 = 2;
+const DEVICE: u16 = 4;
+const DEAD: u16 = 8;
+const SEEN: u16 = 16;
+const CYCLE: u16 = 32;
+const CHANGED: u16 = 64;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct Key {
+    dev: u64,
+    ino: u64,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Totals {
+    allocated: u64,
+    apparent: u64,
+    items: u32,
+    errors: u32,
+    pending: u32,
+    links: u32,
+}
+impl Totals {
+    fn replace(&mut self, old: Self, new: Self) {
+        macro_rules! f { ($($field:ident),+) => { $(self.$field=self.$field.saturating_sub(old.$field).saturating_add(new.$field);)+ }; }
+        f!(allocated, apparent, items, errors, pending, links);
+    }
+}
+#[derive(Clone, Copy, Debug, Default)]
+struct Meta {
+    key: Key,
+    bytes: u64,
+    apparent: u64,
+    dir: bool,
+    link: bool,
+}
+impl Meta {
+    fn from(m: Metadata) -> Self {
+        Self {
+            key: Key {
+                dev: m.dev(),
+                ino: m.ino(),
+            },
+            bytes: m.blocks().saturating_mul(512),
+            apparent: m.len(),
+            dir: m.is_dir(),
+            link: !m.is_dir() && m.nlink() > 1,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug)]
+struct Node {
+    parent: Id,
+    name: u32,
+    name_len: u16,
+    flags: u16,
+    aux: Id,
+    serial: u32,
+    allocated: u64,
+    apparent: u64,
+}
+impl Node {
+    fn dir(self) -> bool {
+        self.flags & DIR != 0
+    }
+    fn link(self) -> bool {
+        self.flags & LINK != 0
+    }
+    fn live(self) -> bool {
+        self.flags & DEAD == 0
+    }
+    fn own(self) -> Totals {
+        Totals {
+            allocated: if self.link() { 0 } else { self.allocated },
+            apparent: if self.link() { 0 } else { self.apparent },
+            items: 1,
+            links: u32::from(self.link()),
+            ..Totals::default()
+        }
+    }
+    fn token(self, id: Id) -> u64 {
+        (u64::from(self.serial) << 32) | u64::from(id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Listing {
+    Unknown,
+    Reading,
+    Done,
+    Error,
+}
+struct Directory {
+    key: Key,
+    children: Vec<Id>,
+    same: Totals,
+    // Ordinary directories need only one summary. A second one exists
+    // only along paths with a cross-device child.
+    all: Option<Box<Totals>>,
+    rev: u64,
+    state: Listing,
+    errors: u32,
+    generation: u64,
+    last_used: u64,
+    queued: bool,
+    inflight: bool,
+    cursor: Option<ReadDir>,
+    // At start of each enumeration sort old children only. Search that prefix
+    // by raw name; new regular entries append O(1). Extras are rare paths
+    // explicitly resolved by another subscriber during this enumeration.
+    prior: usize,
+    extras: Vec<Id>,
+    // Exact mutations observed while an older listing cursor is running.
+    // Ignore that cursor's stale metadata for these names only.
+    overrides: Option<HashSet<Vec<u8>>>,
+}
+impl Directory {
+    fn new(key: Key, own: Totals, cycle: bool, rev: u64) -> Self {
+        let mut total = own;
+        total.pending = u32::from(!cycle);
+        total.errors = u32::from(cycle);
+        Self {
+            key,
+            children: Vec::new(),
+            same: total,
+            all: None,
+            rev,
+            state: if cycle {
+                Listing::Error
+            } else {
+                Listing::Unknown
+            },
+            errors: u32::from(cycle),
+            generation: 1,
+            last_used: 0,
+            queued: false,
+            inflight: false,
+            cursor: None,
+            prior: 0,
+            extras: Vec::new(),
+            overrides: None,
+        }
+    }
+    fn all(&self) -> Totals {
+        self.all.as_deref().copied().unwrap_or(self.same)
+    }
+    fn pair(&self) -> (Totals, Totals) {
+        (self.same, self.all())
+    }
+    fn set_pair(&mut self, same: Totals, all: Totals) {
+        self.same = same;
+        if same == all {
+            self.all = None;
+        } else if let Some(existing) = self.all.as_mut() {
+            **existing = all;
+        } else {
+            self.all = Some(Box::new(all));
+        }
+    }
+    fn listing_totals(&self) -> Totals {
+        Totals {
+            pending: u32::from(matches!(self.state, Listing::Unknown | Listing::Reading)),
+            errors: self.errors,
+            ..Totals::default()
+        }
+    }
+}
+struct Arena {
+    nodes: Vec<Node>,
+    free: Vec<Id>,
+    dirs: Vec<Option<Directory>>,
+    free_dirs: Vec<Id>,
+    keys: Vec<Key>,
+    free_keys: Vec<Id>,
+    names: Vec<u8>,
+    free_names: [Vec<u32>; 256],
+    rev: u64,
+    serial: u32,
+    root: Option<Id>,
+    limit: usize,
+    changed: Vec<u64>,
+    batch: Option<Id>,
+}
+impl Arena {
+    fn new(limit: usize) -> Self {
+        Self {
+            nodes: Vec::new(),
+            free: Vec::new(),
+            dirs: Vec::new(),
+            free_dirs: Vec::new(),
+            keys: Vec::new(),
+            free_keys: Vec::new(),
+            names: Vec::new(),
+            free_names: std::array::from_fn(|_| Vec::new()),
+            rev: 0,
+            serial: 0,
+            root: None,
+            limit,
+            changed: Vec::new(),
+            batch: None,
+        }
+    }
+    fn tick(&mut self) -> u64 {
+        self.rev = self.rev.wrapping_add(1).max(1);
+        self.rev
+    }
+    fn node(&self, id: Id) -> Node {
+        self.nodes[id as usize]
+    }
+    fn live(&self, token: u64) -> Option<Id> {
+        let id = token as Id;
+        self.nodes
+            .get(id as usize)
+            .filter(|n| n.live() && n.token(id) == token)
+            .map(|_| id)
+    }
+    fn token(&self, id: Id) -> u64 {
+        self.node(id).token(id)
+    }
+    fn directory(&self, id: Id) -> &Directory {
+        self.dirs[self.node(id).aux as usize].as_ref().unwrap()
+    }
+    fn directory_mut(&mut self, id: Id) -> &mut Directory {
+        let aux = self.node(id).aux;
+        self.dirs[aux as usize].as_mut().unwrap()
+    }
+    fn touch(&mut self, id: Id) {
+        let now = self.tick();
+        self.directory_mut(id).last_used = now;
+    }
+    fn name(&self, id: Id) -> &[u8] {
+        let n = self.node(id);
+        &self.names[n.name as usize..n.name as usize + n.name_len as usize]
+    }
+    fn key(&self, id: Id) -> Key {
+        let n = self.node(id);
+        if n.dir() {
+            self.directory(id).key
+        } else if n.flags & (LINK | DEVICE) != 0 {
+            self.keys[n.aux as usize]
+        } else {
+            Key {
+                dev: self.directory(n.parent).key.dev,
+                ino: 0,
+            }
+        }
+    }
+    fn totals(&self, id: Id) -> (Totals, Totals) {
+        let n = self.node(id);
+        if n.dir() {
+            let d = self.directory(id);
+            d.pair()
+        } else {
+            let t = n.own();
+            (t, t)
+        }
+    }
+    // Conservative bound including vector growth and free slot bookkeeping.
+    // A single large live tree cannot silently exceed the cap.
+    fn estimate(&self) -> usize {
+        self.nodes
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Node>() + 32)
+            .saturating_add(
+                self.dirs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Option<Directory>>() + 40),
+            )
+            .saturating_add(
+                self.keys
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Key>() + 8),
+            )
+            .saturating_add(self.names.capacity().saturating_mul(2))
+    }
+    fn room(&mut self, name: &[u8], dir: bool, extra_key: bool) -> io::Result<()> {
+        if name.len() > 255 {
+            return Err(io::Error::other("directory entry name too long"));
+        }
+        let grow_n = self.free.is_empty() && self.nodes.len() == self.nodes.capacity();
+        let grow_d = dir && self.free_dirs.is_empty() && self.dirs.len() == self.dirs.capacity();
+        let grow_k =
+            extra_key && self.free_keys.is_empty() && self.keys.len() == self.keys.capacity();
+        let grow_s = self.free_names[name.len()].is_empty()
+            && self.names.capacity() - self.names.len() < name.len();
+        let growth =
+            |cap: usize, minimum: usize, need: bool| if need { (cap / 2).max(minimum) } else { 0 };
+        let mut n = growth(self.nodes.capacity(), 64, grow_n);
+        let mut d = growth(self.dirs.capacity(), 64, grow_d);
+        let mut k = growth(self.keys.capacity(), 64, grow_k);
+        let mut text = growth(self.names.capacity(), 4096, grow_s);
+        let cost = |n: usize, d: usize, k: usize, text: usize| {
+            n * (std::mem::size_of::<Node>() + 32)
+                + d * (std::mem::size_of::<Option<Directory>>() + 40)
+                + k * (std::mem::size_of::<Key>() + 8)
+                + 2 * text
+        };
+        if self.estimate().saturating_add(cost(n, d, k, text)) > self.limit {
+            n = 64 * usize::from(grow_n);
+            d = 64 * usize::from(grow_d);
+            k = 64 * usize::from(grow_k);
+            text = 4096 * usize::from(grow_s);
+        }
+        if self.estimate().saturating_add(cost(n, d, k, text)) > self.limit {
+            return Err(io::Error::other(
+                "usage cache memory limit reached; narrow the scan or close unused views",
+            ));
+        }
+        // Geometric slot/byte growth avoids reallocating the arena every
+        // few files. Switch to small pages near the explicit memory cap.
+        let err = |_| io::Error::other("usage cache allocation failed");
+        if n > 0 {
+            self.nodes.try_reserve_exact(n).map_err(err)?;
+        }
+        if d > 0 {
+            self.dirs.try_reserve_exact(d).map_err(err)?;
+        }
+        if k > 0 {
+            self.keys.try_reserve_exact(k).map_err(err)?;
+        }
+        if text > 0 {
+            self.names
+                .try_reserve_exact((self.names.capacity() - self.names.len()) + text)
+                .map_err(err)?;
+        }
+        Ok(())
+    }
+    fn find(&self, parent: Id, name: &[u8]) -> Option<Id> {
+        let d = self.directory(parent);
+        if d.state == Listing::Done {
+            d.children
+                .binary_search_by(|&id| self.name(id).cmp(name))
+                .ok()
+                .map(|i| d.children[i])
+        } else {
+            d.children.iter().copied().find(|&id| self.name(id) == name)
+        }
+    }
+    fn sort_children(&mut self, id: Id) {
+        let mut children = std::mem::take(&mut self.directory_mut(id).children);
+        children.sort_unstable_by(|&a, &b| self.name(a).cmp(self.name(b)));
+        self.directory_mut(id).children = children;
+    }
+    fn path(&self, mut id: Id) -> PathBuf {
+        let mut chain = Vec::new();
+        loop {
+            let n = self.node(id);
+            if n.parent == NONE {
+                break;
+            }
+            chain.push(id);
+            id = n.parent;
+        }
+        let mut p = PathBuf::from("/");
+        for id in chain.into_iter().rev() {
+            p.push(OsStr::from_bytes(self.name(id)));
+        }
+        p
+    }
+    fn lookup(&self, p: &Path) -> Option<Id> {
+        let mut id = self.root?;
+        for c in p.components() {
+            match c {
+                Component::RootDir => {}
+                Component::Normal(name) => {
+                    if !self.node(id).dir() {
+                        return None;
+                    }
+                    id = self.find(id, name.as_bytes())?;
+                }
+                _ => return None,
+            }
+        }
+        Some(id)
+    }
+    fn cycle(&self, mut parent: Id, key: Key) -> bool {
+        while parent != NONE {
+            if self.key(parent) == key {
+                return true;
+            }
+            parent = self.node(parent).parent;
+        }
+        false
+    }
+    fn allocate(&mut self, parent: Id, name: &[u8], meta: Meta) -> io::Result<Id> {
+        let extra_key = !meta.dir && (meta.link || self.directory(parent).key.dev != meta.key.dev);
+        self.room(name, meta.dir, extra_key)?;
+        let cycle = meta.dir && self.cycle(parent, meta.key);
+        let mut flags = SEEN
+            | if meta.dir { DIR } else { 0 }
+            | if meta.link { LINK } else { 0 }
+            | if extra_key && !meta.link { DEVICE } else { 0 }
+            | if cycle { CYCLE } else { 0 };
+        if parent == NONE {
+            flags = DIR | SEEN;
+        }
+        let off = if let Some(off) = self.free_names[name.len()].pop() {
+            self.names[off as usize..off as usize + name.len()].copy_from_slice(name);
+            off
+        } else {
+            let off = self.names.len() as u32;
+            self.names.extend_from_slice(name);
+            off
+        };
+        let serial = self.serial.wrapping_add(1).max(1);
+        self.serial = serial;
+        let rev = self.tick();
+        let mut n = Node {
+            parent,
+            name: off,
+            name_len: name.len() as u16,
+            flags,
+            aux: NONE,
+            serial,
+            allocated: meta.bytes,
+            apparent: meta.apparent,
+        };
+        if meta.dir {
+            let d = Directory::new(meta.key, n.own(), cycle, rev);
+            n.aux = if let Some(i) = self.free_dirs.pop() {
+                self.dirs[i as usize] = Some(d);
+                i
+            } else {
+                let i = self.dirs.len() as Id;
+                self.dirs.push(Some(d));
+                i
+            };
+        } else if extra_key {
+            n.aux = if let Some(i) = self.free_keys.pop() {
+                self.keys[i as usize] = meta.key;
+                i
+            } else {
+                let i = self.keys.len() as Id;
+                self.keys.push(meta.key);
+                i
+            };
+        }
+        let id = if let Some(i) = self.free.pop() {
+            self.nodes[i as usize] = n;
+            i
+        } else {
+            let i = self.nodes.len() as Id;
+            self.nodes.push(n);
+            i
+        };
+        Ok(id)
+    }
+    fn change(&mut self, mut id: Id, mut old: (Totals, Totals), mut new: (Totals, Totals)) {
+        // Update ancestors by deltas, never walk whole sibling lists.
+        let rev = self.tick();
+        loop {
+            if self.node(id).dir() {
+                self.directory_mut(id).rev = rev;
+            }
+            if self.node(id).flags & CHANGED == 0 {
+                self.nodes[id as usize].flags |= CHANGED;
+                self.changed.push(self.token(id));
+            }
+            let parent = self.node(id).parent;
+            if parent == NONE {
+                return;
+            }
+            let same = self.key(id).dev == self.key(parent).dev;
+            let in_batch = self.batch == Some(parent);
+            let d = self.directory_mut(parent);
+            let before = d.pair();
+            let mut after = before;
+            if same {
+                after.0.replace(old.0, new.0);
+            }
+            after.1.replace(old.1, new.1);
+            d.set_pair(after.0, after.1);
+            if in_batch {
+                return;
+            }
+            old = before;
+            new = d.pair();
+            id = parent;
+        }
+    }
+    fn take_changes(&mut self, roots: &HashSet<Id>) -> HashMap<Id, Vec<Id>> {
+        let mut result: HashMap<Id, Vec<Id>> = HashMap::new();
+        let mut changed = std::mem::take(&mut self.changed);
+        for token in changed.drain(..) {
+            if let Some(id) = self.live(token) {
+                self.nodes[id as usize].flags &= !CHANGED;
+                let parent = self.node(id).parent;
+                if roots.contains(&parent) {
+                    result.entry(parent).or_default().push(id);
+                }
+            }
+        }
+        self.changed = changed;
+        for ids in result.values_mut() {
+            ids.sort_unstable();
+        }
+        result
+    }
+    fn add_child(&mut self, parent: Id, id: Id, external: bool) {
+        let pos = if self.directory(parent).state == Listing::Done {
+            Some(
+                self.directory(parent)
+                    .children
+                    .binary_search_by(|&c| self.name(c).cmp(self.name(id)))
+                    .unwrap_or_else(|i| i),
+            )
+        } else {
+            None
+        };
+        let d = self.directory_mut(parent);
+        if let Some(pos) = pos {
+            d.children.insert(pos, id);
+        } else {
+            d.children.push(id);
+        }
+        if external && d.state == Listing::Reading {
+            d.extras.push(id);
+        }
+        self.change(id, (Totals::default(), Totals::default()), self.totals(id));
+    }
+    fn set_state(&mut self, id: Id, state: Listing, errors: u32) {
+        let before = self.totals(id);
+        let d = self.directory_mut(id);
+        let old = d.listing_totals();
+        d.state = state;
+        d.errors = errors;
+        let new = d.listing_totals();
+        let mut pair = d.pair();
+        pair.0.replace(old, new);
+        pair.1.replace(old, new);
+        d.set_pair(pair.0, pair.1);
+        self.change(id, before, self.totals(id));
+    }
+    fn reset_listing(&mut self, id: Id) {
+        if self.node(id).flags & CYCLE != 0 {
+            return;
+        }
+        let d = self.directory_mut(id);
+        d.generation = d.generation.wrapping_add(1).max(1);
+        d.cursor = None;
+        d.inflight = false;
+        d.queued = false;
+        d.prior = 0;
+        d.extras.clear();
+        d.overrides = None;
+        self.set_state(id, Listing::Unknown, 0);
+    }
+    fn prepare(&mut self, id: Id) {
+        if self.directory(id).state != Listing::Unknown {
+            return;
+        }
+        let mut children = std::mem::take(&mut self.directory_mut(id).children);
+        children.sort_unstable_by(|&a, &b| self.name(a).cmp(self.name(b)));
+        for &c in &children {
+            self.nodes[c as usize].flags &= !SEEN;
+        }
+        let d = self.directory_mut(id);
+        d.prior = children.len();
+        d.children = children;
+        d.extras.clear();
+        d.overrides = None;
+        self.set_state(id, Listing::Reading, 0);
+    }
+    fn find_listed(&self, parent: Id, name: &[u8]) -> Option<Id> {
+        let d = self.directory(parent);
+        d.children[..d.prior]
+            .binary_search_by(|&id| self.name(id).cmp(name))
+            .ok()
+            .map(|i| d.children[i])
+            .or_else(|| d.extras.iter().copied().find(|&id| self.name(id) == name))
+    }
+    fn matches(&self, id: Id, meta: Meta) -> bool {
+        let n = self.node(id);
+        n.dir() == meta.dir
+            && n.link() == meta.link
+            && self.key(id).dev == meta.key.dev
+            && (!(meta.dir || meta.link) || self.key(id).ino == meta.key.ino)
+    }
+    fn update_meta(&mut self, id: Id, meta: Meta) {
+        let n = self.node(id);
+        self.nodes[id as usize].flags |= SEEN;
+        if n.allocated == meta.bytes && n.apparent == meta.apparent {
+            return;
+        }
+        let before = self.totals(id);
+        self.nodes[id as usize].allocated = meta.bytes;
+        self.nodes[id as usize].apparent = meta.apparent;
+        if n.dir() {
+            let own = self.node(id).own();
+            let d = self.directory_mut(id);
+            let mut pair = d.pair();
+            pair.0.replace(n.own(), own);
+            pair.1.replace(n.own(), own);
+            d.set_pair(pair.0, pair.1);
+        }
+        self.change(id, before, self.totals(id));
+    }
+    fn contains(&self, root: Id, mut id: Id, cross: bool) -> bool {
+        let dev = self.key(root).dev;
+        loop {
+            if !cross && self.key(id).dev != dev {
+                return false;
+            }
+            if id == root {
+                return true;
+            }
+            let p = self.node(id).parent;
+            if p == NONE {
+                return false;
+            }
+            id = p;
+        }
+    }
+    fn detach(&mut self, id: Id) -> (u64, u64) {
+        let n = self.node(id);
+        let token = self.token(id);
+        let parent = n.parent;
+        if parent != NONE {
+            self.change(id, self.totals(id), (Totals::default(), Totals::default()));
+            let d = self.directory_mut(parent);
+            if let Some(i) = d.children.iter().position(|&x| x == id) {
+                d.children.remove(i);
+                if i < d.prior {
+                    d.prior -= 1;
+                }
+            }
+            d.extras.retain(|&x| x != id);
+        } else {
+            self.root = None;
+        }
+        let parent_token = if parent == NONE {
+            0
+        } else {
+            self.token(parent)
+        };
+        self.free_subtree(id);
+        (parent_token, token)
+    }
+    fn remove_unseen(&mut self, parent: Id) -> Vec<u64> {
+        let mut children = std::mem::take(&mut self.directory_mut(parent).children);
+        let mut removed = Vec::new();
+        children.retain(|&child| {
+            if self.node(child).flags & SEEN != 0 {
+                return true;
+            }
+            self.change(
+                child,
+                self.totals(child),
+                (Totals::default(), Totals::default()),
+            );
+            removed.push(self.token(child));
+            self.free_subtree(child);
+            false
+        });
+        self.directory_mut(parent).children = children;
+        removed
+    }
+    fn free_subtree(&mut self, id: Id) {
+        let mut stack = vec![id];
+        while let Some(i) = stack.pop() {
+            let n = self.node(i);
+            if n.dir() {
+                let mut d = self.dirs[n.aux as usize].take().unwrap();
+                stack.append(&mut d.children);
+                self.free_dirs.push(n.aux);
+            } else if n.flags & (LINK | DEVICE) != 0 {
+                self.free_keys.push(n.aux);
+            }
+            self.free_names[n.name_len as usize].push(n.name);
+            self.nodes[i as usize].flags = DEAD;
+            self.free.push(i);
+        }
+    }
+    // Replace an entry at the same raw name, preserving the sorted prior
+    // segment while allocating a fresh stable token. In-flight old results
+    // are rejected by the token; old subscriber roots are not reused.
+    fn replace_child(
+        &mut self,
+        parent: Id,
+        old: Id,
+        name: &[u8],
+        meta: Meta,
+    ) -> io::Result<(Id, u64)> {
+        let new = self.allocate(parent, name, meta)?;
+        let old_token = self.token(old);
+        self.change(
+            old,
+            self.totals(old),
+            (Totals::default(), Totals::default()),
+        );
+        let d = self.directory_mut(parent);
+        if let Some(i) = d.children.iter().position(|&x| x == old) {
+            d.children[i] = new;
+        } else {
+            d.children.push(new);
+        }
+        for i in &mut d.extras {
+            if *i == old {
+                *i = new;
+            }
+        }
+        self.free_subtree(old);
+        self.change(
+            new,
+            (Totals::default(), Totals::default()),
+            self.totals(new),
+        );
+        Ok((new, old_token))
+    }
+    fn hardlinks(&self, id: Id, cross: bool, seen: &mut HashSet<Key>, totals: &mut Totals) {
+        // Only visit branches containing hardlinks. Normal files have no
+        // identity allocation and are already counted by subtree totals.
+        let mut stack = vec![id];
+        while let Some(i) = stack.pop() {
+            let n = self.node(i);
+            if n.link() {
+                if seen.insert(self.key(i)) {
+                    totals.allocated = totals.allocated.saturating_add(n.allocated);
+                    totals.apparent = totals.apparent.saturating_add(n.apparent);
+                }
+                continue;
+            }
+            if !n.dir() {
+                continue;
+            }
+            let d = self.directory(i);
+            for &c in &d.children {
+                if !cross && self.key(c).dev != d.key.dev {
+                    continue;
+                }
+                let a = self.totals(c);
+                if (if cross { a.1 } else { a.0 }).links != 0 {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Active,
+    Paused,
+    Stopped,
+}
+struct Subscription {
+    epoch: u64,
+    request: u64,
+    resolving: bool,
+    path: PathBuf,
+    root: Option<u64>,
+    cross: bool,
+    mode: Mode,
+    revision: u64,
+    status: &'static str,
+    reset: bool,
+}
+struct Entry {
+    offset: u32,
+    len: u16,
+    meta: Meta,
+}
+struct ListingChunk {
+    names: Vec<u8>,
+    entries: Vec<Entry>,
+    errors: u32,
+    cursor: Option<ReadDir>,
+    finished: bool,
+    fatal: Option<String>,
+    directory_meta: Option<Meta>,
+}
+enum Job {
+    Resolve {
+        id: u64,
+        epoch: u64,
+        path: PathBuf,
+        force: bool,
+    },
+    Scan {
+        token: u64,
+        generation: u64,
+        path: PathBuf,
+        key: Key,
+        cursor: Option<ReadDir>,
+    },
+}
+enum Message {
+    Command(Value),
+    Eof,
+    Resolved {
+        id: u64,
+        epoch: u64,
+        force: bool,
+        result: io::Result<(PathBuf, Vec<(OsString, Meta)>)>,
+    },
+    Chunk {
+        token: u64,
+        generation: u64,
+        result: ListingChunk,
+    },
+}
+
+// Open the actual directory without following a symlink in any component.
+// openat fallback uses O_NOFOLLOW on every component and verifies identity.
+fn open_directory(path: &Path) -> io::Result<File> {
+    let c = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    let how = OpenHow {
+        flags: (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW) as u64,
+        mode: 0,
+        resolve: 0x04 | 0x02,
+    };
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            &how,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    if fd >= 0 {
+        return Ok(unsafe { File::from_raw_fd(fd as i32) });
+    }
+    let err = io::Error::last_os_error();
+    if !matches!(
+        err.raw_os_error(),
+        Some(libc::ENOSYS | libc::EINVAL | libc::EPERM)
+    ) {
+        return Err(err);
+    }
+    let mut fd = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for part in path.components() {
+        match part {
+            Component::RootDir => {}
+            Component::Normal(n) => {
+                let Ok(n) = CString::new(n.as_bytes()) else {
+                    unsafe { libc::close(fd) };
+                    return Err(io::Error::other("invalid path"));
+                };
+                let next = unsafe {
+                    libc::openat(
+                        fd,
+                        n.as_ptr(),
+                        libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                unsafe { libc::close(fd) };
+                if next < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                fd = next;
+            }
+            _ => {
+                unsafe { libc::close(fd) };
+                return Err(io::Error::other("path must be absolute and canonical"));
+            }
+        }
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+fn resolve(path: PathBuf) -> io::Result<(PathBuf, Vec<(OsString, Meta)>)> {
+    if !path.is_absolute() {
+        return Err(io::Error::other("usage root must be absolute"));
+    }
+    let path = fs::canonicalize(path)?;
+    let mut p = PathBuf::from("/");
+    let mut parts = vec![(OsString::new(), Meta::from(open_directory(&p)?.metadata()?))];
+    for c in path.components() {
+        if let Component::Normal(n) = c {
+            if parts.len() >= MAX_DEPTH {
+                return Err(io::Error::other("usage path nesting limit"));
+            }
+            p.push(n);
+            let m = Meta::from(open_directory(&p)?.metadata()?);
+            parts.push((n.to_owned(), m));
+        }
+    }
+    Ok((path, parts))
+}
+fn enumerate(path: &Path, key: Key, cursor: Option<ReadDir>) -> ListingChunk {
+    let mut r = ListingChunk {
+        names: Vec::with_capacity(CHUNK * 24),
+        entries: Vec::with_capacity(CHUNK),
+        errors: 0,
+        cursor: None,
+        finished: false,
+        fatal: None,
+        directory_meta: None,
+    };
+    let it = match cursor {
+        Some(it) => Ok(it),
+        None => (|| {
+            let f = open_directory(path)?;
+            let observed = Meta::from(f.metadata()?);
+            if observed.key != key {
+                return Err(io::Error::other("directory identity changed before scan"));
+            }
+            r.directory_meta = Some(observed);
+            fs::read_dir(format!("/proc/self/fd/{}", f.as_raw_fd()))
+        })(),
+    };
+    let mut it = match it {
+        Ok(i) => i,
+        Err(e) => {
+            r.finished = true;
+            r.fatal = Some(e.to_string());
+            return r;
+        }
+    };
+    for _ in 0..CHUNK {
+        match it.next() {
+            None => {
+                r.finished = true;
+                // A cached open descriptor can refer to a renamed/deleted
+                // directory. Never report that cursor as a current root.
+                match open_directory(path)
+                    .and_then(|f| f.metadata())
+                    .map(Meta::from)
+                {
+                    Ok(m) if m.key == key => r.directory_meta = Some(m),
+                    _ => r.fatal = Some("directory identity changed during scan".into()),
+                }
+                return r;
+            }
+            Some(Err(_)) => {
+                r.errors += 1;
+            }
+            Some(Ok(entry)) => match entry.metadata() {
+                Err(_) => {
+                    r.errors += 1;
+                }
+                Ok(m) => {
+                    let name = entry.file_name();
+                    let bytes = name.as_bytes();
+                    if bytes.len() > 255 {
+                        r.errors += 1;
+                        continue;
+                    }
+                    let offset = r.names.len() as u32;
+                    r.names.extend_from_slice(bytes);
+                    r.entries.push(Entry {
+                        offset,
+                        len: bytes.len() as u16,
+                        meta: Meta::from(m),
+                    });
+                }
+            },
+        }
+    }
+    r.cursor = Some(it);
+    r
+}
+fn worker(queue: Arc<Mutex<mpsc::Receiver<Job>>>, events: mpsc::SyncSender<Message>) {
+    loop {
+        let job = match queue.lock().unwrap().recv() {
+            Ok(j) => j,
+            Err(_) => return,
+        };
+        let msg = match job {
+            Job::Resolve {
+                id,
+                epoch,
+                path,
+                force,
+            } => Message::Resolved {
+                id,
+                epoch,
+                force,
+                result: resolve(path),
+            },
+            Job::Scan {
+                token,
+                generation,
+                path,
+                key,
+                cursor,
+            } => Message::Chunk {
+                token,
+                generation,
+                result: enumerate(&path, key, cursor),
+            },
+        };
+        if events.send(msg).is_err() {
+            return;
+        }
+    }
+}
+
+struct Engine {
+    arena: Arena,
+    subs: HashMap<u64, Subscription>,
+    epochs: u64,
+    frontier: VecDeque<u64>,
+    work: HashSet<u64>,
+    resolves: VecDeque<Job>,
+    workers: usize,
+    inflight: usize,
+    removals: Vec<(u64, u64)>,
+    dirty: bool,
+    fatal: HashMap<u64, String>,
+}
+impl Engine {
+    fn new(limit: usize, workers: usize) -> Self {
+        Self {
+            arena: Arena::new(limit),
+            subs: HashMap::new(),
+            epochs: 0,
+            frontier: VecDeque::new(),
+            work: HashSet::new(),
+            resolves: VecDeque::new(),
+            workers,
+            inflight: 0,
+            removals: Vec::new(),
+            dirty: false,
+            fatal: HashMap::new(),
+        }
+    }
+    fn root(&self, s: &Subscription) -> Option<Id> {
+        s.root.and_then(|t| self.arena.live(t))
+    }
+    fn demand(&self, id: Id) -> bool {
+        self.subs.values().any(|s| {
+            s.mode == Mode::Active
+                && self
+                    .root(s)
+                    .is_some_and(|r| self.arena.contains(r, id, s.cross))
+        })
+    }
+    fn overlaps(&self, id: Id) -> bool {
+        self.subs.values().any(|s| {
+            s.mode != Mode::Stopped
+                && self.root(s).is_some_and(|r| {
+                    self.arena.contains(r, id, s.cross) || self.arena.contains(id, r, true)
+                })
+        })
+    }
+    fn queue(&mut self, id: Id) {
+        let d = self.arena.directory(id);
+        if d.queued
+            || d.inflight
+            || matches!(d.state, Listing::Done | Listing::Error)
+            || !self.demand(id)
+        {
+            return;
+        }
+        self.arena.directory_mut(id).queued = true;
+        self.frontier.push_back(self.arena.token(id));
+    }
+    fn seed(&mut self, root: Id, cross: bool) {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let d = self.arena.directory(id);
+            if (if cross { d.all() } else { d.same }).pending == 0 {
+                continue;
+            }
+            for &c in &d.children {
+                if self.arena.node(c).dir() && (cross || self.arena.key(c).dev == d.key.dev) {
+                    stack.push(c);
+                }
+            }
+            self.queue(id);
+        }
+    }
+    fn reclaim(&mut self, protect: Id) {
+        // Drop cold subtree roots only if no running/paused view overlaps.
+        // Reuse free arena slots and name spans. Their cached parent becomes
+        // incomplete, so a future request will relist only that directory.
+        let mut candidates: Vec<_> = self
+            .arena
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| {
+                (n.live() && n.dir() && n.parent != NONE).then(|| {
+                    (
+                        self.arena
+                            .directory(i as Id)
+                            .rev
+                            .max(self.arena.directory(i as Id).last_used),
+                        i as Id,
+                    )
+                })
+            })
+            .collect();
+        candidates.sort_unstable();
+        for (_, id) in candidates {
+            if !self.arena.node(id).live()
+                || self.overlaps(id)
+                || protect != NONE && self.arena.contains(id, protect, true)
+            {
+                continue;
+            }
+            let parent = self.arena.node(id).parent;
+            if self.overlaps(parent) || self.arena.directory(parent).state == Listing::Reading {
+                if self.arena.directory(id).children.is_empty() {
+                    continue;
+                }
+                let before = self.arena.totals(id);
+                // Preserve the mount/parent's immediate row and directory
+                // identity. A future cross-mount request can repopulate it.
+                let children = std::mem::take(&mut self.arena.directory_mut(id).children);
+                let token = self.arena.token(id);
+                let old_batch = self.arena.batch.replace(id);
+                for child in children {
+                    self.arena.change(
+                        child,
+                        self.arena.totals(child),
+                        (Totals::default(), Totals::default()),
+                    );
+                    self.removals.push((token, self.arena.token(child)));
+                    self.arena.free_subtree(child);
+                }
+                self.arena.batch = old_batch;
+                self.arena.change(id, before, self.arena.totals(id));
+                self.arena.reset_listing(id);
+            } else {
+                let (p, t) = self.arena.detach(id);
+                self.removals.push((p, t));
+                self.arena.reset_listing(parent);
+            }
+            if self.arena.free.len() >= 64 {
+                break;
+            }
+        }
+    }
+    fn allocate(&mut self, parent: Id, name: &[u8], meta: Meta) -> io::Result<Id> {
+        match self.arena.allocate(parent, name, meta) {
+            Ok(id) => Ok(id),
+            Err(first) => {
+                self.reclaim(parent);
+                self.arena.allocate(parent, name, meta).map_err(|_| first)
+            }
+        }
+    }
+    fn ensure(&mut self, parts: Vec<(OsString, Meta)>) -> io::Result<Id> {
+        let mut parent = NONE;
+        for (name, meta) in parts {
+            let n = name.as_bytes();
+            let existing = if parent == NONE {
+                self.arena.root
+            } else {
+                self.arena.find(parent, n)
+            };
+            let id = if let Some(old) = existing {
+                if self.arena.matches(old, meta) {
+                    self.arena.update_meta(old, meta);
+                    old
+                } else if parent == NONE {
+                    let _ = self.arena.detach(old);
+                    let id = self.allocate(NONE, n, meta)?;
+                    self.arena.root = Some(id);
+                    id
+                } else {
+                    let (id, token) = self.arena.replace_child(parent, old, n, meta)?;
+                    self.removals.push((self.arena.token(parent), token));
+                    id
+                }
+            } else {
+                let id = self.allocate(parent, n, meta)?;
+                if parent == NONE {
+                    self.arena.root = Some(id);
+                } else {
+                    self.arena.add_child(parent, id, true);
+                }
+                id
+            };
+            parent = id;
+        }
+        if parent == NONE {
+            Err(io::Error::other("empty usage root"))
+        } else {
+            Ok(parent)
+        }
+    }
+    fn force(&mut self, root: Id, cancel_inflight: bool) {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let d = self.arena.directory(id);
+            for &c in &d.children {
+                if self.arena.node(c).dir() {
+                    stack.push(c);
+                }
+            }
+            if cancel_inflight || matches!(d.state, Listing::Done | Listing::Error) {
+                self.arena.reset_listing(id);
+                self.work.remove(&self.arena.token(id));
+                self.queue(id);
+            }
+        }
+    }
+    fn claim(&mut self, tx: &mpsc::SyncSender<Job>) {
+        while self.inflight < self.workers {
+            if let Some(job) = self.resolves.pop_front() {
+                if tx.send(job).is_err() {
+                    return;
+                }
+                self.inflight += 1;
+                continue;
+            }
+            let Some(token) = self.frontier.pop_front() else {
+                break;
+            };
+            let Some(id) = self.arena.live(token) else {
+                continue;
+            };
+            self.arena.directory_mut(id).queued = false;
+            if !self.demand(id) {
+                continue;
+            }
+            let d = self.arena.directory(id);
+            if d.inflight || matches!(d.state, Listing::Done | Listing::Error) {
+                continue;
+            }
+            if self.arena.directory(id).state == Listing::Unknown {
+                self.fatal.remove(&token);
+            }
+            self.arena.prepare(id);
+            self.work.insert(token);
+            let path = self.arena.path(id);
+            let d = self.arena.directory_mut(id);
+            d.inflight = true;
+            let job = Job::Scan {
+                token,
+                generation: d.generation,
+                path,
+                key: d.key,
+                cursor: d.cursor.take(),
+            };
+            if tx.send(job).is_err() {
+                return;
+            }
+            self.inflight += 1;
+        }
+    }
+    fn trim_cursors(&mut self) {
+        let mut candidates = Vec::new();
+        let mut count = 0;
+        self.work.retain(|&token| {
+            self.arena
+                .live(token)
+                .is_some_and(|id| self.arena.directory(id).state == Listing::Reading)
+        });
+        for &token in &self.work {
+            let id = self.arena.live(token).unwrap();
+            if self.arena.directory(id).cursor.is_some() {
+                count += 1;
+                if !self.demand(id) {
+                    candidates.push((self.arena.directory(id).rev, token, id));
+                }
+            }
+        }
+        if count <= MAX_CURSORS {
+            return;
+        }
+        candidates.sort_unstable();
+        for (_, token, id) in candidates.into_iter().take(count - MAX_CURSORS) {
+            self.arena.reset_listing(id);
+            self.work.remove(&token);
+        }
+    }
+    fn merge(&mut self, token: u64, generation: u64, result: ListingChunk) {
+        let Some(id) = self.arena.live(token) else {
+            return;
+        };
+        if self.arena.directory(id).generation != generation {
+            return;
+        }
+        self.arena.directory_mut(id).inflight = false;
+        if let Some(m) = result.directory_meta {
+            self.arena.update_meta(id, m);
+        }
+        let before = self.arena.totals(id);
+        self.arena.batch = Some(id);
+        let mut failed = result.fatal;
+        let mut errors = self
+            .arena
+            .directory(id)
+            .errors
+            .saturating_add(result.errors);
+        for e in result.entries {
+            let name = &result.names[e.offset as usize..e.offset as usize + e.len as usize];
+            if self
+                .arena
+                .directory(id)
+                .overrides
+                .as_ref()
+                .is_some_and(|set| set.contains(name))
+            {
+                continue;
+            }
+            let existing = self.arena.find_listed(id, name);
+            let item = if let Some(old) = existing {
+                if self.arena.matches(old, e.meta) {
+                    self.arena.update_meta(old, e.meta);
+                    Ok(old)
+                } else {
+                    self.arena
+                        .replace_child(id, old, name, e.meta)
+                        .map(|(new, t)| {
+                            self.removals.push((self.arena.token(id), t));
+                            new
+                        })
+                }
+            } else {
+                self.allocate(id, name, e.meta).map(|new| {
+                    self.arena.add_child(id, new, false);
+                    new
+                })
+            };
+            match item {
+                Ok(child) => {
+                    if self.arena.node(child).dir() {
+                        self.queue(child);
+                    }
+                }
+                Err(e) => {
+                    failed = Some(e.to_string());
+                    errors = errors.saturating_add(1);
+                    break;
+                }
+            }
+        }
+        self.arena.batch = None;
+        self.arena.change(id, before, self.arena.totals(id));
+        if let Some(message) = failed {
+            self.work.remove(&token);
+            self.arena.directory_mut(id).cursor = None;
+            self.arena.directory_mut(id).overrides = None;
+            self.arena.set_state(id, Listing::Error, errors.max(1));
+            self.fatal.insert(token, message);
+        } else if result.finished {
+            self.work.remove(&token);
+            // Only a complete, error-free enumeration can conclude absent names were
+            // deleted. Remove after sorting-prefix iteration has finished.
+            if errors == 0 {
+                let before = self.arena.totals(id);
+                self.arena.batch = Some(id);
+                for t in self.arena.remove_unseen(id) {
+                    self.removals.push((token, t));
+                }
+                self.arena.batch = None;
+                self.arena.change(id, before, self.arena.totals(id));
+            }
+            let d = self.arena.directory_mut(id);
+            d.prior = 0;
+            d.extras.clear();
+            d.overrides = None;
+            d.cursor = None;
+            self.arena.sort_children(id);
+            self.arena.set_state(id, Listing::Done, errors);
+        } else {
+            self.arena.directory_mut(id).cursor = result.cursor;
+            if errors != self.arena.directory(id).errors {
+                self.arena.set_state(id, Listing::Reading, errors);
+            }
+            // Continue this cursor before opening more sibling cursors.
+            if self.demand(id) {
+                self.arena.directory_mut(id).queued = true;
+                self.frontier.push_front(token);
+            }
+        }
+        if !self.demand(id) {
+            self.trim_cursors();
+        }
+        self.dirty = true;
+    }
+    fn command(&mut self, v: Value, out: &mut impl Write) -> io::Result<()> {
+        let op = v["op"].as_str().unwrap_or("");
+        let view = v["id"].as_u64().unwrap_or(0);
+        let request = v["request"].as_u64().unwrap_or(0);
+        if matches!(op, "pause" | "resume" | "stop" | "unsubscribe")
+            && request != 0
+            && self.subs.get(&view).is_some_and(|s| s.request != request)
+        {
+            return Ok(());
+        }
+        match op {
+            "subscribe" => {
+                let Some(path) = v["path"].as_str() else {
+                    return Ok(());
+                };
+                if v["version"].as_u64() != Some(PROTOCOL) {
+                    write_json(
+                        out,
+                        &json!({"type":"begin","version":PROTOCOL,"id":view,"epoch":0,"request":request,"path":path}),
+                    )?;
+                    return write_json(
+                        out,
+                        &json!({"type":"state","id":view,"epoch":0,"request":request,"status":"error","message":"unsupported usage protocol version"}),
+                    );
+                }
+                if self.subs.len() >= MAX_SUBS && !self.subs.contains_key(&view) {
+                    write_json(
+                        out,
+                        &json!({"type":"begin","version":PROTOCOL,"id":view,"epoch":0,"request":request,"path":path}),
+                    )?;
+                    return write_json(
+                        out,
+                        &json!({"type":"state","id":view,"epoch":0,"request":request,"status":"error","message":"too many usage views"}),
+                    );
+                }
+                self.epochs = self.epochs.wrapping_add(1).max(1);
+                let epoch = self.epochs;
+                let cross = v["cross_mounts"].as_bool().unwrap_or(false);
+                let force = v["force"].as_bool().unwrap_or(false);
+                self.subs.insert(
+                    view,
+                    Subscription {
+                        epoch,
+                        request,
+                        resolving: true,
+                        path: PathBuf::from(path),
+                        root: None,
+                        cross,
+                        mode: Mode::Active,
+                        revision: 0,
+                        status: "scanning",
+                        reset: true,
+                    },
+                );
+                self.resolves
+                    .retain(|j| !matches!(j,Job::Resolve{id,..} if *id==view));
+                self.resolves.push_back(Job::Resolve {
+                    id: view,
+                    epoch,
+                    path: PathBuf::from(path),
+                    force,
+                });
+            }
+            "pause" | "stop" => {
+                if let Some(s) = self.subs.get_mut(&view) {
+                    s.mode = if op == "pause" {
+                        Mode::Paused
+                    } else {
+                        Mode::Stopped
+                    };
+                    s.status = if op == "pause" { "paused" } else { "stopped" };
+                    // No begin before root resolution: emit begin even for
+                    // a stopped-before-start view so its epoch is known.
+                    if s.reset {
+                        write_json(
+                            out,
+                            &json!({"type":"begin","version":PROTOCOL,"id":view,"epoch":s.epoch,"request":s.request,"path":s.path.to_string_lossy()}),
+                        )?;
+                        s.reset = false;
+                    }
+                    write_json(
+                        out,
+                        &json!({"type":"state","id":view,"epoch":s.epoch,"request":s.request,"status":s.status}),
+                    )?;
+                }
+                if op == "stop" {
+                    let before = self.resolves.len();
+                    self.resolves
+                        .retain(|j| !matches!(j,Job::Resolve{id,..} if *id==view));
+                    if self.resolves.len() != before {
+                        if let Some(s) = self.subs.get_mut(&view) {
+                            s.resolving = false;
+                        }
+                    }
+                    self.cancel_unused();
+                }
+                self.trim_cursors();
+            }
+            "resume" => {
+                if let Some(s) = self.subs.get_mut(&view) {
+                    s.mode = Mode::Active;
+                    s.reset = true;
+                    s.revision = 0;
+                    s.status = "scanning";
+                    let root = s.root.and_then(|t| self.arena.live(t));
+                    let cross = s.cross;
+                    if let Some(root) = root {
+                        self.arena.touch(root);
+                        self.seed(root, cross);
+                    } else if !self.subs[&view].resolving {
+                        let s = self.subs.get_mut(&view).unwrap();
+                        s.resolving = true;
+                        self.resolves.push_back(Job::Resolve {
+                            id: view,
+                            epoch: s.epoch,
+                            path: s.path.clone(),
+                            force: false,
+                        });
+                    }
+                }
+            }
+            "unsubscribe" => {
+                self.subs.remove(&view);
+                self.resolves
+                    .retain(|j| !matches!(j,Job::Resolve{id,..} if *id==view));
+                self.cancel_unused();
+                self.trim_cursors();
+                if self.subs.is_empty() && self.arena.estimate() > 24 * 1024 * 1024 {
+                    let serial = self.arena.serial;
+                    let limit = self.arena.limit;
+                    self.arena = Arena::new(limit);
+                    self.arena.serial = serial;
+                    self.frontier.clear();
+                    self.work.clear();
+                    self.removals.clear();
+                    self.fatal.clear();
+                }
+            }
+            "invalidate" => {
+                if let Some(path) = v["path"].as_str() {
+                    self.invalidate(Path::new(path), v["recursive"].as_bool().unwrap_or(false));
+                }
+            }
+            _ => {}
+        }
+        self.dirty = true;
+        Ok(())
+    }
+    fn cancel_unused(&mut self) {
+        // Only inspect existing cursors, not every cached leaf. An in-flight
+        // worker finishes its bounded chunk, rejected by the new generation.
+        let mut cancelled = Vec::new();
+        self.work.retain(|&t| {
+            self.arena
+                .live(t)
+                .is_some_and(|id| self.arena.directory(id).state == Listing::Reading)
+        });
+        for &token in &self.work {
+            let id = self.arena.live(token).unwrap();
+            if !self.demand(id) && !self.overlaps(id) {
+                cancelled.push((token, id));
+            }
+        }
+        for (token, id) in cancelled {
+            self.arena.reset_listing(id);
+            self.work.remove(&token);
+        }
+    }
+    fn invalidate(&mut self, path: &Path, recursive: bool) {
+        // Only touch cached paths and the affected immediate directory.
+        // Symlink metadata is never followed for a child.
+        if !path.is_absolute() {
+            return;
+        }
+        let old = self.arena.lookup(path);
+        let parent = path.parent().and_then(|p| self.arena.lookup(p));
+        let name = path.file_name().map(OsStr::as_bytes);
+        let mut parent_meta = None;
+        let metadata = (|| {
+            if let (Some(p), Some(n)) = (parent, name) {
+                let f = open_directory(&self.arena.path(p))?;
+                let observed = Meta::from(f.metadata()?);
+                if observed.key != self.arena.key(p) {
+                    return Err(io::Error::other("parent identity changed"));
+                }
+                parent_meta = Some((p, observed));
+                let mut child = PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd()));
+                child.push(OsStr::from_bytes(n));
+                fs::symlink_metadata(child).map(Meta::from)
+            } else if path == Path::new("/") {
+                open_directory(path)?.metadata().map(Meta::from)
+            } else {
+                Err(io::Error::other("uncached parent"))
+            }
+        })();
+        if let Some((p, m)) = parent_meta {
+            self.arena.update_meta(p, m);
+        }
+        if let (Some(p), Some(n)) = (parent, name) {
+            if self.arena.directory(p).state == Listing::Reading
+                && (metadata.is_ok()
+                    || metadata
+                        .as_ref()
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+            {
+                let set = self
+                    .arena
+                    .directory_mut(p)
+                    .overrides
+                    .get_or_insert_with(HashSet::new);
+                if set.len() < 256 {
+                    set.insert(n.to_vec());
+                } else {
+                    self.arena.reset_listing(p);
+                    self.queue(p);
+                }
+            }
+        }
+        match (old, metadata) {
+            (Some(id), Err(e)) if e.kind() == io::ErrorKind::NotFound => {
+                let (p, t) = self.arena.detach(id);
+                self.removals.push((p, t));
+                if let Some(p) = parent {
+                    self.queue(p);
+                }
+            }
+            (Some(id), Ok(m)) => {
+                if !self.arena.matches(id, m) {
+                    if let (Some(p), Some(n)) = (parent, name) {
+                        if let Ok((child, t)) = self.arena.replace_child(p, id, n, m) {
+                            self.removals.push((self.arena.token(p), t));
+                            if self.arena.node(child).dir() {
+                                self.queue(child);
+                            }
+                            self.queue(p);
+                        }
+                    }
+                } else {
+                    self.arena.update_meta(id, m);
+                    if m.dir {
+                        if recursive {
+                            self.force(id, true);
+                        } else {
+                            self.arena.reset_listing(id);
+                        }
+                        self.seed(id, true);
+                    }
+                }
+            }
+            (None, Ok(m)) => {
+                if let (Some(p), Some(n)) = (parent, name) {
+                    if self.arena.node(p).dir() {
+                        if let Ok(id) = self.allocate(p, n, m) {
+                            self.arena.add_child(p, id, true);
+                            if m.dir {
+                                self.queue(id);
+                            }
+                        }
+                    }
+                }
+            }
+            (Some(id), Err(_)) => {
+                if self.arena.node(id).dir() {
+                    self.arena.reset_listing(id);
+                    self.queue(id);
+                } else if let Some(p) = parent {
+                    self.arena.reset_listing(p);
+                    self.queue(p);
+                }
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+    fn resolved(
+        &mut self,
+        view: u64,
+        epoch: u64,
+        force: bool,
+        result: io::Result<(PathBuf, Vec<(OsString, Meta)>)>,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        if !self.subs.get(&view).is_some_and(|s| s.epoch == epoch) {
+            return Ok(());
+        }
+        self.subs.get_mut(&view).unwrap().resolving = false;
+        if self.subs[&view].mode == Mode::Stopped {
+            return Ok(());
+        }
+        match result.and_then(|(path, parts)| self.ensure(parts).map(|id| (path, id))) {
+            Ok((path, id)) => {
+                let s = self.subs.get_mut(&view).unwrap();
+                s.path = path;
+                s.root = Some(self.arena.token(id));
+                let cross = s.cross;
+                let active = s.mode == Mode::Active;
+                self.arena.touch(id);
+                if active {
+                    if force {
+                        self.force(id, false);
+                    }
+                    self.seed(id, cross);
+                }
+            }
+            Err(e) => {
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) {
+                    let path = self.subs[&view].path.clone();
+                    if self.arena.lookup(&path).is_some() {
+                        self.invalidate(&path, false);
+                    }
+                }
+                let s = self.subs.get_mut(&view).unwrap();
+                if s.reset {
+                    write_json(
+                        out,
+                        &json!({"type":"begin","version":PROTOCOL,"id":view,"epoch":epoch,"request":s.request,"path":s.path.to_string_lossy()}),
+                    )?;
+                    s.reset = false;
+                }
+                s.status = "error";
+                write_json(
+                    out,
+                    &json!({"type":"state","id":view,"epoch":epoch,"request":s.request,"status":"error","message":e.to_string()}),
+                )?;
+            }
+        }
+        self.cancel_unused();
+        self.dirty = true;
+        Ok(())
+    }
+    fn publish(&mut self, out: &mut impl Write) -> io::Result<()> {
+        let roots: HashSet<_> = self
+            .subs
+            .values()
+            .filter(|s| s.mode == Mode::Active)
+            .filter_map(|s| self.root(s))
+            .collect();
+        let changes = self.arena.take_changes(&roots);
+        let ids: Vec<_> = self.subs.keys().copied().collect();
+        for view in ids {
+            let s = &self.subs[&view];
+            if s.mode != Mode::Active {
+                continue;
+            }
+            let Some(root) = self.root(s) else {
+                if s.root.is_some() && s.status != "error" {
+                    let s = self.subs.get_mut(&view).unwrap();
+                    if s.reset {
+                        write_json(
+                            out,
+                            &json!({"type":"begin","version":PROTOCOL,"id":view,"epoch":s.epoch,"request":s.request,"path":s.path.to_string_lossy()}),
+                        )?;
+                        s.reset = false;
+                    }
+                    s.status = "error";
+                    write_json(
+                        out,
+                        &json!({"type":"state","id":view,"epoch":s.epoch,"request":s.request,"status":"error","message":"usage directory no longer exists or changed identity"}),
+                    )?;
+                }
+                continue;
+            };
+            let rev = self.arena.directory(root).rev;
+            if !s.reset && s.revision == rev {
+                continue;
+            }
+            let epoch = s.epoch;
+            let cross = s.cross;
+            let reset = s.reset;
+            if reset {
+                write_json(
+                    out,
+                    &json!({"type":"begin","version":PROTOCOL,"id":view,"epoch":epoch,"request":s.request,"path":s.path.to_string_lossy()}),
+                )?;
+            } else {
+                for &(parent, node) in &self.removals {
+                    if parent == self.arena.token(root) {
+                        write_json(
+                            out,
+                            &json!({"type":"remove","id":view,"epoch":epoch,"request":s.request,"node":node}),
+                        )?;
+                    }
+                }
+            }
+            let d = self.arena.directory(root);
+            // Stable row order at this moment drives hardlink attribution.
+            // Node IDs aren't path names; raw names remain available in hex.
+            let totals = if cross { d.all() } else { d.same };
+            let changed: &[Id] = changes.get(&root).map(Vec::as_slice).unwrap_or_default();
+            let children: &[Id] = if reset || totals.links != 0 {
+                &d.children
+            } else {
+                changed
+            };
+            let mut seen = HashSet::new();
+            let mut batch = 0usize;
+            for &child in children {
+                let n = self.arena.node(child);
+                let excluded = !cross && self.arena.key(child).dev != d.key.dev;
+                let pair = self.arena.totals(child);
+                let mut total = if excluded {
+                    Totals::default()
+                } else if cross {
+                    pair.1
+                } else {
+                    pair.0
+                };
+                let has_links = total.links != 0;
+                if has_links {
+                    self.arena.hardlinks(child, cross, &mut seen, &mut total);
+                }
+                if !reset && !has_links && changed.binary_search(&child).is_err() {
+                    continue;
+                }
+                if batch == 0 {
+                    write!(
+                        out,
+                        "{{\"type\":\"rows\",\"version\":{PROTOCOL},\"id\":{view},\"epoch\":{epoch},\"request\":{},\"rows\":[",
+                        s.request
+                    )?;
+                } else {
+                    out.write_all(b",")?;
+                }
+                write_row(
+                    out,
+                    self.arena.token(child),
+                    self.arena.name(child),
+                    n.dir(),
+                    excluded,
+                    total,
+                )?;
+                batch += 1;
+                if batch == ROW_BATCH {
+                    out.write_all(b"]}\n")?;
+                    batch = 0;
+                }
+            }
+            if batch != 0 {
+                out.write_all(b"]}\n")?;
+            }
+            let status = if totals.pending != 0 {
+                "scanning"
+            } else if totals.errors != 0 {
+                "error"
+            } else {
+                "complete"
+            };
+            let message = self
+                .fatal
+                .get(&self.arena.token(root))
+                .map(String::as_str)
+                .or_else(|| {
+                    (status == "error")
+                        .then_some("Scan incomplete: unreadable, changed, or cache-limited entries")
+                });
+            if reset || s.status != status {
+                write_json(
+                    out,
+                    &json!({"type":"state","id":view,"epoch":epoch,"request":s.request,"status":status,"message":message,"errors":totals.errors}),
+                )?;
+            }
+            let s = self.subs.get_mut(&view).unwrap();
+            s.reset = false;
+            s.revision = rev;
+            s.status = status;
+        }
+        self.removals.clear();
+        self.fatal.retain(|&t, _| self.arena.live(t).is_some());
+        self.dirty = false;
+        out.flush()
+    }
+}
+
+// Typed compact row array. Repeated view/request/epoch headers appear just
+// once per bounded batch, not for every immediate file in the directory.
+// Schema v1: ID, raw-display name, directory, allocated, apparent, items,
+// errors, done, safe UTF-8, mount-excluded, optional raw-name hex.
+fn write_row(
+    out: &mut impl Write,
+    node: u64,
+    raw: &[u8],
+    dir: bool,
+    excluded: bool,
+    t: Totals,
+) -> io::Result<()> {
+    let display = String::from_utf8_lossy(raw);
+    let safe = matches!(&display, std::borrow::Cow::Borrowed(_));
+    write!(out, "[{node},")?;
+    serde_json::to_writer(&mut *out, &display)?;
+    write!(
+        out,
+        ",{dir},{},{},{},{},{},{safe},{excluded}",
+        t.allocated,
+        t.apparent,
+        t.items,
+        t.errors,
+        t.pending == 0
+    )?;
+    if !safe {
+        out.write_all(b",\"")?;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for &b in raw {
+            out.write_all(&[HEX[(b >> 4) as usize], HEX[(b & 15) as usize]])?;
+        }
+        out.write_all(b"\"")?;
+    }
+    out.write_all(b"]")
+}
+fn write_json(out: &mut impl Write, v: &Value) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, v)?;
+    out.write_all(b"\n")
+}
+pub fn session() -> io::Result<()> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .clamp(1, 8);
+    let (events, rx) = mpsc::sync_channel::<Message>(128);
+    let (jobs, job_rx) = mpsc::sync_channel::<Job>(workers);
+    let queue = Arc::new(Mutex::new(job_rx));
+    for _ in 0..workers {
+        let q = queue.clone();
+        let e = events.clone();
+        std::thread::spawn(move || worker(q, e));
+    }
+    let input = events.clone();
+    std::thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let mut line = Vec::with_capacity(4096);
+        let mut oversized = false;
+        loop {
+            let Ok(buf) = stdin.fill_buf() else { break };
+            if buf.is_empty() {
+                break;
+            }
+            let end = buf
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(buf.len(), |i| i + 1);
+            let finished = buf[end - 1] == b'\n';
+            if !oversized {
+                if line.len().saturating_add(end) > 64 * 1024 {
+                    oversized = true;
+                    line.clear();
+                } else {
+                    line.extend_from_slice(&buf[..end]);
+                }
+            }
+            stdin.consume(end);
+            if finished {
+                if !oversized {
+                    if let Ok(v) = serde_json::from_slice(&line) {
+                        if input.send(Message::Command(v)).is_err() {
+                            return;
+                        }
+                    }
+                }
+                line.clear();
+                oversized = false;
+            }
+        }
+        let _ = input.send(Message::Eof);
+    });
+    drop(events);
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let mut engine = Engine::new(MAX_CACHE, workers);
+    let mut last = Instant::now();
+    loop {
+        engine.claim(&jobs);
+        let msg = if engine.dirty {
+            rx.recv_timeout(Duration::from_millis(80).saturating_sub(last.elapsed()))
+        } else {
+            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        };
+        match msg {
+            Ok(Message::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Ok(Message::Command(v)) => {
+                engine.command(v, &mut out)?;
+                out.flush()?;
+            }
+            Ok(Message::Resolved {
+                id,
+                epoch,
+                force,
+                result,
+            }) => {
+                engine.inflight -= 1;
+                engine.resolved(id, epoch, force, result, &mut out)?;
+            }
+            Ok(Message::Chunk {
+                token,
+                generation,
+                result,
+            }) => {
+                engine.inflight -= 1;
+                engine.merge(token, generation, result);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if engine.dirty
+            && (last.elapsed() >= Duration::from_millis(80)
+                || engine.inflight == 0 && engine.frontier.is_empty() && engine.resolves.is_empty())
+        {
+            engine.publish(&mut out)?;
+            last = Instant::now();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+            fs::create_dir_all(&dir).unwrap();
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let p = dir.join(format!("usage-test-{}-{nonce}", std::process::id()));
+            fs::create_dir(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn expand_events(out: &[u8]) -> Vec<Value> {
+        let mut events = Vec::new();
+        for line in out.split(|&x| x == b'\n').filter(|l| !l.is_empty()) {
+            let v: Value = serde_json::from_slice(line).unwrap();
+            if v["type"] != "rows" {
+                events.push(v);
+                continue;
+            }
+            assert_eq!(v["version"], PROTOCOL);
+            let rows = v["rows"].as_array().unwrap();
+            assert!(rows.len() <= ROW_BATCH && !rows.is_empty());
+            for r in rows {
+                let fields = r.as_array().unwrap();
+                assert!(matches!(fields.len(), 10 | 11));
+                let mut row = json!({"type":"row","id":v["id"],"request":v["request"],"epoch":v["epoch"],"node":r[0],"name":r[1],"dir":r[2],"allocated":r[3],"apparent":r[4],"items":r[5],"errors":r[6],"done":r[7],"safe":r[8],"excluded":r[9]});
+                if fields.len() == 11 {
+                    row["name_hex"] = r[10].clone();
+                }
+                events.push(row);
+            }
+        }
+        events
+    }
+    struct Harness {
+        e: Engine,
+        tx: mpsc::SyncSender<Job>,
+        rx: mpsc::Receiver<Job>,
+        out: Vec<u8>,
+        opened: HashMap<PathBuf, usize>,
+    }
+    impl Harness {
+        fn new(limit: usize) -> Self {
+            let (tx, rx) = mpsc::sync_channel(2);
+            Self {
+                e: Engine::new(limit, 2),
+                tx,
+                rx,
+                out: Vec::new(),
+                opened: HashMap::new(),
+            }
+        }
+        fn subscribe(&mut self, id: u64, path: &Path, cross: bool, request: u64) {
+            self.command(json!({"op":"subscribe","version":PROTOCOL,"id":id,"path":path.to_str().unwrap(),"cross_mounts":cross,"request":request}));
+        }
+        fn command(&mut self, v: Value) {
+            self.e.command(v, &mut self.out).unwrap();
+        }
+        fn step(&mut self) -> bool {
+            self.e.claim(&self.tx);
+            let Ok(job) = self.rx.try_recv() else {
+                return false;
+            };
+            self.e.inflight -= 1;
+            match job {
+                Job::Resolve {
+                    id,
+                    epoch,
+                    path,
+                    force,
+                } => self
+                    .e
+                    .resolved(id, epoch, force, resolve(path), &mut self.out)
+                    .unwrap(),
+                Job::Scan {
+                    token,
+                    generation,
+                    path,
+                    key,
+                    cursor,
+                } => {
+                    if cursor.is_none() {
+                        *self.opened.entry(path.clone()).or_default() += 1;
+                    }
+                    let chunk = enumerate(&path, key, cursor);
+                    self.e.merge(token, generation, chunk);
+                }
+            }
+            self.e.publish(&mut self.out).unwrap();
+            true
+        }
+        fn drain(&mut self) {
+            for _ in 0..100000 {
+                if !self.step() {
+                    self.e.publish(&mut self.out).unwrap();
+                    return;
+                }
+            }
+            panic!("usage scheduler didn't settle");
+        }
+        fn events(&self) -> Vec<Value> {
+            expand_events(&self.out)
+        }
+        fn rows(&self, id: u64) -> HashMap<String, Value> {
+            let mut result = HashMap::new();
+            let mut names: HashMap<u64, String> = HashMap::new();
+            for event in self.events() {
+                if event["id"].as_u64() != Some(id) {
+                    continue;
+                }
+                match event["type"].as_str() {
+                    Some("begin") => {
+                        result.clear();
+                        names.clear();
+                    }
+                    Some("row") => {
+                        let name = event["name"].as_str().unwrap().to_owned();
+                        names.insert(event["node"].as_u64().unwrap(), name.clone());
+                        result.insert(name, event);
+                    }
+                    Some("remove") => {
+                        if let Some(name) = names.remove(&event["node"].as_u64().unwrap()) {
+                            result.remove(&name);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            result
+        }
+        fn state(&self, id: u64) -> String {
+            self.events()
+                .into_iter()
+                .filter(|v| v["id"].as_u64() == Some(id) && v["type"] == "state")
+                .last()
+                .unwrap()["status"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    }
+
+    #[test]
+    fn overlapping_roots_share_cursor_and_completed_children() {
+        let f = Fixture::new();
+        let a = f.0.join("a");
+        let b = f.0.join("b");
+        let sub = a.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir(&b).unwrap();
+        for i in 0..700 {
+            fs::write(a.join(format!("f{i:04}")), b"x").unwrap();
+        }
+        fs::write(sub.join("nested"), b"12345").unwrap();
+        fs::write(b.join("other"), b"z").unwrap();
+        let mut h = Harness::new(MAX_CACHE);
+        h.subscribe(1, &a, false, 11);
+        assert!(h.step()); // resolver
+        assert!(h.step()); // first child chunk, cursor retained
+        assert_eq!(h.opened[&a], 1);
+        h.subscribe(2, &f.0, false, 22);
+        // Parent can be resolved while A is still in progress.
+        assert!(h.step());
+        h.command(json!({"op":"pause","id":1,"request":11}));
+        let before = h.events().len();
+        h.drain();
+        assert_eq!(h.state(1), "paused");
+        assert_eq!(h.state(2), "complete");
+        assert_eq!(h.opened.get(&a), Some(&1));
+        assert_eq!(h.opened.get(&f.0), Some(&1));
+        assert_eq!(h.opened.get(&sub), Some(&1));
+        assert_eq!(h.opened.get(&b), Some(&1));
+        assert!(
+            !h.events()[before..]
+                .iter()
+                .any(|v| v["id"] == 1 && v["type"] == "row")
+        );
+        let old = h.opened.clone();
+        h.command(json!({"op":"resume","id":1,"request":11}));
+        h.drain();
+        assert_eq!(h.opened, old);
+        assert_eq!(h.state(1), "complete");
+        let arow = h.rows(2).remove("a").unwrap();
+        assert_eq!(arow["items"], 703); // directory +700 files+sub+nested
+        assert_eq!(h.rows(1).len(), 701);
+        // Stopping a shared view cannot stop another view.
+        h.command(json!({"op":"stop","id":1,"request":11}));
+        h.drain();
+        assert_eq!(h.state(1), "stopped");
+        assert_eq!(h.state(2), "complete");
+        // Reopening already indexed parent uses no second listing.
+        h.subscribe(3, &f.0, true, 33);
+        h.drain();
+        assert_eq!(h.opened, old);
+    }
+
+    #[test]
+    fn per_view_hardlinks_and_incremental_delete() {
+        let f = Fixture::new();
+        let a = f.0.join("a");
+        let b = f.0.join("b");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let file = a.join("shared");
+        let alias = b.join("alias");
+        fs::write(&file, vec![42u8; 4096]).unwrap();
+        fs::hard_link(&file, &alias).unwrap();
+        let m = Meta::from(fs::metadata(&file).unwrap());
+        let ad = Meta::from(fs::metadata(&a).unwrap());
+        let bd = Meta::from(fs::metadata(&b).unwrap());
+        let mut h = Harness::new(MAX_CACHE);
+        h.subscribe(1, &f.0, false, 1);
+        h.subscribe(2, &b, false, 2);
+        h.drain();
+        let rows = h.rows(1);
+        let sum =
+            rows["a"]["allocated"].as_u64().unwrap() + rows["b"]["allocated"].as_u64().unwrap();
+        assert_eq!(sum, ad.bytes + bd.bytes + m.bytes);
+        assert_eq!(h.rows(2)["alias"]["allocated"], m.bytes);
+        let old = h.opened.clone();
+        fs::remove_file(&file).unwrap();
+        h.command(json!({"op":"invalidate","path":file.to_str().unwrap(),"recursive":true}));
+        h.drain();
+        assert_eq!(h.opened, old);
+        let rows = h.rows(1);
+        assert_eq!(rows["a"]["items"], 1);
+        assert_eq!(rows["b"]["allocated"], bd.bytes + m.bytes);
+        assert_eq!(h.rows(2)["alias"]["allocated"], m.bytes);
+        fs::remove_file(&alias).unwrap();
+        h.command(json!({"op":"invalidate","path":alias.to_str().unwrap(),"recursive":true}));
+        h.drain();
+        assert!(h.rows(2).is_empty());
+        assert_eq!(h.opened, old);
+    }
+
+    fn fake_meta(dev: u64, ino: u64, dir: bool, link: bool, bytes: u64) -> Meta {
+        Meta {
+            key: Key { dev, ino },
+            bytes,
+            apparent: bytes,
+            dir,
+            link,
+        }
+    }
+    #[test]
+    fn mount_scope_and_cycle_filtering() {
+        let mut e = Engine::new(MAX_CACHE, 2);
+        let root = e
+            .arena
+            .allocate(NONE, b"", fake_meta(1, 1, true, false, 1))
+            .unwrap();
+        e.arena.root = Some(root);
+        assert!(std::mem::size_of::<Node>() <= 40);
+        assert!(std::mem::size_of::<Totals>() <= 32);
+        assert!(e.arena.directory(root).all.is_none());
+        let mount = e
+            .arena
+            .allocate(root, b"mnt", fake_meta(2, 2, true, false, 2))
+            .unwrap();
+        e.arena.add_child(root, mount, false);
+        let leaf = e
+            .arena
+            .allocate(mount, b"leaf", fake_meta(2, 0, false, false, 20))
+            .unwrap();
+        e.arena.add_child(mount, leaf, false);
+        let ordinary = e
+            .arena
+            .allocate(root, b"file", fake_meta(1, 0, false, false, 10))
+            .unwrap();
+        e.arena.add_child(root, ordinary, false);
+        let cycle = e
+            .arena
+            .allocate(root, b"loop", fake_meta(1, 1, true, false, 1))
+            .unwrap();
+        e.arena.add_child(root, cycle, false);
+        assert_eq!(e.arena.directory(cycle).state, Listing::Error);
+        assert!(e.arena.node(cycle).flags & CYCLE != 0);
+        let (same, all) = e.arena.totals(root);
+        assert_eq!((same.allocated, all.allocated), (12, 34));
+        assert!(e.arena.directory(root).all.is_some());
+        assert_eq!((same.pending, all.pending), (1, 2));
+        assert!(!e.arena.contains(root, mount, false));
+        assert!(e.arena.contains(root, mount, true));
+        let tok = e.arena.token(root);
+        for (id, cross) in [(1, false), (2, true)] {
+            e.subs.insert(
+                id,
+                Subscription {
+                    epoch: id,
+                    request: id,
+                    resolving: false,
+                    path: PathBuf::from("/fixture"),
+                    root: Some(tok),
+                    cross,
+                    mode: Mode::Active,
+                    revision: 0,
+                    status: "scanning",
+                    reset: true,
+                },
+            );
+            if id == 1 {
+                assert!(!e.demand(mount));
+            } else {
+                assert!(e.demand(mount));
+            }
+        }
+        e.seed(root, false);
+        assert!(!e.arena.directory(mount).queued);
+        e.seed(root, true);
+        assert!(e.arena.directory(mount).queued);
+        let mut out = Vec::new();
+        e.publish(&mut out).unwrap();
+        let events = expand_events(&out);
+        let row = |i| {
+            events
+                .iter()
+                .find(|v| v["type"] == "row" && v["id"] == i && v["name"] == "mnt")
+                .unwrap()
+        };
+        assert_eq!(row(1)["allocated"], 0);
+        assert_eq!(row(1)["excluded"], true);
+        assert_eq!(row(2)["allocated"], 22);
+        assert_eq!(row(2)["excluded"], false);
+    }
+    #[test]
+    fn stale_cursor_rejects_replaced_directory_and_symlink() {
+        let f = Fixture::new();
+        let a = f.0.join("slot");
+        fs::create_dir(&a).unwrap();
+        for i in 0..(CHUNK + 4) {
+            fs::write(a.join(format!("{i:04}")), b"x").unwrap();
+        }
+        let key = Meta::from(fs::metadata(&a).unwrap()).key;
+        let first = enumerate(&a, key, None);
+        assert!(!first.finished);
+        let moved = f.0.join("old");
+        fs::rename(&a, &moved).unwrap();
+        fs::create_dir(&a).unwrap();
+        let later = enumerate(&a, key, first.cursor);
+        assert!(later.finished && later.fatal.is_some());
+        // A symlink even in an intermediate component must never be opened
+        // by a worker; explicit root canonicalization is separate.
+        let link = f.0.join("symlink");
+        std::os::unix::fs::symlink(&moved, &link).unwrap();
+        assert!(open_directory(&link).is_err());
+        let mut h = Harness::new(MAX_CACHE);
+        h.subscribe(1, &a, false, 1);
+        h.drain();
+        let old = h.e.subs[&1].root.unwrap();
+        fs::rename(&a, f.0.join("replaced")).unwrap();
+        fs::create_dir(&a).unwrap();
+        h.subscribe(2, &a, false, 2);
+        h.drain();
+        assert!(h.e.arena.live(old).is_none());
+        assert_eq!(h.state(1), "error");
+        assert_eq!(h.state(2), "complete");
+    }
+    #[test]
+    fn raw_names_safe_and_memory_limit_explicit() {
+        let f = Fixture::new();
+        fs::write(f.0.join(OsString::from_vec(vec![b'x', 0xff])), b"abc").unwrap();
+        let mut h = Harness::new(MAX_CACHE);
+        h.subscribe(1, &f.0, false, 7);
+        h.drain();
+        let row = h.rows(1).into_values().next().unwrap();
+        assert_eq!(row["name_hex"], "78ff");
+        assert_eq!(row["safe"], false);
+        assert_eq!(row["request"], 7);
+        for i in 0..3000 {
+            fs::write(f.0.join(format!("{i:05}-filename")), b"x").unwrap();
+        }
+        let mut small = Harness::new(64 * 1024);
+        small.subscribe(1, &f.0, false, 1);
+        small.drain();
+        assert_eq!(small.state(1), "error");
+        assert!(small.e.arena.estimate() <= 64 * 1024);
+    }
+    #[test]
+    fn exact_mutation_during_old_chunk_never_reopens_directory() {
+        let f = Fixture::new();
+        for i in 0..700 {
+            fs::write(f.0.join(format!("{i:04}")), b"x").unwrap();
+        }
+        let mut h = Harness::new(MAX_CACHE);
+        h.subscribe(1, &f.0, false, 1);
+        assert!(h.step());
+        h.e.claim(&h.tx);
+        let Job::Scan {
+            token,
+            generation,
+            path,
+            key,
+            cursor,
+        } = h.rx.try_recv().unwrap()
+        else {
+            panic!("missing first cursor")
+        };
+        assert!(cursor.is_none());
+        h.opened.insert(path.clone(), 1);
+        let chunk = enumerate(&path, key, cursor);
+        let e = &chunk.entries[0];
+        let deleted = path.join(OsStr::from_bytes(
+            &chunk.names[e.offset as usize..e.offset as usize + e.len as usize],
+        ));
+        fs::remove_file(&deleted).unwrap();
+        h.command(json!({"op":"invalidate","path":deleted.to_str().unwrap(),"recursive":false}));
+        let root = h.e.arena.live(token).unwrap();
+        assert_eq!(h.e.arena.directory(root).generation, generation);
+        h.e.inflight -= 1;
+        h.e.merge(token, generation, chunk);
+        h.e.publish(&mut h.out).unwrap();
+        assert!(h.e.arena.lookup(&deleted).is_none());
+        // Also remove an entry already merged into the index.
+        let name =
+            h.e.arena
+                .name(h.e.arena.directory(root).children[0])
+                .to_vec();
+        let second = path.join(OsStr::from_bytes(&name));
+        fs::remove_file(&second).unwrap();
+        h.command(json!({"op":"invalidate","path":second.to_str().unwrap(),"recursive":false}));
+        assert_eq!(h.e.arena.directory(root).generation, generation);
+        h.drain();
+        assert_eq!(h.opened[&f.0], 1);
+        assert_eq!(h.rows(1).len(), 698);
+        assert_eq!(h.state(1), "complete");
+    }
+    #[test]
+    fn paused_only_cursor_resume_and_stale_request() {
+        let f = Fixture::new();
+        for i in 0..600 {
+            fs::write(f.0.join(format!("{i:04}")), b"x").unwrap();
+        }
+        let mut h = Harness::new(MAX_CACHE);
+        h.subscribe(1, &f.0, false, 7);
+        assert!(h.step());
+        assert!(h.step());
+        h.command(json!({"op":"pause","id":1,"request":6})); // stale UI command
+        assert_eq!(h.e.subs[&1].mode, Mode::Active);
+        h.command(json!({"op":"pause","id":1,"request":7}));
+        h.drain();
+        assert_eq!(h.state(1), "paused");
+        assert_eq!(h.opened[&f.0], 1);
+        h.command(json!({"op":"resume","id":1,"request":7}));
+        h.drain();
+        assert_eq!(h.state(1), "complete");
+        assert_eq!(h.opened[&f.0], 1);
+        assert_eq!(h.rows(1).len(), 600);
+    }
+}
