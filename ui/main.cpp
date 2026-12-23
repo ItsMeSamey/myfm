@@ -3,6 +3,7 @@
 #include <QtEndian>
 #include "mtp_session.hpp"
 #include <QImageReader>
+#include <QFileSystemModel>
 #include <QVarLengthArray>
 #include <functional>
 #include <optional>
@@ -373,8 +374,51 @@ class Window:public QMainWindow{
  QString selected()const{auto i=view->currentIndex();if(path==trashPath)return i.isValid()?trashModel.index(i.row(),0).data(Qt::UserRole).toString():QString();return i.isValid()&&model.safe(i.row())?(archivePath(path)?archiveChild(path,model.file(i.row())):QDir(path).filePath(model.file(i.row()))):QString();}
  void refresh(){if(!pending.isEmpty()&&pending!=path)return;gridDelegate->invalidate();model.invalidateMime();invalidate(path);navigate(path,false,true);usageDelay.start();trashIconDelay.start();}
  void devices(bool detectMtp=true){if(mtp&&mtp->isOpen())detectMtp=false;job({"devices"},[this,detectMtp](QByteArray b){const bool refreshMtp=detectMtp&&(!mtp||!mtp->isOpen());auto*root=side->topLevelItem(2);QHash<QString,QTreeWidgetItem*> existing;for(int j=0;j<root->childCount();++j){auto*i=root->child(j);auto key=i->data(0,Qt::UserRole+1).toString();if(!key.isEmpty())existing.insert(key,i);else if(refreshMtp){delete root->takeChild(j--);}}for(auto v:QJsonDocument::fromJson(b).array()){auto o=v.toObject();auto mount=o["mount"].toString();auto*i=existing.take(o["path"].toString());if(!i)i=new QTreeWidgetItem(root);i->setText(0,o["label"].toString());i->setData(0,Qt::UserRole,mount);i->setToolTip(0,mount.isEmpty()?o["size"].toString()+" · Not mounted":mount+"\n"+QLocale().formattedDataSize(o["available"].toDouble())+" free of "+QLocale().formattedDataSize(o["total"].toDouble()));i->setData(0,Qt::UserRole+1,o["path"].toString());i->setData(0,Qt::UserRole+2,o["protected"].toBool());i->setData(0,Qt::UserRole+3,o["total"].toDouble());i->setData(0,Qt::UserRole+4,o["used"].toDouble());i->setData(0,Qt::UserRole+5,o["available"].toDouble());i->setIcon(0,themed(mount=="/"?"drive-harddisk-root":o["removable"].toBool()?"drive-removable-media":"drive-harddisk",style()->standardIcon(QStyle::SP_DriveHDIcon)));}for(auto*i:existing)delete i;root->setExpanded(true);if(path.startsWith('/')){for(int j=0;j<root->childCount();++j){auto*i=root->child(j);if(i->data(0,Qt::UserRole).toString()==path){side->setCurrentItem(i);break;}}}if(refreshMtp)job({"mtp-detect"},[this](QByteArray b){auto*root=side->topLevelItem(2);for(auto v:QJsonDocument::fromJson(b).array()){auto o=v.toObject();auto*i=new QTreeWidgetItem(root,{o["label"].toString()});i->setData(0,Qt::UserRole,o["mount"].toString());i->setIcon(0,themed("phone"));}},true);});}
- void activate(QModelIndex i){if(!i.isValid())return;if(path==trashPath){operation("restore");return;}if(path.startsWith("mtp:/")){if(model.dir(i.row())){navigate(path+"/"+QString::number(model.object(i.row())));}else if(model.safe(i.row())){const auto bytes=model.fileSize(i.row());QStorageInfo storage(archiveFiles?archiveFiles->path():QDir::tempPath());if(bytes>8ull*1024*1024*1024||storage.isValid()&&storage.bytesAvailable()>=0&&bytes>quint64(storage.bytesAvailable())){showOperationError("File is too large for a private preview; use Copy to download it");return;}auto dest=temporaryArchiveFile(model.file(i.row()));if(dest.isEmpty())return;auto origin=path;auto uri=path.split('/').mid(0,4).join('/')+"/"+QString::number(model.object(i.row()));job({"mtp-get",uri,dest},[this,dest,origin](auto){if(archiveFile(dest)){archiveOrigins.insert(dest,origin);if(path==origin)navigate(archiveRoot(dest));else showOperationError("Archive downloaded; reopen it from the device to browse");}else job({"open",dest});});}return;}
- if(archivePath(path)){if(!model.safe(i.row()))return;const auto name=model.file(i.row());const auto child=archiveChild(path,name);if(model.dir(i.row()))navigate(child);else if(archiveFile(name))navigate(child+"!/");else {auto dest=temporaryArchiveFile(name);if(!dest.isEmpty())job({"archive-member",child,dest},[this,dest](auto){job({"open",dest});});}return;}if(!model.safe(i.row())){status->setText("Filename cannot be represented safely");return;}auto p=QDir(path).filePath(model.file(i.row()));if(path==trashPath){status->setText("Restore from Trash before opening");return;}if(model.dir(i.row()))navigate(p);else if(archiveFile(p))browseArchive(p);else job({"open",p});}
+ void previewTrash(const QModelIndex&i){
+  // Activation is deliberately read-only. Restore is a separate, explicit
+  // context-menu action; never send an activation through the mutation queue.
+  if(!i.isValid()||i.model()!=&trashModel)return;
+  const auto item=trashModel.index(i.row(),0);
+  const auto stored=item.data(Qt::UserRole).toString();
+  if(stored.isEmpty())return;
+  auto*d=new QDialog(this);d->setAttribute(Qt::WA_DeleteOnClose);d->setObjectName("trashReadOnlyPreview");
+  d->setWindowTitle(item.data().toString()+QStringLiteral(" — Trash preview"));d->resize(580,420);
+  auto*l=new QVBoxLayout(d);auto*title=new QLabel(item.data().toString(),d);title->setTextFormat(Qt::PlainText);title->setWordWrap(true);l->addWidget(title);
+  QFileInfo info(stored);
+  if(info.isSymLink()){auto*note=new QLabel(QStringLiteral("Symbolic link. Restore explicitly before opening its target."),d);note->setWordWrap(true);l->addWidget(note);}
+  else if(info.isDir()){
+   // A private read-only tree, rooted at the trashed directory; it cannot
+   // rename, drag, drop, restore, open external apps or resolve symlinks.
+   auto*fsModel=new QFileSystemModel(d);fsModel->setReadOnly(true);fsModel->setResolveSymlinks(false);
+   fsModel->setFilter(QDir::AllEntries|QDir::NoDotAndDotDot|QDir::NoSymLinks|QDir::Hidden);
+   auto*tree=new QTreeView(d);tree->setObjectName("trashPreviewTree");tree->setModel(fsModel);
+   tree->setEditTriggers(QAbstractItemView::NoEditTriggers);tree->setDragDropMode(QAbstractItemView::NoDragDrop);
+   tree->setRootIndex(fsModel->setRootPath(stored));tree->setAlternatingRowColors(true);l->addWidget(tree,1);
+  }else{
+   // No-follow, nonblocking open plus fstat: even a concurrently replaced
+   // FIFO/device/symlink cannot block or be previewed as a regular file.
+   int fd=::open(QFile::encodeName(stored).constData(),O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);
+   struct stat st{};QFile file;
+   if(fd<0||::fstat(fd,&st)||!S_ISREG(st.st_mode)||!file.open(fd,QIODevice::ReadOnly,QFileDevice::AutoCloseHandle)){
+    if(fd>=0)::close(fd);l->addWidget(new QLabel(QStringLiteral("No safe preview available."),d));
+   }else{
+    auto prefix=file.read(65536);QString mime=QMimeDatabase().mimeTypeForData(prefix).name();
+    bool shown=false;
+    if(mime.startsWith("image/")&&st.st_size<=32*1024*1024&&file.seek(0)){
+     QImageReader reader(&file);auto size=reader.size();
+     if(size.isValid()&&size.width()<=8192&&size.height()<=8192){size.scale(500,320,Qt::KeepAspectRatio);reader.setScaledSize(size);auto im=reader.read();if(!im.isNull()){auto*pic=new QLabel(d);pic->setPixmap(QPixmap::fromImage(im));pic->setAlignment(Qt::AlignCenter);l->addWidget(pic,1);shown=true;}}
+    }
+    if(!shown&&(mime.startsWith("text/")||mime=="application/x-zerosize"||mime=="application/json")){
+     auto*text=new QPlainTextEdit(d);text->setObjectName("trashPreviewText");text->setReadOnly(true);text->setPlainText(QString::fromUtf8(prefix));
+     l->addWidget(text,1);shown=true;if(st.st_size>prefix.size())l->addWidget(new QLabel(QStringLiteral("First 64 KiB only"),d));
+    }
+    if(!shown)l->addWidget(new QLabel(QStringLiteral("No safe preview for this file type. Restore explicitly to open it."),d));
+   }
+  }
+  auto*buttons=new QDialogButtonBox(QDialogButtonBox::Close,d);connect(buttons,&QDialogButtonBox::rejected,d,&QDialog::close);l->addWidget(buttons);d->show();
+ }
+ void activate(QModelIndex i){if(!i.isValid())return;if(path==trashPath){previewTrash(i);return;}if(path.startsWith("mtp:/")){if(model.dir(i.row())){navigate(path+"/"+QString::number(model.object(i.row())));}else if(model.safe(i.row())){const auto bytes=model.fileSize(i.row());QStorageInfo storage(archiveFiles?archiveFiles->path():QDir::tempPath());if(bytes>8ull*1024*1024*1024||storage.isValid()&&storage.bytesAvailable()>=0&&bytes>quint64(storage.bytesAvailable())){showOperationError("File is too large for a private preview; use Copy to download it");return;}auto dest=temporaryArchiveFile(model.file(i.row()));if(dest.isEmpty())return;auto origin=path;auto uri=path.split('/').mid(0,4).join('/')+"/"+QString::number(model.object(i.row()));job({"mtp-get",uri,dest},[this,dest,origin](auto){if(archiveFile(dest)){archiveOrigins.insert(dest,origin);if(path==origin)navigate(archiveRoot(dest));else showOperationError("Archive downloaded; reopen it from the device to browse");}else job({"open",dest});});}return;}
+ if(archivePath(path)){if(!model.safe(i.row()))return;const auto name=model.file(i.row());const auto child=archiveChild(path,name);if(model.dir(i.row()))navigate(child);else if(archiveFile(name))navigate(child+"!/");else {auto dest=temporaryArchiveFile(name);if(!dest.isEmpty())job({"archive-member",child,dest},[this,dest](auto){job({"open",dest});});}return;}if(!model.safe(i.row())){status->setText("Filename cannot be represented safely");return;}auto p=QDir(path).filePath(model.file(i.row()));if(model.dir(i.row()))navigate(p);else if(archiveFile(p))browseArchive(p);else job({"open",p});}
  void bulkRename(){auto paths=selection();if(paths.size()<2)return;auto*d=new QDialog(this);d->setAttribute(Qt::WA_DeleteOnClose);d->setWindowTitle("Bulk Rename");d->resize(650,420);auto*l=new QVBoxLayout(d);auto*pattern=new QLineEdit("{name}-{n}");l->addWidget(new QLabel("Pattern: {name} = original name, {n} = sequence number"));l->addWidget(pattern);auto*preview=new QPlainTextEdit;preview->setReadOnly(true);l->addWidget(preview);auto*buttons=new QDialogButtonBox(QDialogButtonBox::Apply|QDialogButtonBox::Cancel);l->addWidget(buttons);auto*apply=buttons->button(QDialogButtonBox::Apply);apply->setEnabled(false);auto*p=new QProcess(d);auto*timer=new QTimer(d);timer->setSingleShot(true);timer->setInterval(200);connect(pattern,&QLineEdit::textChanged,d,[=]{apply->setEnabled(false);timer->start();});connect(timer,&QTimer::timeout,d,[=,this]{if(p->state()!=QProcess::NotRunning){timer->start();return;}QStringList args{"bulk-rename-preview",pattern->text()};args+=paths;p->setProperty("pattern",pattern->text());p->start(core,args);});connect(p,&QProcess::finished,d,[=](int code,QProcess::ExitStatus){QString text;for(auto line:p->readAllStandardOutput().split('\n')){auto o=QJsonDocument::fromJson(line).object();if(!o.isEmpty())text+=QFileInfo(o["from"].toString()).fileName()+" → "+QFileInfo(o["to"].toString()).fileName()+"\n";}if(code)text=QString::fromUtf8(p->readAllStandardError());preview->setPlainText(text);apply->setEnabled(!code&&p->property("pattern").toString()==pattern->text());});connect(apply,&QPushButton::clicked,d,[=,this]{QStringList args{"bulk-rename",pattern->text()};args+=paths;job(args,[this](auto){refresh();});d->close();});connect(buttons,&QDialogButtonBox::rejected,d,&QDialog::close);timer->start();d->show();}
  QString temporaryArchiveFile(const QString&name){if(!archiveFiles)archiveFiles=std::make_unique<QTemporaryDir>();if(!archiveFiles->isValid()||name.isEmpty()||name=="."||name==".."||name.contains('/')){showOperationError("Cannot create private archive preview");return {};}QTemporaryDir folder(archiveFiles->filePath("member-XXXXXX"));if(!folder.isValid()){showOperationError("Cannot create private archive preview");return {};}folder.setAutoRemove(false);return folder.filePath(name);}
  void browseArchive(QString target){navigate(archivePath(target)?target+"!/":archiveRoot(target));}
@@ -840,6 +884,30 @@ if(app.arguments().contains("--clipboard-test"))QTimer::singleShot(1400,&w,[&]{
    app.exit(okay?0:47);
   });
  });
+});
+if(app.arguments().contains("--trash-activation-test"))QTimer::singleShot(1500,&w,[&]{
+ auto*v=w.findChild<QTreeView*>("trashList");if(!v||!v->isVisible()||v->model()->rowCount()!=2){app.exit(76);return;}
+ for(const auto&name:{QStringLiteral("trashed.txt"),QStringLiteral("trashed-dir")}){
+  QModelIndex index;for(int row=0;row<v->model()->rowCount();++row){auto candidate=v->model()->index(row,0);if(candidate.data().toString()==name){index=candidate;break;}}
+  if(!index.isValid()){app.exit(77);return;}
+  const auto stored=index.data(Qt::UserRole).toString();
+  const auto original=v->model()->index(index.row(),1).data().toString();
+  v->scrollTo(index);v->selectionModel()->setCurrentIndex(index,QItemSelectionModel::ClearAndSelect);
+  QApplication::processEvents();
+  const auto pt=v->visualRect(index).center();
+  for(auto type:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease,QEvent::MouseButtonDblClick,QEvent::MouseButtonRelease}){
+   QMouseEvent event(type,QPointF(pt),v->viewport()->mapToGlobal(pt),Qt::LeftButton,
+                     type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
+   QApplication::sendEvent(v->viewport(),&event);
+  }
+  QApplication::processEvents();
+  auto*preview=w.findChild<QDialog*>("trashReadOnlyPreview");
+  if(!preview||!preview->isVisible()||!QFileInfo::exists(stored)||QFileInfo::exists(original)){app.exit(78);return;}
+  if(name.endsWith(".txt")){auto*text=preview->findChild<QPlainTextEdit*>("trashPreviewText");if(!text||!text->isReadOnly()||text->toPlainText()!="kept in trash"){app.exit(79);return;}}
+  else{auto*tree=preview->findChild<QTreeView*>("trashPreviewTree");auto*m=tree?qobject_cast<QFileSystemModel*>(tree->model()):nullptr;if(!tree||!m||!m->isReadOnly()){app.exit(80);return;}}
+  preview->close();QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+ }
+ fprintf(stderr,"TRASH_ACTIVATION PASS file/folder remain in Trash, read-only preview\n");app.exit(0);
 });
 if(app.arguments().contains("--trash-ui-test"))QTimer::singleShot(1500,&w,[&]{
  auto dir=QDir(app.arguments().value(1)).canonicalPath();
