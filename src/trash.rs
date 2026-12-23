@@ -150,7 +150,7 @@ fn items() -> Vec<Value> {
             if original.to_str().is_none() || file.to_str().is_none() {
                 continue;
             }
-            out.push(json!({"name":original.file_name().unwrap_or_default().to_string_lossy(),"original":original,"date":date,"file":file,"info":entry.path(),"size":meta.size(),"dir":meta.is_dir()}));
+            out.push(json!({"name":original.file_name().unwrap_or_default().to_string_lossy(),"original":original,"date":date,"file":file,"info":entry.path(),"size":meta.size(),"dir":meta.is_dir(),"symlink":meta.file_type().is_symlink(),"identity":browse_identity(&meta)}));
         }
     }
     out
@@ -239,4 +239,96 @@ pub fn state(){
   else {let mut p=root.as_path();while !p.is_dir(){let Some(parent)=p.parent()else{break};if parent==p{break}p=parent;}if p.is_dir(){watch.push(p.to_path_buf());}}
  }
  println!("{}",json!({"full":full,"watch":watch}));
+}
+
+// Browsing is a separate read-only capability. The GUI supplies a previously
+// listed top-level object and its identity, never an arbitrary filesystem root.
+fn browse_identity(m: &fs::Metadata) -> String {
+    format!("{}:{}:{}:{}:{}:{}", m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.size(), m.mode())
+}
+fn browse_entry(stored: &str, expected: &str) -> Result<Value, String> {
+    items().into_iter().find(|e| e["file"].as_str()==Some(stored) && e["identity"].as_str()==Some(expected))
+        .ok_or_else(|| "Trash item no longer exists or changed".into())
+}
+fn still_listed(entry: &Value, expected: &str) -> Result<(), String> {
+    let path=Path::new(entry["file"].as_str().ok_or("Invalid Trash item")?);
+    let info=Path::new(entry["info"].as_str().ok_or("Invalid Trash item")?);
+    if !fs::symlink_metadata(path).is_ok_and(|m| browse_identity(&m)==expected)
+        || !fs::symlink_metadata(info).is_ok_and(|m| m.is_file()) {
+        return Err("Trash item no longer exists or changed".into());
+    }
+    Ok(())
+}
+#[repr(C)]
+struct BrowseOpenHow {flags:u64,mode:u64,resolve:u64}
+fn browse_open(dir: i32, path: &Path, directory: bool, relative: bool) -> Result<fs::File,String> {
+    use std::os::fd::FromRawFd;
+    // No symlinks in any path component, no magic links, and no crossing a
+    // mount boundary beneath the verified root. Fail closed on old kernels.
+    let name=std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_|"Invalid Trash path")?;
+    let mut flags=libc::O_RDONLY|libc::O_CLOEXEC|libc::O_NONBLOCK|libc::O_NOFOLLOW;
+    if directory {flags|=libc::O_DIRECTORY;}
+    let how=BrowseOpenHow{flags:flags as u64,mode:0,resolve:0x02|0x04|if relative{0x01|0x08}else{0}};
+    let raw=unsafe{libc::syscall(libc::SYS_openat2,dir,name.as_ptr(),&how,std::mem::size_of::<BrowseOpenHow>())};
+    if raw<0{return Err("Cannot safely open this Trash item or directory".into());}
+    Ok(unsafe{fs::File::from_raw_fd(raw as i32)})
+}
+fn checked_relative(relative:&str)->Result<&Path,String>{
+    if relative.is_empty(){return Ok(Path::new("."));}
+    if relative.split('/').any(|part|part.is_empty()||part=="."||part==".."||part.contains('\0')){
+        return Err("Invalid nested Trash path".into());
+    }
+    Ok(Path::new(relative))
+}
+fn open_browse(stored:&str,expected:&str,relative:&str,directory:bool)->Result<(Value,fs::File),String>{
+    use std::os::fd::AsRawFd;
+    let child=checked_relative(relative)?;
+    let entry=browse_entry(stored,expected)?;
+    let root_dir=entry["dir"].as_bool().unwrap_or(false);
+    if (!relative.is_empty()||directory)&&!root_dir{return Err("Trash item is not a directory".into());}
+    let root=browse_open(libc::AT_FDCWD,Path::new(stored),root_dir,false)?;
+    let metadata=root.metadata().map_err(|e|e.to_string())?;
+    if browse_identity(&metadata)!=expected{return Err("Trash item no longer exists or changed".into());}
+    if relative.is_empty(){
+        if directory&&!metadata.is_dir()||!directory&&!metadata.is_file(){return Err("No safe preview available".into());}
+        return Ok((entry,root));
+    }
+    let leaf=browse_open(root.as_raw_fd(),child,directory,true)?;
+    let meta=leaf.metadata().map_err(|e|e.to_string())?;
+    if directory&&!meta.is_dir()||!directory&&!meta.is_file(){return Err("No safe preview available".into());}
+    Ok((entry,leaf))
+}
+pub fn browse(stored:&str, expected:&str, relative:&str)->Result<(),String>{
+    use std::os::fd::AsRawFd;
+    let (entry,folder)=open_browse(stored,expected,relative,true)?;
+    // Enumerate the already opened directory, not the original user-controlled
+    // string. Metadata is lstat/no-follow; symlink-to-directory is never a dir.
+    let mut names=Vec::new();let mut entries=Vec::new();
+    for next in fs::read_dir(format!("/proc/self/fd/{}",folder.as_raw_fd())).map_err(|e|e.to_string())? {
+        let next=next.map_err(|e|e.to_string())?;
+        let name=next.file_name();let bytes=name.as_bytes();
+        let meta=match next.metadata(){Ok(m)=>m,Err(e) if e.kind()==io::ErrorKind::NotFound=>continue,Err(e)=>return Err(e.to_string())};
+        let offset=u32::try_from(names.len()).map_err(|_|"Trash listing too large")?;
+        let len=u32::try_from(bytes.len()).map_err(|_|"Trash filename too large")?;
+        if offset.checked_add(len).is_none()||entries.len()>=i32::MAX as usize{return Err("Trash listing too large".into());}
+        names.try_reserve(bytes.len()).map_err(|_|"Trash listing allocation failed")?;
+        entries.try_reserve(1).map_err(|_|"Trash listing allocation failed")?;
+        names.extend_from_slice(bytes);
+        entries.push(super::Entry{size:meta.size(),mtime:meta.mtime(),offset,len,flags:u32::from(meta.is_dir())|(u32::from(meta.file_type().is_symlink())<<1),reserved:0});
+    }
+    still_listed(&entry,expected)?;
+    super::write_entries(entries,names).map_err(|e|e.to_string())
+}
+pub fn browse_preview(stored:&str,expected:&str,relative:&str,full:bool)->Result<(),String>{
+    use std::io::{Read,Write};
+    let (entry,file)=open_browse(stored,expected,relative,false)?;
+    let size=file.metadata().map_err(|e|e.to_string())?.size();
+    let cap=if full {32*1024*1024}else{65536};
+    if full&&size>cap{return Err("Trash preview is too large".into());}
+    let mut bytes=Vec::new();
+    bytes.try_reserve_exact(size.min(cap) as usize).map_err(|_|"Trash preview allocation failed")?;
+    file.take(cap).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+    still_listed(&entry,expected)?;
+    let mut out=io::stdout().lock();
+    out.write_all(&size.to_le_bytes()).and_then(|_|out.write_all(&bytes)).map_err(|e|e.to_string())
 }
