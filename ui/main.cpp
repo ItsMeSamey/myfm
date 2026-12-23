@@ -118,6 +118,8 @@ static void applySystemTheme(){
   QIcon::setThemeName(QString());
   configuredOverride=false;
  }
+ // Clearing a Qt theme override may also restore a default search path.
+ if(roots!=QIcon::themeSearchPaths())QIcon::setThemeSearchPaths(roots);
 }
 static void liveActionIcon(QAction*action,const QString&name,int fallback=-1){
  action->setProperty("myfmIconName",name);action->setProperty("myfmIconFallback",fallback);
@@ -495,9 +497,57 @@ public:
   QProxyStyle::drawControl(element,option,p,w);
  }
 };
+// Keep native selected-mode icons when readable; only adjust a monochrome
+// glyph whose native selected *and* normal variants fail against this fill.
+static double iconLuminance(QColor c){
+ const auto linear=[](double v){return v<=.04045?v/12.92:std::pow((v+.055)/1.055,2.4);};
+ return .2126*linear(c.redF())+.7152*linear(c.greenF())+.0722*linear(c.blueF());
+}
+static double iconContrast(QColor a,QColor b){const double x=iconLuminance(a),y=iconLuminance(b);return (qMax(x,y)+.05)/(qMin(x,y)+.05);}
+static double iconPixmapContrast(const QPixmap&pix,QColor background,bool*monochrome=nullptr){
+ const auto image=pix.toImage().convertToFormat(QImage::Format_ARGB32);
+ std::vector<double> ratios;ratios.reserve(size_t(image.width())*size_t(image.height()));
+ QColor first;bool mono=true;
+ for(int y=0;y<image.height();++y){const auto*row=reinterpret_cast<const QRgb*>(image.constScanLine(y));for(int x=0;x<image.width();++x){
+  const QColor c=QColor::fromRgba(row[x]);if(c.alpha()<180)continue;
+  if(!first.isValid())first=c;else if(qMax(qAbs(c.red()-first.red()),qMax(qAbs(c.green()-first.green()),qAbs(c.blue()-first.blue())))>12)mono=false;
+  double a=c.alphaF();ratios.push_back(iconContrast(QColor::fromRgbF(c.redF()*a+background.redF()*(1-a),c.greenF()*a+background.greenF()*(1-a),c.blueF()*a+background.blueF()*(1-a)),background));
+ }}
+ if(monochrome)*monochrome=mono&&first.isValid();
+ if(ratios.empty())return 0.;auto middle=ratios.begin()+ratios.size()/2;std::nth_element(ratios.begin(),middle,ratios.end());return *middle;
+}
 class DeviceDelegate:public QStyledItemDelegate {
  ChromeMetrics metrics=chromeNormal;
+ struct SelectedKey{qint64 icon,palette;int size,group; qreal dpr;quint64 theme;friend bool operator==(const SelectedKey&,const SelectedKey&)=default;friend size_t qHash(const SelectedKey&k,size_t seed=0){return qHashMulti(seed,k.icon,k.palette,k.size,k.group,k.dpr,k.theme);}};
+ mutable QCache<SelectedKey,QPixmap> selectedCache{128}; // KiB; selected rows only.
 public:
+ QPixmap selectedIcon(const QIcon&icon,int size,qreal dpr,const QPalette&palette)const{
+  const SelectedKey key{icon.cacheKey(),palette.cacheKey(),size,int(palette.currentColorGroup()),dpr,themeRevision};
+  if(auto*cached=selectedCache.object(key))return *cached;
+  const auto bg=palette.color(QPalette::Highlight);
+  auto pix=icon.pixmap(QSize(size,size),dpr,QIcon::Selected);
+  bool selectedMono=false;const auto selectedRatio=iconPixmapContrast(pix,bg,&selectedMono);
+  if(selectedRatio<3.){
+   auto normal=icon.pixmap(QSize(size,size),dpr,QIcon::Normal);bool mono=false;
+   const auto normalRatio=iconPixmapContrast(normal,bg,&mono);
+   if(normalRatio>=3.)pix=normal;
+   else if(mono&&(selectedMono||pix.isNull())){
+    auto fg=palette.color(QPalette::HighlightedText);double best=iconContrast(fg,bg);
+    if(best<3.)for(auto role:{QPalette::Text,QPalette::WindowText,QPalette::Base,QPalette::Window,QPalette::ButtonText}){
+     auto alternative=palette.color(role);auto ratio=iconContrast(alternative,bg);if(ratio>best){fg=alternative;best=ratio;}
+    }
+    if(best>qMax(selectedRatio,normalRatio)){
+     auto colored=normal;QPainter painter(&colored);painter.setCompositionMode(QPainter::CompositionMode_SourceIn);painter.fillRect(QRectF(QPointF(),colored.deviceIndependentSize()),fg);painter.end();
+     if(iconPixmapContrast(colored,bg)>qMax(selectedRatio,normalRatio))pix=colored;
+    }
+   }
+   // Multicolored application/device art is never flattened.
+  }
+  if(!pix.isNull())selectedCache.insert(key,new QPixmap(pix),qMax(1,(pix.width()*pix.height()*4+1023)/1024));
+  return pix;
+ }
+ static void drawSelected(QPainter*p,QRect r,const QPixmap&pix){if(!pix.isNull())p->drawPixmap(QStyle::alignedRect(Qt::LeftToRight,Qt::AlignCenter,pix.deviceIndependentSize().toSize(),r).topLeft(),pix);}
+
  using QStyledItemDelegate::QStyledItemDelegate;
  bool setMetrics(const ChromeMetrics&value){if(metrics==value)return false;metrics=value;return true;}
  QSize sizeHint(const QStyleOptionViewItem&o,const QModelIndex&i)const override{
@@ -519,7 +569,7 @@ public:
   const auto fg=o.palette.color(selected?QPalette::HighlightedText:QPalette::Text);
   if(i.data().toString().startsWith('.'))p->setOpacity(0.55);
   auto icon=qvariant_cast<QIcon>(i.data(Qt::DecorationRole));
-  QRect ir(r.left()+pad,r.center().y()-iconSize/2,iconSize,iconSize);icon.paint(p,ir,Qt::AlignCenter,selected?QIcon::Selected:QIcon::Normal);
+  QRect ir(r.left()+pad,r.center().y()-iconSize/2,iconSize,iconSize);if(selected)drawSelected(p,ir,selectedIcon(icon,iconSize,p->device()->devicePixelRatioF(),o.palette));else icon.paint(p,ir,Qt::AlignCenter,QIcon::Normal);
   const bool physical=!i.data(Qt::UserRole+1).toString().isEmpty(),mounted=!i.data(Qt::UserRole).toString().isEmpty();
   if(physical&&!mounted){const int size=qMax(9,iconSize*5/12);QRect badge(ir.left(),ir.bottom()-size+1,size,size);p->fillRect(badge,o.palette.color(selected?QPalette::HighlightedText:QPalette::Highlight));p->setPen(o.palette.color(selected?QPalette::Highlight:QPalette::HighlightedText));p->drawLine(badge.topLeft()+QPoint(2,2),badge.bottomRight()-QPoint(2,2));p->drawLine(badge.topRight()+QPoint(-2,2),badge.bottomLeft()+QPoint(2,-2));}
   const auto total=i.data(Qt::UserRole+3).toDouble();
@@ -1182,6 +1232,12 @@ if(app.arguments().contains("--icon-theme-test"))QTimer::singleShot(500,&w,[&]{
  auto*side=w.findChild<QTreeWidget*>("placesSidebar");auto*places=side?side->topLevelItem(0):nullptr;
  if(!places||!places->childCount()){app.exit(221);return;}
  auto*home=places->child(0);
+ const auto expectedRoots=QIcon::themeSearchPaths();
+ // A genuinely multicolor image is not a symbolic mask, even when its
+ // native selected-mode contrast is poor. Preserve its original art.
+ {QPixmap art(20,20);art.fill(QColor(8,54,8));QPainter draw(&art);draw.fillRect(10,0,10,20,QColor(54,8,54));draw.end();QIcon icon;icon.addPixmap(art,QIcon::Normal);icon.addPixmap(art,QIcon::Selected);QPalette palette=side->palette();palette.setColor(QPalette::Highlight,QColor(32,32,32));palette.setColor(QPalette::HighlightedText,Qt::white);
+  const auto*delegate=static_cast<const DeviceDelegate*>(side->itemDelegate());
+  if(delegate->selectedIcon(icon,20,1.,palette).toImage()!=icon.pixmap(QSize(20,20),1.,QIcon::Selected).toImage()){app.exit(231);return;}}
  const auto linear=[](double v){return v<=.04045?v/12.92:std::pow((v+.055)/1.055,2.4);};
  const auto luminance=[&](QColor c){return .2126*linear(c.redF())+.7152*linear(c.greenF())+.0722*linear(c.blueF());};
  auto contrastImage=[&](const QImage&image,QColor bg){
@@ -1208,7 +1264,14 @@ if(app.arguments().contains("--icon-theme-test"))QTimer::singleShot(500,&w,[&]{
  const auto verify=[&](const QString &expected,const QColor &bg){
   const auto ratio=contrast(bg);
   fprintf(stderr,"ICON_THEME native=%s selected=%s palette=%s icon=%d sampleContrast=%.3f\n",qPrintable(nativeIconTheme),qPrintable(QIcon::themeName()),qPrintable(bg.name()),side->iconSize().width(),ratio);
-  return QIcon::themeName()==expected&&ratio>=3.;
+  bool selectedReadable=true;const auto*delegate=static_cast<const DeviceDelegate*>(side->itemDelegate());
+  for(QTreeWidgetItemIterator it(side);*it;++it){auto*item=*it;if(!item->parent()||item->icon(0).isNull())continue;
+   const auto selected=delegate->selectedIcon(item->icon(0),side->iconSize().width(),side->devicePixelRatioF(),side->palette());
+   const auto selectedRatio=contrastImage(selected.toImage(),side->palette().color(QPalette::Highlight));
+   fprintf(stderr,"ICON_THEME selected %s contrast=%.3f\n",qPrintable(item->text(0)),selectedRatio);
+   if(item->parent()==places||item->text(0)=="Root")selectedReadable &= selectedRatio>=3.;
+  }
+  return QIcon::themeName()==expected&&ratio>=3.&&selectedReadable&&QIcon::themeSearchPaths()==expectedRoots;
  };
  const auto initial=qEnvironmentVariable("MYFM_TEST_ICON_INITIAL_THEME","breeze-dark");
  const bool initialDark=initial=="breeze-dark",native=qEnvironmentVariableIntValue("MYFM_TEST_NATIVE_ICON_PALETTE")!=0;
@@ -1227,7 +1290,7 @@ if(app.arguments().contains("--icon-theme-test"))QTimer::singleShot(500,&w,[&]{
  if(side->palette().color(QPalette::Window)!=(initialDark?light:dark)||!verify(alternate,side->palette().color(QPalette::Window))){app.exit(225);return;}
  // Invalid configuration must not become a forced missing theme.
  if(!writeTheme("myfm-fixture-nonexistent-icon-theme")){app.exit(226);return;}settle(450);
- if(QIcon::themeName()=="myfm-fixture-nonexistent-icon-theme"||QIcon::themeName()!=nativeIconTheme){app.exit(227);return;}
+ if(QIcon::themeName()=="myfm-fixture-nonexistent-icon-theme"||QIcon::themeName()!=nativeIconTheme||QIcon::themeSearchPaths()!=expectedRoots){app.exit(227);return;}
  if(!QFile::remove(kdeIconConfigPath())){app.exit(228);return;}settle(450);
  if(!writeTheme(initial)){app.exit(229);return;}qApp->setPalette(originalPalette);settle(450);
  if(!verify(initial,initialBackground)){app.exit(230);return;}
