@@ -490,7 +490,7 @@ fn create_file(path: &Path) -> io::Result<File> {
         .mode(0o600)
         .open(path)
 }
-fn publish(from: &Path, to: &Path) -> Result<(), String> {
+pub(crate) fn publish(from: &Path, to: &Path) -> Result<(), String> {
     let from_c = CString::new(from.as_os_str().as_bytes()).map_err(|_| "Invalid staging path")?;
     let to_c = CString::new(to.as_os_str().as_bytes()).map_err(|_| "Invalid destination path")?;
     if unsafe {

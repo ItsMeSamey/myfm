@@ -5,6 +5,7 @@ mod fuzzy;
 mod trash;
 mod undo;
 mod usage;
+mod mtp_session;
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -521,6 +522,7 @@ fn main() -> ExitCode {
             "archive-member" => {archive::cancellation();archive::member(arg(2)?,Path::new(arg(3)?))},
             "archive-extract" => {archive::cancellation();archive::extract(arg(2)?,Path::new(arg(3)?))},
             "mtp-detect" => mtp("detect", "", ""),
+            "mtp-session" => mtp_session::run(arg(2)?),
             "mtp-get" => mtp("get", arg(2)?, arg(3)?),
             "mtp-put" => mtp("put", arg(2)?, arg(3)?),
             "devices" => devices(),

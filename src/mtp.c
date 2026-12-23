@@ -92,3 +92,45 @@ int mtp_run(unsigned bus,unsigned dev,unsigned storage,unsigned parent,const cha
  if(redirect_fd(saved,STDOUT_FILENO)<0)result=-1;
  close(saved);return result;
 }
+
+/* Long-lived GUI worker. The native handle belongs to one Rust session;
+ * object IDs MUST NOT survive releasing it. No implicit reopen or retry. */
+#include <signal.h>
+static volatile sig_atomic_t session_cancelled;
+static void session_signal(int sig){(void)sig;session_cancelled=1;}
+static int session_progress(uint64_t const sent,uint64_t const total,void const *ctx){(void)sent;(void)total;(void)ctx;return session_cancelled!=0;}
+void mtp_session_install_cancel(void){struct sigaction sa={0};sa.sa_handler=session_signal;sigemptyset(&sa.sa_mask);sigaction(SIGTERM,&sa,NULL);}
+int mtp_session_cancelled(void){return session_cancelled!=0;}
+/* The Rust worker duplicates protocol stdout once and redirects descriptor
+ * 1 to stderr for the entire native session, including asynchronous diagnostics. */
+void *mtp_session_open(unsigned bus,unsigned dev){
+ LIBMTP_Init();LIBMTP_mtpdevice_t*d=open_requested(bus,dev);
+ if(session_cancelled&&d){LIBMTP_Release_Device(d);return NULL;}return d;
+}
+void mtp_session_close(void *handle){if(handle)LIBMTP_Release_Device(handle);}
+typedef int (*session_emit_t)(void*,const char*,uint64_t,int64_t,uint32_t,uint32_t);
+static int session_list(LIBMTP_mtpdevice_t*d,unsigned storage,unsigned parent,session_emit_t emit,void*ctx){
+ if(!storage){int r=LIBMTP_Get_Storage(d,LIBMTP_STORAGE_SORTBY_NOTSORTED);if(!r)for(LIBMTP_devicestorage_t*s=d->storage;s;s=s->next)if(emit(ctx,s->StorageDescription?s->StorageDescription:"Storage",s->MaxCapacity,0,1,s->id))return -1;return r;}
+ uint32_t*handles=NULL;int count=LIBMTP_Get_Children(d,storage,parent,&handles);
+ if(count<0||(count>0&&!handles)){free(handles);return -1;}
+ for(int i=0;i<count;i++){
+  if(session_cancelled){free(handles);return -2;}
+  LIBMTP_file_t*f=LIBMTP_Get_Filemetadata(d,handles[i]);
+  if(!f||f->item_id!=handles[i]||!f->filename){if(f)LIBMTP_destroy_file_t(f);free(handles);fputs("MTP child metadata missing/stale; listing not published\n",stderr);return -1;}
+  int stopped=emit(ctx,f->filename,f->filesize,f->modificationdate,f->filetype==LIBMTP_FILETYPE_FOLDER,f->item_id);LIBMTP_destroy_file_t(f);if(stopped){free(handles);return -1;}
+ }
+ free(handles);return 0;
+}
+/* op: 0 list, 1 download into Rust-owned fd, 2 upload from Rust-owned fd.
+ * -2 means the session is no longer safe to use (cancel/transport/PTP error).
+ * Neither upload nor download is automatically repeated. */
+int mtp_session_request(void *handle,unsigned storage,unsigned parent,unsigned op,int fd,const char *name,uint64_t size,session_emit_t emit,void *ctx){
+ if(!handle||session_cancelled)return -2;
+ LIBMTP_mtpdevice_t*d=handle;LIBMTP_Clear_Errorstack(d);int r=-1;
+ if(op==0)r=session_list(d,storage,parent,emit,ctx);
+ else if(op==1&&fd>=0)r=LIBMTP_Get_File_To_File_Descriptor(d,parent,fd,session_progress,NULL);
+ else if(op==2&&fd>=0&&name){LIBMTP_file_t*f=LIBMTP_new_file_t();if(f){f->filename=strdup(name);if(f->filename){f->filesize=size;f->storage_id=storage;f->parent_id=parent==LIBMTP_FILES_AND_FOLDERS_ROOT?0:parent;f->filetype=LIBMTP_FILETYPE_UNKNOWN;r=LIBMTP_Send_File_From_File_Descriptor(d,fd,f,session_progress,NULL);}LIBMTP_destroy_file_t(f);}}
+ LIBMTP_error_t*error=LIBMTP_Get_Errorstack(d);
+ if(error){LIBMTP_Dump_Errorstack(d);if(r)for(;error;error=error->next)if(error->errornumber==LIBMTP_ERROR_PTP_LAYER||error->errornumber==LIBMTP_ERROR_USB_LAYER||error->errornumber==LIBMTP_ERROR_CONNECTING){r=-2;break;}}
+ if(session_cancelled)r=-2;fflush(stdout);return r;
+}
