@@ -6,7 +6,7 @@ pkgrel=17
 pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
-license=('custom')
+license=('MIT')
 depends=('qt6-base' 'qt6-svg' 'libmtp' 'libarchive' 'glibc' 'libgcc' 'libstdc++' 'coreutils' 'util-linux' 'glib2' 'xdg-utils' 'udisks2' 'systemd' 'xz' 'gzip' 'bzip2' 'zstd' 'hicolor-icon-theme')
 makedepends=('rust' 'gcc' 'make' 'binutils' 'pkgconf')
 checkdepends=('python')
@@ -34,4 +34,5 @@ package(){
  install -Dm644 packaging/myfm-usage.desktop "$pkgdir/usr/share/applications/myfm-usage.desktop"
  install -Dm644 packaging/myfm.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myfm.svg"
  install -Dm644 packaging/myfm-usage.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myfm-usage.svg"
+ install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

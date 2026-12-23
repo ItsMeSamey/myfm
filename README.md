@@ -26,3 +26,9 @@ Generated files in `build/`, `target/`, and `.tmp/` are ignored by Git.
 Double-click a supported archive to browse it in the normal grid. Nested ZIP/tar archives are streamed through libarchive without extracting complete archives to disk. Archive viewing is read-only; extraction explicitly uses fresh private staging and does not replace an existing destination. Selected members can be opened from a temporary private copy. Compression supports ZIP, tar, gzip/xz/bzip2/zstd tar and single-file xz/gzip/bzip2. RAR/7z reading is available when libarchive supports the archive's format; encrypted archives or nested formats requiring random access may fail with a clear error. MTP access uses libmtp; downloaded previews and archives are private temporary files, never an implicit network index.
 
 An Arch package recipe is included (`makepkg --syncdeps` only if you choose to install dependencies).
+
+## License
+
+Original MyFM code and artwork are licensed under the [MIT License](LICENSE).
+External libraries and system-provided theme icons remain under their
+respective licenses.
