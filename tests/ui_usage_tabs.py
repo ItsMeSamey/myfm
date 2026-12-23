@@ -1,5 +1,5 @@
 """Private same-user launcher IPC opens an analysis tab in the existing window."""
-import os,pathlib,subprocess,tempfile,time
+import os,pathlib,socket,subprocess,tempfile,time
 root=pathlib.Path(__file__).resolve().parents[1]
 def exercise(long_runtime=False):
  with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='usage-ipc-') as d:
@@ -12,6 +12,15 @@ def exercise(long_runtime=False):
    end=time.monotonic()+5
    while not (runtime/'myfm-usage.sock').exists() and proc.poll() is None and time.monotonic()<end:time.sleep(.025)
    assert (runtime/'myfm-usage.sock').exists(),'private usage IPC not listening'
+   # Oversized same-user request must be disconnected, not buffer arbitrary
+   # data or poison the subsequent legitimate launcher connection.
+   fd=os.open(runtime,os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC)
+   try:
+    with socket.socket(socket.AF_UNIX) as bad:
+     bad.settimeout(3);bad.connect(f'/proc/self/fd/{fd}/myfm-usage.sock')
+     try:bad.sendall(b'x'*8192);assert bad.recv(1)==b''
+     except (BrokenPipeError,ConnectionResetError):pass
+   finally:os.close(fd)
    forwarded=subprocess.run([root/'build/myfm','--usage',folder],env=env,capture_output=True,timeout=5);assert forwarded.returncode==0,forwarded.stderr
    out,err=proc.communicate(timeout=12);assert proc.returncode==0,(proc.returncode,err)
   finally:
