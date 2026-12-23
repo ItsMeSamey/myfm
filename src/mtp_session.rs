@@ -132,6 +132,19 @@ impl Device {
                 "MTP operation failed; no partial listing or automatic transfer retry".into(),
             ));
         }
+        if op == 0 {
+            // Unique, ordinary IDs are a prerequisite for stable handle
+            // admission. Never expose an ambiguous listing from a device.
+            let mut ids = Vec::new();
+            ids.try_reserve_exact(rows.entries.len()).map_err(|_| rejected("Cannot validate MTP directory handles"))?;
+            ids.extend(rows.entries.iter().map(|entry| entry.reserved));
+            ids.sort_unstable();
+            if ids.first() == Some(&0) || ids.last() == Some(&ROOT)
+                || ids.windows(2).any(|pair| pair[0] == pair[1])
+            {
+                return Err(rejected("MTP directory returned invalid or duplicate object handles"));
+            }
+        }
         Ok(rows)
     }
 }
@@ -154,7 +167,7 @@ struct Admission {
     visited: HashMap<(u32, u32), u32>,
     latest: Option<(u32, u32)>,
     folders: Vec<u32>,
-    files: Vec<u32>,
+    files: Vec<(u32, u64)>,
 }
 impl Admission {
     fn allowed_dir(&self, ids: &[u32]) -> bool {
@@ -214,8 +227,7 @@ impl Admission {
         }
         self.folders.sort_unstable();
         self.folders.dedup();
-        self.files.sort_unstable();
-        self.files.dedup();
+        self.files.sort_unstable_by_key(|entry| entry.0);
         // Remove visited immediate children that disappeared from this listing.
         self.visited.retain(|&(s, child), &mut p| {
             s != storage || p != parent || self.folders.binary_search(&child).is_ok()
@@ -238,10 +250,12 @@ impl Admission {
         }
         self.latest = Some((storage, parent));
     }
-    fn allowed_get(&self, ids: &[u32]) -> bool {
-        ids.len() == 4
-            && self.latest.is_some_and(|(s, _)| s == ids[2])
-            && self.files.binary_search(&ids[3]).is_ok()
+    fn admitted_size(&self, ids: &[u32]) -> Option<u64> {
+        if ids.len() != 4 || !self.latest.is_some_and(|(s, _)| s == ids[2]) {
+            return None;
+        }
+        self.files.binary_search_by_key(&ids[3], |entry| entry.0)
+            .ok().map(|i| self.files[i].1)
     }
     fn allowed_put(&self, ids: &[u32]) -> bool {
         ids.len() >= 3 && self.allowed_dir(ids) && self.latest == Some((ids[2], Self::parent(ids)))
@@ -256,7 +270,7 @@ impl Drop for Stage {
 fn rejected(s: impl Into<String>) -> (u32, String) {
     (ERROR, s.into())
 }
-fn download(device: &Device, ids: &[u32], dest: &Path, stage: &Path) -> Result<(), (u32, String)> {
+fn download(device: &Device, ids: &[u32], expected: u64, dest: &Path, stage: &Path) -> Result<(), (u32, String)> {
     // Stage is a caller-tracked unique sibling so a killed worker cannot leave
     // a partial user-visible file. Neither local existing file is overwritten.
     let private = stage
@@ -288,6 +302,17 @@ fn download(device: &Device, ids: &[u32], dest: &Path, stage: &Path) -> Result<(
         .map_err(|e| rejected(e.to_string()))?;
     let stage = Stage(stage.to_path_buf());
     device.request(ids[2], ids[3], 1, file.as_raw_fd(), None, 0)?;
+    let actual = file.metadata().map_err(|e| rejected(e.to_string()))?.len();
+    // libmtp permits partially populated metadata (zero), and PTP's 32-bit
+    // maximum is also the large-object size placeholder. Preserve those
+    // legitimate unknown-size transfers, but never publish a known mismatch.
+    if expected != 0 && expected != u32::MAX as u64 && expected != u64::MAX
+        && actual != expected
+    {
+        return Err(rejected(format!(
+            "MTP download size changed or is incomplete (expected {expected}, received {actual} bytes); refresh the device folder"
+        )));
+    }
     drop(file);
     super::archive::publish(&stage.0, dest).map_err(rejected)
 }
@@ -298,15 +323,20 @@ fn upload(device: &Device, ids: &[u32], path: &Path) -> Result<(), (u32, String)
             .as_bytes(),
     )
     .map_err(|_| rejected("Invalid upload name"))?;
-    let file = OpenOptions::new()
+    // Inspect and pin a regular inode before opening for I/O. O_NONBLOCK
+    // alone does not make a device-node open safe; retain no-symlink policy.
+    let pinned = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
         .map_err(|e| rejected(e.to_string()))?;
-    let metadata = file.metadata().map_err(|e| rejected(e.to_string()))?;
+    let metadata = pinned.metadata().map_err(|e| rejected(e.to_string()))?;
     if !metadata.is_file() {
         return Err(rejected("Only regular files can be uploaded"));
     }
+    let file = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
+        .map_err(|e| rejected(e.to_string()))?;
+    drop(pinned);
     device.request(
         ids[2],
         Admission::parent(ids),
@@ -402,21 +432,35 @@ pub fn run(mount: &str) -> Result<(), String> {
                 .ok_or_else(|| rejected("MTP request belongs to a different or invalid session"))?;
             match op {
                 "scan" if admission.allowed_dir(&ids) => {
-                    let rows = device.request(
+                    let rows = match device.request(
                         *ids.get(2).unwrap_or(&0),
                         Admission::parent(&ids),
                         0,
                         -1,
                         None,
                         0,
-                    )?;
+                    ) {
+                        Ok(rows) => rows,
+                        Err(error) => {
+                            // Failed refresh of the very listing from which
+                            // transfers are admitted makes those receipts stale.
+                            if ids.len()==2 || admission.latest==Some((ids[2],Admission::parent(&ids))) {
+                                admission.latest=None;
+                                admission.folders.clear();
+                                admission.files.clear();
+                            }
+                            return Err(error);
+                        }
+                    };
                     admission.update(&ids, &rows);
                     Ok(Some(rows))
                 }
-                "get" if admission.allowed_get(&ids) => {
+                "get" => {
+                    let expected=admission.admitted_size(&ids).ok_or_else(|| rejected("MTP file not admitted in this session; open its folder again"))?;
                     download(
                         &device,
                         &ids,
+                        expected,
                         Path::new(request["path"].as_str().unwrap_or("")),
                         Path::new(request["stage"].as_str().unwrap_or("")),
                     )?;

@@ -171,12 +171,16 @@ fn raw_name(name: &str) -> Option<String> {
     }
     None
 }
+fn below(path: &str, ancestor: &str) -> bool {
+    !ancestor.is_empty() && path.strip_prefix(ancestor).is_some_and(|rest| rest.starts_with('/'))
+}
 struct Reader {
     a: *mut c_void,
     _file: Option<File>,
     _source: Option<Box<Nested>>,
     raw: Option<String>,
     skipped: usize,
+    seen: usize,
 }
 struct Nested {
     parent: Reader,
@@ -236,6 +240,7 @@ impl Reader {
             _source: None,
             raw,
             skipped: 0,
+            seen: 0,
         };
         if unsafe { archive_read_support_filter_all(a) } < WARN
             || unsafe { archive_read_support_format_all(a) } < WARN
@@ -312,6 +317,10 @@ impl Reader {
             if status != 0 || e.is_null() {
                 return Err(self.error("Cannot read archive entry"));
             }
+            self.seen += 1;
+            if self.seen > MAX_MEMBERS {
+                return Err("Archive entry limit reached".into());
+            }
             let name = unsafe { archive_entry_pathname(e) };
             if name.is_null() {
                 self.skipped += 1;
@@ -355,14 +364,13 @@ impl Reader {
         }
     }
     fn find(&mut self, name: &str) -> Result<Header, String> {
-        let mut count = 0;
         while let Some(h) = self.next()? {
-            count += 1;
-            if count > MAX_MEMBERS {
-                return Err("Archive entry limit reached".into());
+            if h.path == name {
+                if h.regular { return Ok(h); }
+                return Err("Archive member is not a regular file".into());
             }
-            if h.path == name && h.regular {
-                return Ok(h);
+            if below(&h.path, name) || (h.regular && below(name, &h.path)) {
+                return Err("Archive file/directory path conflict".into());
             }
         }
         Err("Archive member not found or not a regular file".into())
@@ -387,14 +395,12 @@ impl Reader {
         }
     }
     fn unique_remaining(&mut self, name: &str) -> Result<(), String> {
-        let mut count = 0;
         while let Some(h) = self.next()? {
-            count += 1;
-            if count > MAX_MEMBERS {
-                return Err("Archive entry limit reached".into());
-            }
             if h.path == name {
                 return Err("Duplicate archive member".into());
+            }
+            if below(&h.path, name) || (h.regular && below(name, &h.path)) {
+                return Err("Archive file/directory path conflict".into());
             }
         }
         Ok(())
@@ -441,13 +447,14 @@ pub fn scan(uri: &str) -> Result<(), String> {
     let mut entries: BTreeMap<String, Header> = BTreeMap::new();
     let mut explicit = HashSet::new();
     let mut exists = prefix.is_empty();
-    let mut count = 0usize;
+    let mut explicit_dir = false;
     while let Some(h) = r.next()? {
-        count += 1;
-        if count > MAX_MEMBERS {
-            return Err("Archive entry limit reached".into());
+        if h.regular && (h.path == loc.member || below(&loc.member, &h.path)) {
+            return Err("Archive file/directory path conflict".into());
         }
         if h.path == loc.member && h.dir {
+            if explicit_dir { return Err("Duplicate archive directory".into()); }
+            explicit_dir = true;
             exists = true;
             continue;
         }
@@ -474,14 +481,14 @@ pub fn scan(uri: &str) -> Result<(), String> {
             child.regular = false;
             child.size = 0;
         }
-        entries
-            .entry(name.to_owned())
-            .and_modify(|o| {
-                if child.dir && !o.dir {
-                    *o = child.clone()
+        match entries.entry(name.to_owned()) {
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                if entry.get().dir != child.dir {
+                    return Err("Archive file/directory path conflict".into());
                 }
-            })
-            .or_insert(child);
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => { entry.insert(child); }
+        }
     }
     r.finish()?;
     if !exists {
@@ -624,17 +631,18 @@ pub fn extract(uri: &str, dest: &Path) -> Result<(), String> {
     } else {
         format!("{}/", loc.member)
     };
-    let mut count = 0usize;
+    let mut explicit_dir = false;
     let mut found = prefix.is_empty();
     let mut remaining = MAX_EXTRACT_BYTES.min(available(&stage.0));
     let mut scratch = vec![0; BLOCK];
     let mut dirs = HashSet::new();
     while let Some(h) = r.next()? {
-        count += 1;
-        if count > MAX_MEMBERS {
-            return Err("Archive entry limit reached".into());
+        if h.regular && (h.path == loc.member || below(&loc.member, &h.path)) {
+            return Err("Archive file/directory path conflict".into());
         }
         if h.path == loc.member && h.dir {
+            if explicit_dir { return Err("Duplicate archive directory".into()); }
+            explicit_dir = true;
             found = true;
             continue;
         }
@@ -673,6 +681,39 @@ pub fn extract(uri: &str, dest: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn budget_counts_skipped_headers() {
+        // Two minimal USTAR regular headers. Start one below the bound;
+        // the unsafe first header must count even though next() skips it.
+        fn header(name: &[u8]) -> [u8; 512] {
+            let mut h = [0u8; 512];
+            h[..name.len()].copy_from_slice(name);
+            h[100..108].copy_from_slice(b"0000600\0");
+            h[108..116].copy_from_slice(b"0000000\0");
+            h[116..124].copy_from_slice(b"0000000\0");
+            h[124..136].copy_from_slice(b"00000000000\0");
+            h[136..148].copy_from_slice(b"00000000000\0");
+            h[148..156].fill(b' ');
+            h[156] = b'0';
+            h[257..263].copy_from_slice(b"ustar\0");
+            h[263..265].copy_from_slice(b"00");
+            let checksum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+            h[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+            h
+        }
+        fs::create_dir_all(".tmp").unwrap();
+        let stage = staging(Path::new(".tmp/archive-budget-fixture")).unwrap();
+        let path = stage.0.join("headers.tar");
+        let mut file = create_file(&path).unwrap();
+        file.write_all(&header(b"../unsafe")).unwrap();
+        file.write_all(&header(b"safe")).unwrap();
+        file.write_all(&[0; 1024]).unwrap();
+        drop(file);
+        let mut r = Reader::local(&path).unwrap();
+        r.seen = MAX_MEMBERS - 1;
+        assert!(r.next().err().unwrap().contains("entry limit"));
+        assert_eq!(r.skipped, 1);
+    }
     #[test]
     fn uri_validates_paths() {
         let p = parse("archive:/%2Ftmp%2Fa.zip!/dir%2Finner.zip!/hello%20world").unwrap();

@@ -10,7 +10,7 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp', prefix='mtp-session-') as tmp:
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-static int opens,uploaded,closed;static char bytes[4096];static size_t length;static LIBMTP_error_t error;static int failed;
+static int opens,uploaded,closed,folder_calls;static char bytes[4096];static size_t length;static LIBMTP_error_t error;static int failed;
 void LIBMTP_Init(void){puts("native init noise");}
 LIBMTP_error_number_t LIBMTP_Detect_Raw_Devices(LIBMTP_raw_device_t **raw,int *count){*raw=calloc(1,sizeof(**raw));*count=1;(*raw)->bus_location=99;(*raw)->devnum=2;return LIBMTP_ERROR_NONE;}
 LIBMTP_mtpdevice_t *LIBMTP_Open_Raw_Device_Uncached(LIBMTP_raw_device_t *r){(void)r;if(++opens!=1)return NULL;puts("one native session opened");return calloc(1,sizeof(LIBMTP_mtpdevice_t));}
@@ -21,19 +21,27 @@ void LIBMTP_Dump_Errorstack(LIBMTP_mtpdevice_t*d){(void)d;puts("actual native re
 int LIBMTP_Get_Storage(LIBMTP_mtpdevice_t*d,int sort){(void)sort;if(!d->storage)d->storage=calloc(1,sizeof(*d->storage));d->storage->id=7;d->storage->StorageDescription="Fixture storage";d->storage->MaxCapacity=123456;return 0;}
 int LIBMTP_Get_Children(LIBMTP_mtpdevice_t*d,uint32_t storage,uint32_t parent,uint32_t **handles){(void)d;*handles=NULL;if(storage!=7)return -1;
  if(parent==LIBMTP_FILES_AND_FOLDERS_ROOT){*handles=malloc(4);(*handles)[0]=11;return 1;}
+ if(parent==11&&(getenv("MYFM_MTP_DUPLICATE")||(getenv("MYFM_MTP_DUPLICATE_AFTER")&&++folder_calls==2))){*handles=malloc(3*4);(*handles)[0]=12;(*handles)[1]=43;(*handles)[2]=43;return 3;}
  if(parent==11){*handles=malloc((uploaded?3:2)*4);(*handles)[0]=12;(*handles)[1]=43;if(uploaded)(*handles)[2]=55;return uploaded?3:2;}
  if(parent==12)return 0;return -1;}
 LIBMTP_file_t *LIBMTP_new_file_t(void){return calloc(1,sizeof(LIBMTP_file_t));}
 void LIBMTP_destroy_file_t(LIBMTP_file_t*f){free(f->filename);free(f);}
 LIBMTP_file_t *LIBMTP_Get_Filemetadata(LIBMTP_mtpdevice_t*d,uint32_t id){(void)d;LIBMTP_file_t*f=LIBMTP_new_file_t();f->item_id=id;
  if(id==11||id==12){f->filename=strdup(id==11?"Owned":"Empty");f->filetype=LIBMTP_FILETYPE_FOLDER;}
- else if(id==43){f->filename=strdup("日本語.txt");f->filetype=LIBMTP_FILETYPE_TEXT;f->filesize=4;}
+ else if(id==43){f->filename=strdup("日本語.txt");f->filetype=LIBMTP_FILETYPE_TEXT;f->filesize=4;
+ if(getenv("MYFM_MTP_ZERO")||getenv("MYFM_MTP_UNKNOWN_ZERO"))f->filesize=0;
+ if(getenv("MYFM_MTP_UNKNOWN_32"))f->filesize=UINT32_MAX;
+ if(getenv("MYFM_MTP_UNKNOWN_64"))f->filesize=UINT64_MAX;
+ }
  else if(id==55&&uploaded){f->filename=strdup("upload.bin");f->filesize=length;f->filetype=LIBMTP_FILETYPE_UNKNOWN;}
  else{free(f);return NULL;}return f;}
 int LIBMTP_Send_File_From_File_Descriptor(LIBMTP_mtpdevice_t*d,int fd,LIBMTP_file_t*f,LIBMTP_progressfunc_t cb,void const*ctx){(void)d;(void)cb;(void)ctx;if(uploaded||f->parent_id!=11||f->storage_id!=7||strcmp(f->filename,"upload.bin"))return -1;ssize_t n=read(fd,bytes,sizeof(bytes));if(n<0)return -1;length=n;uploaded=1;f->item_id=55;puts("single upload committed");return 0;}
 int LIBMTP_Get_File_To_File_Descriptor(LIBMTP_mtpdevice_t*d,uint32_t id,int fd,LIBMTP_progressfunc_t cb,void const*ctx){(void)d;
  if(getenv("MYFM_MTP_FAIL_GET")){write(fd,"partial",7);failed=1;error.errornumber=LIBMTP_ERROR_USB_LAYER;return -1;}
  if(getenv("MYFM_MTP_SLOW_GET")){write(fd,"partial",7);for(int i=0;i<100;i++){usleep(10000);if(cb&&cb(i,100,ctx))return -1;}return -1;}
+ if(getenv("MYFM_MTP_SHORT_GET")){write(fd,"te",2);return 0;}
+ if(getenv("MYFM_MTP_LONG_GET")){write(fd,"testing",7);return 0;}
+ if(getenv("MYFM_MTP_ZERO"))return 0;
  if(id==43)return write(fd,"test",4)==4?0:-1;
  if(id==55&&uploaded)return write(fd,bytes,length)==(ssize_t)length?0:-1;return -1;}
 ''')
@@ -58,10 +66,10 @@ int LIBMTP_Get_File_To_File_Descriptor(LIBMTP_mtpdevice_t*d,uint32_t id,int fd,L
             size,mtime,off,length,flags,obj=struct.unpack_from('<QqIIII',data,4+32*i)
             out[arena[off:off+length].decode()]=(size,flags,obj)
         return out
-    def visit(proc):
+    def visit(proc,expected=4):
         assert rows(call(proc,'scan','mtp:/99/2'))['Fixture storage'][2]==7
         assert rows(call(proc,'scan','mtp:/99/2/7'))['Owned'][2]==11
-        assert rows(call(proc,'scan','mtp:/99/2/7/11'))['日本語.txt']==(4,0,43)
+        assert rows(call(proc,'scan','mtp:/99/2/7/11'))['日本語.txt']==(expected,0,43)
     def stage(name):
         d=p/f'.myfm-mtp-{name}';d.mkdir(mode=0o700);return d/'payload.part'
     proc=start()
@@ -74,11 +82,68 @@ int LIBMTP_Get_File_To_File_Descriptor(LIBMTP_mtpdevice_t*d,uint32_t id,int fd,L
         call(proc,'scan','mtp:/99/2/7/11') # visited parent remains admitted
         local=p/'upload.bin';local.write_bytes(b'owned fixture\0\xff')
         call(proc,'put','mtp:/99/2/7/11/12',status=1,path=str(local)) # not current folder
+        # Reject special and symlink local inputs before any transfer.
+        fifo=p/'blocked-upload';os.mkfifo(fifo,0o600)
+        link=p/'linked-upload';link.symlink_to(local)
+        for forbidden in (fifo,link,p):
+            rejected=call(proc,'put','mtp:/99/2/7/11',status=1,path=str(forbidden))
+            assert b'Only regular files' in rejected,rejected
         call(proc,'put','mtp:/99/2/7/11',path=str(local))
         assert rows(call(proc,'scan','mtp:/99/2/7/11'))['upload.bin'][2]==55
         dest=p/'download.bin';st=stage('ok');call(proc,'get','mtp:/99/2/7/55',path=str(dest),stage=str(st));assert dest.read_bytes()==local.read_bytes() and not st.exists()
         call(proc,'get','mtp:/99/2/7/55',status=1,path=str(dest),stage=str(stage('existing')));assert dest.read_bytes()==local.read_bytes()
         proc.stdin.close();assert proc.wait(timeout=5)==0;log=proc.stderr.read();assert log.count(b'one native session opened')==1 and log.count(b'one native session closed')==1 and log.count(b'single upload committed')==1,log
+    finally:
+        if proc.poll() is None:proc.kill();proc.wait()
+    # libmtp may report success even when a defective device returned fewer
+    # or more bytes than a known-size listing. No destination may be published.
+    for flag in ('MYFM_MTP_SHORT_GET','MYFM_MTP_LONG_GET'):
+        proc=start(**{flag:'1'})
+        try:
+            visit(proc);dest=p/(flag+'.bin');st=stage(flag)
+            msg=call(proc,'get','mtp:/99/2/7/43',status=1,path=str(dest),stage=str(st))
+            assert b'expected 4' in msg and not dest.exists() and not st.exists(),msg
+            # No transfer retry or session reopen; caller can still refresh.
+            call(proc,'scan','mtp:/99/2/7/11')
+            proc.stdin.close();assert proc.wait(timeout=5)==0
+        finally:
+            if proc.poll() is None:proc.kill();proc.wait()
+    # Zero-length files and partial/placeholder metadata are not falsely
+    # rejected. In the unknown-size case native success is all that is known.
+    for flag,expected,data in (
+        ('MYFM_MTP_ZERO',0,b''),('MYFM_MTP_UNKNOWN_ZERO',0,b'test'),
+        ('MYFM_MTP_UNKNOWN_32',2**32-1,b'test'),('MYFM_MTP_UNKNOWN_64',2**64-1,b'test')):
+        proc=start(**{flag:'1'})
+        try:
+            visit(proc,expected);dest=p/(flag+'.bin');st=stage(flag)
+            call(proc,'get','mtp:/99/2/7/43',path=str(dest),stage=str(st))
+            assert dest.read_bytes()==data and not st.exists()
+            proc.stdin.close();assert proc.wait(timeout=5)==0
+        finally:
+            if proc.poll() is None:proc.kill();proc.wait()
+    proc=start(MYFM_MTP_DUPLICATE='1')
+    try:
+        call(proc,'scan','mtp:/99/2');call(proc,'scan','mtp:/99/2/7')
+        msg=call(proc,'scan','mtp:/99/2/7/11',status=1)
+        assert b'duplicate object handles' in msg,msg
+        dest=p/'ambiguous.bin';st=stage('ambiguous')
+        call(proc,'get','mtp:/99/2/7/43',status=1,path=str(dest),stage=str(st))
+        assert not dest.exists() and not st.exists()
+        proc.stdin.close();assert proc.wait(timeout=5)==0
+    finally:
+        if proc.poll() is None:proc.kill();proc.wait()
+    proc=start(MYFM_MTP_DUPLICATE_AFTER='1')
+    try:
+        visit(proc)
+        call(proc,'scan','mtp:/99/2/7/11',status=1)
+        dest=p/'stale-after-refresh.bin';st=stage('stale-after-refresh')
+        call(proc,'get','mtp:/99/2/7/43',status=1,path=str(dest),stage=str(st))
+        assert not dest.exists() and not st.exists()
+        # A fresh valid scan restores admission, without reopening the device.
+        call(proc,'scan','mtp:/99/2/7/11')
+        call(proc,'get','mtp:/99/2/7/43',path=str(dest),stage=str(st))
+        assert dest.read_bytes()==b'test'
+        proc.stdin.close();assert proc.wait(timeout=5)==0
     finally:
         if proc.poll() is None:proc.kill();proc.wait()
     proc=start(MYFM_MTP_FAIL_GET='1')

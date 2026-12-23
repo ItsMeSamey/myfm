@@ -66,6 +66,31 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='archive-') as tmp:
  assert command('scan',uri(duplicate),check=False).returncode!=0
  assert command('archive-member',uri(duplicate,'same'),d/'dup-result',check=False).returncode!=0 and not (d/'dup-result').exists()
  assert command('archive-extract',uri(duplicate),d/'dup-dir',check=False).returncode!=0 and not (d/'dup-dir').exists()
+ # A file and its own descendant cannot coexist as one virtual directory
+ # entry. Reject both metadata orderings and every direct/nested path.
+ for reverse in (False,True):
+  conflict=d/f'conflict-{reverse}.zip'
+  records=[('file','file'),('file/inside','child')]
+  if reverse:records.reverse()
+  with zipfile.ZipFile(conflict,'w') as z:
+   for name,content in records:z.writestr(name,content)
+  nested_conflict=d/f'nested-conflict-{reverse}.zip'
+  with zipfile.ZipFile(nested_conflict,'w') as z:z.write(conflict,'conflict.zip')
+  for virtual in (uri(conflict),uri(nested_conflict,'conflict.zip')+'!/'):
+   for suffix in ('','file'):
+    assert command('scan',virtual+enc(suffix),check=False).returncode!=0
+   for suffix in ('file','file/inside'):
+    out=d/f'conflict-preview-{reverse}'
+    assert command('archive-member',virtual+enc(suffix),out,check=False).returncode!=0 and not out.exists()
+   out=d/f'conflict-extract-{reverse}'
+   assert command('archive-extract',virtual+enc('file'),out,check=False).returncode!=0 and not out.exists()
+ # Valid component prefixes remain distinct; an explicit directory after
+ # an implicit one is legal, and its own file is still readable.
+ normal=d/'prefix-ok.zip'
+ with zipfile.ZipFile(normal,'w') as z:
+  z.writestr('alpha/child','ok');z.writestr('alpha/','');z.writestr('alphabet','separate')
+ assert scan(uri(normal))=={'alpha':(True,0),'alphabet':(False,8)}
+ out=d/'prefix-member';command('archive-member',uri(normal,'alpha/child'),out);assert out.read_bytes()==b'ok'
  # Corrupt compressed payload fails without publishing partial data.
  corrupt=d/'corrupt.zip'
  with zipfile.ZipFile(corrupt,'w',compression=zipfile.ZIP_STORED) as z:z.writestr('corrupt.txt','unique-content-crc')
