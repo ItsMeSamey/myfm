@@ -1,0 +1,730 @@
+mod rename;
+mod search;
+mod trash;
+mod undo;
+mod usage;
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::{self, Read, Write},
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::{Path, PathBuf},
+    process::{Command, ExitCode},
+};
+#[repr(C)]
+struct Entry {
+    size: u64,
+    mtime: i64,
+    offset: u32,
+    len: u32,
+    flags: u32,
+    reserved: u32,
+}
+unsafe extern "C" {
+    fn mtp_run(
+        bus: u32,
+        dev: u32,
+        storage: u32,
+        parent: u32,
+        op: *const libc::c_char,
+        path: *const libc::c_char,
+        emit: extern "C" fn(*mut libc::c_void, *const libc::c_char, u64, i64, u32, u32),
+        ctx: *mut libc::c_void,
+    ) -> i32;
+}
+extern "C" fn mtp_emit(
+    ctx: *mut libc::c_void,
+    name: *const libc::c_char,
+    size: u64,
+    mtime: i64,
+    flags: u32,
+    id: u32,
+) {
+    let (entries, names) = unsafe { &mut *(ctx as *mut (Vec<Entry>, Vec<u8>)) };
+    let bytes = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
+    entries.push(Entry {
+        size,
+        mtime,
+        offset: names.len() as u32,
+        len: bytes.len() as u32,
+        flags,
+        reserved: id,
+    });
+    names.extend_from_slice(bytes);
+}
+fn mtp(op: &str, uri: &str, dest: &str) -> Result<(), String> {
+    let ids: Vec<u32> = uri
+        .trim_start_matches("mtp:/")
+        .split('/')
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    let get = |i: usize, default: u32| ids.get(i).copied().unwrap_or(default);
+    let mut data: (Vec<Entry>, Vec<u8>) = (Vec::new(), Vec::new());
+    let op = std::ffi::CString::new(op).unwrap();
+    let dest = std::ffi::CString::new(dest).map_err(|e| e.to_string())?;
+    if unsafe {
+        mtp_run(
+            get(0, 0),
+            get(1, 0),
+            get(2, 0),
+            if ids.len() > 3 {
+                *ids.last().unwrap()
+            } else {
+                u32::MAX
+            },
+            op.as_ptr(),
+            dest.as_ptr(),
+            mtp_emit,
+            &mut data as *mut _ as *mut _,
+        )
+    } != 0
+    {
+        return Err("MTP device unavailable or transfer failed".into());
+    }
+    if op.to_bytes() == b"detect" {
+        let result:Vec<_>=data.0.iter().map(|e|json!({"label":String::from_utf8_lossy(&data.1[e.offset as usize..(e.offset+e.len) as usize]),"mount":format!("mtp:/{}/{}",e.size,e.mtime),"path":"","size":"","protected":true})).collect();
+        println!("{}", json!(result));
+        Ok(())
+    } else if op.to_bytes() == b"list" {
+        write_entries(data.0, data.1).map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    }
+}
+fn scan(path: &Path) -> io::Result<()> {
+    let mut names = Vec::new();
+    let mut entries = Vec::new();
+    for item in fs::read_dir(path)? {
+        let Ok(item) = item else { continue };
+        let name = item.file_name();
+        let bytes = name.as_bytes();
+        let Ok(meta) = item.metadata() else { continue };
+        let symlink = meta.file_type().is_symlink();
+        let flags = ((meta.is_dir()
+            || (symlink && fs::metadata(item.path()).is_ok_and(|m| m.is_dir())))
+            as u32)
+            | ((symlink as u32) << 1);
+        let offset = names.len() as u32;
+        names.extend_from_slice(bytes);
+        let mut icon_len = 0;
+        let directory = flags & 1 != 0;
+        let desktop = !directory && !symlink && meta.is_file() && bytes.ends_with(b".desktop");
+        if directory || desktop {
+            use std::os::unix::fs::OpenOptionsExt;
+            let icon_config = if directory { item.path().join(".directory") } else { item.path() };
+            if let Ok(f) = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                .open(icon_config)
+            {
+                if f.metadata().is_ok_and(|m| m.is_file()) {
+                    let mut content = String::new();
+                    if f.take(16384).read_to_string(&mut content).is_ok() {
+                        let mut group = false;
+                        for line in content.lines() {
+                            let line = line.trim();
+                            if line.starts_with('[') {
+                                group = line == "[Desktop Entry]";
+                            } else if group {
+                                if let Some(icon) = line.strip_prefix("Icon=") {
+                                    let icon = icon.trim();
+                                    if !icon.is_empty() && icon.len() < 4096 {
+                                        let resolved = if icon.contains('/') {
+                                            let base = if directory { item.path() } else { item.path().parent().unwrap_or(path).to_path_buf() };
+                                            base.join(icon).to_string_lossy().into_owned()
+                                        } else {
+                                            icon.to_owned()
+                                        };
+                                        names.extend_from_slice(resolved.as_bytes());
+                                        icon_len = resolved.len() as u32;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        entries.push(Entry {
+            size: meta.size(),
+            mtime: meta.mtime(),
+            offset,
+            len: bytes.len() as u32,
+            flags: flags | (icon_len << 8),
+            reserved: 0,
+        });
+    }
+    write_entries(entries, names)
+}
+fn write_entries(entries: Vec<Entry>, names: Vec<u8>) -> io::Result<()> {
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    out.write_all(&(entries.len() as u32).to_le_bytes())?;
+    for e in entries {
+        out.write_all(&e.size.to_le_bytes())?;
+        out.write_all(&e.mtime.to_le_bytes())?;
+        for n in [e.offset, e.len, e.flags, e.reserved] {
+            out.write_all(&n.to_le_bytes())?;
+        }
+    }
+    out.write_all(&names)
+}
+fn run(program: &str, args: &[&str]) -> Result<String, String> {
+    let o = Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !o.status.success() {
+        return Err(String::from_utf8_lossy(&o.stderr).trim().to_owned());
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+fn device_list() -> Result<Vec<Value>, String> {
+    let raw = run(
+        "lsblk",
+        &[
+            "-J",
+            "-o",
+            "PATH,TYPE,FSTYPE,LABEL,SIZE,MOUNTPOINTS,RM,TRAN",
+        ],
+    )?;
+    let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    fn walk(v: &Value, out: &mut Vec<Value>) {
+        if let Some(a) = v.as_array() {
+            for d in a {
+                let fs = d["fstype"].as_str().unwrap_or("");
+                if !fs.is_empty()
+                    && !matches!(
+                        fs,
+                        "swap" | "crypto_LUKS" | "LVM2_member" | "linux_raid_member" | "zfs_member"
+                    )
+                    && d["type"].as_str() != Some("loop")
+                {
+                    let mount = d["mountpoints"]
+                        .as_array()
+                        .and_then(|a| a.iter().find_map(Value::as_str))
+                        .unwrap_or("");
+                    let (total, used, available) = if let Ok(c) = std::ffi::CString::new(mount) {
+                        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+                        if !mount.is_empty()
+                            && unsafe { libc::statvfs(c.as_ptr(), stat.as_mut_ptr()) } == 0
+                        {
+                            let st = unsafe { stat.assume_init() };
+                            let block = st.f_frsize as u64;
+                            (
+                                st.f_blocks as u64 * block,
+                                (st.f_blocks - st.f_bfree) as u64 * block,
+                                st.f_bavail as u64 * block,
+                            )
+                        } else {
+                            (0, 0, 0)
+                        }
+                    } else {
+                        (0, 0, 0)
+                    };
+                    out.push(json!({"total":total,"used":used,"available":available,"path":d["path"],"label":d["label"].as_str().filter(|s|!s.is_empty()).map(str::to_owned).unwrap_or_else(||if mount=="/"{"Root".into()}else{format!("{} Drive",d["size"].as_str().unwrap_or(""))}),"removable":d["rm"].as_bool().unwrap_or(false)||d["tran"].as_str()==Some("usb"),"size":d["size"],"mount":mount,"protected":matches!(mount,"/"|"/boot"|"/boot/efi"|"/home"|"/home/a")}));
+                }
+                walk(&d["children"], out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&v["blockdevices"], &mut out);
+    Ok(out)
+}
+fn devices() -> Result<(), String> {
+    println!("{}", json!(device_list()?));
+    Ok(())
+}
+fn copy(src: &Path, dst: &Path) -> io::Result<()> {
+    let m = fs::symlink_metadata(src)?;
+    if m.file_type().is_symlink() {
+        return std::os::unix::fs::symlink(fs::read_link(src)?, dst);
+    }
+    if m.is_dir() {
+        fs::create_dir(dst)?;
+        for e in fs::read_dir(src)? {
+            let e = e?;
+            copy(&e.path(), &dst.join(e.file_name()))?;
+        }
+        fs::set_permissions(dst, m.permissions())?;
+        return Ok(());
+    }
+    if !m.is_file() {
+        return Err(io::Error::other("Unsupported file type"));
+    }
+    let mut input = fs::File::open(src)?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)?;
+    use std::os::fd::AsRawFd;
+    let result =
+        if unsafe { libc::ioctl(output.as_raw_fd(), 0x40049409u64, input.as_raw_fd()) } == 0 {
+            Ok(())
+        } else {
+            io::copy(&mut input, &mut output).map(|_| ())
+        };
+    if let Err(e) = result {
+        drop(output);
+        let _ = fs::remove_file(dst);
+        return Err(e);
+    }
+    fs::set_permissions(dst, m.permissions())
+}
+struct ProgressTracker {
+    files: Vec<(PathBuf, u64)>,
+    regular: bool,
+    total: u64,
+}
+impl ProgressTracker {
+    fn new(src: &Path) -> Option<Self> {
+        let meta = fs::symlink_metadata(src).ok()?;
+        if meta.is_file() {
+            return Some(Self { files: vec![], regular: true, total: meta.len() });
+        }
+        if !meta.is_dir() {
+            return Some(Self { files: vec![], regular: false, total: 0 });
+        }
+        let mut stack = vec![(src.to_path_buf(), PathBuf::new())];
+        let mut files = Vec::new();
+        let mut total = 0u64;
+        while let Some((dir, relative)) = stack.pop() {
+            for entry in fs::read_dir(&dir).ok()? {
+                let entry = entry.ok()?;
+                let kind = entry.file_type().ok()?;
+                let child = relative.join(entry.file_name());
+                if kind.is_dir() {
+                    stack.push((entry.path(), child));
+                } else if kind.is_file() {
+                    let size = entry.metadata().ok()?.len();
+                    total = total.saturating_add(size);
+                    files.push((child, size));
+                    if files.len() > 8192 { return None; }
+                }
+            }
+        }
+        Some(Self { files, regular: false, total })
+    }
+
+    fn current(&self, dest: &Path) -> u64 {
+        if self.regular {
+            return fs::symlink_metadata(dest).ok().filter(|m| m.is_file()).map_or(0, |m| m.len().min(self.total));
+        }
+        self.files.iter().map(|(relative, size)| {
+            fs::symlink_metadata(dest.join(relative)).ok().filter(|m| m.is_file()).map_or(0, |m| m.len().min(*size))
+        }).sum()
+    }
+
+    fn interval(&self) -> std::time::Duration {
+        let count = self.files.len();
+        std::time::Duration::from_millis(if self.regular { 50 } else if count > 2000 { 1000 } else if count > 300 { 500 } else { 150 })
+    }
+}
+fn transfer(src: &Path, dst: &Path, moving: bool) -> Result<(), String> {
+    transfer_progress(src, dst, moving, std::time::Duration::from_secs(1), |_| {})
+}
+fn transfer_progress(src: &Path,dst:&Path,moving:bool,interval:std::time::Duration,mut progress:impl FnMut(&Path))->Result<(),String>{
+    if dst
+        .parent()
+        .and_then(|p| p.canonicalize().ok())
+        .is_some_and(|p| src.canonicalize().is_ok_and(|s| p.starts_with(s)))
+    {
+        return Err("Cannot copy into itself".into());
+    }
+    // GNU coreutils handles cross-device moves, sparse files, metadata and no-clobber.
+    let program = if moving { "mv" } else { "cp" };
+    let mut cmd = Command::new(program);
+    if moving {
+        cmd.args(["--update=none-fail", "--no-target-directory"]);
+    } else {
+        cmd.args([
+            "-a",
+            "--reflink=auto",
+            "--update=none-fail",
+            "--no-target-directory",
+        ]);
+    }
+    if fs::symlink_metadata(dst).is_ok() {
+        return Err(format!("Destination exists: {}", dst.display()));
+    }
+    let mut child=cmd.arg("--").arg(src).arg(dst).spawn().map_err(|e|e.to_string())?;
+    let mut next_report=std::time::Instant::now();
+    let status=loop {
+        if let Some(status)=child.try_wait().map_err(|e|e.to_string())? {break status;}
+        if std::time::Instant::now()>=next_report {
+            progress(dst);
+            next_report=std::time::Instant::now()+interval;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    };
+    if !status.success()
+        || !dst.symlink_metadata().is_ok()
+        || (moving && src.symlink_metadata().is_ok())
+    {
+        return Err("Transfer failed or destination exists".into());
+    }
+    Ok(())
+}
+fn batch(op: &str, dest: &str, paths: &[String]) -> Result<(), String> {batch_impl(op,dest,paths,false)}
+fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool)->Result<(),String>{
+    let trackers:Vec<Option<ProgressTracker>>=if bytes&&(op=="copy"||op=="move"){
+        let target_dev=fs::metadata(dest).ok().map(|m|m.dev());
+        paths.iter().map(|p|{
+            if op=="move"&&target_dev.is_some()&&fs::symlink_metadata(p).ok().map(|m|m.dev())==target_dev {
+                None // Same-filesystem rename is normally instantaneous.
+            } else {
+                ProgressTracker::new(Path::new(p))
+            }
+        }).collect()
+    }else{Vec::new()};
+    let sizes:Vec<u64>=trackers.iter().map(|t|t.as_ref().map_or(0,|t|t.total)).collect();
+    let total:u64=if trackers.iter().all(Option::is_some){sizes.iter().sum()}else{0};
+    let mut done=0u64;
+    let mut errors = Vec::new();
+    for (i, p) in paths.iter().enumerate() {
+        let result = match op {
+            "copy" | "move" => {
+                let src = Path::new(p);
+                match src.file_name() {
+                    Some(n) => {
+                        let tracker=trackers.get(i).and_then(Option::as_ref);
+                        let interval=tracker.map_or(std::time::Duration::from_secs(1),ProgressTracker::interval);
+                        let mut last_report=None;
+                        transfer_progress(src,&Path::new(dest).join(n),op=="move",interval,|target|{
+                            if let Some(tracker)=tracker.filter(|_|total>0){
+                                let current=done+tracker.current(target);
+                                if last_report!=Some(current){
+                                    println!("bytes {} {}",current,total);
+                                    let _=io::stdout().flush();
+                                    last_report=Some(current);
+                                }
+                            }
+                        })
+                    },
+                    None => Err("Invalid source".into()),
+                }
+            }
+            "trash" => {
+                if bytes {
+                    match trash::move_record(p)? {
+                        Some((file,identity)) => {
+                            println!("undo-trash {}",json!({"from":file,"to":p,"identity":identity}));
+                            Ok(())
+                        }
+                        None => Ok(()),
+                    }
+                } else { run("gio", &["trash", "--", p]).map(|_| ()) }
+            }
+            "restore" | "trash-delete" => trash::change(op, p),
+            _ => Err("Unknown operation".into()),
+        };
+        let success=result.is_ok();
+        if let Err(e) = result {
+            errors.push(format!("{p}: {e}"));
+        }
+        if success{done+=sizes.get(i).copied().unwrap_or(0);}
+        if success && bytes && op == "move" {
+            let src=Path::new(p);
+            if let Some(name)=src.file_name() {
+                let moved=Path::new(dest).join(name);
+                if let Ok(identity)=undo::identity(&moved) {
+                    println!("undo {}",json!({"from":moved.to_string_lossy(),"to":p,"identity":identity}));
+                }
+            }
+        }
+        if success && bytes && op == "copy" {
+            let src=Path::new(p);
+            if let Some(name)=src.file_name() {
+                let copied=Path::new(dest).join(name);
+                if let Ok(meta)=fs::symlink_metadata(&copied) {
+                    if (meta.is_file()||meta.file_type().is_symlink()) && let Ok(identity)=undo::identity(&copied) {
+                        println!("undo-copy {}",json!({"from":copied.to_string_lossy(),"identity":identity}));
+                    }
+                }
+            }
+        }
+        if bytes&&total>0{println!("bytes {} {}",done,total);}
+        println!("{} {}", i + 1, paths.len());
+        let _ = io::stdout().flush();
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+fn main() -> ExitCode {
+    let a: Vec<String> = env::args().collect();
+    let result = (|| -> Result<(), String> {
+        let arg = |i: usize| {
+            a.get(i)
+                .map(String::as_str)
+                .ok_or("Missing argument".to_string())
+        };
+        let ioerr = |e: io::Error| e.to_string();
+        match arg(1)? {
+            "scan" => {
+                let p = arg(2)?;
+                if p.starts_with("mtp:/") {
+                    mtp("list", p, "")
+                } else {
+                    scan(Path::new(p)).map_err(ioerr)
+                }
+            }
+            "mtp-detect" => mtp("detect", "", ""),
+            "mtp-get" => mtp("get", arg(2)?, arg(3)?),
+            "mtp-put" => mtp("put", arg(2)?, arg(3)?),
+            "devices" => devices(),
+            "usage" => usage::scan(Path::new(arg(2)?)).map_err(ioerr),
+            "bulk-rename-preview" | "bulk-rename" => {
+                rename::run(&a[3..], arg(2)?, arg(1)? == "bulk-rename-preview")
+            }
+            "trash-list" => {
+                trash::list();
+                Ok(())
+            }
+            "restore" | "trash-delete" => trash::change(arg(1)?, arg(2)?),
+            "trash-empty" => trash::empty(),
+            "trash-watch" => {
+                trash::watch_paths();
+                Ok(())
+            }
+            "mount" | "unmount" => {
+                let op = arg(1)?;
+                let dev = arg(2)?;
+                if !dev.starts_with("/dev/") {
+                    return Err("Invalid device".into());
+                }
+                if op == "unmount"
+                    && device_list()?
+                        .iter()
+                        .any(|d| d["path"] == dev && d["protected"] == true)
+                {
+                    return Err("Protected system mount".into());
+                }
+                print!("{}", run("udisksctl", &[op, "-b", dev])?);
+                Ok(())
+            }
+            "mkdir" => fs::create_dir(arg(2)?).map_err(ioerr),
+            "search-session" => search::session(Path::new(arg(2)?)),
+            "search" => {
+                let root = arg(2)?;
+                let query = arg(3)?;
+                use fuzzy_matcher::{skim::SkimMatcherV2,FuzzyMatcher};
+                use std::{collections::BinaryHeap,cmp::Reverse};
+                let matcher=SkimMatcherV2::default().smart_case();
+                let pattern:Vec<char>=query.chars().collect();
+                let sensitive=query.bytes().any(|b|b.is_ascii_uppercase());
+                let score_text=|text:&str| {
+                    let mut n=0;
+                    for c in text.chars(){if n==pattern.len(){break;}if if sensitive{c==pattern[n]}else{c.eq_ignore_ascii_case(&pattern[n])}{n+=1;}}
+                    if n==pattern.len(){matcher.fuzzy_match(text,query)}else{None}
+                };
+                let mut stack=vec![std::path::PathBuf::from(root)];
+                let mut best=BinaryHeap::new();
+                while let Some(p)=stack.pop(){
+                    let Ok(entries)=fs::read_dir(p) else {continue};
+                    for e in entries.flatten(){
+                        let Ok(t)=e.file_type() else {continue};
+                        let path=e.path();
+                        if t.is_dir(){stack.push(path.clone());}
+                        let name=e.file_name();
+                        let score=score_text(&name.to_string_lossy()).map(|s|(2,s))
+                            .or_else(||score_text(&path.to_string_lossy()).map(|s|(1,s)));
+                        if let Some(score)=score {
+                            best.push(Reverse((score,path,t.is_dir())));
+                            if best.len()>1000 {best.pop();}
+                        }
+                    }
+                }
+                for Reverse((_,path,dir)) in best.into_sorted_vec(){
+                    println!("{}",json!({"path":path.to_string_lossy(),"dir":dir}));
+                }
+                Ok(())
+            }
+            "terminal" => {
+                let term = env::var("TERMINAL").unwrap_or_else(|_| "myterm".into());
+                Command::new(term)
+                    .current_dir(arg(2)?)
+                    .spawn()
+                    .map_err(ioerr)?;
+                Ok(())
+            }
+            "archive" => {
+                let dest = arg(2)?;
+                let base = arg(3)?;
+                if Path::new(dest).exists() {
+                    return Err("Archive exists".into());
+                }
+                let mut c = Command::new("bsdtar");
+                c.args(["-czf", dest, "-C", base, "--"]);
+                c.args(&a[4..]);
+                if c.status().map_err(ioerr)?.success() {
+                    Ok(())
+                } else {
+                    Err("Archive creation failed".into())
+                }
+            }
+            "archive-list" => {
+                let status = Command::new("bsdtar")
+                    .args(["-tf", arg(2)?])
+                    .status()
+                    .map_err(ioerr)?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err("Cannot read archive".into())
+                }
+            }
+            "extract" => {
+                let archive = Path::new(arg(2)?).canonicalize().map_err(ioerr)?;
+                let dest = Path::new(arg(3)?);
+                fs::create_dir(dest).map_err(ioerr)?;
+                let status = Command::new("bsdtar")
+                    .args(["-xf"])
+                    .arg(archive)
+                    .args(["--no-same-owner", "--no-same-permissions", "-k", "-C"])
+                    .arg(dest)
+                    .status()
+                    .map_err(ioerr)?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err("Extraction incomplete; partial files retained".into())
+                }
+            }
+            "chmod" => {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = u32::from_str_radix(arg(3)?, 8).map_err(|e| e.to_string())?;
+                if mode > 0o777 {
+                    return Err("Invalid permissions".into());
+                }
+                fs::set_permissions(arg(2)?, fs::Permissions::from_mode(mode)).map_err(ioerr)
+            }
+            "new-file" => fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(arg(2)?)
+                .map(|_| ())
+                .map_err(ioerr),
+            "folder-color" => {
+                let dir = Path::new(arg(2)?);
+                let icon = arg(3)?;
+                if !dir.is_dir()
+                    || !icon.starts_with("folder")
+                    || !icon.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return Err("Invalid folder or icon".into());
+                }
+                let file = dir.join(".directory");
+                if fs::symlink_metadata(&file).is_ok_and(|m| !m.is_file()) {
+                    return Err("Invalid .directory file".into());
+                }
+                let old = match fs::read_to_string(&file) {
+                    Ok(s) => s,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+                    Err(e) => return Err(e.to_string()),
+                };
+                let mut lines = Vec::new();
+                let mut group = false;
+                let mut found = false;
+                for line in old.lines() {
+                    if line.starts_with('[') {
+                        if group && !found {
+                            lines.push(format!("Icon={icon}"));
+                            found = true;
+                        }
+                        group = line == "[Desktop Entry]";
+                    }
+                    if group && line.starts_with("Icon=") {
+                        if !found {
+                            lines.push(format!("Icon={icon}"));
+                            found = true;
+                        }
+                    } else {
+                        lines.push(line.to_owned());
+                    }
+                }
+                if !found {
+                    if !group {
+                        lines.push("[Desktop Entry]".into());
+                    }
+                    lines.push(format!("Icon={icon}"));
+                }
+                fs::write(file, lines.join("\n") + "\n").map_err(ioerr)
+            }
+            "batch" => batch(arg(2)?, arg(3)?, &a[4..]),
+            "batch-progress" => batch_impl(arg(2)?,arg(3)?,&a[4..],true),
+            "identity" => {
+                println!("{}", undo::identity(Path::new(arg(2)?))?);
+                Ok(())
+            }
+            "rename-record" => {
+                let source = Path::new(arg(2)?);
+                let destination = Path::new(arg(3)?);
+                undo::rename_record(source, destination)
+            }
+            "undo-move" => undo::reverse(Path::new(arg(2)?), Path::new(arg(3)?), arg(4)?),
+            "undo-copy" => undo::uncopy(Path::new(arg(2)?), arg(3)?),
+            "undo-trash" => undo::untrash(Path::new(arg(2)?), arg(3)?),
+            "rename" => {
+                let s = std::ffi::CString::new(arg(2)?).map_err(|e| e.to_string())?;
+                let d = std::ffi::CString::new(arg(3)?).map_err(|e| e.to_string())?;
+                if unsafe {
+                    libc::renameat2(
+                        libc::AT_FDCWD,
+                        s.as_ptr(),
+                        libc::AT_FDCWD,
+                        d.as_ptr(),
+                        libc::RENAME_NOREPLACE,
+                    )
+                } == 0
+                {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error().to_string())
+                }
+            }
+            "copy" => {
+                let s = Path::new(arg(2)?);
+                let d = Path::new(arg(3)?);
+                if d.parent()
+                    .and_then(|p| p.canonicalize().ok())
+                    .is_some_and(|p| s.canonicalize().is_ok_and(|s| p.starts_with(s)))
+                {
+                    return Err("Cannot copy into itself".into());
+                }
+                copy(s, d).map_err(ioerr)
+            }
+            "trash" => {
+                run("gio", &["trash", "--", arg(2)?])?;
+                Ok(())
+            }
+            "open" => {
+                Command::new("xdg-open")
+                    .arg(arg(2)?)
+                    .spawn()
+                    .map_err(ioerr)?;
+                Ok(())
+            }
+            "text" => {
+                let mut f = fs::File::open(arg(2)?).map_err(ioerr)?;
+                let mut buf = Vec::new();
+                Read::by_ref(&mut f)
+                    .take(65536)
+                    .read_to_end(&mut buf)
+                    .map_err(ioerr)?;
+                io::stdout().write_all(&buf).map_err(ioerr)
+            }
+            _ => Err("Unknown command".into()),
+        }
+    })();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
