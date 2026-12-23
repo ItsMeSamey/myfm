@@ -116,6 +116,27 @@ with tempfile.TemporaryDirectory(dir=root / ".tmp") as directory:
         raw_row = next(r for r in s.rows[3].values() if not r["safe"])
         assert raw_row["name_hex"] == "7261772dff"
 
+        # External membership changes must not leave a newly opened view
+        # falsely complete with the old rows. Existing overlapping views
+        # share the same corrected listing, without a new recursive scan.
+        external = a / "external-created"
+        external.write_bytes(b"external")
+        s.subscribe(4, a, 1)
+        s.wait(lambda:s.states.get(4)=="complete" and
+               "external-created" in s.named(4) and "external-created" in s.named(1))
+        renamed = a / "external-renamed"
+        external.rename(renamed)
+        s.subscribe(4, a, 2)
+        s.wait(lambda:s.states.get(4)=="complete" and
+               "external-renamed" in s.named(4) and "external-renamed" in s.named(1) and
+               "external-created" not in s.named(4) and "external-created" not in s.named(1))
+        renamed.unlink()
+        s.subscribe(4, a, 3)
+        s.wait(lambda:s.states.get(4)=="complete" and
+               "external-renamed" not in s.named(4) and "external-renamed" not in s.named(1))
+        s.send(op="unsubscribe",id=4,request=3)
+        s.wait(lambda:s.states.get(1)=="complete" and s.states.get(2)=="complete")
+
         # Pause/stop one subscriber while the same backing data remains usable.
         s.send(op="pause", id=1, request=1)
         s.wait(lambda: s.states.get(1) == "paused")

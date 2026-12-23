@@ -53,6 +53,16 @@ impl Totals {
         f!(allocated, apparent, items, errors, pending, links);
     }
 }
+// Membership changes can leave a directory's blocks/length unchanged.
+// Keep exact seconds and subsecond values, including ctime so restoring the
+// mtime does not fool a future explicit subscription.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Membership {
+    mtime: i64,
+    ctime: i64,
+    mtime_ns: u32,
+    ctime_ns: u32,
+}
 #[derive(Clone, Copy, Debug, Default)]
 struct Meta {
     key: Key,
@@ -60,6 +70,7 @@ struct Meta {
     apparent: u64,
     dir: bool,
     link: bool,
+    membership: Membership,
 }
 impl Meta {
     fn from(m: Metadata) -> Self {
@@ -72,6 +83,16 @@ impl Meta {
             apparent: m.len(),
             dir: m.is_dir(),
             link: !m.is_dir() && m.nlink() > 1,
+            membership: if m.is_dir() {
+                Membership {
+                    mtime: m.mtime(),
+                    ctime: m.ctime(),
+                    mtime_ns: m.mtime_nsec() as u32,
+                    ctime_ns: m.ctime_nsec() as u32,
+                }
+            } else {
+                Membership::default()
+            },
         }
     }
 }
@@ -126,6 +147,9 @@ struct Directory {
     all: Option<Box<Totals>>,
     rev: u64,
     state: Listing,
+    // Stamp from opening the most recent listing, never guessed from an
+    // unrelated metadata observation or from a targeted mutation.
+    listed_membership: Membership,
     errors: u32,
     generation: u64,
     last_used: u64,
@@ -157,6 +181,7 @@ impl Directory {
             } else {
                 Listing::Unknown
             },
+            listed_membership: Membership::default(),
             errors: u32::from(cycle),
             generation: 1,
             last_used: 0,
@@ -795,6 +820,7 @@ struct ListingChunk {
     finished: bool,
     fatal: Option<String>,
     directory_meta: Option<Meta>,
+    opened_membership: Option<Membership>,
 }
 enum Job {
     Resolve {
@@ -928,6 +954,7 @@ fn enumerate(path: &Path, key: Key, cursor: Option<ReadDir>) -> ListingChunk {
         finished: false,
         fatal: None,
         directory_meta: None,
+        opened_membership: None,
     };
     let it = match cursor {
         Some(it) => Ok(it),
@@ -938,6 +965,7 @@ fn enumerate(path: &Path, key: Key, cursor: Option<ReadDir>) -> ListingChunk {
                 return Err(io::Error::other("directory identity changed before scan"));
             }
             r.directory_meta = Some(observed);
+            r.opened_membership = Some(observed.membership);
             fs::read_dir(format!("/proc/self/fd/{}", f.as_raw_fd()))
         })(),
     };
@@ -1174,6 +1202,18 @@ impl Engine {
             }
         }
     }
+    fn observe_membership(&mut self, id: Id, meta: Meta) {
+        // Only an actual on-demand metadata observation can invalidate a
+        // completed immediate listing. In-flight/paused cursors are shared
+        // and must not restart. Keep descendants with unchanged stamps.
+        if meta.dir {
+            let d = self.arena.directory(id);
+            if d.state == Listing::Done && d.listed_membership != meta.membership {
+                self.arena.reset_listing(id);
+                self.queue(id);
+            }
+        }
+    }
     fn ensure(&mut self, parts: Vec<(OsString, Meta)>) -> io::Result<Id> {
         let mut parent = NONE;
         for (name, meta) in parts {
@@ -1186,6 +1226,7 @@ impl Engine {
             let id = if let Some(old) = existing {
                 if self.arena.matches(old, meta) {
                     self.arena.update_meta(old, meta);
+                    self.observe_membership(old, meta);
                     old
                 } else if parent == NONE {
                     let _ = self.arena.detach(old);
@@ -1308,6 +1349,12 @@ impl Engine {
             return;
         }
         self.arena.directory_mut(id).inflight = false;
+        if let Some(stamp) = result.opened_membership {
+            // Keep the opening stamp even if entries changed midscan. A
+            // later subscription then notices the mismatch; don't stamp a
+            // partially observed old listing as fresh or spin retrying.
+            self.arena.directory_mut(id).listed_membership = stamp;
+        }
         if let Some(m) = result.directory_meta {
             self.arena.update_meta(id, m);
         }
@@ -1334,6 +1381,7 @@ impl Engine {
             let item = if let Some(old) = existing {
                 if self.arena.matches(old, e.meta) {
                     self.arena.update_meta(old, e.meta);
+                    self.observe_membership(old, e.meta);
                     Ok(old)
                 } else {
                     self.arena
@@ -2227,6 +2275,66 @@ mod tests {
     }
 
     #[test]
+    fn completed_membership_change_relists_only_changed_directory() {
+        let f = Fixture::new();
+        let child = f.0.join("child");
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("already"), b"keep").unwrap();
+        fs::write(f.0.join("initial"), b"old").unwrap();
+        let mut h = Harness::new(MAX_CACHE);
+        h.subscribe(1, &f.0, false, 1);
+        h.drain();
+        assert_eq!(h.state(1), "complete");
+        assert_eq!(h.opened[&f.0], 1);
+        assert_eq!(h.opened[&child], 1);
+        let stamp = h.e.arena.directory(h.e.arena.lookup(&f.0).unwrap()).listed_membership;
+        std::thread::sleep(Duration::from_millis(5));
+        fs::write(f.0.join("external"), b"new").unwrap();
+        fs::rename(f.0.join("initial"), f.0.join("renamed")).unwrap();
+        assert_ne!(Meta::from(fs::metadata(&f.0).unwrap()).membership, stamp);
+        h.subscribe(2, &f.0, false, 2);
+        h.drain();
+        for id in [1, 2] {
+            assert_eq!(h.state(id), "complete");
+            let rows = h.rows(id);
+            assert!(rows.contains_key("external") && rows.contains_key("renamed"));
+            assert!(!rows.contains_key("initial"));
+            assert_eq!(rows["child"]["items"], 2);
+        }
+        assert_eq!(h.opened[&f.0], 2);
+        assert_eq!(h.opened[&child], 1);
+        h.subscribe(3, &f.0, false, 3);
+        h.drain();
+        assert_eq!(h.opened[&f.0], 2); // unchanged completed view is shared
+        assert_eq!(h.opened[&child], 1);
+        std::thread::sleep(Duration::from_millis(5));
+        fs::remove_file(f.0.join("external")).unwrap();
+        h.subscribe(2, &f.0, false, 4);
+        h.drain();
+        for id in [1, 2, 3] {
+            assert!(!h.rows(id).contains_key("external"));
+            assert_eq!(h.state(id), "complete");
+        }
+        assert_eq!(h.opened[&f.0], 3);
+        assert_eq!(h.opened[&child], 1);
+        // Known app-side operations still reconcile every active view
+        // immediately, without opening a new listing.
+        fs::rename(f.0.join("renamed"), f.0.join("moved")).unwrap();
+        for name in ["renamed", "moved"] {
+            h.command(json!({"op":"invalidate","path":f.0.join(name).to_str().unwrap(),"recursive":true}));
+        }
+        h.drain();
+        assert_eq!(h.opened[&f.0], 3);
+        assert!(h.rows(1).contains_key("moved"));
+        assert!(!h.rows(1).contains_key("renamed"));
+        fs::remove_file(f.0.join("moved")).unwrap();
+        h.command(json!({"op":"invalidate","path":f.0.join("moved").to_str().unwrap(),"recursive":false}));
+        h.drain();
+        assert_eq!(h.opened[&f.0], 3);
+        assert!(!h.rows(1).contains_key("moved"));
+    }
+
+    #[test]
     fn per_view_hardlinks_and_incremental_delete() {
         let f = Fixture::new();
         let a = f.0.join("a");
@@ -2272,6 +2380,7 @@ mod tests {
             apparent: bytes,
             dir,
             link,
+            membership: Membership::default(),
         }
     }
     #[test]
