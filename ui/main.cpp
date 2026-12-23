@@ -1181,27 +1181,26 @@ if(app.arguments().contains("--pending-rename-test"))QTimer::singleShot(900,&w,[
 if(app.arguments().contains("--hidden-ui-test")){
  auto*g=w.findChild<QListView*>("fileGrid");const auto source=app.arguments().value(1),usage=app.arguments().value(2),log=app.arguments().value(3);const auto scratch=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath();
  if(!g||!QFileInfo(scratch).fileName().startsWith("hidden-ui-")||!source.startsWith(scratch+"/")||!usage.startsWith(scratch+"/")||!log.startsWith(scratch+"/"))return 157;
- auto countScans=[log,source]{QFile f(log);if(!f.open(QIODevice::ReadOnly))return 0;return f.readAll().split('
-').count(source.toUtf8());};
+ auto countScans=[log,source]{QFile f(log);if(!f.open(QIODevice::ReadOnly))return 0;return int(f.readAll().split('\n').count(source.toUtf8()));};
  auto create=[source](QString leaf){QFile f(QDir(source).filePath(leaf));return f.open(QIODevice::WriteOnly|QIODevice::NewOnly)&&f.write("owned")==5;};
- auto hidden=std::make_shared<bool>(false);auto signals=std::make_shared<int>(0);auto observed=[hidden,signals]{if(*hidden)++*signals;};
+ auto hidden=std::make_shared<bool>(false);auto hiddenSignals=std::make_shared<int>(0);auto observed=[hidden,hiddenSignals]{if(*hidden)++*hiddenSignals;};
  QObject::connect(g->model(),&QAbstractItemModel::dataChanged,&w,[observed]{observed();});QObject::connect(g->model(),&QAbstractItemModel::rowsInserted,&w,[observed]{observed();});QObject::connect(g->model(),&QAbstractItemModel::rowsRemoved,&w,[observed]{observed();});QObject::connect(g->model(),&QAbstractItemModel::modelReset,&w,observed);
  auto*timer=new QTimer(&w);timer->setInterval(40);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();auto stage=std::make_shared<int>(0),scans=std::make_shared<int>(0),initialRows=std::make_shared<int>(0);auto tick=std::make_shared<qint64>(0);auto summaryText=std::make_shared<QString>();auto sibling=std::make_shared<QPointer<QWidget>>();
  auto exposed=[&w]{return w.windowHandle()&&w.windowHandle()->isExposed();};
- QObject::connect(timer,&QTimer::timeout,&w,[&,g,source,usage,log,countScans,create,hidden,signals,timer,elapsed,stage,scans,initialRows,tick,summaryText,sibling,exposed]{
-  if(elapsed->elapsed()>20000){fprintf(stderr,"HIDDEN_UI timeout stage=%d scans=%d signals=%d\n",*stage,countScans(),*signals);app.exit(158);return;}
+ QObject::connect(timer,&QTimer::timeout,&w,[&,g,source,usage,log,countScans,create,hidden,hiddenSignals,timer,elapsed,stage,scans,initialRows,tick,summaryText,sibling,exposed]{
+  if(elapsed->elapsed()>20000){fprintf(stderr,"HIDDEN_UI timeout stage=%d scans=%d hiddenSignals=%d\n",*stage,countScans(),*hiddenSignals);app.exit(158);return;}
   switch(*stage){
   case 0:{auto rows=g->model()->match(g->model()->index(0,0),Qt::DisplayRole,QStringLiteral("keep.txt"),1,Qt::MatchExactly);if(!exposed()||rows.isEmpty()||g->model()->rowCount()!=49||elapsed->elapsed()<500)return;g->selectionModel()->setCurrentIndex(rows.first(),QItemSelectionModel::ClearAndSelect);*initialRows=g->model()->rowCount();*scans=countScans();w.hide();*hidden=true;*tick=elapsed->elapsed();++*stage;break;}
   case 1:if(!exposed()&&elapsed->elapsed()-*tick>100){if(!create("hidden-one.txt")){app.exit(159);return;}*tick=elapsed->elapsed();++*stage;}break;
   case 2:if(elapsed->elapsed()-*tick>180){if(!create("hidden-two.txt")){app.exit(160);return;}*tick=elapsed->elapsed();++*stage;}break;
   case 3:if(elapsed->elapsed()-*tick>180){if(!create("hidden-three.txt")){app.exit(161);return;}*tick=elapsed->elapsed();++*stage;}break;
-  case 4:if(elapsed->elapsed()-*tick>650){if(exposed()||countScans()!=*scans||*signals||g->model()->rowCount()!=*initialRows){fprintf(stderr,"HIDDEN_UI hidden scan/signal violation %d %d\n",countScans(),*signals);app.exit(162);return;}*hidden=false;w.show();++*stage;}break;
+  case 4:if(elapsed->elapsed()-*tick>650){if(exposed()||countScans()!=*scans||*hiddenSignals||g->model()->rowCount()!=*initialRows){fprintf(stderr,"HIDDEN_UI hidden scan/signal violation %d %d\n",countScans(),*hiddenSignals);app.exit(162);return;}*hidden=false;w.show();++*stage;}break;
   case 5:if(exposed()&&g->model()->rowCount()==*initialRows+3){if(countScans()!=*scans+1||g->currentIndex().data().toString()!="keep.txt"||!g->selectionModel()->isSelected(g->currentIndex())){app.exit(163);return;}*tick=elapsed->elapsed();++*stage;}break;
   case 6:if(elapsed->elapsed()-*tick>500){if(countScans()!=*scans+1){app.exit(164);return;}auto*other=new QWidget;other->setAttribute(Qt::WA_DeleteOnClose);other->resize(200,120);other->show();other->activateWindow();*sibling=other;*tick=elapsed->elapsed();++*stage;}break;
   case 7:if(elapsed->elapsed()-*tick>200){if(!exposed()){if(*sibling)(*sibling)->close();w.activateWindow();++*stage;break;}if(!create("unfocused.txt")){app.exit(165);return;}++*stage;break;}
   case 8:if(!*sibling||g->model()->rowCount()==*initialRows+4){if(*sibling)(*sibling)->close();w.activateWindow();w.openUsage(usage,false);auto*summary=w.findChild<QLabel*>("usageSummary");if(!summary){app.exit(166);return;}*summaryText=summary->text();w.hide();*tick=elapsed->elapsed();++*stage;}break;
   case 9:{auto*summary=w.findChild<QLabel*>("usageSummary");auto*tree=w.findChild<QTreeView*>("usageTree");if(!summary||!tree)return;if(exposed()||summary->text()!=*summaryText){app.exit(167);return;}if(tree->model()->rowCount()>=2048){w.show();++*stage;}break;}
-  case 10:{auto*summary=w.findChild<QLabel*>("usageSummary");auto*tree=w.findChild<QTreeView*>("usageTree");if(exposed()&&summary&&tree&&summary->text().startsWith("Complete")&&tree->model()->rowCount()==2200){fprintf(stderr,"HIDDEN_UI PASS hidden signals=%d resumed scans=1 usage rows=%d\n",*signals,tree->model()->rowCount());timer->stop();app.exit(0);}break;}
+  case 10:{auto*summary=w.findChild<QLabel*>("usageSummary");auto*tree=w.findChild<QTreeView*>("usageTree");if(exposed()&&summary&&tree&&summary->text().startsWith("Complete")&&tree->model()->rowCount()==2200){fprintf(stderr,"HIDDEN_UI PASS hidden hiddenSignals=%d resumed scans=1 usage rows=%d\n",*hiddenSignals,tree->model()->rowCount());timer->stop();app.exit(0);}break;}
   }
  });timer->start();
 }
