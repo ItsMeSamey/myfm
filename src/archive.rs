@@ -18,6 +18,8 @@ use std::{
 
 const EOF: i32 = 1;
 const WARN: i32 = -20;
+// libarchive public ARCHIVE_FORMAT_RAW value.
+const FORMAT_RAW: i32 = 0x90000;
 const BLOCK: usize = 64 * 1024;
 const MAX_DEPTH: usize = 8;
 const MAX_NESTED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -59,6 +61,7 @@ unsafe extern "C" {
     ) -> i32;
     fn archive_read_free(a: *mut c_void) -> i32;
     fn archive_read_next_header(a: *mut c_void, e: *mut *mut c_void) -> i32;
+    fn archive_format(a: *mut c_void) -> i32;
     fn archive_read_data(a: *mut c_void, b: *mut c_void, len: usize) -> isize;
     fn archive_error_string(a: *mut c_void) -> *const c_char;
     fn archive_entry_pathname(e: *mut c_void) -> *const c_char;
@@ -159,7 +162,11 @@ fn raw_name(name: &str) -> Option<String> {
     }
     for suffix in [".gz", ".xz", ".bz2", ".zst"] {
         if lower.ends_with(suffix) {
-            return Some(name[..name.len() - suffix.len()].to_owned());
+            // A compressed stream still needs an ordinary child name.
+            // Basenames like ".gz" or "...gz" cannot become an empty,
+            // dot or parent directory row in the virtual archive.
+            let stem = &name[..name.len() - suffix.len()];
+            return Some(safe_name(stem).unwrap_or_else(|| "data".into()));
         }
     }
     None
@@ -254,10 +261,22 @@ impl Reader {
                 .and_then(|s| s.to_str())
                 .unwrap_or("archive"),
         )?;
-        let f = File::open(path).map_err(|e| e.to_string())?;
-        if !f.metadata().map_err(|e| e.to_string())?.is_file() {
+        // Inspect the resolved inode without opening it for I/O. A FIFO
+        // named *.zip otherwise blocks in open before metadata validation,
+        // and a device node can have side effects merely by being opened.
+        // Pinning the inode also prevents a path replacement between the
+        // type check and the actual read. Regular symlinks remain supported.
+        let pinned = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|e| e.to_string())?;
+        if !pinned.metadata().map_err(|e| e.to_string())?.is_file() {
             return Err("Archive is not a regular file".into());
         }
+        let f = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
+            .map_err(|e| e.to_string())?;
+        drop(pinned);
         // Borrow the descriptor until the archive reader has been freed.
         let fd = f.as_raw_fd();
         r._file = Some(f);
@@ -302,7 +321,10 @@ impl Reader {
                 self.skipped += 1;
                 continue;
             };
-            let path = if raw == "data" && self.raw.is_some() {
+            let path = if raw == "data"
+                && self.raw.is_some()
+                && unsafe { archive_format(self.a) } == FORMAT_RAW
+            {
                 self.raw.clone().unwrap()
             } else {
                 match safe_name(raw) {

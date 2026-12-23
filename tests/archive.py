@@ -1,5 +1,5 @@
 """Archive virtual directory, nested streaming, safe extraction/compression."""
-import io, os, pathlib, struct, subprocess, tarfile, tempfile, urllib.parse, zipfile, time
+import gzip, io, os, pathlib, struct, subprocess, tarfile, tempfile, urllib.parse, zipfile, time
 root=pathlib.Path(__file__).resolve().parents[1]
 core=root/'target/release/myfm-core'
 def enc(s):return urllib.parse.quote(str(s),safe='')
@@ -36,6 +36,30 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='archive-') as tmp:
  empty=d/'empty.zip'
  with zipfile.ZipFile(empty,'w'):pass
  assert scan(uri(empty))=={}
+ # Archive admission must never open a special inode for I/O. Existing
+ # regular-file symlinks remain browsable. Bound each check so a blocking
+ # FIFO open is caught even when SIGTERM's cooperative cancellation cannot
+ # interrupt it.
+ fifo=d/'blocked.zip';os.mkfifo(fifo,0o600)
+ fifo_link=d/'blocked-link.zip';fifo_link.symlink_to(fifo)
+ for special in (fifo,fifo_link):
+  for args in (('scan',uri(special)),('archive-member',uri(special,'x'),d/'fifo-member'),('archive-extract',uri(special),d/'fifo-extract')):
+   run=subprocess.run([core,*map(str,args)],capture_output=True,timeout=2)
+   assert run.returncode!=0 and b'not a regular file' in run.stderr, (args,run.stderr)
+ assert not (d/'fifo-member').exists() and not (d/'fifo-extract').exists()
+ regular_link=d/'regular-link.zip';regular_link.symlink_to(safe)
+ assert scan(uri(regular_link))==scan(uri(safe))
+ # A plain compressed stream's synthesized name must be a safe ordinary
+ # child, and actual tar metadata must not depend on filename extension.
+ for name in ('.gz','..gz','...gz'):
+  raw=d/name;raw.write_bytes(gzip.compress(b'raw'))
+  assert set(scan(uri(raw)))=={'data'}
+  out=d/('decoded-'+name);command('archive-member',uri(raw,'data'),out);assert out.read_bytes()==b'raw'
+ disguised=d/'compressed-tar.gz'
+ with tarfile.open(disguised,'w:gz') as f:
+  info=tarfile.TarInfo('data');info.size=4;f.addfile(info,io.BytesIO(b'tar!'))
+ assert scan(uri(disguised))=={'data':(False,4)}
+ out=d/'tar-data';command('archive-member',uri(disguised,'data'),out);assert out.read_bytes()==b'tar!'
  duplicate=d/'duplicate.zip'
  with zipfile.ZipFile(duplicate,'w') as z:
   z.writestr('same','one');z.writestr('same','two')
