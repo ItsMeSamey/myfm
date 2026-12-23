@@ -168,7 +168,8 @@ public:
  }
 private:
  mutable QCache<QString,QPixmap> thumbnails{16384};
- mutable QSet<QString> pending;mutable int inFlight=0;
+ mutable QHash<QString,QPersistentModelIndex> pending;mutable int inFlight=0;
+ mutable bool refillNeeded=false,refillScheduled=false;
  mutable QThreadPool pool;
  QString directory;
  quint64 epoch=0;QPersistentModelIndex dropTarget;bool retired_=false;
@@ -189,14 +190,53 @@ private:
 public:
  void invalidateLayout(){layoutWidth=-1;rowLines.clear();}
  void setDropTarget(QModelIndex i){if(dropTarget==i)return;auto old=dropTarget;dropTarget=i;if(auto*v=qobject_cast<QListView*>(parent())){if(old.isValid())v->viewport()->update(v->visualRect(old));if(i.isValid())v->viewport()->update(v->visualRect(i));}}
- void setDirectory(QString p){if(directory==p)return;directory=p;++epoch;pending.clear();}
- void invalidate(){++epoch;pending.clear();thumbnails.clear();}
- void retire(){retired_=true;++epoch;pool.clear();for(auto*w:findChildren<QFutureWatcherBase*>())w->disconnect(this);}
+ void setDirectory(QString p){if(directory==p)return;directory=p;++epoch;pending.clear();refillNeeded=false;}
+ void invalidate(){++epoch;pending.clear();refillNeeded=false;thumbnails.clear();}
+ void retire(){retired_=true;++epoch;refillNeeded=false;pool.clear();for(auto*w:findChildren<QFutureWatcherBase*>())w->disconnect(this);}
 private:
- void request(QString key,QString path,QWidget*viewport)const{
- if(retired_||pending.contains(key)||inFlight>=32)return;pending.insert(key);++inFlight;auto id=epoch;
- auto*self=const_cast<GridDelegate*>(this);auto*w=new QFutureWatcher<QImage>(self);QPointer<QWidget> target(viewport);
- connect(w,&QFutureWatcherBase::finished,self,[self,w,key,id,target]{auto im=w->result();w->deleteLater();--self->inFlight;if(id!=self->epoch){if(target)target->update();return;}self->pending.remove(key);auto pix=new QPixmap(im.isNull()?QPixmap():QPixmap::fromImage(im));self->thumbnails.insert(key,pix,qMax(1,int(im.sizeInBytes()/1024)));if(target)target->update();});
+ void scheduleRefill(){
+  if(retired_||!refillNeeded||refillScheduled||inFlight>=32)return;
+  refillScheduled=true;
+  // One delayed broad invalidation only if paint found more distinct visible
+  // thumbnails than the bounded decode window could admit. Coalesce a burst
+  // of completions, while already finished cells become visible immediately.
+  QTimer::singleShot(16,this,[this]{
+   refillScheduled=false;
+   if(retired_||!refillNeeded||inFlight>=32)return;
+   refillNeeded=false;
+   if(auto*v=qobject_cast<QListView*>(parent()))v->viewport()->update();
+  });
+ }
+ void request(QString key,QString path,const QModelIndex&index)const{
+ if(retired_)return;
+ // A same-directory model reset (e.g. a sort) can invalidate the first
+ // painted persistent index without changing the thumbnail directory epoch.
+ // Keep the newest placeholder's identity so completion still repaints it.
+ if(auto it=pending.find(key);it!=pending.end()){
+  if(*it!=index)*it=QPersistentModelIndex(index);
+  return;
+ }
+ if(inFlight>=32){refillNeeded=true;return;}
+ pending.insert(key,QPersistentModelIndex(index));++inFlight;auto id=epoch;
+ auto*self=const_cast<GridDelegate*>(this);auto*w=new QFutureWatcher<QImage>(self);
+ connect(w,&QFutureWatcherBase::finished,self,[self,w,key,id]{
+  auto im=w->result();w->deleteLater();--self->inFlight;
+  if(id==self->epoch&&!self->retired_){
+   const auto index=self->pending.take(key);
+   auto pix=new QPixmap(im.isNull()?QPixmap():QPixmap::fromImage(im));
+   self->thumbnails.insert(key,pix,qMax(1,int(im.sizeInBytes()/1024)));
+   auto*v=qobject_cast<QListView*>(self->parent());
+   // Same epoch alone is insufficient for reorders/model resets; the
+   // persistent identity must still resolve to the original path.
+   if(v&&index.isValid()&&index.model()==v->model()&&self->directory+"/"+index.data().toString()==key){
+    const auto rect=v->visualRect(index).intersected(v->viewport()->rect());
+    if(!rect.isEmpty())v->viewport()->update(rect);
+   }
+  }
+  // An old decode may free the slot a newly visible directory needed;
+  // don't repaint stale cells, but do permit the bounded refill.
+  self->scheduleRefill();
+ });
  w->setFuture(QtConcurrent::run(&pool,[path]{QFileInfo f(path);if(!f.isFile()||f.isSymLink())return QImage();auto ext=f.suffix().toLower();if(ext=="pdf"||QStringList{"mp4","mkv","webm","mov","avi"}.contains(ext)){QProcess proc;if(ext=="pdf")proc.start("pdftoppm",{"-f","1","-l","1","-scale-to","128","-singlefile","-png",path});else proc.start("ffmpeg",{"-v","error","-nostdin","-threads","1","-i",path,"-frames:v","1","-vf","scale=128:128:force_original_aspect_ratio=decrease","-f","image2pipe","-vcodec","png","-"});if(!proc.waitForFinished(3500)){proc.kill();proc.waitForFinished(100);return QImage();}return QImage::fromData(proc.readAllStandardOutput());}QImageReader reader(path);reader.setAutoTransform(true);auto sz=reader.size();if(!sz.isValid()||sz.width()>30000||sz.height()>30000)return QImage();sz.scale(128,128,Qt::KeepAspectRatio);reader.setScaledSize(sz);return reader.read();}));
  }
 
@@ -234,7 +274,7 @@ public:
  void paint(QPainter*p,const QStyleOptionViewItem&o,const QModelIndex&i)const override{
  p->save();auto r=o.rect.adjusted(2,2,-2,-2);bool selected=o.state&QStyle::State_Selected;
  if(i==dropTarget){p->fillRect(r,o.palette.highlight());selected=true;}else if(selected||o.state&QStyle::State_MouseOver){auto shade=o.palette.color(QPalette::Highlight);shade.setAlpha(selected?92:33);p->fillRect(r,shade);}
- if(i.data().toString().startsWith('.'))p->setOpacity(0.55);auto icon=qvariant_cast<QIcon>(i.data(Qt::DecorationRole));auto*v=qobject_cast<QListView*>(parent());int size=v?v->iconSize().width():64;auto name=i.data().toString();bool specialIcon=v&&(static_cast<Model*>(v->model())->dir(i.row())||name.endsWith(".desktop",Qt::CaseInsensitive));int drawSize=size+(specialIcon?8:0);QRect ir(r.center().x()-drawSize/2,r.top()+2,drawSize,drawSize);auto ext=name.section('.',-1).toLower();bool eligible=directory.startsWith('/')&&QStringList{"png","jpg","jpeg","webp","gif","bmp","avif","tiff","svg","pdf","mp4","mkv","webm","mov","avi"}.contains(ext);QString key=directory+"/"+name;auto*thumb=eligible?thumbnails.object(key):nullptr;if(thumb&&!thumb->isNull()){auto scaled=thumb->size();scaled.scale(ir.size(),Qt::KeepAspectRatio);QRect dest(QPoint(),scaled);dest.moveCenter(ir.center());p->drawPixmap(dest,*thumb);}else{icon.paint(p,ir,Qt::AlignCenter,QIcon::Normal);if(eligible&&!thumb&&o.widget)request(key,key,const_cast<QWidget*>(o.widget));}
+ if(i.data().toString().startsWith('.'))p->setOpacity(0.55);auto icon=qvariant_cast<QIcon>(i.data(Qt::DecorationRole));auto*v=qobject_cast<QListView*>(parent());int size=v?v->iconSize().width():64;auto name=i.data().toString();bool specialIcon=v&&(static_cast<Model*>(v->model())->dir(i.row())||name.endsWith(".desktop",Qt::CaseInsensitive));int drawSize=size+(specialIcon?8:0);QRect ir(r.center().x()-drawSize/2,r.top()+2,drawSize,drawSize);auto ext=name.section('.',-1).toLower();bool eligible=directory.startsWith('/')&&QStringList{"png","jpg","jpeg","webp","gif","bmp","avif","tiff","svg","pdf","mp4","mkv","webm","mov","avi"}.contains(ext);QString key=directory+"/"+name;auto*thumb=eligible?thumbnails.object(key):nullptr;if(thumb&&!thumb->isNull()){auto scaled=thumb->size();scaled.scale(ir.size(),Qt::KeepAspectRatio);QRect dest(QPoint(),scaled);dest.moveCenter(ir.center());p->drawPixmap(dest,*thumb);}else{icon.paint(p,ir,Qt::AlignCenter,QIcon::Normal);if(eligible&&!thumb&&o.widget)request(key,key,i);}
  if(v&&static_cast<Model*>(v->model())->deletionRestricted(i.row())){
   p->setOpacity(1);const int badge=qBound(13,size/4,23);
   themed("emblem-readonly",themed("object-locked",themed("dialog-error",QApplication::style()->standardIcon(QStyle::SP_MessageBoxWarning)))).paint(p,QRect(ir.right()-badge+1,ir.bottom()-badge+1,badge,badge));
