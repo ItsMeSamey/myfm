@@ -1339,29 +1339,41 @@ if(app.arguments().contains("--clipboard-test"))QTimer::singleShot(1400,&w,[&]{
 });
 if(app.arguments().contains("--trash-header-state-test"))QTimer::singleShot(800,&w,[&]{auto*v=w.findChild<QTreeView*>("trashList");if(!v||!v->isVisible()||v->isColumnHidden(0)||!v->isColumnHidden(1)){app.exit(107);return;}fprintf(stderr,"TRASH_HEADER_PERSIST PASS\n");app.exit(0);});
 if(app.arguments().contains("--trash-activation-test"))QTimer::singleShot(1500,&w,[&]{
- auto*v=w.findChild<QTreeView*>("trashList");if(!v||!v->isVisible()||v->model()->rowCount()!=3){app.exit(76);return;}
+ auto*v=w.findChild<QTreeView*>("trashList");auto*g=w.findChild<QListView*>("fileGrid");auto*address=w.findChild<QLineEdit*>("locationEditor");
+ if(!v||!g||!address||!v->isVisible()||v->model()->rowCount()!=3){app.exit(76);return;}
+ auto wait=[&](auto condition,int ms=2600){QElapsedTimer elapsed;elapsed.start();while(!condition()&&elapsed.elapsed()<ms){QApplication::processEvents();QThread::msleep(10);}return bool(condition());};
+ auto find=[](QAbstractItemView*view,const QString&name){for(int row=0;row<view->model()->rowCount();++row){auto i=view->model()->index(row,0);if(i.data().toString()==name)return i;}return QModelIndex();};
+ auto click=[&](QAbstractItemView*view,QModelIndex index,Qt::KeyboardModifiers mods=Qt::NoModifier,bool doubleClick=true){if(!index.isValid())return false;view->scrollTo(index);if(mods==Qt::NoModifier)view->selectionModel()->setCurrentIndex(index,QItemSelectionModel::ClearAndSelect);QApplication::processEvents();const auto pt=view->visualRect(index).center();
+  for(auto type:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease,QEvent::MouseButtonDblClick,QEvent::MouseButtonRelease}){if(!doubleClick&&type==QEvent::MouseButtonDblClick)break;QMouseEvent event(type,QPointF(pt),view->viewport()->mapToGlobal(pt),Qt::LeftButton,type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,mods);QApplication::sendEvent(view->viewport(),&event);}return true;};
+ auto act=[&](const QString&key){for(auto*a:w.findChildren<QAction*>())if(a->shortcut()==QKeySequence(key)){a->trigger();return true;}return false;};
+ auto preview=[&](const QString&expected,bool symlink=false){QDialog*d=nullptr;if(!wait([&]{d=w.findChild<QDialog*>("trashReadOnlyPreview");return d&&d->isVisible();}))return false;
+  bool ok=d->parentWidget()==&w&&d->windowType()==Qt::Dialog&&!d->isMaximized()&&!d->isFullScreen();auto bound=dialogInitialBound(d,&w);ok&=d->width()<=bound.width()+2&&d->height()<=bound.height()+2;
+  auto*text=d->findChild<QPlainTextEdit*>("trashPreviewText");if(symlink){ok&=!text;bool note=false;for(auto*l:d->findChildren<QLabel*>())note|=l->text().contains("Symbolic link");ok&=note;}else ok&=text&&text->isReadOnly()&&text->toPlainText()==expected;
+  d->close();QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);return ok;};
  for(auto order:{Qt::AscendingOrder,Qt::DescendingOrder}){v->sortByColumn(0,order);if(!v->model()->index(0,0).data(TrashFolderRole).toBool()){app.exit(81);return;}}
  v->sortByColumn(0,Qt::AscendingOrder);
- for(const auto&name:{QStringLiteral("trashed.txt"),QStringLiteral("trashed-dir")}){
-  QModelIndex index;for(int row=0;row<v->model()->rowCount();++row){auto candidate=v->model()->index(row,0);if(candidate.data().toString()==name){index=candidate;break;}}
-  if(!index.isValid()){app.exit(77);return;}
-  const auto stored=index.data(Qt::UserRole).toString();
-  const auto original=index.data(TrashOriginalRole).toString();
-  v->scrollTo(index);v->selectionModel()->setCurrentIndex(index,QItemSelectionModel::ClearAndSelect);
-  QApplication::processEvents();
-  const auto pt=v->visualRect(index).center();
-  for(auto type:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease,QEvent::MouseButtonDblClick,QEvent::MouseButtonRelease}){
-   QMouseEvent event(type,QPointF(pt),v->viewport()->mapToGlobal(pt),Qt::LeftButton,
-                     type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
-   QApplication::sendEvent(v->viewport(),&event);
-  }
-  QApplication::processEvents();
-  auto*preview=w.findChild<QDialog*>("trashReadOnlyPreview");
-  if(!preview||!preview->isVisible()||!QFileInfo::exists(stored)||QFileInfo::exists(original)){app.exit(78);return;}
-  if(preview->parentWidget()!=&w||preview->windowType()!=Qt::Dialog||preview->isMaximized()||preview->isFullScreen()){app.exit(96);return;}const auto naturalBound=dialogInitialBound(preview,&w);if(preview->width()>naturalBound.width()+2||preview->height()>naturalBound.height()+2){app.exit(97);return;}if(name.endsWith(".txt")){auto*text=preview->findChild<QPlainTextEdit*>("trashPreviewText");if(!text||!text->isReadOnly()||text->toPlainText()!="kept in trash"){app.exit(79);return;}}
-  else{auto*tree=preview->findChild<QTreeView*>("trashPreviewTree");auto*m=tree?qobject_cast<QFileSystemModel*>(tree->model()):nullptr;if(!tree||!m||!m->isReadOnly()){app.exit(80);return;}}
-  preview->close();QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
- }
+ auto text=find(v,"trashed.txt"),folder=find(v,"trashed-dir");if(!text.isValid()||!folder.isValid()){app.exit(77);return;}const auto stored=folder.data(TrashPathRole).toString(),original=folder.data(TrashOriginalRole).toString();
+ if(!click(v,text)||!preview("kept in trash")||QFileInfo::exists(text.data(TrashOriginalRole).toString())){app.exit(79);return;}
+ if(!click(v,folder)||!wait([&]{return g->isVisible()&&find(g,"child.txt").isValid();})){app.exit(80);return;}
+ const auto rootUri=address->text();if(!trashBrowsePath(rootUri)||rootUri.contains(stored)||!QFileInfo::exists(stored)||QFileInfo::exists(original)){app.exit(78);return;}
+ auto sub=find(g,"sub");if(!sub.isValid()||(g->model()->flags(sub)&(Qt::ItemIsEditable|Qt::ItemIsDragEnabled))){app.exit(135);return;}
+ if(!click(g,sub)||!wait([&]{return find(g,"deep").isValid();})||!click(g,find(g,"deep"))||!wait([&]{return find(g,"deep.txt").isValid();})){app.exit(136);return;}
+ const auto deepUri=address->text();if(!deepUri.endsWith("/sub/deep")){app.exit(137);return;}
+ if(!click(g,find(g,"escape"))||!preview({},true)||address->text()!=deepUri){app.exit(138);return;}
+ if(!click(g,find(g,"deep.txt"))||!preview("read-only deep content")){app.exit(139);return;}
+ // Real extended keyboard/Shift-click selection in the read-only nested grid.
+ auto anchor=g->model()->index(0,0);g->setFocus();g->scrollTo(anchor);g->selectionModel()->setCurrentIndex(anchor,QItemSelectionModel::ClearAndSelect);QApplication::processEvents();
+ for(int key:{Qt::Key_Down,Qt::Key_Up}){QKeyEvent press(QEvent::KeyPress,key,Qt::ShiftModifier);QApplication::sendEvent(g,&press);QKeyEvent release(QEvent::KeyRelease,key,Qt::ShiftModifier);QApplication::sendEvent(g,&release);if(!g->selectionModel()->isSelected(anchor)||(key==Qt::Key_Down&&g->selectionModel()->selectedIndexes().size()<2)){app.exit(140);return;}}
+ if(!click(g,g->model()->index(5,0),Qt::ShiftModifier,false)||g->selectionModel()->selectedIndexes().size()<2){app.exit(141);return;}
+ std::unique_ptr<QMimeData> mime(g->model()->mimeData(g->selectionModel()->selectedIndexes()));if(!mime->urls().isEmpty()){app.exit(142);return;}
+ act("Delete");act("F2");act("Ctrl+Shift+N");QApplication::processEvents();if(!QFileInfo::exists(stored+"/sub/deep/deep.txt")||QFileInfo::exists(original)){app.exit(143);return;}
+ if(!act("Alt+Up")||!wait([&]{return address->text()==rootUri+"/sub";})||!act("Alt+Left")||!wait([&]{return address->text()==deepUri;})||!act("Alt+Right")||!wait([&]{return address->text()==rootUri+"/sub";})||!act("Alt+Up")||!wait([&]{return address->text()==rootUri;})){app.exit(144);return;}
+ // Simulate the listed root disappearing while browsing; only this owned
+ // fixture is renamed, then returned after the view has invalidated itself.
+ const auto moved=stored+"-test-moved";if(!QDir().rename(stored,moved)){app.exit(145);return;}
+ const bool invalidated=wait([&]{return v->isVisible()&&address->text()=="Trash";},4000);
+ const bool restored=QDir().rename(moved,stored);if(!invalidated||!restored){app.exit(146);return;}
+ if(!wait([&]{return find(v,"trashed-dir").isValid();},4000)){app.exit(147);return;}
  QModelIndex image;for(int row=0;row<v->model()->rowCount();++row){auto i=v->model()->index(row,0);if(i.data().toString()=="trashed.png")image=i;}
  if(!image.isValid()){app.exit(82);return;}v->scrollTo(image);v->viewport()->repaint();
  auto*delegate=static_cast<TrashDelegate*>(v->itemDelegate());QElapsedTimer elapsed;elapsed.start();
@@ -1372,7 +1384,7 @@ if(app.arguments().contains("--trash-activation-test"))QTimer::singleShot(1500,&
  bool headerSeen=false,headerValid=false;QTimer::singleShot(0,&w,[&]{for(auto*widget:QApplication::topLevelWidgets())if(auto*m=qobject_cast<QMenu*>(widget);m&&m->isVisible()){auto a=m->actions();if(a.size()==4){headerSeen=true;headerValid=!a[0]->isEnabled()&&a[0]->isChecked()&&a[1]->isEnabled();a[1]->trigger();}m->close();break;}});
  v->header()->customContextMenuRequested(QPoint(20,8));
  if(!headerSeen||!headerValid||v->isColumnHidden(0)||!v->isColumnHidden(1)||!(QSettings("ItsMeSamey","myfm").value("trashHiddenColumns").toInt()&2)){app.exit(85);return;}
- fprintf(stderr,"TRASH_ACTIVATION PASS file/folder remain in Trash, read-only preview, image thumbnail, sorting and columns\n");app.exit(0);
+ fprintf(stderr,"TRASH_ACTIVATION PASS nested read-only routes, history/selection, symlink refusal, root invalidation, top-level preview and columns\n");app.exit(0);
 });
 if(app.arguments().contains("--trash-ui-test"))QTimer::singleShot(1500,&w,[&]{
  auto dir=QDir(app.arguments().value(1)).canonicalPath();
