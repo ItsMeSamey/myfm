@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=MyFM Disk Usage
+GenericName=Disk Usage Analyzer
+Comment=Analyze folder and filesystem sizes
+Exec=myfm --usage
+Icon=view-statistics
+Terminal=false
+Categories=System;FileTools;
+StartupNotify=true

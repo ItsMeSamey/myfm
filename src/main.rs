@@ -7,6 +7,7 @@ mod undo;
 mod usage;
 mod mtp_session;
 mod usage_shared;
+mod delete;
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -476,16 +477,18 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool)->Result<(),String>{
             }
             "trash" => {
                 if bytes {
-                    match trash::move_record(p)? {
-                        Some((file,identity)) => {
+                    match trash::move_record(p) {
+                        Ok(Some((file,identity))) => {
                             println!("undo-trash {}",json!({"from":file,"to":p,"identity":identity}));
                             Ok(())
                         }
-                        None => Ok(()),
+                        Ok(None) => Ok(()),
+                        Err(e) => Err(e),
                     }
                 } else { run("gio", &["trash", "--", p]).map(|_| ()) }
             }
             "restore" | "trash-delete" => trash::change(op, p),
+            "delete" => delete::remove(Path::new(p)),
             _ => Err("Unknown operation".into()),
         };
         let success=result.is_ok();
@@ -513,6 +516,11 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool)->Result<(),String>{
                 }
             }
         }
+        if success&&bytes { match op {
+            "copy"|"move"=>{if op=="move"{println!("changed {}",json!({"path":p,"recursive":true}));}if let Some(name)=Path::new(p).file_name(){let target=Path::new(dest).join(name);println!("changed {}",json!({"path":target.to_string_lossy(),"recursive":true}));}},
+            "trash"|"delete"=>println!("changed {}",json!({"path":p,"recursive":true})),
+            _=>{},
+        }}
         if bytes&&total>0{println!("bytes {} {}",done,total);}
         println!("{} {}", i + 1, paths.len());
         let _ = io::stdout().flush();
