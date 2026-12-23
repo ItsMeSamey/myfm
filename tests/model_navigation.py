@@ -9,4 +9,8 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='model-pref-') as d:
  core=p/'target/release/myfm-core';core.write_text('#!'+sys.executable+'\n'+f'import os,sys,time\nreal={str(root/"target/release/myfm-core")!r}\nif sys.argv[1:]==["scan",{str(new)!r}]:time.sleep(.65)\nos.execv(real,[real,*sys.argv[1:]])\n');core.chmod(0o700)
  r=subprocess.run([p/'build/myfm',old,new,'--pending-navigation-test'],env=env,capture_output=True,text=True,timeout=8);assert r.returncode==0 and 'PENDING_NAV PASS' in r.stderr,(r.returncode,r.stderr)
  assert (old/'keep.txt').read_text()=='owned fixture retained'
+ (old/'same.txt').write_text('old owned identity');(new/'same.txt').write_text('new owned identity')
+ r=subprocess.run([p/'build/myfm',old,new,'--pending-rename-test'],env=env,capture_output=True,text=True,timeout=8);assert r.returncode==0 and 'PENDING_RENAME PASS' in r.stderr,(r.returncode,r.stderr)
+ assert (old/'same.txt').read_text()=='old owned identity'
+ assert (new/'renamed.txt').read_text()=='new owned identity'
 print('Async source preference reconciliation and actual stale-navigation Delete refusal passed')
