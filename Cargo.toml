@@ -9,3 +9,7 @@ fuzzy-matcher = "=0.3.7"
 [profile.release]
 lto = "thin"
 strip = true
+
+[lib]
+name = "myfm_ui"
+crate-type = ["staticlib", "rlib"]

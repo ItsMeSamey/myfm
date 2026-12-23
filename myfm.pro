@@ -7,3 +7,7 @@ HEADERS += ui/mtp_session.hpp
 HEADERS += ui/usage_session.hpp ui/usage_panel.hpp ui/usage_ipc.hpp
 
 HEADERS += ui/dialog_size.hpp
+
+HEADERS += ui/directory_model_abi.hpp
+LIBS += $$PWD/target/release/libmyfm_ui.a -ldl -lpthread -lm
+PRE_TARGETDEPS += $$PWD/target/release/libmyfm_ui.a

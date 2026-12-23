@@ -1,6 +1,7 @@
 #include <QtWidgets>
 #include <QtConcurrent>
 #include <QtEndian>
+#include "directory_model_abi.hpp"
 #include "mtp_session.hpp"
 #include <QImageReader>
 #include <QFileSystemModel>
@@ -74,170 +75,86 @@ static void applySystemTheme(){++themeRevision;
  set(QPalette::Window,"Window","BackgroundNormal");set(QPalette::WindowText,"Window","ForegroundNormal");set(QPalette::Base,"View","BackgroundNormal");set(QPalette::AlternateBase,"View","BackgroundAlternate");set(QPalette::Text,"View","ForegroundNormal");set(QPalette::Button,"Button","BackgroundNormal");set(QPalette::ButtonText,"Button","ForegroundNormal");set(QPalette::Highlight,"Selection","BackgroundNormal");set(QPalette::HighlightedText,"Selection","ForegroundNormal");set(QPalette::ToolTipBase,"Tooltip","BackgroundNormal");set(QPalette::ToolTipText,"Tooltip","ForegroundNormal");set(QPalette::Link,"View","ForegroundLink");set(QPalette::LinkVisited,"View","ForegroundVisited");set(QPalette::PlaceholderText,"View","ForegroundInactive");
  auto bg=palette.color(QPalette::Window);palette.setColor(QPalette::Mid,bg.lighter(140));palette.setColor(QPalette::Midlight,bg.lighter(120));palette.setColor(QPalette::Light,bg.lighter(155));palette.setColor(QPalette::Dark,bg.darker(140));palette.setColor(QPalette::Shadow,bg.darker(180));qApp->setPalette(palette);
 }
-struct Entry { quint64 size; qint64 time; quint32 offset,len,flags,reserved; };
-static_assert(sizeof(Entry)==32);
 class Model:public QAbstractTableModel {
- struct Snapshot { QByteArray bytes; QVector<Entry> entries; QVector<int> rows; QHash<int,QImage> customImages; };
- mutable QHash<QString,QString> detectedMime;QHash<QString,int> visibleRows;mutable QSet<QString> mimePending;mutable int mimeInFlight=0;mutable QThreadPool mimePool;quint64 mimeEpoch=0;bool retired_=false;
- void requestMime(QString filename,QString key)const{if(retired_||!mutationAllowed||!basePath.startsWith('/')||mimePending.contains(key)||mimeInFlight>=64)return;mimePending.insert(key);++mimeInFlight;auto*self=const_cast<Model*>(this);auto*w=new QFutureWatcher<QString>(self);auto epoch=mimeEpoch;auto full=QDir(basePath).filePath(filename);connect(w,&QFutureWatcherBase::finished,self,[self,w,key,filename,epoch]{auto type=w->result();w->deleteLater();--self->mimeInFlight;if(epoch!=self->mimeEpoch){if(self->rowCount())emit self->dataChanged(self->index(0,0),self->index(self->rowCount()-1,0),{Qt::DecorationRole});return;}self->mimePending.remove(key);if(self->detectedMime.size()>=4096)self->detectedMime.clear();self->detectedMime.insert(key,type);int r=self->visibleRows.value(filename,-1);if(r>=0)emit self->dataChanged(self->index(r,0),self->index(r,0),{Qt::DecorationRole});});w->setFuture(QtConcurrent::run(&mimePool,[full,filename]{QFileInfo info(full);QMimeDatabase db;auto ext=db.mimeTypeForFile(filename,QMimeDatabase::MatchExtension);if(!info.isFile()||info.isSymLink())return ext.name();int fd=::open(QFile::encodeName(full).constData(),O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);if(fd<0)return ext.name();struct stat st;if(::fstat(fd,&st)||!S_ISREG(st.st_mode)){::close(fd);return ext.name();}QFile f;if(!f.open(fd,QIODevice::ReadOnly,QFileDevice::AutoCloseHandle)){::close(fd);return ext.name();}auto bytes=f.read(16384);if(bytes.isEmpty())return ext.name();auto content=db.mimeTypeForData(bytes);bool text=content.inherits("text/plain")||content.name()=="application/x-zerosize";if(text&&(ext.inherits("text/plain")||ext.name().startsWith("text/")||QStringList{"application/json","application/xml","application/javascript","application/x-shellscript","application/toml"}.contains(ext.name())))return ext.name();if(content.name()=="application/octet-stream"){if(bytes.contains('\0')&&ext.inherits("text/plain"))return content.name();return ext.name();}return content.name();}));}
- Snapshot dataSet; bool hidden=false; int col=0; Qt::SortOrder order=Qt::AscendingOrder; quint64 revision=0,editEpoch_=0;bool applying=false,sourceLoading=false,mutationAllowed=true;
- struct SortSpec{bool hidden;int column;Qt::SortOrder order;friend bool operator==(const SortSpec&,const SortSpec&)=default;};
- SortSpec appliedSpec{false,0,Qt::AscendingOrder};
- SortSpec preferences()const{return {hidden,col,order};}
+ struct Snapshot { std::shared_ptr<MyfmSnapshot> handle{myfm_snapshot_empty(),myfm_snapshot_drop};QHash<QByteArray,QImage> customImages; };
+ struct MimeKey{QString filename;quint64 size;qint64 time;friend bool operator==(const MimeKey&,const MimeKey&)=default;friend size_t qHash(const MimeKey&k,size_t seed=0){return qHashMulti(seed,k.filename,k.size,k.time);}};
+ mutable QCache<MimeKey,QString> detectedMime{4096};mutable QSet<MimeKey> mimePending;mutable int mimeInFlight=0;mutable QThreadPool mimePool;mutable QTimer mimeRefill;mutable bool mimeSaturated=false;quint64 mimeEpoch=0;bool retired_=false;
+ void refillMime()const{if(mimeSaturated&&!mimeRefill.isActive()&&!retired_)mimeRefill.start();}
 
-
- QString name(const Entry&e)const{return QFile::decodeName(dataSet.bytes.mid(e.offset,e.len));}
- static void rebuild(Snapshot &s,bool hidden,int col,Qt::SortOrder order){
- s.rows.clear();s.rows.reserve(s.entries.size());for(int i=0;i<s.entries.size();++i)if(hidden||s.bytes.at(s.entries[i].offset)!='.')s.rows.append(i);
- auto cmp=[&](int i,int j){auto&a=s.entries[i];auto&b=s.entries[j];if((a.flags&1)!=(b.flags&1))return (a.flags&1)>(b.flags&1);int c=0;if(col==1)c=(a.size>b.size)-(a.size<b.size);else if(col==2)c=(a.time>b.time)-(a.time<b.time);else c=QByteArrayView(s.bytes.constData()+a.offset,a.len).compare(QByteArrayView(s.bytes.constData()+b.offset,b.len),Qt::CaseInsensitive);return order==Qt::AscendingOrder?c<0:c>0;};std::sort(s.rows.begin(),s.rows.end(),cmp);}
- void applyNow(Snapshot s){
-  auto sameName=[](const Snapshot&lhs,int i,const Snapshot&rhs,int j){
-   auto&a=lhs.entries[lhs.rows[i]],&b=rhs.entries[rhs.rows[j]];
-   return QByteArrayView(lhs.bytes.constData()+a.offset,a.len)==QByteArrayView(rhs.bytes.constData()+b.offset,b.len);
-  };
-  auto oldCount=dataSet.rows.size(),newCount=s.rows.size();
-  bool same=oldCount==newCount;
-  if(same)for(int i=0;i<oldCount;++i)if(!sameName(dataSet,i,s,i)){same=false;break;}
-  auto updateVisible=[this]{
-   visibleRows.clear();visibleRows.reserve(dataSet.rows.size());
-   for(int i=0;i<dataSet.rows.size();++i){auto&e=dataSet.entries[dataSet.rows[i]];visibleRows.insert(QFile::decodeName(dataSet.bytes.mid(e.offset,e.len)),i);}
-  };
-  if(same){
-   QVector<int> changes;
-   for(int i=0;i<oldCount;++i){
-    auto&a=dataSet.entries[dataSet.rows[i]],&b=s.entries[s.rows[i]];
-    if(a.size!=b.size||a.time!=b.time||a.flags!=b.flags||a.reserved!=b.reserved||dataSet.customImages.value(dataSet.rows[i])!=s.customImages.value(s.rows[i]))changes.append(i);
-   }
-   dataSet=std::move(s);updateVisible();
-   for(int i=0;i<changes.size();){int first=changes[i],last=first;++i;while(i<changes.size()&&changes[i]==last+1)last=changes[i++];emit dataChanged(index(first,0),index(last,2));}
-   return;
-  }
-  // Preserve persistent selection indices when the relative order of existing files remains unchanged.
-  QHash<QByteArray,int> oldIndex;
-  oldIndex.reserve(oldCount);
-  for(int i=0;i<oldCount;++i){
-   auto&e=dataSet.entries[dataSet.rows[i]];
-   oldIndex.insert(QByteArray(dataSet.bytes.constData()+e.offset,e.len),i);
-  }
-  QVector<int> newToOld(newCount,-1);
-  QVector<bool> retained(oldCount,false);
-  int previous=-1,added=0,removed=0;
-  bool compatible=true;
-  quint64 addedBytes=0;
-  for(int i=0;i<newCount;++i){
-   auto&e=s.entries[s.rows[i]];
-   int original=oldIndex.value(QByteArray(s.bytes.constData()+e.offset,e.len),-1);
-   if(original>=0){
-    if(original<=previous){compatible=false;break;}
-    previous=original;
-    newToOld[i]=original;
-    retained[original]=true;
-   }else{
-    ++added;
-    addedBytes+=quint64(e.len)+(e.flags>>8);
-   }
-  }
-  if(compatible){
-   for(bool keep:retained)if(!keep)++removed;
-   if(added+removed>4096||addedBytes+quint64(dataSet.bytes.size())>std::numeric_limits<quint32>::max())compatible=false;
-  }
-  if(compatible){
-   QVector<int> addedEntry(newCount,-1);
-   for(int i=0;i<newCount;++i)if(newToOld[i]<0){
-    auto entry=s.entries[s.rows[i]];
-    auto source=entry.offset;
-    auto length=qsizetype(entry.len+(entry.flags>>8));
-    entry.offset=quint32(dataSet.bytes.size());
-    dataSet.bytes.append(s.bytes.constData()+source,length);
-    addedEntry[i]=dataSet.entries.size();
-    dataSet.entries.append(entry);
-    if(s.customImages.contains(s.rows[i]))dataSet.customImages.insert(addedEntry[i],s.customImages.value(s.rows[i]));
-   }
-   int operations=0;
-   for(int i=oldCount-1;i>=0;){
-    if(retained[i]){--i;continue;}
-    int last=i;
-    while(i>=0&&!retained[i])--i;
-    int first=i+1;
-    beginRemoveRows({},first,last);
-    dataSet.rows.remove(first,last-first+1);
-    endRemoveRows();
-    ++operations;
-   }
-   int position=0;
-   for(int i=0;i<newCount;){
-    if(newToOld[i]>=0){++i;++position;continue;}
-    int first=i;
-    while(i<newCount&&newToOld[i]<0)++i;
-    beginInsertRows({},position,position+i-first-1);
-    for(int j=first;j<i;++j)dataSet.rows.insert(position+j-first,addedEntry[j]);
-    endInsertRows();
-    position+=i-first;
-    ++operations;
-   }
-   Q_ASSERT(dataSet.rows.size()==newCount);
-   dataSet=std::move(s);
-   updateVisible();
-   if(newCount)emit dataChanged(index(0,0),index(newCount-1,2));
-    return;
-  }
-  beginResetModel();dataSet=std::move(s);endResetModel();updateVisible();
- }
+ void requestMime(int oldRow,QString filename,MimeKey key)const{if(retired_||!mutationAllowed||!basePath.startsWith('/')||mimePending.contains(key))return;if(mimeInFlight>=64){mimeSaturated=true;return;}mimePending.insert(key);++mimeInFlight;auto*self=const_cast<Model*>(this);auto*w=new QFutureWatcher<QString>(self);auto epoch=mimeEpoch;auto full=QDir(basePath).filePath(filename);auto raw=QFile::encodeName(filename);connect(w,&QFutureWatcherBase::finished,self,[self,w,key,raw,epoch,oldRow]{auto type=w->result();w->deleteLater();--self->mimeInFlight;if(epoch!=self->mimeEpoch){self->refillMime();return;}self->mimePending.remove(key);self->detectedMime.insert(key,new QString(type));MyfmRow row{};int r=oldRow;if(!self->row(r,row)||rawName(row)!=raw){auto ptr=reinterpret_cast<const uint8_t*>(raw.constData());r=self->transition?myfm_transition_find_name(self->transition,ptr,raw.size()):myfm_snapshot_find_name(self->dataSet.handle.get(),ptr,raw.size());}if(r>=0)emit self->dataChanged(self->index(r,0),self->index(r,0),{Qt::DecorationRole});self->refillMime();});w->setFuture(QtConcurrent::run(&mimePool,[full,filename]{QMimeDatabase db;auto ext=db.mimeTypeForFile(filename,QMimeDatabase::MatchExtension);QByteArray bytes(16384,Qt::Uninitialized);const auto path=QFile::encodeName(full);bytes.resize(myfm_read_prefix(reinterpret_cast<const uint8_t*>(path.constData()),path.size(),reinterpret_cast<uint8_t*>(bytes.data()),bytes.size()));if(bytes.isEmpty())return ext.name();auto content=db.mimeTypeForData(bytes);bool text=content.inherits("text/plain")||content.name()=="application/x-zerosize";if(text&&(ext.inherits("text/plain")||ext.name().startsWith("text/")||QStringList{"application/json","application/xml","application/javascript","application/x-shellscript","application/toml"}.contains(ext.name())))return ext.name();if(content.name()=="application/octet-stream"){if(bytes.contains('\0')&&ext.inherits("text/plain"))return content.name();return ext.name();}return content.name();}));}
+ Snapshot dataSet;bool hidden=false;int col=0;Qt::SortOrder order=Qt::AscendingOrder;quint64 revision=0,editEpoch_=0;
+ MyfmTransition*transition=nullptr;const Snapshot*pending=nullptr;bool applying=false,sourceLoading=false,mutationAllowed=true;
+ struct SortSpec{bool hidden;int column;bool descending;friend bool operator==(const SortSpec&,const SortSpec&)=default;};
+ SortSpec appliedSpec{false,0,false};
+ SortSpec preferences()const{return {hidden,col,order==Qt::DescendingOrder};}
+ bool row(int r,MyfmRow&v)const{return r>=0&&(transition?myfm_transition_row(transition,uint32_t(r),&v):myfm_snapshot_row(dataSet.handle.get(),uint32_t(r),false,&v));}
+ static QByteArray rawName(const MyfmRow&e){return QByteArray::fromRawData(reinterpret_cast<const char*>(e.name),e.name_len);}
+ static QString name(const MyfmRow&e){return QFile::decodeName(rawName(e));}
+ static QString iconName(const MyfmRow&e){return QString::fromUtf8(reinterpret_cast<const char*>(e.icon),e.icon_len);}
  void apply(Snapshot s,std::function<void()> finished={}){
-  if(retired_)return;if(applying){auto id=revision;QMetaObject::invokeMethod(this,[this,id,s=std::move(s),finished=std::move(finished)]()mutable{if(id==revision)apply(std::move(s),std::move(finished));},Qt::QueuedConnection);return;}
-  {QScopedValueRollback<bool> guard(applying,true);applyNow(std::move(s));}if(finished)finished();
+  if(retired_)return;
+  if(applying){auto id=revision;QMetaObject::invokeMethod(this,[this,id,s=std::move(s),finished=std::move(finished)]()mutable{if(id==revision)apply(std::move(s),std::move(finished));},Qt::QueuedConnection);return;}
+  {
+   QScopedValueRollback<bool> guard(applying,true);
+   std::unique_ptr<MyfmTransition,decltype(&myfm_transition_drop)> t(myfm_transition_new(dataSet.handle.get(),s.handle.get()),myfm_transition_drop);auto mode=myfm_transition_mode(t.get());
+   if(mode==1){const bool imagesChanged=dataSet.customImages!=s.customImages;dataSet=std::move(s);MyfmOp op;while(myfm_transition_next(t.get(),&op)){emit dataChanged(index(op.first,0),index(op.last,2));myfm_transition_step(t.get());}if(imagesChanged&&rowCount())emit dataChanged(index(0,0),index(rowCount()-1,0),{Qt::DecorationRole});}
+   else if(mode==2){transition=t.get();pending=&s;MyfmOp op;while(myfm_transition_next(t.get(),&op)){if(op.kind==1)beginRemoveRows({},op.first,op.last);else beginInsertRows({},op.first,op.last);const bool advanced=myfm_transition_step(t.get());Q_ASSERT(advanced);Q_UNUSED(advanced);if(op.kind==1)endRemoveRows();else endInsertRows();}transition=nullptr;pending=nullptr;dataSet=std::move(s);if(rowCount())emit dataChanged(index(0,0),index(rowCount()-1,2));}
+   else{beginResetModel();dataSet=std::move(s);endResetModel();}
+  }
+  if(finished)finished();
  }
+ // A pending source load owns its completion. A sort/hidden preference
+ // change must re-sort the NEW parsed arena, never invalidate navigation by
+ // starting a resort of the previous directory while parsing is in flight.
  void scheduleWork(QByteArray raw,Snapshot base,bool parse,bool loading,quint64 id,SortSpec spec,std::function<void(bool)> done){
   if(retired_||id!=revision)return;auto*w=new QFutureWatcher<std::optional<Snapshot>>(this);
-  connect(w,&QFutureWatcherBase::finished,this,[=,this]{auto result=w->result();w->deleteLater();if(id!=revision||retired_)return;if(!result){if(loading)sourceLoading=false;if(done)done(false);return;}const auto latest=preferences();if(spec!=latest){scheduleWork({},std::move(*result),false,loading,id,latest,done);return;}apply(std::move(*result),[this,id,loading,spec,done]{if(id!=revision||retired_)return;if(loading)sourceLoading=false;appliedSpec=spec;if(done)done(true);if(id==revision&&!sourceLoading&&spec!=preferences()&&!dataSet.entries.isEmpty())schedule({},false);});});
- w->setFuture(QtConcurrent::run([raw=std::move(raw),base=std::move(base),parse,spec]()mutable->std::optional<Snapshot>{
- if(parse){if(raw.size()<4)return {};auto n=qFromLittleEndian<quint32>(raw.constData());if(n>quint64(raw.size()-4)/32)return {};base.entries.resize(n);auto p=raw.constData()+4;base.bytes=raw.mid(4+qsizetype(n)*32);for(auto&e:base.entries){e={qFromLittleEndian<quint64>(p),qFromLittleEndian<qint64>(p+8),qFromLittleEndian<quint32>(p+16),qFromLittleEndian<quint32>(p+20),qFromLittleEndian<quint32>(p+24),qFromLittleEndian<quint32>(p+28)};p+=32;if(!e.len||quint64(e.offset)+e.len+(e.flags>>8)>quint64(base.bytes.size()))return {};}}
- if(parse){base.customImages.clear();for(int i=0;i<base.entries.size();++i){auto&e=base.entries[i];if(!(e.flags>>8))continue;auto icon=QString::fromUtf8(base.bytes.constData()+e.offset+e.len,e.flags>>8);if(!icon.contains('/'))continue;QFileInfo info(icon);if(!info.isFile()||info.isSymLink()||info.size()>32*1024*1024)continue;QImageReader reader(icon);auto sz=reader.size();if(!sz.isValid()||sz.width()>8192||sz.height()>8192)continue;sz.scale(64,64,Qt::KeepAspectRatio);reader.setScaledSize(sz);auto im=reader.read();if(!im.isNull())base.customImages.insert(i,im);if(base.customImages.size()>=256)break;}}rebuild(base,spec.hidden,spec.column,spec.order);return base;}));}
- void schedule(QByteArray raw,bool parse,std::function<void(bool)> done={}){if(retired_||(!parse&&(sourceLoading||applying)))return;auto id=++revision;if(parse)sourceLoading=true;scheduleWork(std::move(raw),dataSet,parse,parse,id,preferences(),std::move(done));}
+  connect(w,&QFutureWatcherBase::finished,this,[=,this]{auto result=w->result();w->deleteLater();if(id!=revision||retired_)return;if(!result){if(loading)sourceLoading=false;if(done)done(false);return;}const auto latest=preferences();if(spec!=latest){scheduleWork({},std::move(*result),false,loading,id,latest,done);return;}
+   apply(std::move(*result),[this,id,loading,spec,done]{if(id!=revision||retired_)return;if(loading)sourceLoading=false;appliedSpec=spec;if(done)done(true);if(id==revision&&!sourceLoading&&spec!=preferences()&&myfm_snapshot_count(dataSet.handle.get(),true))schedule({},false);});
+  });
+  w->setFuture(QtConcurrent::run([raw=std::move(raw),base=std::move(base),parse,spec]()mutable->std::optional<Snapshot>{
+    MyfmSnapshot*handle=parse?myfm_snapshot_parse(reinterpret_cast<const uint8_t*>(raw.constData()),raw.size(),spec.hidden,spec.column,spec.descending):myfm_snapshot_resort(base.handle.get(),spec.hidden,spec.column,spec.descending);if(!handle)return {};base.handle=std::shared_ptr<MyfmSnapshot>(handle,myfm_snapshot_drop);
+    if(parse){base.customImages.clear();const auto count=myfm_snapshot_count(handle,true);for(uint32_t i=0;i<count;++i){MyfmRow e{};if(!myfm_snapshot_row(handle,i,true,&e)||!e.icon_len)continue;auto icon=iconName(e);if(!icon.contains('/'))continue;QFileInfo info(icon);if(!info.isFile()||info.isSymLink()||info.size()>32*1024*1024)continue;QImageReader reader(icon);auto sz=reader.size();if(!sz.isValid()||sz.width()>8192||sz.height()>8192)continue;sz.scale(64,64,Qt::KeepAspectRatio);reader.setScaledSize(sz);auto im=reader.read();if(!im.isNull())base.customImages.insert(QByteArray(reinterpret_cast<const char*>(e.name),e.name_len),im);if(base.customImages.size()>=256)break;}}
+    return base;
+  }));
+ }
+ void schedule(QByteArray raw,bool parse,std::function<void(bool)> done={}){if(retired_)return;if(!parse&&(sourceLoading||applying))return;auto id=++revision;if(parse)sourceLoading=true;scheduleWork(std::move(raw),dataSet,parse,parse,id,preferences(),std::move(done));}
 
 public:
- explicit Model(QObject*p=nullptr):QAbstractTableModel(p){mimePool.setMaxThreadCount(2);}
- void retire(){retired_=true;sourceLoading=false;++revision;++mimeEpoch;mimePool.clear();for(auto*w:findChildren<QFutureWatcherBase*>())w->disconnect(this);}
+ explicit Model(QObject*p=nullptr):QAbstractTableModel(p){mimePool.setMaxThreadCount(2);mimeRefill.setSingleShot(true);mimeRefill.setInterval(16);connect(&mimeRefill,&QTimer::timeout,this,[this]{mimeSaturated=false;if(!retired_&&rowCount())emit dataChanged(index(0,0),index(rowCount()-1,0),{Qt::DecorationRole});});}
+ void retire(){retired_=true;sourceLoading=false;++revision;++mimeEpoch;mimeRefill.stop();mimePool.clear();for(auto*w:findChildren<QFutureWatcherBase*>())w->disconnect(this);}
  void clear(){++revision;++editEpoch_;sourceLoading=false;apply({});}
  quint64 editEpoch()const{return editEpoch_;}
  void cancelPendingLoad(){if(sourceLoading){++revision;sourceLoading=false;}}
- void reconcilePreferences(){if(!sourceLoading&&!dataSet.entries.isEmpty()&&appliedSpec!=preferences())schedule({},false);}
-
+ void reconcilePreferences(){if(!sourceLoading&&myfm_snapshot_count(dataSet.handle.get(),true)&&appliedSpec!=preferences())schedule({},false);}
  void setMutationAllowed(bool allowed){if(mutationAllowed==allowed){if(allowed)reconcilePreferences();return;}mutationAllowed=allowed;if(!allowed)++editEpoch_;if(allowed&&rowCount())emit dataChanged(index(0,0),index(rowCount()-1,0),{Qt::DecorationRole});if(allowed)reconcilePreferences();}
- void invalidateMime(){++mimeEpoch;mimePending.clear();detectedMime.clear();}
+ void invalidateMime(){++mimeEpoch;mimeSaturated=false;mimeRefill.stop();mimePending.clear();detectedMime.clear();}
  void load(QByteArray data,std::function<void(bool)> done){schedule(std::move(data),true,std::move(done));}
  std::function<void(QString,QString)> renameRequested; bool setData(const QModelIndex&i,const QVariant&v,int role)override{if(!mutationAllowed||role!=Qt::EditRole||!safe(i.row())||!basePath.startsWith('/'))return false;auto n=v.toString();if(n.isEmpty()||n=="."||n==".."||n.contains('/')||n==file(i.row()))return false;if(renameRequested)renameRequested(QDir(basePath).filePath(file(i.row())),QDir(basePath).filePath(n));return true;}
- QString basePath;void setBase(QString p){if(basePath!=p){++editEpoch_;++mimeEpoch;mimePending.clear();detectedMime.clear();}basePath=p;}
+ QString basePath;void setBase(QString p){if(basePath!=p){++editEpoch_;invalidateMime();}basePath=p;}
  Qt::ItemFlags flags(const QModelIndex&i)const override{return QAbstractTableModel::flags(i)|(i.isValid()&&mutationAllowed?Qt::ItemIsDragEnabled|Qt::ItemIsEditable:Qt::NoItemFlags);}
  QStringList mimeTypes()const override{return {"text/uri-list"};}
  QMimeData*mimeData(const QModelIndexList&indices)const override{auto*m=new QMimeData;QList<QUrl> urls;if(mutationAllowed&&basePath.startsWith('/'))for(auto i:indices)if(i.column()==0&&safe(i.row()))urls<<QUrl::fromLocalFile(QDir(basePath).filePath(file(i.row())));m->setUrls(urls);return m;}
- int rowCount(const QModelIndex&p={})const override{return p.isValid()?0:dataSet.rows.size();}
+ int rowCount(const QModelIndex&p={})const override{return p.isValid()?0:int(transition?myfm_transition_count(transition):myfm_snapshot_count(dataSet.handle.get(),false));}
  int columnCount(const QModelIndex&p={})const override{return p.isValid()?0:3;}
  QVariant headerData(int s,Qt::Orientation o,int r)const override{if(o==Qt::Horizontal&&r==Qt::DisplayRole)return QStringList{"Name","Size","Modified"}.value(s);return {};}
- QString file(int r)const{return r>=0&&r<dataSet.rows.size()?name(dataSet.entries[dataSet.rows[r]]):QString();}
- bool safe(int r)const{if(r<0||r>=dataSet.rows.size())return false;auto&e=dataSet.entries[dataSet.rows[r]];auto raw=dataSet.bytes.mid(e.offset,e.len);return QFile::encodeName(QFile::decodeName(raw))==raw;}
- quint64 fileSize(int r)const{return r>=0&&r<dataSet.rows.size()?dataSet.entries[dataSet.rows[r]].size:0;}
- quint32 object(int r)const{return r>=0&&r<dataSet.rows.size()?dataSet.entries[dataSet.rows[r]].reserved:0;}
- bool dir(int r)const{return r>=0&&r<dataSet.rows.size()&&(dataSet.entries[dataSet.rows[r]].flags&1);}
- quint32 accessFlags(int r)const{return r>=0&&r<dataSet.rows.size()?dataSet.entries[dataSet.rows[r]].flags&0xfc:0;}
+ QString file(int r)const{MyfmRow e{};return row(r,e)?name(e):QString();}
+ bool safe(int r)const{MyfmRow e{};if(!row(r,e))return false;auto raw=rawName(e);return !raw.contains('/')&&raw!="."&&raw!=".."&&QFile::encodeName(QFile::decodeName(raw))==raw;}
+ quint64 fileSize(int r)const{MyfmRow e{};return row(r,e)?e.size:0;}
+ quint32 object(int r)const{MyfmRow e{};return row(r,e)?e.id:0;}
+ bool dir(int r)const{MyfmRow e{};return row(r,e)&&(e.flags&1);}
+ quint32 accessFlags(int r)const{MyfmRow e{};return row(r,e)?e.flags&0xfc:0;}
  bool deletionRestricted(int r)const{return accessFlags(r)&4;}
- bool symlink(int r)const{return r>=0&&r<dataSet.rows.size()&&(dataSet.entries[dataSet.rows[r]].flags&2);}
- QString deletionHint(int r)const{
-  const auto f=accessFlags(r);if(!(f&4))return {};
-  if(f&128)return QStringLiteral("Deletion restricted: read-only filesystem");
-  if(f&64)return QStringLiteral("Deletion restricted: immutable or append-only item/parent");
-  if(f&32)return QStringLiteral("Deletion restricted: sticky directory ownership");
-  return QStringLiteral("Deletion restricted: effective parent write/search permissions");
- }
- QVariant data(const QModelIndex&i,int r)const override{if(!i.isValid()||i.row()>=dataSet.rows.size())return {};auto&e=dataSet.entries[dataSet.rows[i.row()]];if(r==Qt::DecorationRole&&i.column()==0){static QIcon folder,file;static quint64 rev=0;if(rev!=themeRevision){rev=themeRevision;folder=themed("folder",QApplication::style()->standardIcon(QStyle::SP_DirIcon));file=themed("text-plain",QApplication::style()->standardIcon(QStyle::SP_FileIcon));}auto im=dataSet.customImages.constFind(dataSet.rows[i.row()]);if(im!=dataSet.customImages.cend())return QIcon(QPixmap::fromImage(*im));if(e.flags&1){auto n=e.flags>>8;if(n){auto icon=QString::fromUtf8(dataSet.bytes.constData()+e.offset+e.len,n);static QHash<QString,QIcon> custom;static quint64 customRev=0;if(customRev!=themeRevision){custom.clear();customRev=themeRevision;}auto key=icon;auto it=custom.constFind(key);if(it!=custom.cend())return *it;auto result=icon.contains('/')?folder:themed(icon,folder);if(custom.size()<256)custom.insert(key,result);return result;}return folder;}static QHash<QString,QIcon> icons;static quint64 iconRev=0;if(iconRev!=themeRevision){icons.clear();iconRev=themeRevision;}auto filename=name(e);
+ bool symlink(int r)const{MyfmRow e{};return row(r,e)&&(e.flags&2);}
+ QString deletionHint(int r)const{const auto f=accessFlags(r);if(!(f&4))return {};if(f&128)return QStringLiteral("Deletion restricted: read-only filesystem");if(f&64)return QStringLiteral("Deletion restricted: immutable or append-only item/parent");if(f&32)return QStringLiteral("Deletion restricted: sticky directory ownership");return QStringLiteral("Deletion restricted: effective parent write/search permissions");}
+ QVariant data(const QModelIndex&i,int r)const override{MyfmRow e{};if(!i.isValid()||!row(i.row(),e))return {};if(r==Qt::DecorationRole&&i.column()==0){static QIcon folder,file;static quint64 rev=0;if(rev!=themeRevision){rev=themeRevision;folder=themed("folder",QApplication::style()->standardIcon(QStyle::SP_DirIcon));file=themed("text-plain",QApplication::style()->standardIcon(QStyle::SP_FileIcon));}const auto&images=e.source&&pending?pending->customImages:dataSet.customImages;auto im=images.constFind(rawName(e));if(im!=images.cend())return QIcon(QPixmap::fromImage(*im));if(e.flags&1){auto n=e.flags>>8;if(n){auto icon=iconName(e);static QHash<QString,QIcon> custom;static quint64 customRev=0;if(customRev!=themeRevision){custom.clear();customRev=themeRevision;}auto key=icon;auto it=custom.constFind(key);if(it!=custom.cend())return *it;auto result=icon.contains('/')?folder:themed(icon,folder);if(custom.size()<256)custom.insert(key,result);return result;}return folder;}static QHash<QString,QIcon> icons;static quint64 iconRev=0;if(iconRev!=themeRevision){icons.clear();iconRev=themeRevision;}auto filename=name(e);
  if((e.flags>>8)&&filename.endsWith(".desktop",Qt::CaseInsensitive)){
-  auto iconName=QString::fromUtf8(dataSet.bytes.constData()+e.offset+e.len,e.flags>>8);
+  auto iconName=Model::iconName(e);
   auto desktopIcon=iconName.contains('/')?file:themed(iconName,file);
   if(!desktopIcon.isNull())return desktopIcon;
  }
- auto ext=filename.section('.',-1).toLower();auto contentKey=filename+":"+QString::number(e.size)+":"+QString::number(e.time);static QMimeDatabase mime;auto type=mime.mimeTypeForFile(filename,QMimeDatabase::MatchExtension);auto detected=detectedMime.constFind(contentKey);if(detected!=detectedMime.cend())type=mime.mimeTypeForName(*detected);else requestMime(filename,contentKey);auto key=type.name();auto found=icons.constFind(key);if(found!=icons.cend())return *found;auto icon=mimeIcon(type);if(icons.size()<1024)icons.insert(key,icon);return icon;}if(r==Qt::ToolTipRole){auto hint=deletionHint(i.row());return hint.isEmpty()?name(e):name(e)+QStringLiteral("\n")+hint;}if(r==Qt::TextAlignmentRole&&i.column()==1)return int(Qt::AlignRight|Qt::AlignVCenter);if(r!=Qt::DisplayRole&&r!=Qt::EditRole)return {};switch(i.column()){case 0:return name(e);case 1:return e.flags&1?QString():QLocale().formattedDataSize(e.size);case 2:return QDateTime::fromSecsSinceEpoch(e.time).toString("yyyy-MM-dd HH:mm");}return {};}
- void sort(int c,Qt::SortOrder o)override{if(col==c&&order==o)return;col=c;order=o;QSettings settings("ItsMeSamey","myfm");settings.setValue("sortColumn",c);settings.setValue("sortOrder",int(o));if(!dataSet.entries.isEmpty())schedule({},false);}
- void showHidden(bool h){if(hidden==h)return;hidden=h;if(!dataSet.entries.isEmpty())schedule({},false);}
+ const MimeKey contentKey{filename,e.size,e.time};static QMimeDatabase mime;auto type=mime.mimeTypeForFile(filename,QMimeDatabase::MatchExtension);if(auto*detected=detectedMime.object(contentKey))type=mime.mimeTypeForName(*detected);else if(safe(i.row()))requestMime(i.row(),filename,contentKey);auto key=type.name();auto found=icons.constFind(key);if(found!=icons.cend())return *found;auto icon=mimeIcon(type);if(icons.size()<1024)icons.insert(key,icon);return icon;}if(r==Qt::ToolTipRole){auto hint=deletionHint(i.row());return hint.isEmpty()?name(e):name(e)+QStringLiteral("\n")+hint;}if(r==Qt::TextAlignmentRole&&i.column()==1)return int(Qt::AlignRight|Qt::AlignVCenter);if(r!=Qt::DisplayRole&&r!=Qt::EditRole)return {};switch(i.column()){case 0:return name(e);case 1:return e.flags&1?QString():QLocale().formattedDataSize(e.size);case 2:return QDateTime::fromSecsSinceEpoch(e.time).toString("yyyy-MM-dd HH:mm");}return {};}
+ void sort(int c,Qt::SortOrder o)override{if(col==c&&order==o)return;col=c;order=o;QSettings settings("ItsMeSamey","myfm");settings.setValue("sortColumn",c);settings.setValue("sortOrder",int(o));if(myfm_snapshot_count(dataSet.handle.get(),true))schedule({},false);}
+ void showHidden(bool h){if(hidden==h)return;hidden=h;if(myfm_snapshot_count(dataSet.handle.get(),true))schedule({},false);}
 };
 static int modelPreferenceRaceFixture(QApplication&app){
  struct Input{QByteArray name;quint64 size;};auto packet=[](std::initializer_list<Input> entries){QByteArray raw,names;auto put=[&](auto value){auto little=qToLittleEndian(value);raw.append(reinterpret_cast<const char*>(&little),sizeof(little));};put(quint32(entries.size()));for(const auto&e:entries){put(e.size);put(qint64(0));put(quint32(names.size()));put(quint32(e.name.size()));put(quint32(0));put(quint32(0));names+=e.name;}return raw+names;};
