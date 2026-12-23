@@ -1072,6 +1072,35 @@ if(app.arguments().contains("--pending-rename-test"))QTimer::singleShot(900,&w,[
  auto*current=start();if(!current){app.exit(115);return;}current->setText("renamed.txt");QKeyEvent enter(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);QApplication::sendEvent(current,&enter);
  QTimer::singleShot(800,&w,[&,source,target]{if(!QFileInfo::exists(QDir(source).filePath("same.txt"))||QFileInfo::exists(QDir(target).filePath("same.txt"))||!QFileInfo::exists(QDir(target).filePath("renamed.txt"))){app.exit(116);return;}fprintf(stderr,"PENDING_RENAME PASS canceled stale editor and normal destination rename\n");app.exit(0);});});
 });
+if(app.arguments().contains("--pending-tab-history-test")){
+ auto*g=w.findChild<QListView*>("fileGrid");auto*address=w.findChild<QLineEdit*>("locationEditor");auto*tabs=w.findChild<QTabBar*>();
+ QAction*edit=nullptr,*newTab=nullptr,*back=nullptr,*forward=nullptr;for(auto*a:w.actions()){const auto k=a->shortcut();if(k==QKeySequence("Ctrl+L"))edit=a;if(k==QKeySequence("Ctrl+T"))newTab=a;if(k==QKeySequence("Alt+Left"))back=a;if(k==QKeySequence("Alt+Right"))forward=a;}
+ if(!g||!address||!tabs||!edit||!newTab||!back||!forward)return 117;
+ const auto a=app.arguments().value(1),b=app.arguments().value(2),c=app.arguments().value(3),d=app.arguments().value(4),missing=app.arguments().value(5);
+ auto rows=[g](const QString&name){return g->model()->match(g->model()->index(0,0),Qt::DisplayRole,name,1,Qt::MatchExactly);};
+ auto at=[g,address,rows](const QString&p,const QString&leaf){const auto r=rows(leaf);return address->text()==p&&!r.isEmpty()&&(g->model()->flags(r.first())&Qt::ItemIsEditable);};
+ auto nav=[address,edit](const QString&p){edit->trigger();address->setText(p);QMetaObject::invokeMethod(address,"returnPressed");};
+ auto selectSame=[g,rows]{auto x=rows("same.txt");if(x.isEmpty())return false;g->selectionModel()->setCurrentIndex(x.first(),QItemSelectionModel::ClearAndSelect);return true;};
+ auto*timer=new QTimer(&w);timer->setInterval(35);auto stage=std::make_shared<int>(0);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
+ QObject::connect(timer,&QTimer::timeout,&w,[&,a,b,c,d,missing,g,tabs,newTab,back,forward,rows,at,nav,selectSame,stage,elapsed,timer]{
+  if(elapsed->elapsed()>18000){fprintf(stderr,"PENDING_TAB timeout step=%d\n",*stage);app.exit(118);return;}
+  switch(*stage){
+  case 0:if(at(a,"a.txt")){newTab->trigger();++*stage;}break;
+  case 1:if(tabs->count()==2&&tabs->currentIndex()==1&&at(a,"a.txt")){nav(b);++*stage;}break;
+  case 2:if(at(b,"b.txt")){tabs->setCurrentIndex(0);++*stage;}break;
+  case 3:if(at(a,"a.txt")){if(!selectSame()){app.exit(119);return;}nav(c);tabs->setCurrentIndex(1);++*stage;}break;
+  case 4:if(at(b,"b.txt")){tabs->setCurrentIndex(0);++*stage;}break;
+  case 5:if(at(c,"c.txt")){if(g->selectionModel()->hasSelection()||!back->isEnabled()){app.exit(120);return;}back->trigger();++*stage;}break;
+  case 6:if(at(a,"a.txt")){if(!selectSame()){app.exit(121);return;}nav(missing);tabs->setCurrentIndex(1);++*stage;}break;
+  case 7:if(at(b,"b.txt")){tabs->setCurrentIndex(0);++*stage;}break;
+  case 8:if(at(a,"a.txt")&&g->selectionModel()->isSelected(g->currentIndex())&&g->currentIndex().data().toString()=="same.txt"){if(back->isEnabled()||!forward->isEnabled()){app.exit(122);return;}nav(c);tabs->setCurrentIndex(1);++*stage;}break;
+  case 9:if(at(b,"b.txt")){tabs->setCurrentIndex(0);nav(d);++*stage;}break;
+  case 10:if(at(d,"d.txt")){if(g->selectionModel()->hasSelection()||!back->isEnabled()||forward->isEnabled()){app.exit(123);return;}back->trigger();++*stage;}break;
+  case 11:if(at(a,"a.txt")){if(!forward->isEnabled()||back->isEnabled()){app.exit(124);return;}forward->trigger();++*stage;}break;
+  case 12:if(at(d,"d.txt")){if(forward->isEnabled()||!back->isEnabled()){app.exit(125);return;}fprintf(stderr,"PENDING_TAB PASS resumed intent, fallback selection, exact Back/Forward and rapid supersede\n");timer->stop();app.exit(0);}break;
+  }
+ });timer->start();
+}
 if(app.arguments().contains("--pending-navigation-test"))QTimer::singleShot(900,&w,[&]{auto*grid=w.findChild<QListView*>("fileGrid");auto*address=w.findChild<QLineEdit*>("locationEditor");if(!grid||!address){app.exit(108);return;}auto rows=grid->model()->match(grid->model()->index(0,0),Qt::DisplayRole,QStringLiteral("keep.txt"),1,Qt::MatchExactly);if(rows.isEmpty()){app.exit(109);return;}grid->selectionModel()->setCurrentIndex(rows.first(),QItemSelectionModel::ClearAndSelect);QAction*edit=nullptr,*del=nullptr;for(auto*a:w.actions()){if(a->shortcut()==QKeySequence("Ctrl+L"))edit=a;if(a->shortcut()==QKeySequence("Delete"))del=a;}if(!edit||!del){app.exit(110);return;}const auto source=QFileInfo(app.arguments().value(1)).absoluteFilePath(),target=QFileInfo(app.arguments().value(2)).absoluteFilePath();edit->trigger();address->setText(target);QMetaObject::invokeMethod(address,"returnPressed");del->trigger();QTimer::singleShot(1200,&w,[&,source,target,address]{if(!QFileInfo::exists(QDir(source).filePath("keep.txt"))||address->text()!=target){fprintf(stderr,"PENDING_NAV stale mutation or destination not committed\n");app.exit(111);return;}fprintf(stderr,"PENDING_NAV PASS retained stale source, committed destination\n");app.exit(0);});});
 if(app.arguments().contains("--usage-navigation-test")){
  auto*timer=new QTimer(&w);timer->setInterval(35);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();auto step=std::make_shared<int>(0);const auto root=QFileInfo(app.arguments().value(1)).absoluteFilePath(),child=QDir(root).filePath("child");
