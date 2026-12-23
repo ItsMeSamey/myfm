@@ -949,38 +949,44 @@ class Window:public QMainWindow{
   results->setUniformItemSizes(true);results->setItemDelegate(new SearchResultDelegate(results));results->setMouseTracking(true);
   results->setLayoutMode(QListView::Batched);
   l->addWidget(results);
-  auto*label=new QLabel("Enter a filename");
+  auto*label=new QLabel("Enter a filename");label->setObjectName("searchStatus");
   l->addWidget(label);
-  auto*p=new QProcess(d);
+  // The dialog retires the worker asynchronously. Keep the process owned by
+  // the Window so closing this dialog cannot run QProcess's blocking destructor.
+  auto*p=new QProcess(this);p->setObjectName("searchWorker");
   auto base=path;
-  auto request=std::make_shared<quint64>(0);
-  auto*debounce=new QTimer(d);
+  struct SearchRequests{quint64 next=0,active=0;};
+  auto request=std::make_shared<SearchRequests>();
+  auto*debounce=new QTimer(d);debounce->setObjectName("searchDebounce");
   debounce->setSingleShot(true);
   debounce->setInterval(120);
   auto launch=[=]{
    if(q->text().isEmpty())return;
    if(p->state()!=QProcess::Running)return;
-   auto id=++*request;
+   auto id=request->active=++request->next;
    QJsonObject message{{"id",double(id)},{"q",q->text()}};
    p->write(QJsonDocument(message).toJson(QJsonDocument::Compact)+"\n");
    label->setText("Searching…");
   };
   connect(debounce,&QTimer::timeout,d,launch);
   connect(q,&QLineEdit::textChanged,d,[=]{
-   auto id=++*request;
+   request->active=0;
+   auto id=++request->next;
    if(p->state()==QProcess::Running)p->write(QJsonDocument(QJsonObject{{"id",double(id)},{"q",QString()}}).toJson(QJsonDocument::Compact)+"\n");
    results->clear();
    if(q->text().isEmpty()){debounce->stop();label->setText("Enter a filename");}
-   else debounce->start();
+   else{label->setText("Searching…");debounce->start();}
   });
   connect(q,&QLineEdit::returnPressed,d,[=]{debounce->stop();launch();});
-  connect(p,&QProcess::started,d,[=]{if(!q->text().isEmpty())launch();});
+  connect(p,&QProcess::started,d,[=]{if(!q->text().isEmpty()){debounce->stop();launch();}});
   connect(p,&QProcess::readyReadStandardOutput,d,[=]{
    while(p->canReadLine()){
     auto o=QJsonDocument::fromJson(p->readLine()).object();
     if(o.isEmpty())continue;
     if(!o.contains("id")||q->text().isEmpty())continue;
-    if(o["id"].toVariant().toULongLong()!=*request)continue;
+    // Empty-query cancellation receipts are not results for the pending
+    // nonempty text. Only a launched query may update this dialog.
+    if(!request->active||o["id"].toVariant().toULongLong()!=request->active)continue;
     results->setUpdatesEnabled(false);
     results->clear();
     for(auto row:o["results"].toArray()){
@@ -999,11 +1005,16 @@ class Window:public QMainWindow{
   connect(results,&QListWidget::itemDoubleClicked,d,[openResult](QListWidgetItem*i){openResult(i,false);});
   auto*down=new QShortcut(QKeySequence(Qt::Key_Down),q);down->setContext(Qt::WidgetShortcut);connect(down,&QShortcut::activated,d,[results]{if(results->count()){results->setCurrentRow(qMax(0,results->currentRow()));results->setFocus();}});
   for(bool tab:{false,true}){auto*enter=new QShortcut(QKeySequence(tab?QStringLiteral("Ctrl+Return"):QStringLiteral("Return")),results);enter->setContext(Qt::WidgetShortcut);connect(enter,&QShortcut::activated,d,[results,openResult,tab]{openResult(results->currentItem(),tab);});}
-  connect(d,&QDialog::finished,d,[p]{
-   if(p->state()!=QProcess::NotRunning){
-    p->kill();
-    p->waitForFinished(500);
-   }
+  connect(d,&QDialog::finished,d,[p,d,debounce]{
+   debounce->stop();
+   p->disconnect(d);
+   if(p->state()==QProcess::NotRunning){p->deleteLater();return;}
+   // No callbacks into the closed dialog; reap asynchronously on the actual
+   // terminal signal, including a process that fails while still starting.
+   connect(p,&QProcess::finished,p,&QObject::deleteLater);
+   connect(p,&QProcess::errorOccurred,p,[p](QProcess::ProcessError e){if(e==QProcess::FailedToStart)p->deleteLater();});
+   connect(p,&QProcess::started,p,[p]{p->kill();});
+   p->kill();
   });
   p->start(core,{"search-session",base});
   fitNaturalDialog(d,this,66,22);d->show();
@@ -1833,6 +1844,46 @@ if(app.arguments().contains("--search-test"))QTimer::singleShot(600,&w,[&]{
   d->close();
   QTimer::singleShot(50,&w,[&,found]{app.exit(found?0:6);});
  });
+});
+if(app.arguments().contains("--search-delivery-test"))QTimer::singleShot(600,&w,[&]{
+ // Exercise the actual QProcess JSONL cancellation receipt, not a synthetic
+ // invocation of the result handler. Stop debounce to deterministically
+ // hold an edit between invalidation and launching its real query.
+ QAction*find=nullptr;for(auto*a:w.actions())if(a->shortcut()==QKeySequence("Ctrl+F"))find=a;
+ if(!find){app.exit(81);return;}find->trigger();
+ auto*d=w.findChild<QDialog*>("searchDialog");auto*p=w.findChild<QProcess*>("searchWorker");
+ if(!d||!p){app.exit(82);return;}
+ auto*q=d->findChild<QLineEdit*>();auto*results=d->findChild<QListWidget*>();
+ auto*label=d->findChild<QLabel*>("searchStatus");auto*delay=d->findChild<QTimer*>("searchDebounce");
+ if(!q||!results||!label||!delay){app.exit(83);return;}
+ QTimer::singleShot(6000,&w,[&]{app.exit(84);});
+ auto phase=std::make_shared<int>(0);
+ auto begin=[&,d,p,q,results,label,delay,phase]{
+  QObject::connect(p,&QProcess::readyReadStandardOutput,d,[&,d,p,q,results,label,delay,phase]{
+   if(*phase==0){
+    // A received cancellation acknowledgement must not change pending
+    // status or publish a result list for text that was never scanned.
+    if(results->count()||label->text()!=QStringLiteral("Searching…")){app.exit(85);return;}
+    *phase=1;QMetaObject::invokeMethod(q,"returnPressed",Qt::DirectConnection);
+   }else if(*phase==1){
+    bool found=false;for(int i=0;i<results->count();++i)if(results->item(i)->text().endsWith("/example.txt"))found=true;
+    if(!found||!label->text().contains("entries searched")){app.exit(86);return;}
+    *phase=2;q->setText("unlikely-never-match");delay->stop();
+   }else if(*phase==2){
+    if(results->count()||label->text()!=QStringLiteral("Searching…")){app.exit(87);return;}
+    *phase=3;
+    QPointer<QProcess> worker=p;
+    QObject::connect(p,&QObject::destroyed,&w,[&]{fprintf(stderr,"SEARCH_DELIVERY ignored cancel receipts, displayed real results, asynchronously reaped worker\n");app.exit(0);});
+    d->close();
+    // The native process object must survive dialog close and remain
+    // Window-owned until its asynchronous terminal callback.
+    if(!worker||worker->parent()!=&w){app.exit(88);return;}
+   }
+  });
+  q->setText("example");delay->stop();
+ };
+ if(p->state()==QProcess::Running)begin();
+ else QObject::connect(p,&QProcess::started,d,begin);
 });
 if(app.arguments().contains("--filename-test"))QTimer::singleShot(1600,&w,[&]{
  auto*g=w.findChild<QListView*>("fileGrid");
