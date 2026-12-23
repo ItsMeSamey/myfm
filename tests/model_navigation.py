@@ -4,6 +4,7 @@ root=pathlib.Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='model-pref-') as d:
  p=pathlib.Path(d);env=dict(os.environ,QT_QPA_PLATFORM=os.environ.get('MYFM_TEST_PLATFORM','offscreen'),XDG_CONFIG_HOME=str(p/'config'),XDG_DATA_HOME=str(p/'data'),XDG_STATE_HOME=str(p/'state'),XDG_CACHE_HOME=str(p/'cache'),MYFM_TEST_TRASH_HOME_ONLY='1')
  r=subprocess.run([root/'build/myfm','--model-pref-race-test'],env=env,capture_output=True,text=True,timeout=8);assert r.returncode==0 and 'MODEL_PREF PASS' in r.stderr and 'MODEL_CANCEL PASS' in r.stderr,(r.returncode,r.stderr)
+ mime=p/'mime';mime.mkdir();r=subprocess.run([root/'build/myfm','--model-mime-test'],env=dict(env,MYFM_MIME_TEST_DIR=str(mime)),capture_output=True,text=True,timeout=10);assert r.returncode==0 and 'MIME_CADENCE PASS' in r.stderr,(r.returncode,r.stderr)
  (p/'build').mkdir();(p/'target/release').mkdir(parents=True);(p/'.tmp').mkdir();shutil.copy2(root/'build/myfm',p/'build/myfm')
  old=p/'old';old.mkdir();(old/'keep.txt').write_text('owned fixture retained');new=p/'new';new.mkdir();(new/'next.txt').touch()
  a,b,c,d=(p/key for key in ('A','B','C','D'));missing=p/'missing'
