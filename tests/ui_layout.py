@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='ui-layout-') as d:
  # Normal zoom, realistic folder names: independently verify actual geometry
  # rather than merely recomputing the implementation's cellSize formula.
  fixture=p/'comfortable';fixture.mkdir()
- for name in ('Downloads','University files','Project notes','Archived media','System configs'):(fixture/name).mkdir()
+ for name in ('Downloads','Archived projects','Personal records','Travel documents','Research notes'):(fixture/name).mkdir()
  (config/'myfm.conf').write_text('[General]\niconSize=64\nsidebarWidth=193\n')
  r=subprocess.run([root/'build/myfm',fixture,'--comfortable-grid-test'],env=isolated,capture_output=True,text=True,timeout=15)
  assert r.returncode==0 and 'COMFORT_GRID PASS' in r.stderr,(r.returncode,r.stderr)
