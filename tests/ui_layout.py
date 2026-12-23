@@ -11,3 +11,14 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='ui-layout-') as d:
   r=subprocess.run([root/'build/myfm',fixture,'--self-test','--layout-test'],env=isolated,capture_output=True,text=True,timeout=20)
   assert r.returncode==0,(count,r.returncode,r.stderr)
   print(f'{count} files: grid layout rule passed')
+
+ # A single three-line label in a later visual row must not inflate any
+ # unrelated row, while every item in its row shares height and alignment.
+ fixture=p/'variable';fixture.mkdir()
+ for n in range(40):
+  name=f'item-{n:03}.txt' if n!=17 else f'item-{n:03}-'+('long-name-'*15)+'.txt'
+  (fixture/name).touch()
+ (config/'myfm.conf').write_text('[General]\niconSize=80\nsidebarWidth=193\n')
+ r=subprocess.run([root/'build/myfm',fixture,'--self-test','--layout-test','--variable-row-test'],env=isolated,capture_output=True,text=True,timeout=20)
+ assert r.returncode==0,(r.returncode,r.stderr)
+ print('One long filename affects only its visual row')

@@ -1,3 +1,4 @@
+mod access;
 mod archive;
 mod rename;
 mod search;
@@ -134,21 +135,22 @@ fn scan(path: &Path) -> io::Result<()> {
     let mut names = Vec::new();
     let mut entries = Vec::new();
     let standard_icons = standard_folder_icons();
+    let parent_access=access::ParentAccess::new(path);
     for item in fs::read_dir(path)? {
         let Ok(item) = item else { continue };
         let name = item.file_name();
         let bytes = name.as_bytes();
-        let Ok(meta) = item.metadata() else { continue };
-        let symlink = meta.file_type().is_symlink();
-        let flags = ((meta.is_dir()
+        let Ok(meta) = parent_access.entry(&item,&name) else { continue };
+        let symlink = meta.symlink();
+        let flags = ((meta.dir()
             || (symlink && fs::metadata(item.path()).is_ok_and(|m| m.is_dir())))
             as u32)
-            | ((symlink as u32) << 1);
+            | ((symlink as u32) << 1) | parent_access.flags(&meta);
         let offset = names.len() as u32;
         names.extend_from_slice(bytes);
         let mut icon_len = 0;
         let directory = flags & 1 != 0;
-        let desktop = !directory && !symlink && meta.is_file() && bytes.ends_with(b".desktop");
+        let desktop = !directory && !symlink && meta.regular() && bytes.ends_with(b".desktop");
         if directory || desktop {
             use std::os::unix::fs::OpenOptionsExt;
             let icon_config = if directory { item.path().join(".directory") } else { item.path() };
@@ -193,8 +195,8 @@ fn scan(path: &Path) -> io::Result<()> {
             }
         }
         entries.push(Entry {
-            size: meta.size(),
-            mtime: meta.mtime(),
+            size: meta.size,
+            mtime: meta.mtime,
             offset,
             len: bytes.len() as u32,
             flags: flags | (icon_len << 8),
@@ -563,6 +565,8 @@ fn main() -> ExitCode {
             "bulk-rename-preview" | "bulk-rename" => {
                 rename::run(&a[3..], arg(2)?, arg(1)? == "bulk-rename-preview")
             }
+            "privileged-probe" => access::privileged_probe(Path::new(arg(2)?)),
+            "privileged-unlink" => access::privileged_unlink(Path::new(arg(2)?),[arg(3)?,arg(4)?,arg(5)?,arg(6)?]),
             "trash-state"=>{trash::state();Ok(())},
             "trash-list" => {
                 trash::list();
