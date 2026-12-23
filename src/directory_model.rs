@@ -73,14 +73,16 @@ pub struct Snapshot {
     rows: Vec<u32>,
 }
 impl Snapshot {
-    fn sorted(set: Arc<Set>, hidden: bool, col: u32, desc: bool) -> Self {
-        let mut rows: Vec<_> = set
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| hidden || set.name(**e)[0] != b'.')
-            .map(|(i, _)| i as u32)
-            .collect();
+    fn try_sorted(set: Arc<Set>, hidden: bool, col: u32, desc: bool) -> Option<Self> {
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(set.items.len()).ok()?;
+        rows.extend(
+            set.items
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| hidden || set.name(**e)[0] != b'.')
+                .map(|(i, _)| i as u32),
+        );
         rows.sort_unstable_by(|&i, &j| {
             let a = set.items[i as usize];
             let b = set.items[j as usize];
@@ -104,7 +106,11 @@ impl Snapshot {
             };
             if desc { v.reverse() } else { v }
         });
-        Self { set, rows }
+        Some(Self { set, rows })
+    }
+    #[cfg(test)]
+    fn sorted(set: Arc<Set>, hidden: bool, col: u32, desc: bool) -> Self {
+        Self::try_sorted(set, hidden, col, desc).unwrap()
     }
     fn view(&self, i: u32, source: u32) -> Option<Row> {
         let e = *self.set.items.get(i as usize)?;
@@ -166,7 +172,7 @@ pub struct Transition {
     ops: Vec<Op>,
     next: usize,
 }
-fn runs(flags: impl IntoIterator<Item = bool>, kind: u32) -> Vec<Op> {
+fn runs(flags: impl IntoIterator<Item = bool>, kind: u32) -> Option<Vec<Op>> {
     let mut ops = Vec::<Op>::new();
     for (i, flag) in flags.into_iter().enumerate() {
         if flag {
@@ -174,6 +180,9 @@ fn runs(flags: impl IntoIterator<Item = bool>, kind: u32) -> Vec<Op> {
             if let Some(last) = ops.last_mut().filter(|last| last.last + 1 == i) {
                 last.last = i;
             } else {
+                if ops.len() >= MAX_CHANGES || ops.try_reserve(1).is_err() {
+                    return None;
+                }
                 ops.push(Op {
                     kind,
                     first: i,
@@ -182,7 +191,13 @@ fn runs(flags: impl IntoIterator<Item = bool>, kind: u32) -> Vec<Op> {
             }
         }
     }
-    ops
+    Some(ops)
+}
+fn try_flags(len: usize) -> Option<Vec<bool>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).ok()?;
+    out.resize(len, false);
+    Some(out)
 }
 impl Transition {
     fn new(old: Arc<Snapshot>, new: Arc<Snapshot>) -> Self {
@@ -202,14 +217,25 @@ impl Transition {
                 .zip(&b.rows)
                 .all(|(&i, &j)| a.set.identity(i) == b.set.identity(j))
         {
-            t.mode = SAME;
-            t.ops = runs(
+            if let Some(ops) = runs(
                 a.rows
                     .iter()
                     .zip(&b.rows)
                     .map(|(&i, &j)| a.changed(i, b, j)),
                 CHANGE,
-            );
+            ) {
+                t.mode = SAME;
+                t.ops = ops;
+            } else if !a.rows.is_empty() && t.ops.try_reserve_exact(1).is_ok() {
+                // The identity sequence did not change. Coalesce pathological
+                // alternating metadata updates without a reset or large op list.
+                t.mode = SAME;
+                t.ops.push(Op {
+                    kind: CHANGE,
+                    first: 0,
+                    last: a.rows.len() as u32 - 1,
+                });
+            }
             return t;
         }
         let mut lookup = HashMap::new();
@@ -221,8 +247,10 @@ impl Transition {
                 return t;
             }
         }
-        let mut keep = vec![false; a.rows.len()];
-        let mut insert = vec![false; b.rows.len()];
+        let (Some(mut keep), Some(mut insert)) = (try_flags(a.rows.len()), try_flags(b.rows.len()))
+        else {
+            return t;
+        };
         let mut previous = None;
         let mut changes = 0;
         for (i, &id) in b.rows.iter().enumerate() {
@@ -244,12 +272,24 @@ impl Transition {
         if changes > MAX_CHANGES {
             return t;
         }
+        let (Some(mut removes), Some(inserts)) = (
+            runs(keep.into_iter().map(|v| !v), REMOVE),
+            runs(insert, INSERT),
+        ) else {
+            return t;
+        };
+        if removes.try_reserve(inserts.len()).is_err()
+            || t.rows
+                .try_reserve_exact(a.rows.len().max(b.rows.len()))
+                .is_err()
+        {
+            return t;
+        }
         t.mode = INCREMENTAL;
-        t.rows.reserve(a.rows.len().max(b.rows.len()));
         t.rows.extend_from_slice(&a.rows);
-        t.ops = runs(keep.into_iter().map(|v| !v), REMOVE);
-        t.ops.reverse();
-        t.ops.extend(runs(insert, INSERT));
+        removes.reverse();
+        removes.extend(inserts);
+        t.ops = removes;
         t
     }
     fn step(&mut self) -> bool {
@@ -311,9 +351,9 @@ pub unsafe extern "C" fn myfm_snapshot_parse(
         return std::ptr::null_mut();
     }
     let bytes = unsafe { slice::from_raw_parts(raw, len) };
-    Set::parse(bytes).map_or(std::ptr::null_mut(), |s| {
-        boxed(Snapshot::sorted(Arc::new(s), hidden, col, desc))
-    })
+    Set::parse(bytes)
+        .and_then(|s| Snapshot::try_sorted(Arc::new(s), hidden, col, desc))
+        .map_or(std::ptr::null_mut(), boxed)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myfm_snapshot_resort(
@@ -325,7 +365,7 @@ pub unsafe extern "C" fn myfm_snapshot_resort(
     let Some(s) = (unsafe { s.as_ref() }) else {
         return std::ptr::null_mut();
     };
-    boxed(Snapshot::sorted(s.set.clone(), hidden, col, desc))
+    Snapshot::try_sorted(s.set.clone(), hidden, col, desc).map_or(std::ptr::null_mut(), boxed)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn myfm_snapshot_drop(s: *mut Arc<Snapshot>) {
@@ -634,6 +674,44 @@ mod tests {
             ]
         );
         assert_eq!(Transition::new(set(&[1, 1]), set(&[1, 2])).mode, RESET);
+    }
+    #[test]
+    fn adversarial_metadata_runs_coalesce_without_reset() {
+        let names = (0..(MAX_CHANGES * 2 + 4))
+            .map(|i| format!("x{i:06}"))
+            .collect::<Vec<_>>();
+        let make_set = |changed: bool| {
+            let rows = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    (
+                        name.as_bytes(),
+                        u64::from(changed && i % 2 == 0),
+                        0,
+                        0,
+                        0,
+                        &b""[..],
+                    )
+                })
+                .collect::<Vec<_>>();
+            Arc::new(Snapshot::sorted(
+                Arc::new(Set::parse(&make(&rows)).unwrap()),
+                true,
+                0,
+                false,
+            ))
+        };
+        let t = Transition::new(make_set(false), make_set(true));
+        assert_eq!(t.mode, SAME);
+        assert_eq!(
+            t.ops,
+            [Op {
+                kind: CHANGE,
+                first: 0,
+                last: names.len() as u32 - 1
+            }]
+        );
     }
     #[test]
     fn abi_invalid_pointers_and_borrowed_rows() {
