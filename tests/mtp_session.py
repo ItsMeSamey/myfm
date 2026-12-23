@@ -39,6 +39,8 @@ int LIBMTP_Send_File_From_File_Descriptor(LIBMTP_mtpdevice_t*d,int fd,LIBMTP_fil
 int LIBMTP_Get_File_To_File_Descriptor(LIBMTP_mtpdevice_t*d,uint32_t id,int fd,LIBMTP_progressfunc_t cb,void const*ctx){(void)d;
  if(getenv("MYFM_MTP_FAIL_GET")){write(fd,"partial",7);failed=1;error.errornumber=LIBMTP_ERROR_USB_LAYER;return -1;}
  if(getenv("MYFM_MTP_SLOW_GET")){write(fd,"partial",7);for(int i=0;i<100;i++){usleep(10000);if(cb&&cb(i,100,ctx))return -1;}return -1;}
+ const char *wait=getenv("MYFM_MTP_WAIT_GET_FILE");
+ if(wait){if(write(fd,"test",4)!=4)return -1;for(int i=0;i<200;i++){if(access(wait,F_OK)==0)return 0;usleep(10000);}return -1;}
  if(getenv("MYFM_MTP_SHORT_GET")){write(fd,"te",2);return 0;}
  if(getenv("MYFM_MTP_LONG_GET")){write(fd,"testing",7);return 0;}
  if(getenv("MYFM_MTP_ZERO"))return 0;
@@ -143,6 +145,24 @@ int LIBMTP_Get_File_To_File_Descriptor(LIBMTP_mtpdevice_t*d,uint32_t id,int fd,L
         call(proc,'scan','mtp:/99/2/7/11')
         call(proc,'get','mtp:/99/2/7/43',path=str(dest),stage=str(st))
         assert dest.read_bytes()==b'test'
+        proc.stdin.close();assert proc.wait(timeout=5)==0
+    finally:
+        if proc.poll() is None:proc.kill();proc.wait()
+    # Collision after the transfer is already in flight must not replace
+    # the independent local file. Synchronize with the native mock, not sleep.
+    release=p/'release-get';proc=start(MYFM_MTP_WAIT_GET_FILE=str(release))
+    try:
+        import time
+        visit(proc);dest=p/'late-collision.bin';st=stage('late-collision')
+        ident=send(proc,'get','mtp:/99/2/7/43',path=str(dest),stage=str(st))
+        until=time.monotonic()+1.5
+        while not (st.exists() and st.stat().st_size==4) and time.monotonic()<until:time.sleep(.01)
+        assert st.exists() and st.stat().st_size==4
+        dest.write_bytes(b'independent existing file')
+        release.touch()
+        actual,code,msg=read(proc)
+        assert (actual,code)==(ident,1),(actual,code,msg)
+        assert dest.read_bytes()==b'independent existing file' and not st.exists()
         proc.stdin.close();assert proc.wait(timeout=5)==0
     finally:
         if proc.poll() is None:proc.kill();proc.wait()
