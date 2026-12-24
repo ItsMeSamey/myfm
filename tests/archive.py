@@ -1,7 +1,7 @@
 """Archive virtual directory, nested streaming, safe extraction/compression."""
 import gzip, io, os, pathlib, struct, subprocess, tarfile, tempfile, urllib.parse, zipfile, time
 root=pathlib.Path(__file__).resolve().parents[1]
-core=root/'target/release/myfm-core'
+core=pathlib.Path(os.environ.get('MYFM_CORE',root/'target/release/myfm-core'))
 def enc(s):return urllib.parse.quote(str(s),safe='')
 def uri(p,member=''):return 'archive:/'+enc(p)+'!/'+enc(member)
 def command(*args,check=True):return subprocess.run([core,*map(str,args)],capture_output=True,check=check)

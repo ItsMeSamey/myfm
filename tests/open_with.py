@@ -1,6 +1,7 @@
 """Native chooser with an isolated application registry and exact Exec arguments."""
 import json, os, pathlib, subprocess, tempfile, time
 root=pathlib.Path(__file__).resolve().parents[1]
+gui=pathlib.Path(os.environ.get('MYFM_GUI',root/'build/myfm'))
 with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='open-with-') as tmp:
  p=pathlib.Path(tmp);data=p/'data';apps=data/'applications';apps.mkdir(parents=True);config=p/'config';config.mkdir()
  files=p/'files';files.mkdir()
@@ -21,7 +22,7 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='open-with-') as tmp:
  for key in ['DISPLAY','WAYLAND_DISPLAY','WAYLAND_SOCKET','QT_QPA_PLATFORMTHEME','XDG_CURRENT_DESKTOP']:env.pop(key,None)
  for flag,expected in [('--open-with-test',[str(files/name) for name in names]),('--open-with-mixed-test',[str(files/names[0]),str(png)])]:
   received.unlink(missing_ok=True)
-  r=subprocess.run([root/'build/myfm',files,flag],env=env,capture_output=True,text=True,timeout=20)
+  r=subprocess.run([gui,files,flag],env=env,capture_output=True,text=True,timeout=20)
   assert r.returncode==0,(flag,r.returncode,r.stderr)
   until=time.monotonic()+5
   while not received.exists() and time.monotonic()<until:time.sleep(.02)
