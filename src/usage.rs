@@ -64,7 +64,7 @@ pub fn scan(root: &Path) -> io::Result<()> {
                     message.unwrap_or_else(|| "disk usage incomplete".into()),
                 ));
             }
-            Ok(Event::State { .. }) => {}
+            Ok(Event::State { .. } | Event::ExportChunk { .. } | Event::ExportDone { .. }) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(io::Error::other("usage scheduler disconnected"));

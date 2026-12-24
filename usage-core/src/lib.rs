@@ -39,6 +39,8 @@ const DEAD: u16 = 8;
 const SEEN: u16 = 16;
 const CYCLE: u16 = 32;
 const CHANGED: u16 = 64;
+const NOTREG: u16 = 128;
+const EXPORT_CHUNK: usize = 32 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 struct Key {
@@ -77,6 +79,7 @@ struct Meta {
     apparent: u64,
     dir: bool,
     link: bool,
+    notreg: bool,
     membership: Membership,
 }
 impl Meta {
@@ -90,6 +93,7 @@ impl Meta {
             apparent: m.len(),
             dir: m.is_dir(),
             link: !m.is_dir() && m.nlink() > 1,
+            notreg: !m.is_dir() && !m.is_file(),
             membership: if m.is_dir() {
                 Membership {
                     mtime: m.mtime(),
@@ -455,7 +459,8 @@ impl Arena {
             | if meta.dir { DIR } else { 0 }
             | if meta.link { LINK } else { 0 }
             | if extra_key && !meta.link { DEVICE } else { 0 }
-            | if cycle { CYCLE } else { 0 };
+            | if cycle { CYCLE } else { 0 }
+            | if meta.notreg { NOTREG } else { 0 };
         if parent == NONE {
             flags = DIR | SEEN;
         }
@@ -640,6 +645,7 @@ impl Arena {
         let n = self.node(id);
         n.dir() == meta.dir
             && n.link() == meta.link
+            && (n.flags & NOTREG != 0) == meta.notreg
             && self.key(id).dev == meta.key.dev
             && self.key(id).ino == meta.key.ino
     }
@@ -1798,6 +1804,125 @@ impl Engine {
         self.dirty = true;
         Ok(())
     }
+    // Export one settled view directly from the scheduler's existing arena.
+    // The CLI uses a dedicated session for export; output backpressure bounds
+    // memory, and dropping the session closes the event queue immediately.
+    fn export(&self, view: u64, request: u64, out: &mut impl EventSink) -> io::Result<()> {
+        let Some(sub) = self
+            .subs
+            .get(&view)
+            .filter(|s| s.request == request && !s.resolving && s.mode == Mode::Active)
+        else {
+            return out.export_done(
+                view,
+                request,
+                false,
+                Some("No settled matching usage view".into()),
+            );
+        };
+        let Some(root) = sub.root.and_then(|token| self.arena.live(token)) else {
+            return out.export_done(
+                view,
+                request,
+                false,
+                Some("Usage root changed identity".into()),
+            );
+        };
+        let totals = self.arena.totals(root);
+        let totals = if sub.cross { totals.1 } else { totals.0 };
+        if totals.pending != 0 {
+            return out.export_done(
+                view,
+                request,
+                false,
+                Some("Usage scan still in progress".into()),
+            );
+        }
+        let mut writer = io::BufWriter::with_capacity(
+            EXPORT_CHUNK,
+            ExportWriter {
+                sink: out,
+                view,
+                request,
+            },
+        );
+        writer.write_all(b"[1,2,")?;
+        serde_json::to_writer(
+            &mut writer,
+            &json!({"progname":"ldu","progver":env!("CARGO_PKG_VERSION"),"timestamp":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()}),
+        )?;
+        writer.write_all(b",")?;
+        // One frame per directory, bounded by the scanner's maximum depth.
+        // Never materialize an entire directory or allocate a recursive JSON tree.
+        let mut frames = Vec::<(Id, usize)>::new();
+        let mut current = Some(root);
+        let mut seen = HashSet::new();
+        while let Some(id) = current.take() {
+            let node = self.arena.node(id);
+            if node.dir() {
+                writer.write_all(b"[")?;
+            }
+            let name = if id == root {
+                sub.path.to_string_lossy()
+            } else {
+                String::from_utf8_lossy(self.arena.name(id))
+            };
+            let counted = !node.link() || seen.insert(self.arena.key(id));
+            writer.write_all(b"{\"name\":")?;
+            serde_json::to_writer(&mut writer, &name)?;
+            write!(
+                writer,
+                ",\"dsize\":{},\"asize\":{}",
+                if counted { node.allocated } else { 0 },
+                if counted { node.apparent } else { 0 }
+            )?;
+            if node.flags & NOTREG != 0 {
+                writer.write_all(b",\"notreg\":true")?;
+            }
+            if node.dir() {
+                let pair = self.arena.totals(id);
+                let total = if sub.cross { pair.1 } else { pair.0 };
+                if total.errors != 0 || total.pending != 0 {
+                    writer.write_all(b",\"read_error\":true")?;
+                }
+            }
+            writer.write_all(b"}")?;
+            if node.dir() {
+                frames.push((id, 0));
+            }
+            loop {
+                let Some((parent, next)) = frames.last_mut() else {
+                    break;
+                };
+                let dir = self.arena.directory(*parent);
+                while *next < dir.children.len() {
+                    let child = dir.children[*next];
+                    *next += 1;
+                    if !sub.cross && self.arena.key(child).dev != dir.key.dev {
+                        continue;
+                    }
+                    writer.write_all(b",")?;
+                    current = Some(child);
+                    break;
+                }
+                if current.is_some() {
+                    break;
+                }
+                writer.write_all(b"]")?;
+                frames.pop();
+            }
+        }
+        writer.write_all(b"]\n")?;
+        Write::flush(&mut writer)?;
+        drop(writer);
+        out.export_done(
+            view,
+            request,
+            totals.errors == 0,
+            (totals.errors != 0)
+                .then(|| "Scan incomplete: unreadable, changed, or cache-limited entries".into()),
+        )
+    }
     fn publish(&mut self, out: &mut impl EventSink) -> io::Result<()> {
         let roots: HashSet<_> = self
             .subs
@@ -1991,6 +2116,18 @@ trait EventSink {
     ) -> io::Result<()>;
     fn end_rows(&mut self) -> io::Result<()>;
     fn flush(&mut self) -> io::Result<()>;
+    fn export_chunk(&mut self, _view: u64, _request: u64, _bytes: &[u8]) -> io::Result<()> {
+        Err(io::Error::other("native-only usage export"))
+    }
+    fn export_done(
+        &mut self,
+        _view: u64,
+        _request: u64,
+        _complete: bool,
+        _message: Option<String>,
+    ) -> io::Result<()> {
+        Err(io::Error::other("native-only usage export"))
+    }
 }
 impl<W: Write> EventSink for W {
     fn control(&mut self, v: &Value) -> io::Result<()> {
@@ -2124,6 +2261,10 @@ fn run_engine(
                 engine.command(v, out)?;
                 out.flush()?;
             }
+            Ok(Message::Native(Request::Export { view, request })) => {
+                out.command_space()?;
+                engine.export(view, request, out)?;
+            }
             Ok(Message::Native(request)) => {
                 out.command_space()?;
                 let (command, path) = request.into_command();
@@ -2185,6 +2326,10 @@ pub enum Request {
         path: PathBuf,
         recursive: bool,
     },
+    Export {
+        view: u64,
+        request: u64,
+    },
 }
 impl Request {
     fn into_command(self) -> (Value, Option<PathBuf>) {
@@ -2213,6 +2358,7 @@ impl Request {
                 json!({"op":"unsubscribe","id":view,"request":request}),
                 None,
             ),
+            Self::Export { .. } => unreachable!("export dispatched by scheduler"),
             Self::Invalidate { path, recursive } => {
                 (json!({"op":"invalidate","recursive":recursive}), Some(path))
             }
@@ -2243,6 +2389,17 @@ pub struct Row {
 }
 #[derive(Debug)]
 pub enum Event {
+    ExportChunk {
+        view: u64,
+        request: u64,
+        bytes: Vec<u8>,
+    },
+    ExportDone {
+        view: u64,
+        request: u64,
+        complete: bool,
+        message: Option<String>,
+    },
     Begin {
         view: u64,
         request: u64,
@@ -2269,6 +2426,22 @@ pub enum Event {
         message: Option<String>,
         errors: u32,
     },
+}
+struct ExportWriter<'a, S: EventSink> {
+    sink: &'a mut S,
+    view: u64,
+    request: u64,
+}
+impl<S: EventSink> Write for ExportWriter<'_, S> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        for chunk in bytes.chunks(EXPORT_CHUNK) {
+            self.sink.export_chunk(self.view, self.request, chunk)?;
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 struct NativeSink {
     events: mpsc::SyncSender<Event>,
@@ -2304,6 +2477,28 @@ fn signal_wake(wake: &OwnedFd) -> io::Result<()> {
     }
 }
 impl EventSink for NativeSink {
+    fn export_chunk(&mut self, view: u64, request: u64, bytes: &[u8]) -> io::Result<()> {
+        debug_assert!(bytes.len() <= EXPORT_CHUNK);
+        self.send(Event::ExportChunk {
+            view,
+            request,
+            bytes: bytes.to_vec(),
+        })
+    }
+    fn export_done(
+        &mut self,
+        view: u64,
+        request: u64,
+        complete: bool,
+        message: Option<String>,
+    ) -> io::Result<()> {
+        self.send(Event::ExportDone {
+            view,
+            request,
+            complete,
+            message,
+        })
+    }
     fn command_space(&mut self) -> io::Result<()> {
         signal_wake(&self.wake)
     }
@@ -2744,6 +2939,57 @@ mod tests {
             rows[&1].values().map(|x| x.allocated).sum::<u64>(),
             expected
         );
+        // Export uses the existing settled tree, exact own metadata and
+        // deduplicated hardlinks; the symlink remains non-regular.
+        session
+            .try_send(Request::Export {
+                view: 1,
+                request: 11,
+            })
+            .unwrap();
+        let mut exported = Vec::new();
+        loop {
+            assert!(Instant::now() < deadline);
+            match session.recv_timeout(Duration::from_secs(1)).unwrap() {
+                Event::ExportChunk {
+                    view: 1,
+                    request: 11,
+                    bytes,
+                } => {
+                    assert!(bytes.len() <= EXPORT_CHUNK);
+                    exported.extend(bytes);
+                }
+                Event::ExportDone {
+                    view: 1,
+                    request: 11,
+                    complete,
+                    message,
+                } => {
+                    assert!(complete, "{message:?}");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let exported: Value = serde_json::from_slice(&exported).unwrap();
+        assert_eq!(exported[0], 1);
+        assert_eq!(exported[1], 2);
+        let mut stack = vec![&exported[3]];
+        let mut bytes = 0u64;
+        let mut nonreg = 0;
+        while let Some(value) = stack.pop() {
+            if let Some(children) = value.as_array() {
+                stack.extend(children);
+            } else {
+                bytes += value["dsize"].as_u64().unwrap();
+                nonreg += u32::from(value["notreg"] == true);
+            }
+        }
+        assert_eq!(
+            bytes,
+            expected + fs::symlink_metadata(root).unwrap().blocks() * 512
+        );
+        assert_eq!(nonreg, 1);
         // A stale pause cannot cancel the current navigation epoch.
         session
             .try_send(Request::Pause {
@@ -2946,6 +3192,7 @@ mod tests {
             apparent: bytes,
             dir,
             link,
+            notreg: false,
             membership: Membership::default(),
         }
     }
