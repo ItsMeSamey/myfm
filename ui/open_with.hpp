@@ -50,17 +50,36 @@ inline AppList own(GList* list){
 }
 // GIO implements the MIME Apps, desktop entry, visibility, TryExec and Exec
 // specifications. Use the desktop registry, not a shell or a second parser.
-inline Choices discover(const QStringList& paths){
+struct Association {
+    QString type;
+    App app;
+    QString name,error;
+};
+inline QString fileType(const QString&path){
+    const QFileInfo info(path);
+    if(!info.isAbsolute()||!info.isFile())return {};
+    return QMimeDatabase().mimeTypeForFile(info,QMimeDatabase::MatchDefault).name();
+}
+inline Association association(const QString&path){
+    Association result;
+    result.type=fileType(path);
+    if(result.type.isEmpty()){result.error=QStringLiteral("An existing local file is required.");return result;}
+    result.app=adopt(g_app_info_get_default_for_type(result.type.toUtf8().constData(),false));
+    if(!fileCapable(result.app.get())||str(g_app_info_get_id(result.app.get())).isEmpty())result.app.reset();
+    if(result.app)result.name=str(g_app_info_get_display_name(result.app.get()));
+    return result;
+}
+inline QString setDefault(const App&app,const QString&type){
+    if(!fileCapable(app.get())||str(g_app_info_get_id(app.get())).isEmpty()||!QMimeDatabase().mimeTypeForName(type).isValid())
+        return QStringLiteral("Select an installed file application and a valid file type.");
+    GError*error=nullptr;
+    const bool ok=g_app_info_set_as_default_for_type(app.get(),type.toUtf8().constData(),&error);
+    const QString result=ok?QString():error?str(error->message):QStringLiteral("Could not set the default application.");
+    if(error)g_error_free(error);
+    return result;
+}
+inline Choices discoverTypes(const QSet<QString>&types){
     Choices result;
-    QSet<QString> types;
-    QMimeDatabase mime;
-    for(const auto& path:paths){
-        const QFileInfo info(path);
-        if(!info.isAbsolute()||!info.isFile()){
-            result.error=QStringLiteral("Open With requires existing local files.");return result;
-        }
-        types.insert(mime.mimeTypeForFile(info,QMimeDatabase::MatchDefault).name());
-    }
     if(types.isEmpty())return result;
     QSet<QString> common;
     QString defaultId;
@@ -100,6 +119,15 @@ inline Choices discover(const QStringList& paths){
     });
     return result;
 }
+inline Choices discover(const QStringList&paths){
+    QSet<QString>types;
+    for(const auto&path:paths){
+        const auto type=fileType(path);
+        if(type.isEmpty())return {{},QStringLiteral("Open With requires existing local files.")};
+        types.insert(type);
+    }
+    return discoverTypes(types);
+}
 inline QString launch(const App& app,const QStringList& paths){
     if(!app||paths.isEmpty())return QStringLiteral("No application or file selected.");
     GList* files=nullptr;
@@ -118,4 +146,39 @@ inline QString launch(const App& app,const QStringList& paths){
     if(error)g_error_free(error);
     return message;
 }
+struct OpenResult {QStringList missing;QString error;};
+inline OpenResult openDefaults(const QStringList&paths){
+    struct Group {App app;QStringList paths;};
+    OpenResult result;
+    QHash<QString,App> defaults;
+    QList<Group> groups;
+    QHash<QString,int> groupIndex;
+    for(const auto&path:paths){
+        const auto type=fileType(path);
+        if(type.isEmpty())return {{},QStringLiteral("Opening requires existing local files.")};
+        auto it=defaults.find(type);
+        if(it==defaults.end()){
+            auto app=adopt(g_app_info_get_default_for_type(type.toUtf8().constData(),false));
+            if(!fileCapable(app.get())||str(g_app_info_get_id(app.get())).isEmpty())app.reset();
+            it=defaults.insert(type,std::move(app));
+        }
+        const auto app=it.value();
+        if(!app){result.missing<<path;continue;}
+        const auto id=str(g_app_info_get_id(app.get()));
+        auto group=groupIndex.find(id);
+        if(group==groupIndex.end()){
+            const int index=groups.size();
+            groups.append(Group{app,{path}});groupIndex.insert(id,index);
+        }else groups[group.value()].paths<<path;
+    }
+    for(const auto&g:groups){
+        const auto error=launch(g.app,g.paths);
+        if(!error.isEmpty()){
+            if(!result.error.isEmpty())result.error+=QStringLiteral("\n");
+            result.error+=error;
+        }
+    }
+    return result;
+}
+
 }
