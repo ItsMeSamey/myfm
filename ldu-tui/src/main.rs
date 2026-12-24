@@ -412,6 +412,7 @@ enum Modal {
         targets: Vec<(u64, u64, u64, PathBuf)>,
         ready: Option<Vec<Confirmed>>,
         guard: Option<Instant>,
+        armed: bool,
         scroll: usize,
     },
 }
@@ -1008,6 +1009,7 @@ impl App {
             targets: snapshot,
             ready: None,
             guard,
+            armed: false,
             scroll: 0,
         });
         self.pending_file = Some(Job::Capture { request, targets });
@@ -1031,6 +1033,7 @@ impl App {
                 if let Some(Modal::Confirm {
                     request: current,
                     ready,
+                    armed,
                     ..
                 }) = self.modal.as_mut()
                 {
@@ -1038,7 +1041,9 @@ impl App {
                         match result {
                             Ok(c) => {
                                 *ready = Some(c);
+                                *armed = false;
                                 self.reviewable = false;
+                                self.dialog_press = None;
                             }
                             Err(e) => {
                                 self.modal = None;
@@ -1076,12 +1081,43 @@ impl App {
             FileEvent::RootReady { .. } => {} // handled by root-identity admission in the event loop
         }
     }
+    // Never arm against a previously drawn button after terminal geometry or
+    // ownership changed. A fresh input-idle boundary and visible frame is
+    // required before approving again.
+    fn disarm_confirmation(&mut self) {
+        if let Some(Modal::Confirm { armed, .. }) = self.modal.as_mut() {
+            *armed = false;
+            self.reviewable = false;
+            self.dialog_press = None;
+        }
+    }
+    fn needs_confirmation_fence(&self) -> bool {
+        matches!(
+            self.modal,
+            Some(Modal::Confirm {
+                ready: Some(_),
+                guard: None,
+                armed: false,
+                ..
+            })
+        )
+    }
+    fn arm_confirmation(&mut self) {
+        if self.needs_confirmation_fence() {
+            if let Some(Modal::Confirm { armed, .. }) = self.modal.as_mut() {
+                *armed = true;
+            }
+            self.dialog_press = None;
+            self.redraw(true);
+        }
+    }
     fn confirm(&mut self) {
         let valid = match self.modal.as_ref() {
             Some(Modal::Confirm {
                 ready: Some(_),
                 targets,
                 guard: None,
+                armed: true,
                 ..
             }) if self.reviewable => targets.iter().all(|(node, dev, ino, path)| {
                 self.view
@@ -1206,7 +1242,9 @@ impl App {
             match self.modal.as_ref() {
                 Some(Modal::Confirm { .. }) => match c {
                     KeyCode::Esc | KeyCode::Char('n') => self.cancel_modal(),
-                    KeyCode::Enter | KeyCode::Char('y') => self.confirm(),
+                    KeyCode::Enter | KeyCode::Char('y') if key.kind == KeyEventKind::Press => {
+                        self.confirm()
+                    }
                     KeyCode::Up | KeyCode::Down => {
                         if let Some(Modal::Confirm { scroll, .. }) = self.modal.as_mut() {
                             *scroll = if c == KeyCode::Up {
@@ -1388,7 +1426,10 @@ impl App {
         if self.modal.is_some() {
             match m.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
-                    self.dialog_press = self.frame.dialog_at(m.column, m.row);
+                    self.dialog_press = self
+                        .frame
+                        .dialog_at(m.column, m.row)
+                        .filter(|choice| *choice != DialogChoice::Accept || self.reviewable);
                 }
                 MouseEventKind::Up(MouseButton::Left) => {
                     let pressed = self.dialog_press.take();
@@ -1658,6 +1699,7 @@ impl App {
                 targets,
                 ready,
                 guard,
+                armed,
                 scroll,
                 ..
             }) => {
@@ -1684,7 +1726,7 @@ impl App {
                     title: "Confirm deletion",
                     rows: &rows,
                     footer: "[Esc] Cancel",
-                    confirm: ready.is_some() && guard.is_none(),
+                    confirm: ready.is_some() && guard.is_none() && *armed,
                     selected: None,
                 })
             }
@@ -1803,10 +1845,12 @@ fn interactive(o: Options) -> io::Result<()> {
                 app.request_quit();
             }
             if event.suspend && !app.quit {
+                app.disarm_confirmation();
                 terminal::suspend(&mut terminal)?;
                 app.redraw(true);
             }
             if event.resize {
+                app.disarm_confirmation();
                 terminal.resize()?;
                 app.redraw(true);
             }
@@ -1829,12 +1873,14 @@ fn interactive(o: Options) -> io::Result<()> {
                 match event::read()? {
                     Input::Key(k) => {
                         if app.key(k, terminal.size(), admitted) {
+                            app.disarm_confirmation();
                             terminal::suspend(&mut terminal)?;
                             app.redraw(true);
                         }
                     }
                     Input::Mouse(m) => app.mouse(m, terminal.size(), admitted),
                     Input::Resize(_, _) => {
+                        app.disarm_confirmation();
                         terminal.resize()?;
                         app.redraw(true);
                     }
@@ -1946,6 +1992,19 @@ fn interactive(o: Options) -> io::Result<()> {
                 *guard = None;
                 app.reviewable = false;
                 app.redraw(true);
+            }
+        }
+        // A worker may return its identities in the same iteration as 'd'.
+        // Immediate painting intentionally interrupts parser draining, so a
+        // buffered Enter/y from that input burst must not approve the modal.
+        // Probe the parser itself (not just the tty fd: it can hold decoded
+        // events) once before enabling the button, and drain any backlog
+        // while the confirmation remains disarmed. No permanent idle polling.
+        if app.needs_confirmation_fence() && !parser_ready {
+            if event::poll(Duration::from_millis(1))? {
+                parser_ready = true;
+            } else {
+                app.arm_confirmation();
             }
         }
         let active_scan = (matches!(app.view.status, Status::Scanning)

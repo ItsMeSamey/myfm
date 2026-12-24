@@ -341,6 +341,21 @@ def pty_gate(work):
         os.write(master, b"\x1b[Hj\r")
         tail.clear()
         wait_for(b"inside-proof")
+        # One PTY write contains the destructive shortcut and stale approval
+        # keys. The file worker can finish while parser events are still
+        # buffered. None of those events may approve a not-yet-rendered
+        # confirmation; do not send a fresh approval to this fixture.
+        tail.clear()
+        os.write(master, b"\x1b[Hjd" + b"\r" * 128)
+        wait_for(b"[Enter] Yes")
+        until = time.monotonic() + .3
+        while time.monotonic() < until:
+            pump(.03)
+        assert (folder / "inside-proof").is_file(), "queued Enter approved deletion"
+        os.write(master, b"\x1b")
+        tail.clear()
+        wait_for(b"inside-proof")
+        print("LDU_REAL_PTY_STALE_CONFIRM_INPUT_REJECTED", flush=True)
         tail.clear()
         resize(10, 48)
         wait_for(b"inside-proof")
