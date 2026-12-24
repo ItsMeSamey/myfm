@@ -14,6 +14,7 @@
 #include "file_drag.hpp"
 #include "inline_rename.hpp"
 #include "operation_tasks.hpp"
+#include "operation_task_panel.hpp"
 #include <QImageReader>
 #include <QFileSystemModel>
 #include <QCryptographicHash>
@@ -828,7 +829,7 @@ class Window:public QMainWindow{
  struct TrashBrowseRoot{QString stored,identity,label;};QHash<QString,TrashBrowseRoot> trashBrowseRoots;
  struct TrashBrowseTarget{TrashBrowseRoot root;QString token,relative;QStringList parts;};
  struct DeferredTrashPreview{TrashBrowseRoot root;QString relative,name,source;bool symlink=false;quint64 generation=0;};std::optional<DeferredTrashPreview> deferredTrashPreview;
- QTreeWidget *side=nullptr;DeviceDelegate*sidebarDelegate=nullptr;QTreeWidgetItem*devicesGroup=nullptr;QToolBar*navigationToolbar=nullptr;QWidget*tabStrip=nullptr;QToolButton*navigationMenu=nullptr;QAction*emptyTrashAction=nullptr;QAction*diskUsageAction=nullptr;std::optional<ChromeMetrics> chromeMetrics;bool chromeUpdatePosted=false;QPalette polishedPalette=qApp->palette();QFont polishedFont=qApp->font();
+ QTreeWidget *side=nullptr;DeviceDelegate*sidebarDelegate=nullptr;QTreeWidgetItem*devicesGroup=nullptr;QToolBar*navigationToolbar=nullptr;QWidget*tabStrip=nullptr;QToolButton*navigationMenu=nullptr;OperationTaskPanel*operationTaskPanel=nullptr;QAction*emptyTrashAction=nullptr;QAction*diskUsageAction=nullptr;std::optional<ChromeMetrics> chromeMetrics;bool chromeUpdatePosted=false;QPalette polishedPalette=qApp->palette();QFont polishedFont=qApp->font();
  QLineEdit *address=nullptr; QStackedWidget *location; QWidget *crumbs=nullptr; QHBoxLayout *crumbLayout; QAction *backAction,*forwardAction,*hiddenAction=nullptr; QTabBar *tabs=nullptr; struct NavigationIntent{QString path;bool record=false;int cursor=-1;};
  struct TabState{QString path;QStringList history;int pos=-1;int scroll=0;QString selected;QPointer<UsagePanel> usage;NavigationIntent intent;};
  struct StoredTab{QString path;QStringList history;int pos,scroll;QString selected;friend bool operator==(const StoredTab&,const StoredTab&)=default;};
@@ -891,6 +892,7 @@ class Window:public QMainWindow{
   navigationToolbar->setIconSize(QSize(next.toolbarIcon,next.toolbarIcon));
   navigationToolbar->setMinimumHeight(next.toolbarHeight);
   navigationMenu->setIconSize(QSize(next.toolbarIcon,next.toolbarIcon));
+  if(operationTaskPanel)operationTaskPanel->refreshTheme(navigationToolbar->iconSize());
   if(sidebarDelegate->setMetrics(next)){
    side->setIconSize(QSize(next.sideIcon,next.sideIcon));side->doItemsLayout();
   }else if(side->iconSize()!=QSize(next.sideIcon,next.sideIcon))side->setIconSize(QSize(next.sideIcon,next.sideIcon));
@@ -961,6 +963,7 @@ class Window:public QMainWindow{
    if(!name.isEmpty())liveActionIcon(action,name,action->property("myfmIconFallback").toInt());
   }
   if(navigationMenu)navigationMenu->setIcon(compactIcon("view-more",compactIcon("overflow-menu",compactIcon("application-menu"))));
+  if(operationTaskPanel)operationTaskPanel->refreshTheme(navigationToolbar->iconSize());
   if(tabs)for(int i=0;i<tabs->count()&&i<tabStates.size();++i){
    const auto&t=tabStates[i];
    tabs->setTabIcon(i,t.usage?themed("view-statistics"):t.path==trashPath?trashIcon():themed(QFileInfo(t.path).fileName()=="Downloads"?"folder-download":"folder"));
@@ -1985,6 +1988,7 @@ public:
  auto*fileLayout=new QVBoxLayout(filePane);fileLayout->setContentsMargins(0,0,0,0);fileLayout->setSpacing(0);fileLayout->addWidget(tabRow);fileLayout->addWidget(views,1);split->addWidget(filePane);split->setCollapsible(0,false);split->setCollapsible(1,false);split->setStretchFactor(0,0);split->setStretchFactor(1,1);split->handle(1)->setCursor(Qt::SplitHCursor);split->handle(1)->setToolTip("Drag to resize sidebar");split->handle(1)->installEventFilter(this);QSettings sidebarSettings("ItsMeSamey","myfm");gestureStored.sidebar=sidebarSettings.value("sidebarWidth",185).toInt();gestureCurrent.sidebar=split->setPreferredWidth(gestureStored.sidebar);
  connect(split,&QSplitter::splitterMoved,this,[this,split](int,int){const int width=split->movedWidth();if(width>=PlacesSplitter::sideMinimum&&width!=gestureCurrent.sidebar){gestureCurrent.sidebar=width;queueGestureSettings();}});status=new QLabel(this);status->hide();
  for(auto*v:{static_cast<QAbstractItemView*>(grid),static_cast<QAbstractItemView*>(list)})connect(v,&QAbstractItemView::doubleClicked,this,&Window::activate);connect(side,&QTreeWidget::itemClicked,this,[this](QTreeWidgetItem*i){auto p=i->data(0,Qt::UserRole).toString(),d=i->data(0,Qt::UserRole+1).toString();if(!p.isEmpty())navigate(p);else if(!d.isEmpty())job({"mount",d},[this](QByteArray b){devices();auto line=QString::fromUtf8(b).trimmed();auto at=line.indexOf(" at ");if(at>=0){auto dest=line.mid(at+4);if(dest.endsWith('.'))dest.chop(1);navigate(dest);}});});side->setContextMenuPolicy(Qt::CustomContextMenu);connect(side,&QWidget::customContextMenuRequested,this,[this](QPoint p){showSidebarMenu(p);});
+ operationTaskPanel=new OperationTaskPanel(&operationTasks,toolbar,[](const QString&name,QStyle::StandardPixmap fallback){return menuIcon(name,fallback);},{},this);
  auto*menuButton=new QToolButton;navigationMenu=menuButton;menuButton->setObjectName("mainMenuButton");menuButton->setIcon(compactIcon("view-more",compactIcon("overflow-menu",compactIcon("application-menu"))));menuButton->setToolTip("Menu");menuButton->setPopupMode(QToolButton::InstantPopup);auto*menu=new QMenu(menuButton);menu->setObjectName("mainMenu");menuButton->setMenu(menu);toolbar->addWidget(menuButton);updateChromeMetrics();
  auto shortcut=[this](QString key,auto fn){auto*a=new QAction(this);a->setShortcut(QKeySequence(key));addAction(a);connect(a,&QAction::triggered,this,fn);};
  auto*newFolder=menu->addAction("New Folder…");liveActionIcon(newFolder,"folder-new",QStyle::SP_FileDialogNewFolder);newFolder->setShortcut(QKeySequence("Ctrl+Shift+N"));newFolder->setShortcutContext(Qt::WidgetShortcut);connect(newFolder,&QAction::triggered,this,[this]{operation("mkdir");});shortcut("Ctrl+Shift+N",[this]{if(path.startsWith('/')||path.startsWith("mtp:/"))operation("mkdir");});

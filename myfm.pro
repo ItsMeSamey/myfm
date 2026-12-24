@@ -1,4 +1,4 @@
-QT += widgets concurrent network
+QT += widgets concurrent network dbus
 CONFIG += c++20 release
 TARGET = myfm
 SOURCES += ui/main.cpp
@@ -30,3 +30,5 @@ HEADERS += ui/properties_dialog.hpp
 HEADERS += ui/file_drag.hpp
 
 HEADERS += ui/mtp_operations.hpp ui/menu_geometry_fixture.hpp
+
+HEADERS += ui/operation_task_panel.hpp
