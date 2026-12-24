@@ -2596,8 +2596,20 @@ public:
     auto matches=view->model()->match(view->model()->index(0,0),Qt::DisplayRole,label,1,Qt::MatchExactly);if(matches.isEmpty())return;
     const auto rect=view->visualRect(matches.first());if(!rect.isValid()||!view->viewport()->rect().contains(rect.center()))return;
     target=view->viewport()->mapTo(this,rect.center());hasTarget=true;
-   }else if(kind=="blank"){
+   }else if(kind=="blank"||kind=="blank-transit"){
     auto*vp=view->viewport();for(int y=vp->height()-12;y>10&&!hasTarget;y-=23)for(int x=vp->width()-12;x>10;x-=23){const QPoint p(x,y);if(!view->indexAt(p).isValid()){target=vp->mapTo(this,p);hasTarget=true;break;}}
+    if(kind=="blank-transit"){
+     // Guarded fixture only: use a visible non-route Places header as
+     // the first native enter, followed by the actual blank file viewport.
+     for(QTreeWidgetItemIterator it(side);*it;++it){auto*i=*it;
+      const auto rect=side->visualItemRect(i);if(!rect.isValid()||!side->viewport()->rect().contains(rect.center()))continue;
+      const auto hit=side->indexAt(rect.center());
+      if(!i->parent()&&hit.isValid()&&hit.data(Qt::UserRole).toString().isEmpty()){
+       transit=side->viewport()->mapTo(this,rect.center());hasTransit=true;break;
+      }
+     }
+     if(!hasTransit)return;
+    }
    }else if(kind=="sidebar"||kind=="sidebar-invalid"){
     QPoint valid,invalid;bool hasValid=false,hasInvalid=false;
     for(QTreeWidgetItemIterator it(side);*it;++it){auto*i=*it;

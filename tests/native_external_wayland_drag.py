@@ -38,12 +38,12 @@ env=dict(os.environ,HOME=str(root/"home"),XDG_RUNTIME_DIR=str(runtime),
          LIBGL_ALWAYS_SOFTWARE="1",LP_NUM_THREADS="1",
          __EGL_VENDOR_LIBRARY_FILENAMES="/usr/share/glvnd/egl_vendor.d/50_mesa.json",
          MYFM_PRIVATE_DRAG_TEST="1",MYFM_PRIVATE_DND_ROOT=str(root))
-for key in ("DISPLAY","WAYLAND_DISPLAY","WAYLAND_SOCKET","QT_QPA_PLATFORMTHEME","QT_STYLE_OVERRIDE","XAUTHORITY"):
+for key in ("DISPLAY","WAYLAND_DISPLAY","WAYLAND_SOCKET","QT_QPA_PLATFORMTHEME","QT_STYLE_OVERRIDE","XAUTHORITY","WAYLAND_DEBUG"):
     env.pop(key,None)
 raw_mode=os.environ.get("MYFM_TEST_RAW_URI_PEER")=="1"
 trace_in_move=os.environ.get("MYFM_TEST_TRACE_IN_MOVE")=="1"
 if trace_in_move:
-    assert not raw_mode and os.environ.get("MYFM_TEST_EXTERNAL_CASES")=="in-move"
+    assert not raw_mode and (not os.environ.get("MYFM_TEST_EXTERNAL_CASES") or "in-move" in os.environ["MYFM_TEST_EXTERNAL_CASES"].split(","))
 portal=None
 if not raw_mode:
     portal=PrivateDocumentPortal(root,env,os.environ["MYFM_TEST_PARENT_PID_NS"],os.environ["MYFM_TEST_PARENT_MNT_NS"])
@@ -104,10 +104,6 @@ try:
         return m.group(1) if m and (runtime/f"mywm-{m.group(1)}.ctl").is_socket() else None
     display=wait(ctl_ready,"nested compositor")
     clientenv=dict(env,WAYLAND_DISPLAY=display)
-    if trace_in_move:
-        # Activate protocol trace only for the two synthetic clients, never
-        # Weston, MyWM, portal processes, or any actual desktop connection.
-        clientenv["WAYLAND_DEBUG"]="client"
     ctl=runtime/f"mywm-{display}.ctl"
     def ipc(action,**args):
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
@@ -148,7 +144,7 @@ try:
     def move(p):ipc("pointer",x=p[0],y=p[1])
     def button(pressed):ipc("button",code=272,pressed=pressed)
     def key(code,pressed):ipc("key",code=code,pressed=pressed)
-    def drag(sx,tx,action):
+    def drag(sx,tx,action,transit=None):
         mod=29 if action in ("copy","mixed") else 42 # evdev left Ctrl / Shift
         before=stats()["drags"]
         move(sx);time.sleep(.12)
@@ -161,10 +157,18 @@ try:
             move((sx[0]+dx,sx[1]))
             wait(lambda:(v if (v:=stats())["drags"]==before+1 and v["drag_active"] else None),"actual native drag start")
             key(mod,True)
+            ox,oy=sx[0]+dx,sx[1]
+            if transit is not None:
+                # One direct movement makes the invalid header the first
+                # enter on the target surface, not a guessed edge crossing.
+                assert transit!=tx
+                move(transit);time.sleep(.35)
+                assert stats()["drag_active"],"drag retired over invalid transit"
+                ox,oy=transit
             for i in range(1,13):
-                move((sx[0]+dx+(tx[0]-sx[0]-dx)*i//12,sx[1]+(tx[1]-sx[1])*i//12))
+                move((ox+(tx[0]-ox)*i//12,oy+(tx[1]-oy)*i//12))
                 time.sleep(.035)
-            time.sleep(.30)
+            time.sleep(.55 if transit is not None else .30)
             button(False);time.sleep(.15)
         finally:
             button(False);key(mod,False)
@@ -188,9 +192,15 @@ try:
             origin=src/name;expected=dst/name
             body=(tag+" synthetic exact bytes\n").encode();origin.write_bytes(body)
             fmready=points/f"{tag}-fm.json";peerready=root/f"{tag}-peer.json";result=root/f"{tag}-result.json"
-            plan={"ready":str(fmready),"kind":"source" if outgoing else "blank",
+            recover=tag=="in-move" and not raw_mode
+            caseenv=dict(clientenv)
+            if recover:
+                # Capture both actual wire clients even in a full matrix,
+                # but no trace for unrelated cases or helper processes.
+                caseenv["WAYLAND_DEBUG"]="client"
+            plan={"ready":str(fmready),"kind":"source" if outgoing else ("blank-transit" if recover else "blank"),
                   "names":[name] if outgoing else [],"tag":f"MYFM_{tag}"}
-            fmenv=dict(clientenv,MYFM_PRIVATE_DND_PLAN=json.dumps(plan))
+            fmenv=dict(caseenv,MYFM_PRIVATE_DND_PLAN=json.dumps(plan))
             failure=root/f"{tag}-failed-batch"
             if action=="fail-copy":fmenv["MYFM_TEST_FAIL_BATCH"]=str(failure)
             fmproc,fmid=new_client([app,src if outgoing else dst,"--dnd-points-test"],
@@ -202,10 +212,12 @@ try:
                 if action=="mixed":wire+="https://example.invalid/unsupported.txt\r\n"
                 value.write_bytes(wire.encode("ascii"))
             extproc,extid=new_client([peer,root,peerready,result,value,
-                f"EXTERNAL_{tag}","receive" if outgoing else "send","move" if action=="fail-copy" else action],clientenv,f"{tag}-external",peerready)
+                f"EXTERNAL_{tag}","receive" if outgoing else "send","move" if action=="fail-copy" else action],caseenv,f"{tag}-external",peerready)
+            ipc("focus",id=fmid if outgoing else extid)
             a=point(fmid,fmready,"source" if outgoing else "target")
             b=point(extid,peerready,"point")
-            drag(a if outgoing else b,b if outgoing else a,action)
+            transit=point(fmid,fmready,"transit") if recover else None
+            drag(a if outgoing else b,b if outgoing else a,action,transit)
             r=wait(lambda:readjson(result),f"{tag} external actual drop/drag-exec")
             # External transfers are deliberately copy-only at an async
             # boundary. Shift must not misreport success as Move, which
@@ -245,6 +257,26 @@ try:
             elif not (raw_mode and outgoing):
                 wait(lambda:expected.is_file() and expected.read_bytes()==body,f"{tag} transferred exact bytes",20)
             assert origin.is_file() and origin.read_bytes()==body,(tag,origin)
+            if recover:
+                # Prove recovery on the same native offer/serial: the
+                # invalid Places header rejects, then the valid file pane
+                # accepts Copy, receives bytes and finishes the protocol.
+                source=(root/f"{tag}-external.log").read_text(errors="replace")
+                target=(root/f"{tag}-fm.log").read_text(errors="replace")
+                assert re.search(r"wl_data_source[#@]\d+\.set_actions\(3\)",source),source
+                assert re.search(r"wl_keyboard[#@]\d+\.modifiers\(\d+, 1,",source),source
+                assert re.search(r"wl_data_source[#@]\d+\.action\(1\)",source),source
+                assert ".dnd_finished()" in source,source
+                accepts={}
+                for offer,serial,mime in re.findall(r"(wl_data_offer[#@]\d+)\.accept\((\d+), ([^)]+)\)",target):
+                    accepts.setdefault((offer,serial),[]).append(mime)
+                recovered=[offer for (offer,_),mimes in accepts.items()
+                           if "nil" in mimes and any(m.startswith('"') for m in mimes[mimes.index("nil")+1:])]
+                assert any(f"{offer}.source_actions(3)" in target and f"{offer}.action(1)" in target
+                           and re.search(re.escape(offer)+r"\.set_actions\([13], 1\)",target)
+                           and f"{offer}.finish()" in target for offer in recovered),(recovered,accepts)
+                assert re.search(r"wl_data_device[#@]\d+\.drop\(\)",target),target
+                print("NATIVE_WAYLAND_EXTERNAL IN_MOVE_INVALID_TRANSIT_RECOVERED Copy|Move -> Copy",flush=True)
             mode_label="RAW_URI" if raw_mode else "QT_PORTAL"
             outcome="worker failure" if action=="fail-copy" else ("rejection" if rejected else ("exact URI/readback" if raw_mode and outgoing else "exact copy"))
             print(f"NATIVE_WAYLAND_EXTERNAL {mode_label} {tag} PASS truthful action, source retained, {outcome}",flush=True)
@@ -263,7 +295,7 @@ finally:
             print(f"TRACE {label}",flush=True)
             if path.is_file():
                 for line in path.read_text(errors="replace").splitlines():
-                    if re.search(r"wl_data_(source|offer|device)@\d+\.",line) or re.search(r"wl_keyboard@\d+\.modifiers\(",line):
+                    if re.search(r"wl_data_(source|offer|device)[#@]\d+\.",line) or re.search(r"wl_keyboard[#@]\d+\.modifiers\(",line):
                         print(line,flush=True)
         name="external % 日本語.txt"
         for label in ("source","destination"):
