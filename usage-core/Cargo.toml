@@ -1,0 +1,10 @@
+[package]
+name = "myfm-usage"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Shared incremental RAM-only disk usage engine for MyFM and ldu"
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"

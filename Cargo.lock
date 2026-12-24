@@ -41,6 +41,7 @@ version = "0.1.0"
 dependencies = [
  "fuzzy-matcher",
  "libc",
+ "myfm-usage",
  "serde_json",
 ]
 
@@ -49,6 +50,14 @@ name = "myfm-ui"
 version = "0.1.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "myfm-usage"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
 ]
 
 [[package]]

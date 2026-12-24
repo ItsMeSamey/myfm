@@ -7,11 +7,12 @@ license = "MIT"
 serde_json = "1"
 libc = "0.2"
 fuzzy-matcher = "=0.3.7"
+myfm-usage = { path = "usage-core" }
 [profile.release]
 lto = "thin"
 strip = true
 
 [workspace]
-members = ["ui-model"]
-default-members = [".", "ui-model"]
+members = ["ui-model", "usage-core"]
+default-members = [".", "ui-model", "usage-core"]
 resolver = "3"
