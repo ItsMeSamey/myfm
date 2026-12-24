@@ -1691,7 +1691,7 @@ if(app.arguments().contains("--chrome-scale-test"))QTimer::singleShot(800,&w,[&]
  if(!side||!toolbar||!menu||!split){app.exit(205);return;}
  auto*grid=w.findChild<QListView*>("fileGrid");auto*trash=w.findChild<QTreeView*>("trashList");if(!grid||!trash){app.exit(254);return;}for(auto*area:{static_cast<QAbstractScrollArea*>(side),static_cast<QAbstractScrollArea*>(grid),static_cast<QAbstractScrollArea*>(trash)})if(area->verticalScrollBar()->sizeHint().width()!=6||area->horizontalScrollBar()->sizeHint().height()!=6){app.exit(255);return;}
  auto*places=side->topLevelItem(0);
- if(!places||places->childCount()<2){app.exit(206);return;}
+ if(!places||places->childCount()<1||places->child(0)->text(0)!="Home"||!side->topLevelItem(2)||side->topLevelItem(2)->text(0)!="Trash"){app.exit(206);return;}
  auto settle=[](int ms=50){QEventLoop loop;QTimer::singleShot(ms,&loop,&QEventLoop::quit);loop.exec();};
  auto check=[&](int width,int height,const char*tag){
   w.resize(width,height);settle();
