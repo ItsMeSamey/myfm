@@ -10,6 +10,7 @@ mod usage;
 mod mtp_session;
 mod usage_shared;
 mod delete;
+mod task_control;
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -434,8 +435,9 @@ fn transfer_progress(src: &Path,dst:&Path,moving:bool,interval:Option<std::time:
     }
     Ok(())
 }
-fn batch(op: &str, dest: &str, paths: &[String]) -> Result<(), String> {batch_impl(op,dest,paths,false)}
-fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool)->Result<(),String>{
+fn batch(op: &str, dest: &str, paths: &[String]) -> Result<(), String> {batch_impl(op,dest,paths,false,None)}
+fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_control::Control>)->Result<(),String>{
+    if control.is_some_and(|c| !c.boundary()) { return Ok(()); }
     let delete_ids: Option<Vec<String>>=if op=="delete" && !dest.is_empty() {
         let ids:Vec<String>=serde_json::from_str(dest).map_err(|_|"Invalid deletion identities")?;
         if ids.len()!=paths.len() || ids.iter().any(String::is_empty) {return Err("Invalid deletion identities".into());}
@@ -456,6 +458,11 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool)->Result<(),String>{
     let mut done=0u64;
     let mut errors = Vec::new();
     for (i, p) in paths.iter().enumerate() {
+        if control.is_some_and(|c| !c.boundary()) {
+            // Preserve previous item errors and already emitted undo/clipboard
+            // records; the GUI distinguishes acknowledged cancellation.
+            break;
+        }
         let result = match op {
             "copy" | "move" => {
                 let src = Path::new(p);
@@ -719,7 +726,8 @@ fn main() -> ExitCode {
                 fs::write(file, lines.join("\n") + "\n").map_err(ioerr)
             }
             "batch" => batch(arg(2)?, arg(3)?, &a[4..]),
-            "batch-progress" => batch_impl(arg(2)?,arg(3)?,&a[4..],true),
+            "batch-progress" => batch_impl(arg(2)?,arg(3)?,&a[4..],true,None),
+            "batch-task" => batch_impl(arg(2)?,arg(3)?,&a[4..],true,Some(&task_control::Control::start())),
             "identity" => {
                 println!("{}", undo::identity(Path::new(arg(2)?))?);
                 Ok(())
