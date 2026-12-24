@@ -3370,14 +3370,28 @@ if(app.arguments().contains("--tooltip-palette-test")){
   if(!address||!toolbar||!search){app.exit(111);return;}
   auto help=[](QWidget*widget,QPoint local){QHelpEvent event(QEvent::ToolTip,local,widget->mapToGlobal(local));QApplication::sendEvent(widget,&event);};
   auto verify=[&](const QString&text){
-   if(!QToolTip::isVisible()||QToolTip::text()!=text)return false;
-   auto p=app.palette();const auto bg=menuSurface(p,QPalette::Active),fg=p.color(QPalette::Active,QPalette::WindowText),edge=surfaceMix(bg,fg,0.16);
+   const auto p=app.palette();const auto bg=menuSurface(p,QPalette::Active),fg=p.color(QPalette::Active,QPalette::WindowText),edge=surfaceMix(bg,fg,0.16);
+   const auto global=QToolTip::palette();const auto group=QPalette::Inactive;
+   // These are synthetic fixture labels, not user contents. Report the
+   // exact failing stage before deciding whether palette or paint is wrong.
+   if(!QToolTip::isVisible()||QToolTip::text()!=text){
+    fprintf(stderr,"TOOLTIP visibility=%d text-match=%d global-base=%s expected=%s global-text=%s expected=%s\n",int(QToolTip::isVisible()),int(QToolTip::text()==text),qPrintable(global.color(group,QPalette::ToolTipBase).name()),qPrintable(bg.name()),qPrintable(global.color(group,QPalette::ToolTipText).name()),qPrintable(fg.name()));return false;
+   }
    for(auto*popup:QApplication::topLevelWidgets())if(popup->windowType()==Qt::ToolTip&&popup->isVisible()){
-    const auto pp=popup->palette();if(pp.color(QPalette::Inactive,QPalette::ToolTipBase)!=bg||pp.color(QPalette::Inactive,QPalette::ToolTipText)!=fg)return false;
-    const auto pix=popup->grab();const auto image=pix.toImage();if(image.width()<8||image.height()<8)return false;
-    const int x=image.width()/2,y=qMax(2,qCeil(2*pix.devicePixelRatio())),borderY=0;
-    return surfaceDistance(image.pixelColor(x,y),bg)<=5&&surfaceDistance(image.pixelColor(x,borderY),edge)<=5;
-   }return false;
+    const auto pp=popup->palette();const auto actualBase=pp.color(group,QPalette::ToolTipBase),actualText=pp.color(group,QPalette::ToolTipText);
+    if(actualBase!=bg||actualText!=fg){
+     fprintf(stderr,"TOOLTIP popup palette base=%s expected=%s text=%s expected=%s global-base=%s global-text=%s window=%s mid=%s active-group=%d\n",qPrintable(actualBase.name()),qPrintable(bg.name()),qPrintable(actualText.name()),qPrintable(fg.name()),qPrintable(global.color(group,QPalette::ToolTipBase).name()),qPrintable(global.color(group,QPalette::ToolTipText).name()),qPrintable(pp.color(group,QPalette::Window).name()),qPrintable(pp.color(group,QPalette::Mid).name()),int(pp.currentColorGroup()));return false;
+    }
+    const auto pix=popup->grab();const auto image=pix.toImage();if(image.width()<8||image.height()<8){
+     fprintf(stderr,"TOOLTIP invalid grab width=%d height=%d dpr=%.2f\n",image.width(),image.height(),double(pix.devicePixelRatio()));return false;
+    }
+    const int x=image.width()/2,y=qBound(1,qCeil(2*pix.devicePixelRatio()),image.height()-1),borderY=0;
+    const auto actualBg=image.pixelColor(x,y),actualEdge=image.pixelColor(x,borderY);
+    const bool ok=surfaceDistance(actualBg,bg)<=5&&surfaceDistance(actualEdge,edge)<=5;
+    if(!ok)fprintf(stderr,"TOOLTIP paint bg=%s expected=%s edge=%s expected=%s width=%d height=%d dpr=%.2f sample=%d,%d popup-window=%s popup-mid=%s\n",qPrintable(actualBg.name()),qPrintable(bg.name()),qPrintable(actualEdge.name()),qPrintable(edge.name()),image.width(),image.height(),double(pix.devicePixelRatio()),x,y,qPrintable(pp.color(group,QPalette::Window).name()),qPrintable(pp.color(group,QPalette::Mid).name()));
+    return ok;
+   }
+   fprintf(stderr,"TOOLTIP visible flag true but no visible top-level Qt::ToolTip popup\n");return false;
   };
   if(*step==0&&address->text()==root){setPalette(true);*ready=elapsed->elapsed()+400;++*step;return;}
   if(elapsed->elapsed()<*ready)return;
