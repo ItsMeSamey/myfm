@@ -20,3 +20,7 @@ HEADERS += ui/visual_admission.hpp
 HEADERS += ui/chrome_metrics.hpp
 
 HEADERS += ui/thin_scroll.hpp
+
+CONFIG += link_pkgconfig
+PKGCONFIG += gio-2.0
+HEADERS += ui/open_with.hpp
