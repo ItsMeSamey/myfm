@@ -558,6 +558,7 @@ fn main() -> ExitCode {
                 }
             }
             "archive-locate" => {archive::cancellation();archive::locate(arg(2)?,arg(3)?)},
+            "archive-transfer-paste" => {archive::cancellation();archive::transfer_paste(Path::new(arg(2)?),&a[3..])},
             "archive-member" => {archive::cancellation();archive::member(arg(2)?,Path::new(arg(3)?))},
             "archive-extract" => {archive::cancellation();archive::extract(arg(2)?,Path::new(arg(3)?))},
             "archive-export" => {archive::cancellation();archive::export(arg(2)?,Path::new(arg(3)?),arg(4)?,arg(5)?.parse().map_err(|_| "Invalid archive export byte budget")?,arg(6)?.parse().map_err(|_| "Invalid archive export entry budget")?)},

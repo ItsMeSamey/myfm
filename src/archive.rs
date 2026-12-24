@@ -450,6 +450,20 @@ impl Reader {
         Ok(())
     }
 }
+// A clipboard item identifies the exact outer inode and byte version, not
+// just a pathname. Nested member names are part of the URI. No extraction
+// or archive indexing is needed when creating the clipboard.
+fn transfer_identity(m: &fs::Metadata) -> String {
+    format!("{}:{}:{}:{}:{}:{}:{}", m.dev(), m.ino(), m.ctime(),
+            m.ctime_nsec(), m.size(), m.mtime(), m.mtime_nsec())
+}
+fn check_transfer_source(l: &Location, expected: &str, f: &File) -> Result<(), String> {
+    let matches = |m: fs::Metadata| m.is_file() && transfer_identity(&m) == expected;
+    if !f.metadata().is_ok_and(matches) || !fs::metadata(&l.outer).is_ok_and(matches) {
+        return Err("Source archive changed since Copy; copy the selection again".into());
+    }
+    Ok(())
+}
 fn reader(l: &Location) -> Result<Reader, String> {
     let mut r = Reader::local(&l.outer)?;
     for item in &l.nested {
@@ -782,6 +796,122 @@ fn extract_limited(uri: &str, dest: &Path, budget: u64, node_budget: usize) -> R
     check_cancel()?;
     publish(&root, dest)?;
     Ok((initial - remaining, nodes))
+}
+
+/// Copy sibling virtual archive entries in one streaming pass. Only final
+/// destination-filesystem staging is used, not exported temporary copies.
+pub fn transfer_paste(dest: &Path, rows: &[String]) -> Result<(), String> {
+    use serde_json::{Value, json};
+    let dest = dest.canonicalize().map_err(|e| e.to_string())?;
+    if !dest.is_dir() || rows.is_empty() { return Err("Choose a local destination folder".into()); }
+    struct Item { dir: bool, seen: bool }
+    let mut items: BTreeMap<String, Item> = BTreeMap::new();
+    let mut source: Option<(Location, String)> = None;
+    let mut errors = Vec::new();
+    for row in rows {
+        let row: Value = serde_json::from_str(row).map_err(|_| "Invalid archive clipboard item")?;
+        let uri = row["uri"].as_str().ok_or("Missing archive location")?;
+        let identity = row["identity"].as_str().ok_or("Missing archive identity")?;
+        let mut loc = parse(uri)?;
+        if loc.member.is_empty() { return Err("Select archive members, not the archive root".into()); }
+        let (parent, name) = loc.member.rsplit_once('/').unwrap_or(("", &loc.member));
+        let name = name.to_owned();
+        loc.member = parent.to_owned();
+        let dir = match row["kind"].as_str() {
+            Some("file") => false, Some("directory") => true,
+            _ => return Err("Invalid archive clipboard entry type".into()),
+        };
+        if let Some((first, stamp)) = &source {
+            if first.outer != loc.outer || first.nested != loc.nested || first.member != loc.member || stamp != identity {
+                return Err("Archive selections must belong to the same directory and source version".into());
+            }
+        } else { source = Some((loc, identity.to_owned())); }
+        if items.contains_key(&name) { return Err("Duplicate archive clipboard entry".into()); }
+        if dest.join(&name).symlink_metadata().is_ok() {
+            errors.push(format!("{name}: Destination exists"));
+        } else { items.insert(name, Item {dir, seen:false}); }
+    }
+    if items.is_empty() { return Err(errors.join("\n")); }
+    let (loc, identity) = source.ok_or("Missing archive selection")?;
+    // Fast rejection before entering a changed, potentially large nested archive.
+    if !fs::metadata(&loc.outer).is_ok_and(|m| m.is_file() && transfer_identity(&m) == identity) {
+        return Err("Source archive changed since Copy; copy the selection again".into());
+    }
+    let mut reader = Reader::local(&loc.outer)?;
+    let pinned = reader._file.as_ref().ok_or("Missing archive source")?
+        .try_clone().map_err(|e| e.to_string())?;
+    check_transfer_source(&loc, &identity, &pinned)?;
+    for nested in &loc.nested { reader = reader.nested(nested)?; }
+    let stage = staging(&dest.join(items.keys().next().unwrap()))?;
+    let prefix = if loc.member.is_empty() { String::new() } else { format!("{}/", loc.member) };
+    let mut explicit_dirs = HashSet::new();
+    let mut parent_seen = false;
+    let mut scratch = vec![0; BLOCK];
+    let mut remaining = MAX_EXTRACT_BYTES.min(available(&stage.0));
+    let mut nodes = 0usize;
+    while let Some(h) = reader.next()? {
+        if h.regular && (h.path == loc.member || below(&loc.member, &h.path)) {
+            return Err("Archive file/directory path conflict".into());
+        }
+        if h.dir && h.path == loc.member {
+            if parent_seen { return Err("Duplicate archive directory".into()); }
+            parent_seen = true;
+            continue;
+        }
+        let Some(rest) = h.path.strip_prefix(&prefix).filter(|r| !r.is_empty()) else { continue };
+        let (name, subpath) = rest.split_once('/').unwrap_or((rest, ""));
+        let Some(item) = items.get_mut(name) else { continue };
+        if !item.dir {
+            if !subpath.is_empty() || !h.regular || item.seen {
+                return Err(format!("{name}: duplicate archive member or file/directory conflict"));
+            }
+            item.seen = true;
+            let file = create_file(&stage.0.join(name)).map_err(|e| e.to_string())?;
+            remaining -= reader.copy(file, &mut scratch, remaining.min(MAX_MEMBER_BYTES))?;
+        } else {
+            let root = stage.0.join(name);
+            if subpath.is_empty() && !h.dir { return Err(format!("{name}: archive directory changed type")); }
+            if !item.seen {
+                fs::DirBuilder::new().mode(0o700).create(&root).map_err(|e| e.to_string())?;
+                item.seen = true;
+            }
+            nodes = nodes.checked_add(rest.split('/').count()).filter(|n| *n <= MAX_MEMBERS)
+                .ok_or("Archive clipboard entry limit reached")?;
+            let target = if subpath.is_empty() { root } else { root.join(subpath) };
+            if h.dir {
+                if !explicit_dirs.insert(h.path) { return Err("Duplicate archive directory".into()); }
+                fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+            } else {
+                if let Some(parent) = target.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+                let file = create_file(&target).map_err(|e| e.to_string())?;
+                let bytes = reader.copy(file, &mut scratch, remaining)?;
+                remaining -= bytes;
+            }
+        }
+    }
+    if reader.skipped != 0 && items.values().any(|item| item.dir) {
+        return Err("Archive contains unsafe names or unsupported link/special entries; extraction was not published".into());
+    }
+    reader.finish()?;
+    check_transfer_source(&loc, &identity, &pinned)?;
+    let total = items.len();
+    for (i, (name, item)) in items.into_iter().enumerate() {
+        check_cancel()?;
+        let target = dest.join(&name);
+        if !item.seen { errors.push(format!("{name}: Archive member not found")); }
+        else if let Err(e) = publish(&stage.0.join(&name), &target) { errors.push(format!("{name}: {e}")); }
+        else {
+            println!("changed {}", json!({"path":target,"recursive":true}));
+            if !item.dir {
+                if let Ok(id) = crate::undo::identity(&target) {
+                    println!("undo-copy {}", json!({"from":target,"identity":id}));
+                }
+            }
+        }
+        println!("{} {}", i+1, total);
+        let _ = io::stdout().flush();
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
 }
 
 // A drag only promises a local, read-only copy. Bound the entire group at the
