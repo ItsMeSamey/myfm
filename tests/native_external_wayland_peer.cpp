@@ -21,7 +21,7 @@
 class Peer final : public QWidget {
     QString root, ready, result, source, destination;
     Qt::DropAction wanted;
-    bool sending, dragging=false;
+    bool sending, moveOnly, dragging=false;
     QPoint down;
     bool within(const QString &p) const {
         const auto canonical=QFileInfo(p).canonicalFilePath();
@@ -33,7 +33,7 @@ class Peer final : public QWidget {
             && out.write(QJsonDocument(record).toJson(QJsonDocument::Compact))>=0 && out.commit();
     }
     bool admissible(const QDropEvent *e) const {
-        if(sending || !e->possibleActions().testFlag(wanted)
+        if(sending || !e->possibleActions().testFlag(Qt::CopyAction)
             || !e->mimeData()->hasFormat("text/uri-list"))return false;
         const auto urls=e->mimeData()->urls();
         return urls.size()==1 && urls.front().isLocalFile() && within(urls.front().toLocalFile())
@@ -42,7 +42,7 @@ class Peer final : public QWidget {
     }
     void receive(QDropEvent *event) {
         if(!admissible(event)){event->ignore();return;}
-        event->setDropAction(wanted);
+        event->setDropAction(Qt::CopyAction);
         event->accept();
     }
 protected:
@@ -61,7 +61,7 @@ protected:
         auto *mime=new QMimeData;
         mime->setUrls({QUrl::fromLocalFile(source)});
         drag->setMimeData(mime);
-        const auto action=drag->exec(Qt::CopyAction|Qt::MoveAction,wanted);
+        const auto action=drag->exec(moveOnly?Qt::DropActions(Qt::MoveAction):Qt::DropActions(Qt::CopyAction|Qt::MoveAction),wanted);
         publish(result,{{"action",int(action)}});
         drag->deleteLater();
         dragging=false;
@@ -73,22 +73,20 @@ protected:
         const auto path=e->mimeData()->urls().front().toLocalFile();
         const auto dst=QDir(destination).filePath(QFileInfo(path).fileName());
         if(!within(destination)||QFileInfo::exists(dst)){e->ignore();return;}
-        // File-manager drops perform the selected transfer in the target.
-        // The source must not delete a second time after MoveAction.
-        const bool ok=wanted==Qt::MoveAction?QFile::rename(path,dst):QFile::copy(path,dst);
+        // MyFM exposes only Copy to other clients. Never request a
+        // Move on the external (untrusted asynchronous) drag boundary.
+        const bool ok=QFile::copy(path,dst);
         if(!ok){e->ignore();return;}
-        // Move invalidates the original path, so explicitly accept after
-        // the successful rename rather than revalidate the now-gone URI.
-        e->setDropAction(wanted);e->accept();
+        e->setDropAction(Qt::CopyAction);e->accept();
         publish(result,{{"action",int(e->dropAction())},{"source",path},{"destination",dst},
                         {"uri-list",QString::fromUtf8(e->mimeData()->data("text/uri-list"))}});
     }
 public:
     Peer(QString r,QString rd,QString res,QString value,QString title,
-         bool send,Qt::DropAction action)
+         bool send,Qt::DropAction action,bool onlyMove)
         :root(std::move(r)),ready(std::move(rd)),result(std::move(res)),
          source(send?value:QString{}),destination(send?QString{}:value),
-         wanted(action),sending(send) {
+         wanted(action),sending(send),moveOnly(onlyMove) {
         setWindowTitle(title);
         setAcceptDrops(!sending);
         resize(400,400);
@@ -106,9 +104,10 @@ int main(int argc,char **argv) {
     if(!value.startsWith(root+"/"))return 5;
     const bool sender=args[6]=="send";
     if(!sender&&args[6]!="receive")return 6;
-    if(args[7]!="copy"&&args[7]!="move")return 7;
+    if(args[7]!="copy"&&args[7]!="move"&&args[7]!="move-only")return 7;
+    if(args[7]=="move-only"&&!sender)return 7;
     if(sender!=QFileInfo(value).isFile())return 8;
-    Peer peer(root,args[2],args[3],value,args[5],sender,args[7]=="move"?Qt::MoveAction:Qt::CopyAction);
+    Peer peer(root,args[2],args[3],value,args[5],sender,args[7]=="copy"?Qt::CopyAction:Qt::MoveAction,args[7]=="move-only");
     peer.show();
     QTimer::singleShot(45000,&app,[&]{app.exit(9);});
     return app.exec();

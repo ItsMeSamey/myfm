@@ -140,7 +140,7 @@ try:
         finally:
             button(False);key(mod,False)
     for outgoing in (True,False):
-        for action in ("copy","move"):
+        for action in (("copy","move") if outgoing else ("copy","move","move-only")):
             tag=("out-" if outgoing else "in-")+action
             src=root/f"{tag}-source";dst=root/f"{tag}-destination"
             src.mkdir();dst.mkdir()
@@ -158,15 +158,23 @@ try:
             b=point(extid,peerready,"point")
             drag(a if outgoing else b,b if outgoing else a,action)
             r=wait(lambda:readjson(result),f"{tag} external actual drop/drag-exec")
-            assert r["action"]==(1 if action=="copy" else 2),(tag,r)
+            # External transfers are deliberately copy-only at an async
+            # boundary. Shift must not misreport success as Move, which
+            # could cause an unrelated source app to delete its only copy.
+            assert r["action"]==(0 if action=="move-only" else 1),(tag,r)
             if outgoing:
                 assert Path(r["source"])==origin and Path(r["destination"])==expected,(tag,r)
                 uri=r["uri-list"].strip()
                 assert Path(urllib.parse.unquote(urllib.parse.urlsplit(uri).path))==origin,(tag,r)
-            wait(lambda:expected.is_file() and expected.read_bytes()==body,f"{tag} transferred exact bytes",20)
-            assert origin.exists()==(action=="copy"),(tag,origin.exists())
-            if action=="copy":assert origin.read_bytes()==body
-            print(f"NATIVE_WAYLAND_EXTERNAL {tag} PASS negotiated action, exact bytes, source retention",flush=True)
+            if action=="move-only":
+                # No accepted move, no asynchronous copy started. Leave
+                # the source unchanged even after the event loop settles.
+                time.sleep(.5)
+                assert not expected.exists(),(tag,expected)
+            else:
+                wait(lambda:expected.is_file() and expected.read_bytes()==body,f"{tag} transferred exact bytes",20)
+            assert origin.is_file() and origin.read_bytes()==body,(tag,origin)
+            print(f"NATIVE_WAYLAND_EXTERNAL {tag} PASS truthful action, source retained, {'rejection' if action=='move-only' else 'exact copy'}",flush=True)
             stop(extproc);stop(fmproc)
             wait(lambda:fmid not in windows() and extid not in windows(),"previous windows removed")
 finally:
