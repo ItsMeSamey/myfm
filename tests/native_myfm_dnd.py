@@ -19,6 +19,7 @@ import tempfile
 import time
 import urllib.parse
 import zipfile
+from private_document_portal import PrivateDocumentPortal
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKER = ROOT / "tests/fixtures/mtp_rw_ui_worker.py"
@@ -35,13 +36,13 @@ def wait(predicate, label, timeout=12):
 
 
 class Desktop:
-    def __init__(self, root, wm, weston_prefix):
+    def __init__(self, root, wm, weston_prefix, parent_pid_ns, parent_mnt_ns, use_portal=True):
         self.root = root
         self.procs = []
         self.runtime = root / "runtime"
         home = root / "wm-home"
         for p in (self.runtime, home, root/"config", root/"cache", root/"state", root/"data"):
-            p.mkdir(mode=0o700)
+            p.mkdir(mode=0o700,exist_ok=True)
         self.env = dict(os.environ, HOME=str(home), XDG_RUNTIME_DIR=str(self.runtime),
                         XDG_CONFIG_HOME=str(root/"config"), XDG_CACHE_HOME=str(root/"cache"),
                         XDG_STATE_HOME=str(root/"state"), XDG_DATA_HOME=str(root/"data"),
@@ -52,30 +53,42 @@ class Desktop:
         for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "QT_QPA_PLATFORMTHEME",
                     "QT_STYLE_OVERRIDE", "QT_SCALE_FACTOR", "QT_SCREEN_SCALE_FACTORS", "XAUTHORITY"):
             self.env.pop(key, None)
-        weston_env = dict(self.env)
-        if weston_prefix:
-            base = pathlib.Path(weston_prefix)
-            backend = next((base/"lib").rglob("headless-backend.so"))
-            modules = backend.parent
-            weston_bin = base/"bin/weston"
-            weston_env.update(
-                LD_LIBRARY_PATH=f"{base}/lib:{base}/lib/weston",
-                WESTON_MODULE_MAP=f"headless-backend.so={backend};pixman-renderer.so={modules}/pixman-renderer.so;kiosk-shell.so={base}/lib/weston/kiosk-shell.so")
-        else:
-            weston_bin = shutil.which("weston")
-        assert weston_bin
-        self.launch([weston_bin,"--backend=headless","--renderer=pixman","--shell=kiosk",
-                     "--socket=dnd-parent","--width=1600","--height=900","--no-config","--idle-time=0",
-                     f"--log={root}/weston.log"],weston_env,"weston-start")
-        wait(lambda:(self.runtime/"dnd-parent").is_socket(),"private Weston socket")
-        self.launch([wm],dict(self.env,WAYLAND_DISPLAY="dnd-parent"),"mywm")
-        def ctl_ready():
-            m = re.search(r"mywm nested socket: ([^\s]+)",(root/"mywm.log").read_text(errors="replace"))
-            return m.group(1) if m and (self.runtime/f"mywm-{m.group(1)}.ctl").is_socket() else None
-        display = wait(ctl_ready,"private MyWM socket")
-        self.ctl = self.runtime/f"mywm-{display}.ctl"
-        self.env.update(WAYLAND_DISPLAY=display,QT_QPA_PLATFORM="wayland",
-                        QT_WAYLAND_DISABLE_WINDOWDECORATION="1")
+        self.portal=None
+        if use_portal:
+            self.portal=PrivateDocumentPortal(root,self.env,parent_pid_ns,parent_mnt_ns)
+            self.env.update(DBUS_SESSION_BUS_ADDRESS=self.portal.env["DBUS_SESSION_BUS_ADDRESS"],
+                            DBUS_SYSTEM_BUS_ADDRESS=self.portal.env["DBUS_SYSTEM_BUS_ADDRESS"])
+        try:
+            weston_env = dict(self.env)
+            if weston_prefix:
+                base = pathlib.Path(weston_prefix)
+                backend = next((base/"lib").rglob("headless-backend.so"))
+                modules = backend.parent
+                weston_bin = base/"bin/weston"
+                weston_env.update(
+                    LD_LIBRARY_PATH=f"{base}/lib:{base}/lib/weston",
+                    WESTON_MODULE_MAP=f"headless-backend.so={backend};pixman-renderer.so={modules}/pixman-renderer.so;kiosk-shell.so={base}/lib/weston/kiosk-shell.so")
+            else:
+                weston_bin = shutil.which("weston")
+            assert weston_bin
+            self.launch([weston_bin,"--backend=headless","--renderer=pixman","--shell=kiosk",
+                         "--socket=dnd-parent","--width=1600","--height=900","--no-config","--idle-time=0",
+                         f"--log={root}/weston.log"],weston_env,"weston-start")
+            wait(lambda:(self.runtime/"dnd-parent").is_socket(),"private Weston socket")
+            self.launch([wm],dict(self.env,WAYLAND_DISPLAY="dnd-parent"),"mywm")
+            def ctl_ready():
+                m = re.search(r"mywm nested socket: ([^\s]+)",(root/"mywm.log").read_text(errors="replace"))
+                return m.group(1) if m and (self.runtime/f"mywm-{m.group(1)}.ctl").is_socket() else None
+            display = wait(ctl_ready,"private MyWM socket")
+            self.ctl = self.runtime/f"mywm-{display}.ctl"
+            self.stats_socket=self.runtime/f"mywm-{display}.stats"
+            wait(lambda:self.stats_socket.is_socket(),"private MyWM statistics")
+            self.env.update(WAYLAND_DISPLAY=display,QT_QPA_PLATFORM="wayland",
+                            QT_WAYLAND_DISABLE_WINDOWDECORATION="1")
+
+        except BaseException:
+            self.close()
+            raise
 
     def launch(self, args, env, tag):
         with (self.root/(tag+".log")).open("wb") as log:
@@ -91,6 +104,11 @@ class Desktop:
             reply=json.loads(s.makefile().readline())
         assert reply["ok"],reply
         return reply["result"]
+
+    def stats(self):
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
+            s.settimeout(4);s.connect(str(self.stats_socket))
+            return json.loads(s.makefile().read())
 
     def windows(self):
         return {w["id"]:w for w in self.ipc("windows") if w["rect"]}
@@ -121,11 +139,12 @@ class Desktop:
             return x+px,y+py
         return wait(aligned,f"matching compositor/client geometry: {ready.name}")
 
-    def drag(self, source, receiver, *, shift=False, ctrl=False, cancel=False, settle=.7):
+    def drag(self, source, receiver, *, shift=False, ctrl=False, cancel=False, settle=.7, require_start=True):
         self.ipc("focus",id=source[1])
         sx,sy=self.geometry(source,"source")
         tx,ty=self.geometry(receiver,"target")
         assert (sx,sy)!=(tx,ty)
+        before=self.stats()["drags"]
         self.ipc("pointer",x=sx,y=sy)
         time.sleep(.10)
         self.ipc("button",code=272,pressed=True)
@@ -133,7 +152,13 @@ class Desktop:
         try:
             dx = 25 if tx>=sx else -25
             self.ipc("pointer",x=sx+dx,y=sy)
-            time.sleep(settle)
+            if require_start:
+                # QDrag may return to the native event loop before the
+                # start_drag wire request is dispatched. Wait for the
+                # compositor's real admission, not a fixed delay guess.
+                wait(lambda:(v if (v:=self.stats())["drags"]==before+1 and v["drag_active"] else None),
+                     "native start_drag admission",max(4,settle+2))
+            else:time.sleep(settle)
             if modifier:self.ipc("key",code=modifier,pressed=True)
             for i in range(1,13):
                 self.ipc("pointer",x=sx+dx+(tx-sx-dx)*i//12,y=sy+(ty-sy)*i//12)
@@ -145,6 +170,7 @@ class Desktop:
         finally:
             self.ipc("button",code=272,pressed=False)
             if modifier:self.ipc("key",code=modifier,pressed=False)
+        wait(lambda:not self.stats()["drag_active"],"native drag retirement")
 
     def stop(self, *clients):
         for entry in clients:
@@ -161,9 +187,10 @@ class Desktop:
                 proc.terminate()
                 try:proc.wait(timeout=4)
                 except subprocess.TimeoutExpired:proc.kill();proc.wait()
+        if self.portal:self.portal.close()
 
 
-def run_cases(root, gui, core, wm, weston, cases):
+def run_cases(root, gui, core, wm, weston, cases, parent_pid_ns, parent_mnt_ns, same_process_only):
     install=root/"install"
     (install/"build").mkdir(parents=True)
     (install/"target/release").mkdir(parents=True)
@@ -183,7 +210,7 @@ real=os.environ["MYFM_MTP_RW_REAL_CORE"]
 os.execv(real,[real,*a])
 ''')
     fake.chmod(0o700)
-    d=Desktop(root,wm,weston)
+    d=Desktop(root,wm,weston,parent_pid_ns,parent_mnt_ns,use_portal=not same_process_only)
     def client_env(case,sub,mtp=False):
         p=case/sub
         p.mkdir()
@@ -255,7 +282,7 @@ os.execv(real,[real,*a])
                 env=client_env(case,"app")
                 fifo=local/"pipe";os.mkfifo(fifo,0o600);dest=local/"destination";dest.mkdir()
                 a=launch(case,local,env,"app","folder",[fifo.name],label=dest.name)
-                d.drag(a,a)
+                d.drag(a,a,require_start=False)
                 time.sleep(.6)
                 assert fifo.exists() and not any(dest.iterdir())
                 d.stop(a)
@@ -268,6 +295,17 @@ os.execv(real,[real,*a])
                 wait(lambda:contents(stored,data) and not src.exists(),"trusted in-process drop to Trash")
                 info=trash/"info"/(src.name+".trashinfo")
                 assert info.is_file() and urllib.parse.quote(str(src),safe="/") in info.read_text()
+                d.stop(a)
+            elif name=="archive-sidebar":
+                env=client_env(case,"app")
+                dest=pathlib.Path(env["HOME"])
+                archive=case/"outer.zip"
+                with zipfile.ZipFile(archive,"w") as z:z.writestr(src.name,data)
+                loc="archive:/"+urllib.parse.quote(str(archive),safe="")+"!/"
+                a=launch(case,loc,env,"app","sidebar",[src.name],destination=dest)
+                d.drag(a,a,settle=1.2)
+                wait(lambda:contents(dest/src.name,data),"archive receipt copied within same MyFM process")
+                assert archive.is_file()
                 d.stop(a)
             elif name in ("local-cross","archive-cross"):
                 target=case/"receiver";target.mkdir()
@@ -333,14 +371,20 @@ def main():
     parser.add_argument("--weston")
     parser.add_argument("--inside",type=pathlib.Path)
     parser.add_argument("--parent-pid-ns")
+    parser.add_argument("--parent-mnt-ns")
+    parser.add_argument("--same-process-only",action="store_true")
     parser.add_argument("--cases",nargs="+",default=["local-folder","local-cross","local-sidebar","local-tab",
                                                         "local-move","local-cancel","local-self-copy","local-self-noop","local-descendant","local-special",
-                                                        "local-trash","archive-cross","trash-out","mtp-out","mtp-in"])
+                                                        "local-trash","archive-sidebar","archive-cross","trash-out","mtp-out","mtp-in"])
     a=parser.parse_args()
     if a.inside:
         assert a.parent_pid_ns and os.readlink("/proc/self/ns/pid")!=a.parent_pid_ns
-        assert not any(pathlib.Path(p).exists() for p in ("/dev/dri","/dev/nvidiactl","/dev/snd","/dev/bus/usb","/dev/fuse"))
-        run_cases(a.inside,a.gui,a.core,a.wm,a.weston,a.cases)
+        assert not any(pathlib.Path(p).exists() for p in ("/dev/dri","/dev/nvidiactl","/dev/snd","/dev/bus/usb"))
+        assert a.parent_mnt_ns and os.readlink("/proc/self/ns/mnt")!=a.parent_mnt_ns
+        if a.same_process_only:
+            assert not pathlib.Path("/dev/fuse").exists(),"Same-process fixture does not require FUSE"
+            assert not set(a.cases)&{"local-cross","archive-cross","mtp-in"},"Cross-process Qt needs real portal"
+        run_cases(a.inside,a.gui,a.core,a.wm,a.weston,a.cases,a.parent_pid_ns,a.parent_mnt_ns,a.same_process_only)
         return
     # The Wayland and compositor Unix socket paths must fit sun_path,
     # including when this script lives in a long detached worktree.
@@ -348,12 +392,23 @@ def main():
     root=pathlib.Path(tempfile.mkdtemp(prefix="dnd.",dir=repo/".tmp"))
     # Keep only fixture-generated logs / files for diagnosis; mount and
     # PID namespaces die with the subprocess. No host Wayland or user bus.
-    cmd=["bwrap","--ro-bind","/","/","--bind",str(root),str(root),"--dev","/dev","--tmpfs","/dev/shm",
+    if a.same_process_only:
+        skipped={"local-cross","archive-cross","mtp-in"}
+        a.cases=[case for case in a.cases if case not in skipped]
+        print("Same-process native mode; cross-process Qt portal routes not exercised:",", ".join(sorted(skipped)),flush=True)
+    devices=["--dev","/dev"]
+    cmd=["bwrap","--ro-bind","/","/","--bind",str(root),str(root),*devices,"--tmpfs","/dev/shm",
          "--tmpfs","/tmp","--tmpfs","/run/user","--proc","/proc","--unshare-pid","--unshare-ipc","--unshare-net","--die-with-parent",
          sys.executable,__file__,"--gui",str(a.gui.resolve()),"--core",str(a.core.resolve()),"--wm",str(a.wm.resolve()),
-         "--inside",str(root),"--parent-pid-ns",os.readlink("/proc/self/ns/pid"),"--cases",*a.cases]
+         "--inside",str(root),"--parent-pid-ns",os.readlink("/proc/self/ns/pid"),"--parent-mnt-ns",os.readlink("/proc/self/ns/mnt"),"--cases",*a.cases]
     if a.weston:cmd.extend(("--weston",a.weston))
+    if a.same_process_only:cmd.append("--same-process-only")
     print("Private Wayland drag fixture:",root,flush=True)
+    if not a.same_process_only:
+        # Use the ordinary-user private portal host runner, never a child
+        # FUSE mount or actual user's session bus.
+        child=cmd[cmd.index(sys.executable):]
+        cmd=[sys.executable,str(ROOT/"tests/private_host_document_portal.py"),str(root),"--",*child]
     subprocess.run(cmd,check=True)
 
 

@@ -13,6 +13,6 @@ work=$(mktemp -d "$repo/.tmp/external-wayland.XXXXXX")
 g++ -std=c++20 -O1 -fPIC -no-pie tests/native_external_wayland_peer.cpp -o "$work/peer" $(pkg-config --cflags --libs Qt6Widgets)
 export MYFM_TEST_PARENT_MNT_NS=$(readlink /proc/self/ns/mnt)
 export MYFM_TEST_PARENT_PID_NS=$(readlink /proc/self/ns/pid)
-bwrap --ro-bind / / --bind "$work" "$work" --dev /dev --tmpfs /dev/shm --tmpfs /tmp --tmpfs /run/user --proc /proc --unshare-pid --unshare-ipc --unshare-net --die-with-parent \
+python3 tests/private_host_document_portal.py "$work" -- \
   python3 tests/native_external_wayland_drag.py "$work" "$gui" "$core" "$wm" "$work/peer" "$weston"
 echo "External Wayland fixture artifacts: $work"

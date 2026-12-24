@@ -21,7 +21,7 @@
 class Peer final : public QWidget {
     QString root, ready, result, source, destination;
     Qt::DropAction wanted;
-    bool sending, moveOnly, dragging=false;
+    bool sending, moveOnly, mixed, dragging=false;
     QPoint down;
     bool within(const QString &p) const {
         const auto canonical=QFileInfo(p).canonicalFilePath();
@@ -59,7 +59,9 @@ protected:
         dragging=true;
         auto *drag=new QDrag(this);
         auto *mime=new QMimeData;
-        mime->setUrls({QUrl::fromLocalFile(source)});
+        QList<QUrl> urls{QUrl::fromLocalFile(source)};
+        if(mixed)urls.append(QUrl("https://example.invalid/unsupported-fixture"));
+        mime->setUrls(urls);
         drag->setMimeData(mime);
         const auto action=drag->exec(moveOnly?Qt::DropActions(Qt::MoveAction):Qt::DropActions(Qt::CopyAction|Qt::MoveAction),wanted);
         publish(result,{{"action",int(action)}});
@@ -93,10 +95,10 @@ protected:
     }
 public:
     Peer(QString r,QString rd,QString res,QString value,QString title,
-         bool send,Qt::DropAction action,bool onlyMove)
+         bool send,Qt::DropAction action,bool onlyMove,bool mixedUris)
         :root(std::move(r)),ready(std::move(rd)),result(std::move(res)),
          source(send?value:QString{}),destination(send?QString{}:value),
-         wanted(action),sending(send),moveOnly(onlyMove) {
+         wanted(action),sending(send),moveOnly(onlyMove),mixed(mixedUris) {
         setWindowTitle(title);
         setAcceptDrops(!sending);
         resize(400,400);
@@ -114,9 +116,10 @@ int main(int argc,char **argv) {
     if(!value.startsWith(root+"/"))return 5;
     const bool sender=args[6]=="send";
     if(!sender&&args[6]!="receive")return 6;
-    if(args[7]!="copy"&&args[7]!="move"&&args[7]!="move-only")return 7;
+    if(args[7]!="copy"&&args[7]!="move"&&args[7]!="move-only"&&args[7]!="mixed")return 7;
+    if(args[7]=="mixed"&&!sender)return 7;
     if(sender!=QFileInfo(value).isFile())return 8;
-    Peer peer(root,args[2],args[3],value,args[5],sender,args[7]=="copy"?Qt::CopyAction:Qt::MoveAction,args[7]=="move-only");
+    Peer peer(root,args[2],args[3],value,args[5],sender,(args[7]=="copy"||args[7]=="mixed")?Qt::CopyAction:Qt::MoveAction,args[7]=="move-only",args[7]=="mixed");
     peer.show();
     QTimer::singleShot(45000,&app,[&]{app.exit(9);});
     return app.exec();

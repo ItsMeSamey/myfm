@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+from private_document_portal import PrivateDocumentPortal
 
 root, gui, core, wm, peer, weston = [Path(a).resolve() for a in sys.argv[1:]]
 assert root.is_dir() and all(p.is_file() for p in (gui, core, wm, peer))
@@ -39,6 +40,14 @@ env=dict(os.environ,HOME=str(root/"home"),XDG_RUNTIME_DIR=str(runtime),
          MYFM_PRIVATE_DRAG_TEST="1",MYFM_PRIVATE_DND_ROOT=str(root))
 for key in ("DISPLAY","WAYLAND_DISPLAY","WAYLAND_SOCKET","QT_QPA_PLATFORMTHEME","QT_STYLE_OVERRIDE","XAUTHORITY"):
     env.pop(key,None)
+raw_mode=os.environ.get("MYFM_TEST_RAW_URI_PEER")=="1"
+portal=None
+if not raw_mode:
+    portal=PrivateDocumentPortal(root,env,os.environ["MYFM_TEST_PARENT_PID_NS"],os.environ["MYFM_TEST_PARENT_MNT_NS"])
+    env.update(DBUS_SESSION_BUS_ADDRESS=portal.env["DBUS_SESSION_BUS_ADDRESS"],
+               DBUS_SYSTEM_BUS_ADDRESS=portal.env["DBUS_SYSTEM_BUS_ADDRESS"])
+else:
+    assert not Path("/dev/fuse").exists(),"Raw URI fixture does not need FUSE"
 processes=[]
 logs=[]
 def launch(args,childenv,tag):
@@ -69,7 +78,11 @@ install=root/"install"
 app=install/"build/myfm"
 shutil.copy2(gui,app)
 script=install/"target/release/myfm-core"
-script.write_text("#!/bin/sh\ncase \"$1\" in devices|mtp*) printf '[]\\n'; exit 0;; esac\nexec "+shlex.quote(str(core))+" \"$@\"\n")
+script.write_text("#!/bin/sh\ncase \"$1\" in devices|mtp*) printf '[]\\n'; exit 0;; esac\n"
+                  "case \"$1\" in batch|batch-task|batch-progress) if [ -n \"$MYFM_TEST_FAIL_BATCH\" ]; then "
+                  "printf '%s\\n' \"$@\" > \"$MYFM_TEST_FAIL_BATCH\"; "
+                  "echo synthetic-transfer-refusal >&2; exit 42; fi;; esac\n"
+                  "exec "+shlex.quote(str(core))+" \"$@\"\n")
 script.chmod(0o700)
 
 try:
@@ -96,6 +109,13 @@ try:
             reply=json.loads(s.makefile().readline())
         assert reply["ok"],reply
         return reply["result"]
+    stats_socket=runtime/f"mywm-{display}.stats"
+    wait(lambda:stats_socket.is_socket(),"private MyWM statistics")
+    def stats():
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
+            s.settimeout(4);s.connect(str(stats_socket))
+            return json.loads(s.makefile().read())
+
     def windows():
         return {w["id"]:w for w in ipc("windows") if w.get("rect")}
     def new_client(args,e,tag,ready):
@@ -122,7 +142,8 @@ try:
     def button(pressed):ipc("button",code=272,pressed=pressed)
     def key(code,pressed):ipc("key",code=code,pressed=pressed)
     def drag(sx,tx,action):
-        mod=29 if action=="copy" else 42 # evdev left Ctrl / Shift
+        mod=29 if action in ("copy","mixed") else 42 # evdev left Ctrl / Shift
+        before=stats()["drags"]
         move(sx);time.sleep(.12)
         button(True)
         try:
@@ -130,7 +151,8 @@ try:
             # as a drag rather than range selection. Modifier is introduced
             # after crossing the real native drag distance.
             dx=24 if tx[0]>=sx[0] else -24
-            move((sx[0]+dx,sx[1]));time.sleep(.20)
+            move((sx[0]+dx,sx[1]))
+            wait(lambda:(v if (v:=stats())["drags"]==before+1 and v["drag_active"] else None),"actual native drag start")
             key(mod,True)
             for i in range(1,13):
                 move((sx[0]+dx+(tx[0]-sx[0]-dx)*i//12,sx[1]+(tx[1]-sx[1])*i//12))
@@ -139,9 +161,15 @@ try:
             button(False);time.sleep(.15)
         finally:
             button(False);key(mod,False)
+        wait(lambda:not stats()["drag_active"],"native drag retirement")
     for outgoing in (True,False):
-        for action in ("copy","move","move-only"):
+        for action in (("copy","move","move-only") if outgoing else ("copy","move","move-only","mixed","fail-copy")):
             tag=("out-" if outgoing else "in-")+action
+            requested=set(filter(None,os.environ.get("MYFM_TEST_EXTERNAL_CASES","").split(",")))
+            if requested and tag not in requested:continue
+            if not raw_mode and action=="mixed":
+                print("SKIP QT_PORTAL in-mixed: Qt exports local URLs only; use actual raw URI sender",flush=True)
+                continue
             src=root/f"{tag}-source";dst=root/f"{tag}-destination"
             src.mkdir();dst.mkdir()
             name="external % 日本語.txt"
@@ -150,10 +178,19 @@ try:
             fmready=root/f"{tag}-fm.json";peerready=root/f"{tag}-peer.json";result=root/f"{tag}-result.json"
             plan={"ready":str(fmready),"kind":"source" if outgoing else "blank",
                   "names":[name] if outgoing else [],"tag":f"MYFM_{tag}"}
+            fmenv=dict(clientenv,MYFM_PRIVATE_DND_PLAN=json.dumps(plan))
+            failure=root/f"{tag}-failed-batch"
+            if action=="fail-copy":fmenv["MYFM_TEST_FAIL_BATCH"]=str(failure)
             fmproc,fmid=new_client([app,src if outgoing else dst,"--dnd-points-test"],
-                dict(clientenv,MYFM_PRIVATE_DND_PLAN=json.dumps(plan)),f"{tag}-fm",fmready)
-            extproc,extid=new_client([peer,root,peerready,result,dst if outgoing else origin,
-                f"EXTERNAL_{tag}","receive" if outgoing else "send",action],clientenv,f"{tag}-external",peerready)
+                fmenv,f"{tag}-fm",fmready)
+            value=dst if outgoing else origin
+            if raw_mode and not outgoing:
+                value=root/f"{tag}-wire-uri-list"
+                wire=origin.as_uri()+"\r\n"
+                if action=="mixed":wire+="https://example.invalid/unsupported.txt\r\n"
+                value.write_bytes(wire.encode("ascii"))
+            extproc,extid=new_client([peer,root,peerready,result,value,
+                f"EXTERNAL_{tag}","receive" if outgoing else "send","move" if action=="fail-copy" else action],clientenv,f"{tag}-external",peerready)
             a=point(fmid,fmready,"source" if outgoing else "target")
             b=point(extid,peerready,"point")
             drag(a if outgoing else b,b if outgoing else a,action)
@@ -161,24 +198,47 @@ try:
             # External transfers are deliberately copy-only at an async
             # boundary. Shift must not misreport success as Move, which
             # could cause an unrelated source app to delete its only copy.
-            assert r["action"]==(0 if action=="move-only" else 1),(tag,r)
+            rejected=action in ("move-only","mixed")
+            if action=="fail-copy":
+                assert r["action"] in (0,1),(tag,r)
+                # Prove that the real target admitted a COPY worker and
+                # that its deterministic refusal did not promise Move.
+                wait(lambda:failure.is_file() and failure.read_text().endswith("\n"),"failing copy worker invoked")
+                args=failure.read_text().splitlines()
+                assert args[0] in ("batch","batch-task","batch-progress") and args[1]=="copy",args
+                assert str(dst) in args and str(origin) in args,args
+            else:
+                assert r["action"]==(0 if rejected else 1),(tag,r)
             if outgoing and action=="move-only":
                 assert r["has-uris"] and r["offered"]==1,(tag,r)
             elif outgoing:
-                assert Path(r["source"])==origin and Path(r["destination"])==expected,(tag,r)
-                uri=r["uri-list"].strip()
-                assert Path(urllib.parse.unquote(urllib.parse.urlsplit(uri).path))==origin,(tag,r)
-            if action=="move-only":
-                # No accepted move, no asynchronous copy started. Leave
+                if raw_mode:
+                    # Raw Wayland consumer receives the actual text bytes;
+                    # read the offered file after drop (no fabricated portal
+                    # URI or direct invocation of the sender's handler).
+                    uri=Path(str(result)+".uris").read_bytes().decode("ascii").strip()
+                    parsed=urllib.parse.urlsplit(uri)
+                    assert parsed.scheme=="file" and not parsed.netloc and not parsed.query and not parsed.fragment
+                    path=Path(urllib.parse.unquote(parsed.path));assert path==origin and path.read_bytes()==body,(tag,r)
+                else:
+                    assert Path(r["source"])==origin and Path(r["destination"])==expected,(tag,r)
+                    uri=r["uri-list"].strip()
+                    assert Path(urllib.parse.unquote(urllib.parse.urlsplit(uri).path))==origin,(tag,r)
+            if rejected or action=="fail-copy":
+                # No source-side deletion or destination mutation after
+                # rejection or asynchronous copy-worker failure. Leave
                 # the source unchanged even after the event loop settles.
                 time.sleep(.5)
                 assert not expected.exists(),(tag,expected)
-            else:
+            elif not (raw_mode and outgoing):
                 wait(lambda:expected.is_file() and expected.read_bytes()==body,f"{tag} transferred exact bytes",20)
             assert origin.is_file() and origin.read_bytes()==body,(tag,origin)
-            print(f"NATIVE_WAYLAND_EXTERNAL {tag} PASS truthful action, source retained, {'rejection' if action=='move-only' else 'exact copy'}",flush=True)
+            mode_label="RAW_URI" if raw_mode else "QT_PORTAL"
+            outcome="worker failure" if action=="fail-copy" else ("rejection" if rejected else ("exact URI/readback" if raw_mode and outgoing else "exact copy"))
+            print(f"NATIVE_WAYLAND_EXTERNAL {mode_label} {tag} PASS truthful action, source retained, {outcome}",flush=True)
             stop(extproc);stop(fmproc)
             wait(lambda:fmid not in windows() and extid not in windows(),"previous windows removed")
 finally:
     for p in reversed(processes):stop(p)
     for log in logs:log.close()
+    if portal:portal.close()
