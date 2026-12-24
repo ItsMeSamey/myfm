@@ -13,7 +13,7 @@ CORE = pathlib.Path(os.environ.get("MYFM_CORE", ROOT / "target/release/myfm-core
 WORKER = ROOT / "tests/fixtures/mtp_rw_ui_worker.py"
 
 
-def test(work, bad):
+def prepare(work, extra_env=None):
     work.mkdir(mode=0o700)
     (work / "build").mkdir(); (work / "target/release").mkdir(parents=True); (work / ".tmp").mkdir()
     for name in ("home","config","state","data","cache","runtime"):
@@ -22,20 +22,26 @@ def test(work, bad):
     fake = work / "target/release/myfm-core"
     fake.write_text("#!" + sys.executable + "\n" + WORKER.read_text()); fake.chmod(0o700)
     fixture=work / "fixture"; fixture.mkdir(); (fixture / "download").mkdir()
-    (fixture / "upload-a.txt").write_bytes(b"local upload A")
-    (fixture / "upload-b.txt").write_bytes(b"local upload B")
     audit=work / "events.jsonl"
     env=dict(os.environ,QT_QPA_PLATFORM=os.environ.get("MYFM_TEST_PLATFORM","offscreen"),
              HOME=str(work/"home"), XDG_CONFIG_HOME=str(work/"config"), XDG_STATE_HOME=str(work/"state"),
              XDG_DATA_HOME=str(work/"data"), XDG_CACHE_HOME=str(work/"cache"),
              MYFM_TEST_TRASH_HOME_ONLY="1", MYFM_MTP_RW_TEST_DIR=str(fixture),
              MYFM_MTP_RW_AUDIT=str(audit), MYFM_MTP_RW_REAL_CORE=str(CORE),
-             MYFM_MTP_RW_TEST_BAD_RECEIPT="1" if bad else "0")
+             MYFM_MTP_RW_TEST_BAD_RECEIPT="0", MYFM_MTP_TREE_UI_TEST="0", MYFM_MTP_TREE_UI_FAIL="0")
+    env.update(extra_env or {})
     if env["QT_QPA_PLATFORM"] != "wayland":
         env["XDG_RUNTIME_DIR"]=str(work/"runtime")
         env["DBUS_SESSION_BUS_ADDRESS"]="unix:path="+str(work/"runtime/no-bus")
         for key in ("DISPLAY","WAYLAND_DISPLAY","WAYLAND_SOCKET","XAUTHORITY"):
             env.pop(key,None)
+    return fixture,audit,env
+
+
+def test(work,bad):
+    fixture,audit,env=prepare(work,{"MYFM_MTP_RW_TEST_BAD_RECEIPT":"1" if bad else "0"})
+    (fixture / "upload-a.txt").write_bytes(b"local upload A")
+    (fixture / "upload-b.txt").write_bytes(b"local upload B")
     result=subprocess.run([work/"build/myfm","mtp:/99/1","--mtp-rw-ui-test"],env=env,capture_output=True,text=True,timeout=45)
     assert result.returncode==0 and "MYFM_MTP_RW_UI_OK" in result.stderr,(bad,result.returncode,result.stdout,result.stderr)
     events=[json.loads(line) for line in audit.read_text().splitlines()]
