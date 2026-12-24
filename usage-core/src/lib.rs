@@ -4,11 +4,11 @@
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    ffi::{CString, OsStr, OsString},
-    fs::{self, File, Metadata, ReadDir},
+    ffi::{OsStr, OsString},
+    fs::{self, Metadata},
     io::{self, BufRead, Write},
     os::{
-        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+        fd::{AsFd, BorrowedFd},
         unix::{
             ffi::{OsStrExt, OsStringExt},
             fs::MetadataExt,
@@ -22,6 +22,17 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+#[cfg(target_os = "linux")]
+use std::{ffi::CString, fs::{File, ReadDir}, os::fd::{AsRawFd, FromRawFd, OwnedFd}};
+#[cfg(target_os = "linux")]
+type DirectoryCursor = ReadDir;
+#[cfg(target_os = "linux")]
+type Wake = OwnedFd;
+#[cfg(not(target_os = "linux"))]
+mod portable;
+#[cfg(not(target_os = "linux"))]
+use portable::{DirectoryCursor, Wake, create_wake, drain_wake, open_directory, signal_wake};
 
 type Id = u32;
 const NONE: Id = u32::MAX;
@@ -166,7 +177,7 @@ struct Directory {
     last_used: u64,
     queued: bool,
     inflight: bool,
-    cursor: Option<ReadDir>,
+    cursor: Option<DirectoryCursor>,
     // At start of each enumeration sort old children only. Search that prefix
     // by raw name; new regular entries append O(1). Extras are rare paths
     // explicitly resolved by another subscriber during this enumeration.
@@ -840,7 +851,7 @@ struct ListingChunk {
     names: Vec<u8>,
     entries: Vec<Entry>,
     errors: u32,
-    cursor: Option<ReadDir>,
+    cursor: Option<DirectoryCursor>,
     finished: bool,
     fatal: Option<String>,
     directory_meta: Option<Meta>,
@@ -857,7 +868,7 @@ enum Job {
         generation: u64,
         path: PathBuf,
         key: Key,
-        cursor: Option<ReadDir>,
+        cursor: Option<DirectoryCursor>,
     },
 }
 enum Message {
@@ -878,6 +889,7 @@ enum Message {
 
 // Open the actual directory without following a symlink in any component.
 // openat fallback uses O_NOFOLLOW on every component and verifies identity.
+#[cfg(target_os = "linux")]
 fn open_directory(path: &Path) -> io::Result<File> {
     let c = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
@@ -968,7 +980,7 @@ fn resolve(path: PathBuf) -> io::Result<(PathBuf, Vec<(OsString, Meta)>)> {
     }
     Ok((path, parts))
 }
-fn enumerate(path: &Path, key: Key, cursor: Option<ReadDir>) -> ListingChunk {
+fn enumerate(path: &Path, key: Key, cursor: Option<DirectoryCursor>) -> ListingChunk {
     let mut r = ListingChunk {
         names: Vec::with_capacity(CHUNK * 24),
         entries: Vec::with_capacity(CHUNK),
@@ -989,7 +1001,10 @@ fn enumerate(path: &Path, key: Key, cursor: Option<ReadDir>) -> ListingChunk {
             }
             r.directory_meta = Some(observed);
             r.opened_membership = Some(observed.membership);
-            fs::read_dir(format!("/proc/self/fd/{}", f.as_raw_fd()))
+            #[cfg(target_os = "linux")]
+            { fs::read_dir(format!("/proc/self/fd/{}", f.as_raw_fd())) }
+            #[cfg(not(target_os = "linux"))]
+            { DirectoryCursor::open(&f) }
         })(),
     };
     let mut it = match it {
@@ -1001,7 +1016,20 @@ fn enumerate(path: &Path, key: Key, cursor: Option<ReadDir>) -> ListingChunk {
         }
     };
     for _ in 0..CHUNK {
-        match it.next() {
+        #[cfg(target_os = "linux")]
+        let next = it.next().map(|v| v.and_then(|entry| {
+            entry.metadata().map(|m| (entry.file_name(), Meta::from(m)))
+        }));
+        #[cfg(not(target_os = "linux"))]
+        let next = match it.next_record() {
+            Ok(next) => next,
+            Err(error) => {
+                r.finished = true;
+                r.fatal = Some(error.to_string());
+                return r;
+            }
+        };
+        match next {
             None => {
                 r.finished = true;
                 // A cached open descriptor can refer to a renamed/deleted
@@ -1018,25 +1046,19 @@ fn enumerate(path: &Path, key: Key, cursor: Option<ReadDir>) -> ListingChunk {
             Some(Err(_)) => {
                 r.errors += 1;
             }
-            Some(Ok(entry)) => match entry.metadata() {
-                Err(_) => {
+            Some(Ok((name, meta))) => {
+                let bytes = name.as_bytes();
+                if bytes.len() > 255 {
                     r.errors += 1;
+                    continue;
                 }
-                Ok(m) => {
-                    let name = entry.file_name();
-                    let bytes = name.as_bytes();
-                    if bytes.len() > 255 {
-                        r.errors += 1;
-                        continue;
-                    }
-                    let offset = r.names.len() as u32;
-                    r.names.extend_from_slice(bytes);
-                    r.entries.push(Entry {
-                        offset,
-                        len: bytes.len() as u16,
-                        meta: Meta::from(m),
-                    });
-                }
+                let offset = r.names.len() as u32;
+                r.names.extend_from_slice(bytes);
+                r.entries.push(Entry {
+                    offset,
+                    len: bytes.len() as u16,
+                    meta,
+                });
             },
         }
     }
@@ -1660,9 +1682,14 @@ impl Engine {
                     return Err(io::Error::other("parent identity changed"));
                 }
                 parent_meta = Some((p, observed));
-                let mut child = PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd()));
-                child.push(OsStr::from_bytes(n));
-                fs::symlink_metadata(child).map(Meta::from)
+                #[cfg(target_os = "linux")]
+                {
+                    let mut child = PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd()));
+                    child.push(OsStr::from_bytes(n));
+                    fs::symlink_metadata(child).map(Meta::from)
+                }
+                #[cfg(not(target_os = "linux"))]
+                { portable::stat_child(&f, OsStr::from_bytes(n)) }
             } else if path == Path::new("/") {
                 open_directory(path)?.metadata().map(Meta::from)
             } else {
@@ -2445,7 +2472,7 @@ impl<S: EventSink> Write for ExportWriter<'_, S> {
 }
 struct NativeSink {
     events: mpsc::SyncSender<Event>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<Wake>,
     rows: Option<(u64, u64, u64, Vec<Row>)>,
 }
 impl NativeSink {
@@ -2456,7 +2483,8 @@ impl NativeSink {
         signal_wake(&self.wake)
     }
 }
-fn signal_wake(wake: &OwnedFd) -> io::Result<()> {
+#[cfg(target_os = "linux")]
+fn signal_wake(wake: &Wake) -> io::Result<()> {
     let one = 1u64.to_ne_bytes();
     loop {
         let n = unsafe { libc::write(wake.as_raw_fd(), one.as_ptr().cast(), one.len()) };
@@ -2605,16 +2633,19 @@ impl EventSink for NativeSink {
 pub struct Session {
     commands: mpsc::SyncSender<Message>,
     events: Option<mpsc::Receiver<Event>>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<Wake>,
     stop: Arc<AtomicBool>,
 }
+#[cfg(target_os = "linux")]
+fn create_wake() -> io::Result<Wake> {
+    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    if fd < 0 { return Err(io::Error::last_os_error()); }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 impl Session {
     pub fn new() -> io::Result<Self> {
-        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let wake = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+        let wake = Arc::new(create_wake()?);
         let stop = Arc::new(AtomicBool::new(false));
         let workers = worker_count();
         let (commands, requests, jobs) = scheduler_channels(workers)?;
@@ -2671,6 +2702,11 @@ impl Session {
     pub fn event_fd(&self) -> BorrowedFd<'_> {
         self.wake_fd()
     }
+    #[cfg(not(target_os = "linux"))]
+    pub fn drain_wake(&self) -> io::Result<()> {
+        drain_wake(&self.wake)
+    }
+    #[cfg(target_os = "linux")]
     pub fn drain_wake(&self) -> io::Result<()> {
         let mut count = [0u8; 8];
         loop {
