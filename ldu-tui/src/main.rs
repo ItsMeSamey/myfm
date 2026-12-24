@@ -289,7 +289,7 @@ fn export(o: Options) -> io::Result<bool> {
     send_initial(&session, scan_request(ROOT, 1, o.path, o.cross, false))?;
     let signals = terminal::Signals::new()?;
     let mut signals = signals;
-    let mut root_ready = false;
+    let mut observed_root: Option<(PathBuf, (u64, u64))> = None;
     let mut requested = false;
     let mut received = false;
     let output = o.output.unwrap();
@@ -307,8 +307,9 @@ fn export(o: Options) -> io::Result<bool> {
                     view: ROOT,
                     request: 1,
                     root_identity,
+                    path,
                     ..
-                }) => root_ready = root_identity.is_some(),
+                }) => observed_root = root_identity.map(|identity| (path, identity)),
                 Ok(Event::State {
                     view: ROOT,
                     request: 1,
@@ -316,7 +317,7 @@ fn export(o: Options) -> io::Result<bool> {
                     message,
                     ..
                 }) if !requested => {
-                    if !root_ready {
+                    if observed_root.is_none() {
                         return Err(io::Error::other(
                             message.unwrap_or_else(|| "Unable to open usage root".into()),
                         ));
@@ -369,6 +370,10 @@ fn export(o: Options) -> io::Result<bool> {
                     if let Some(mut file) = temporary.take() {
                         file.flush()?;
                         file.as_file().sync_all()?;
+                        let (root, (dev, ino)) = observed_root
+                            .as_ref()
+                            .ok_or_else(|| io::Error::other("Usage root identity unavailable"))?;
+                        myfm_usage::verify_directory_identity(root, *dev, *ino)?;
                         file.persist_noclobber(&output).map_err(|e| e.error)?;
                     } else {
                         out.flush()?;

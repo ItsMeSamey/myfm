@@ -1009,6 +1009,11 @@ fn resolve(path: PathBuf, expected: Option<Key>) -> io::Result<(PathBuf, Vec<(Os
     }
     Ok((path, parts))
 }
+/// Recheck a previously observed canonical directory before publishing an
+/// output file. No pathname symlink is followed and no children are listed.
+pub fn verify_directory_identity(path: &Path, dev: u64, ino: u64) -> io::Result<()> {
+    resolve(path.to_owned(), Some(Key { dev, ino })).map(|_| ())
+}
 fn enumerate(path: &Path, key: Key, cursor: Option<DirectoryCursor>) -> ListingChunk {
     let mut r = ListingChunk {
         names: Vec::with_capacity(CHUNK * 24),
