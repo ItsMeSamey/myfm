@@ -26,7 +26,7 @@ int LIBMTP_Get_Children(LIBMTP_mtpdevice_t*d,uint32_t storage,uint32_t parent,ui
  if(parent==12)return 0;return -1;}
 LIBMTP_file_t *LIBMTP_new_file_t(void){return calloc(1,sizeof(LIBMTP_file_t));}
 void LIBMTP_destroy_file_t(LIBMTP_file_t*f){free(f->filename);free(f);}
-LIBMTP_file_t *LIBMTP_Get_Filemetadata(LIBMTP_mtpdevice_t*d,uint32_t id){(void)d;LIBMTP_file_t*f=LIBMTP_new_file_t();f->item_id=id;
+LIBMTP_file_t *LIBMTP_Get_Filemetadata(LIBMTP_mtpdevice_t*d,uint32_t id){(void)d;LIBMTP_file_t*f=LIBMTP_new_file_t();f->item_id=id;f->storage_id=7;f->parent_id=id==11?0:11;
  if(id==11||id==12){f->filename=strdup(id==11?"Owned":"Empty");f->filetype=LIBMTP_FILETYPE_FOLDER;}
  else if(id==43){f->filename=strdup("日本語.txt");f->filetype=LIBMTP_FILETYPE_TEXT;f->filesize=4;
  if(getenv("MYFM_MTP_ZERO")||getenv("MYFM_MTP_UNKNOWN_ZERO"))f->filesize=0;
