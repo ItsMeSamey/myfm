@@ -59,6 +59,7 @@ next_id = 60
 next_ticket = 100
 latest = None
 tickets = {}
+tree_plan = None
 audit(op="open")
 frame(0, 0)
 try:
@@ -68,6 +69,7 @@ try:
         if op == "scan":
             audit(**event)
             if uri == endpoint:
+                tree_plan=None
                 latest=None; frame(request,0,rows([("Storage",123456,1,3),("ReadOnly",123456,1|4|128,5)]))
             elif uri == writable:
                 latest=writable; frame(request,0,rows([("Owned",0,1,4)]))
@@ -87,6 +89,27 @@ try:
         if op == "unpin":
             if token is not None and tickets.get(str(token), (None,None))[0]==uri:tickets.pop(str(token),None)
             audit(**event);frame(request,0);continue
+        if op == "plan-delete-tree":
+            obj=int(uri.rsplit("/",1)[1]); receipt=tickets.get(str(token)) if token is not None else None
+            admitted=receipt==(uri,obj) if token is not None else latest==owned and uri==f"{writable}/{obj}"
+            if not admitted or obj not in entries or not entries[obj][2]&1 or obj==51:
+                audit(**event,result="rejected");frame(request,1,b"unadmitted tree");continue
+            next_ticket+=1; plan_token=str(next_ticket); tree_plan=(plan_token,uri,obj)
+            assert obj==43, event # FM25 regression deletes the Empty fixture only
+            summary={"token":plan_token,"files":0,"folders":1,"bytes":0,"unknownSizes":0}
+            audit(**event,object=obj,issued=plan_token,result="ok");frame(request,0,json.dumps(summary).encode());continue
+        if op in ("delete-tree","cancel-tree-plan"):
+            if tree_plan is None or tree_plan[:2]!=(str(token),uri):
+                audit(**event,result="rejected");frame(request,1,b"stale tree plan");continue
+            obj=tree_plan[2]
+            if op=="cancel-tree-plan":
+                tree_plan=None;audit(**event,object=obj,result="ok");frame(request,0);continue
+            assert req.get("confirm") is True,event
+            name=entries[obj][0];del entries[obj];tree_plan=None;latest=None
+            for saved,value in list(tickets.items()):
+                if value[1]==obj:tickets.pop(saved)
+            audit(**event,object=obj,name=name,result="ok")
+            frame(request,0,json.dumps({"files":0,"folders":1,"bytes":0,"unknownSizes":0}).encode());continue
         if op in ("get","delete","rename"):
             receipt=tickets.get(str(token)) if token is not None else None
             obj=int(uri.rsplit("/",1)[1]);prefix=readonly if obj==51 else writable

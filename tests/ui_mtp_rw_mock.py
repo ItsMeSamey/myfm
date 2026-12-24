@@ -45,7 +45,8 @@ def test(work, bad):
     assert [e["path"] for e in successful("mkdir")]==["Created"],events
     assert len(successful("rename"))==1 and successful("rename")[0]["old_name"]=="upload-a.txt" and successful("rename")[0]["path"]=="renamed.txt",events
     expected={"Empty","renamed.txt"} | (set() if bad else {"move.txt"})
-    deletes=successful("delete");assert {e["name"] for e in deletes}==expected and len(deletes)==len(expected),events
+    deletes=successful("delete")+successful("delete-tree");assert {e["name"] for e in deletes}==expected and len(deletes)==len(expected),events
+    assert [e["name"] for e in successful("delete-tree")]==["Empty"],events
     downloads=successful("get");assert {e["object"] for e in downloads}=={41,42} and len(downloads)==2,events
     if not bad:
         get_i=next(i for i,e in enumerate(events) if e["op"]=="get" and e.get("object")==42)
@@ -55,8 +56,8 @@ def test(work, bad):
         assert not any(e["op"]=="delete" and e.get("object")==42 for e in events),events
     # No tentative/read-only, unsupported MTP-to-MTP or local-cut upload
     # was even sent to the fake worker; these actions are hidden by UI admission.
-    assert not any(e["op"] in ("put","mkdir","rename","delete") and e.get("result")!="ok" for e in events),events
-    assert not any(e["op"] in ("put","mkdir","rename","delete") and str(e.get("uri","")).startswith("mtp:/99/1/5") for e in events),events
+    assert not any(e["op"] in ("put","mkdir","rename","delete","put-tree","delete-tree") and e.get("result")!="ok" for e in events),events
+    assert not any(e["op"] in ("put","mkdir","rename","delete","put-tree","delete-tree") and str(e.get("uri","")).startswith("mtp:/99/1/5") for e in events),events
     assert not any(e["op"]=="unexpected-stateless" for e in events),events
     assert (fixture/"download/alpha.txt").read_bytes()==b"alpha"
     assert (fixture/"download/move.txt").read_bytes()==b"move"
