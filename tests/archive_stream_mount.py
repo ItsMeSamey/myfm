@@ -1,0 +1,119 @@
+"""Opt-in isolated native FUSE test, never invoked by ordinary package checks."""
+import json
+import mmap
+import os
+import pathlib
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.parse
+import zipfile
+
+if os.environ.get("MYFM_TEST_STREAM_MOUNT") != "1":
+    raise SystemExit("Explicit MYFM_TEST_STREAM_MOUNT=1 required for native private FUSE test")
+root = pathlib.Path(__file__).resolve().parents[1]
+core = pathlib.Path(os.environ.get("MYFM_CORE", root / "target/release/myfm-core")).resolve()
+base = pathlib.Path(os.environ.get("MYFM_TEST_STREAM_TMP", root / ".tmp")).resolve()
+base.mkdir(exist_ok=True)
+fixture = pathlib.Path(tempfile.mkdtemp(prefix="vfs-", dir=base))
+lease = fixture / "myfm-stream-fixture"
+mount = lease / "files"
+control = lease / "control"
+lease.mkdir(mode=0o700)
+mount.mkdir(mode=0o700)
+proc = peer = fd = None
+server = socket.socket(socket.AF_UNIX)
+try:
+    assert len(os.fsencode(control)) < 108, "Use a short project-local MYFM_TEST_STREAM_TMP path"
+    archive = fixture / "archive.zip"
+    data = bytes(range(251)) * 9000
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        z.writestr("tree/media.bin", data)
+        z.writestr("not-selected.txt", "private")
+    st = archive.stat()
+    identity = ":".join(str(v) for v in (st.st_dev, st.st_ino, st.st_ctime_ns // 10**9,
+        st.st_ctime_ns % 10**9, st.st_size, st.st_mtime_ns // 10**9, st.st_mtime_ns % 10**9))
+    payload = json.dumps([{"uri": "archive:/" + urllib.parse.quote(str(archive), safe="") + "!/tree",
+                           "kind": "directory", "identity": identity}])
+    server.bind(str(control))
+    server.listen(1)
+    server.settimeout(5)
+    proc = subprocess.Popen([core, "archive-vfs", mount, payload, control],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    peer, _ = server.accept()
+    peer.settimeout(20)
+    server.close()
+    control.unlink(missing_ok=True)
+    response = b""
+    while len(response) < 6:
+        chunk = peer.recv(6 - len(response))
+        assert chunk, ("helper unavailable", proc.poll())
+        response += chunk
+    assert response == b"READY\n", response
+    assert os.path.ismount(mount)
+    assert sorted(p.name for p in mount.iterdir()) == ["tree"]
+    # A is sent only after the native drag's exec() returns accepted.
+    peer.sendall(b"A")
+    time.sleep(.1)
+    visible = mount / "tree/media.bin"
+    assert visible.stat().st_size == len(data)
+    assert not (mount / "not-selected.txt").exists()
+    try:
+        probe = os.open(visible, os.O_WRONLY)
+    except OSError:
+        pass
+    else:
+        os.close(probe)
+        raise AssertionError("read-only mount accepted write open")
+    fd = os.open(visible, os.O_RDONLY)
+    assert os.pread(fd, 97, 1_000_003) == data[1_000_003:1_000_100]
+    assert os.pread(fd, 97, 17) == data[17:114]
+    with mmap.mmap(fd, 0, access=mmap.ACCESS_READ) as mapped:
+        assert mapped[100:150] == data[100:150]
+    # A canceled/expired lease denies new opens, but the fd held by a
+    # recipient remains usable until it closes. No timed forced unmount.
+    peer.sendall(b"C")
+    for _ in range(100):
+        try:
+            probe = os.open(visible, os.O_RDONLY)
+        except OSError:
+            break
+        else:
+            os.close(probe)
+            time.sleep(.02)
+    else:
+        raise AssertionError("retiring mount still accepts new opens")
+    assert os.pread(fd, 70, len(data)-70) == data[-70:]
+    assert proc.poll() is None
+    os.close(fd); fd = None
+    assert proc.wait(timeout=10) == 0, proc.stderr.read()
+    assert not os.path.ismount(mount)
+    assert archive.is_file()
+    print("FUSE archive stream PASS: exact seek/mmap, selected files only, read-only, held-handle retirement")
+finally:
+    if fd is not None:
+        os.close(fd)
+    if peer:
+        try:
+            peer.sendall(b"C")
+        except OSError:
+            pass
+        peer.close()
+    server.close()
+    if proc and proc.poll() is None:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+    # Never recursively clean a mount that failed to retire.
+    if not os.path.ismount(mount):
+        shutil.rmtree(fixture)
+    else:
+        raise RuntimeError(f"Private test mount retained for manual cleanup: {mount}")

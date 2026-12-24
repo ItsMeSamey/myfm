@@ -478,7 +478,7 @@ pub fn mount_stream(mount: &Path, items: &str, control: &Path) -> Result<(), Str
     #[cfg(myfm_fuse3)]
     { vfs::mount(mount, items, control) }
     #[cfg(not(myfm_fuse3))]
-    { let _ = (mount, items, control); Err("Optional FUSE archive streaming is unavailable".into()) }
+    { let _ = (mount, items); let _ = std::os::unix::net::UnixStream::connect(control); Err("Optional FUSE archive streaming is unavailable".into()) }
 }
 fn reader(l: &Location) -> Result<Reader, String> {
     let mut r = Reader::local(&l.outer)?;

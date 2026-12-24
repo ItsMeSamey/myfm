@@ -1,11 +1,14 @@
 #pragma once
 #include <QtWidgets>
 #include <QtConcurrent>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <functional>
 #include <chrono>
 #include <memory>
 #include <utility>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -15,15 +18,18 @@ class FileGrid final : public QListView {
     QPersistentModelIndex anchor;
     QItemSelection previous;
     QPoint origin;
-    bool tracking=false, consumed=false;
+    bool tracking=false, consumed=false, directArchiveDrop=false;
 public:
     std::function<void()> beginFileDrag, cancelPreparation;
     static constexpr auto localMarker="application/x-myfm-local-drag";
     static constexpr auto archiveMarker="application/x-myfm-archive-copy";
     explicit FileGrid(QWidget *parent=nullptr):QListView(parent){}
     bool heldDrag() const { return consumed && (QApplication::mouseButtons() & Qt::LeftButton); }
+    void archiveCopiedDirectly(){directArchiveDrop=true;}
+    bool archiveWasCopiedDirectly()const{return directArchiveDrop;}
     Qt::DropAction exportUrls(const QList<QUrl>&urls,bool archive,const QByteArray&archiveItems={}) {
         if(urls.isEmpty()||!heldDrag()) return Qt::IgnoreAction;
+        directArchiveDrop=false;
         auto*drag=new QDrag(this);
         auto*mime=new QMimeData;
         mime->setUrls(urls);
@@ -188,11 +194,141 @@ public:
     }
 };
 struct ArchiveDragItem { QString uri,name; bool directory=false; QString identity; };
+// A private FUSE helper advertises ordinary file paths only after its mount
+// is ready. It owns the mounted directory until the last consumer is done.
+// No disk staging, global mount, persistent daemon, or GUI-thread waiting.
+class ArchiveStreamLease final : public QObject {
+    inline static int live=0;
+    QTemporaryDir root;
+    QLocalServer server;
+    QPointer<QLocalSocket> peer;
+    qint64 helperPid=0;
+    QByteArray incoming;
+    bool ready=false, decided=false, disconnected=false, counted=false;
+    struct stat rootIdentity{},mountIdentity{};
+    bool rootPinned=false,mountPinned=false;
+    std::function<void(QString)> mounted;
+    std::function<void()> unavailable;
+    QString mountPath()const{return root.filePath("files");}
+    QString controlPath()const{return root.filePath("control");}
+    void removeEmpty() {
+        // Only the helper removes a connected lease. While connected, this
+        // pathname may be a live mount and must never be recursively removed.
+        if((peer&&!disconnected)||ready||!root.isValid())return;
+        server.close();
+        auto remove=[](const QString&path,const struct stat&expected){
+            const auto bytes=QFile::encodeName(path);struct stat current{};
+            if(::lstat(bytes.constData(),&current)==0&&S_ISDIR(current.st_mode)&&
+               current.st_dev==expected.st_dev&&current.st_ino==expected.st_ino)::rmdir(bytes.constData());
+        };
+        if(mountPinned)remove(mountPath(),mountIdentity);
+        if(rootPinned)remove(root.path(),rootIdentity);
+    }
+    void fail(){
+        if(decided)return;
+        decided=true;
+        auto cb=std::move(unavailable);mounted={};
+        if(peer){peer->write("C",1);peer->flush();}
+        else{removeEmpty();deleteLater();}
+        if(cb)cb();
+    }
+    void readReady(){
+        if(!peer)return;
+        if(decided||ready){peer->readAll();return;}
+        incoming+=peer->readAll();
+        if(incoming.size()>6||!QByteArray("READY\n").startsWith(incoming)){fail();return;}
+        if(incoming=="READY\n"){
+            ready=true;
+            auto cb=std::move(mounted);unavailable={};
+            if(cb)cb(mountPath());
+        }
+    }
+public:
+    explicit ArchiveStreamLease(const QString&runtime):QObject(qApp),
+        root(QDir(runtime).filePath("myfm-stream-XXXXXX")){
+        root.setAutoRemove(false);
+        rootPinned=root.isValid()&&::lstat(QFile::encodeName(root.path()).constData(),&rootIdentity)==0;
+    }
+    ~ArchiveStreamLease() override {
+        // QLocalSocket destruction may emit disconnected. Teardown has
+        // already handed accepted mounts to their own expiry watchdog.
+        if(peer)peer->disconnect(this);
+        server.disconnect(this);
+        if(counted)--live;
+        if(!ready&&(!peer||disconnected))removeEmpty();
+    }
+    static ArchiveStreamLease* begin(const QString&core,const QByteArray&payload,
+            std::function<void(QString)> mounted,std::function<void()> unavailable){
+        // Linux file receivers need real local paths, not imaginary archive
+        // URLs. Unsupported installations keep the bounded export fallback.
+        const auto runtime=QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+        if(qEnvironmentVariableIsSet("MYFM_PRIVATE_DRAG_TEST")&&
+           qEnvironmentVariableIsSet("MYFM_TEST_DISABLE_STREAM_DRAG"))return nullptr;
+        if(live>=4||runtime.isEmpty()||!QFileInfo("/dev/fuse").exists()||
+           QStandardPaths::findExecutable("fusermount3").isEmpty())return nullptr;
+        auto*lease=new ArchiveStreamLease(runtime);
+        if(!lease->rootPinned||::mkdir(QFile::encodeName(lease->mountPath()).constData(),0700)!=0){lease->deleteLater();return nullptr;}
+        lease->mountPinned=::lstat(QFile::encodeName(lease->mountPath()).constData(),&lease->mountIdentity)==0;
+        if(!lease->mountPinned||QFile::encodeName(lease->controlPath()).size()>=100){lease->deleteLater();return nullptr;}
+        lease->mounted=std::move(mounted);lease->unavailable=std::move(unavailable);
+        lease->server.setSocketOptions(QLocalServer::UserAccessOption);
+        if(!lease->server.listen(lease->controlPath())){lease->deleteLater();return nullptr;}
+        connect(&lease->server,&QLocalServer::newConnection,lease,[lease]{
+            while(auto*socket=lease->server.nextPendingConnection()){
+                struct ucred credential{};socklen_t size=sizeof(credential);
+                if(lease->peer||::getsockopt(socket->socketDescriptor(),SOL_SOCKET,SO_PEERCRED,&credential,&size)!=0||
+                   credential.uid!=::geteuid()||credential.pid!=lease->helperPid){socket->abort();socket->deleteLater();continue;}
+                lease->peer=socket;socket->setParent(lease);
+                lease->server.close();
+                connect(socket,&QLocalSocket::readyRead,lease,[lease]{lease->readReady();});
+                connect(socket,&QLocalSocket::disconnected,lease,[lease]{
+                    lease->disconnected=true;
+                    // A ready callback may currently be inside QDrag::exec.
+                    // That callback will decide/delete the lease on return.
+                    if(!lease->ready&&!lease->decided){lease->fail();}
+                    if(lease->decided)lease->deleteLater();
+                });
+                lease->readReady();
+                if(socket->state()==QLocalSocket::UnconnectedState&&!lease->disconnected){
+                    lease->disconnected=true;
+                    if(!lease->ready&&!lease->decided)lease->fail();
+                    if(lease->decided)lease->deleteLater();
+                }
+            }
+        });
+        QProcess process;
+        process.setProgram(core);
+        process.setArguments({"archive-vfs",lease->mountPath(),QString::fromUtf8(payload),lease->controlPath()});
+        process.setStandardOutputFile(QProcess::nullDevice());
+        process.setStandardErrorFile(QProcess::nullDevice());
+        if(!process.startDetached(&lease->helperPid)){lease->deleteLater();return nullptr;}
+        ++live;lease->counted=true;
+        // Missing optional build support or a helper that cannot connect
+        // should not leave the drag spinning. Once connected, cancellation
+        // is cooperative and the index can finish without a timeout race.
+        QTimer::singleShot(2000,lease,[lease]{if(!lease->peer&&!lease->ready)lease->fail();});
+        return lease;
+    }
+    void finish(bool accepted){
+        if(decided)return;
+        decided=true;mounted={};unavailable={};
+        if(peer&&!disconnected){
+            peer->write(accepted?"A":"C",1);peer->flush();
+            // The helper's own watchdog handles accepted leases even after
+            // MyFM exits; keep the control channel only to track quota.
+        }else{
+            if(!peer)removeEmpty();
+            deleteLater();
+        }
+    }
+};
 class ArchiveDragJob final : public QObject {
     QString core;
     QList<ArchiveDragItem> items;
     QList<QUrl> urls;
     std::shared_ptr<DragLease> lease;
+    QPointer<ArchiveStreamLease> stream;
+    QByteArray payload;
     QProcess worker;
     int next=0;
     bool cancelled=false,done=false;
@@ -204,7 +340,8 @@ class ArchiveDragJob final : public QObject {
         if(!error.isEmpty()&&!cancelled&&failed)failed(error);
         const bool accepted=!cancelled&&error.isEmpty()&&stillHeld&&stillHeld()
             &&deliver&&deliver(urls)!=Qt::IgnoreAction;
-        DragLeases::instance()->finish(std::move(lease),accepted);
+        if(stream){stream->finish(accepted);stream.clear();}
+        if(lease)DragLeases::instance()->finish(std::move(lease),accepted);
         deleteLater();
     }
     void runNext(){
@@ -215,11 +352,18 @@ class ArchiveDragJob final : public QObject {
         worker.start(core,{"archive-export",item.uri,dest,item.directory?"directory":"file",
             QString::number(lease->budget-lease->used),QString::number(lease->nodeBudget-lease->nodes),item.identity});
     }
+    void fallback(){
+        stream.clear();
+        if(cancelled||!stillHeld||!stillHeld()){cancelled=true;finish();return;}
+        lease=DragLeases::instance()->begin(core);
+        if(!lease){finish("Archive drag storage is busy or full; use Extract for large transfers");return;}
+        runNext();
+    }
 public:
-    ArchiveDragJob(QString program,QList<ArchiveDragItem> exports,std::shared_ptr<DragLease> storage,
+    ArchiveDragJob(QString program,QList<ArchiveDragItem> exports,QByteArray metadata,
         std::function<bool()> held,std::function<Qt::DropAction(const QList<QUrl>&)> drop,
         std::function<void(QString)> error)
-        :QObject(qApp),core(std::move(program)),items(std::move(exports)),lease(std::move(storage)),
+        :QObject(qApp),core(std::move(program)),items(std::move(exports)),payload(std::move(metadata)),
          stillHeld(std::move(held)),deliver(std::move(drop)),failed(std::move(error)){
         connect(&worker,&QProcess::finished,this,[this](int code,QProcess::ExitStatus status){
             auto output=worker.readAllStandardOutput().simplified().split(' ');
@@ -246,8 +390,17 @@ public:
         // worker, so disconnect while every member is still alive. The
         // worker destructor still retires the process before lease cleanup.
         worker.disconnect(this);
+        if(stream)stream->finish(false);
     }
-    void start(){runNext();}
+    void start(){
+        const auto owner=QPointer<ArchiveDragJob>(this);
+        stream=ArchiveStreamLease::begin(core,payload,
+            [owner](QString mount){if(!owner)return;for(const auto&item:owner->items)
+                owner->urls.append(QUrl::fromLocalFile(QDir(mount).filePath(item.name)));
+                owner->finish();},
+            [owner]{if(owner)owner->fallback();});
+        if(!stream)fallback();
+    }
     void cancel(){
         if(done)return;
         cancelled=true;

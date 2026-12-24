@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <stdatomic.h>
 #include <signal.h>
 #include <poll.h>
@@ -13,6 +14,7 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 
 extern int myfm_vfs_attr(void *, const char *, struct stat *);
 extern int myfm_vfs_list(void *, const char *, void *, fuse_fill_dir_t, off_t);
@@ -28,10 +30,16 @@ static void *state(void) { return context_fn()->private_data; }
 static atomic_uint handles;
 static atomic_llong last_use;
 static atomic_int stopping;
-static volatile sig_atomic_t cancel_requested;
+static atomic_int cancel_requested;
 static int wake_pipe[2] = {-1, -1};
+static pthread_mutex_t wake_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t watchdog;
 static int watchdog_started;
+static int control_fd = -1;
+static int direct_mmap;
+#if FUSE_VERSION >= FUSE_MAKE_VERSION(3,17)
+static bool (*set_feature)(struct fuse_conn_info *, uint64_t);
+#endif
 static long long monotonic_seconds(void) {
     struct timespec ts;
     return clock_gettime(CLOCK_MONOTONIC, &ts) == 0 ? ts.tv_sec : 0;
@@ -39,10 +47,16 @@ static long long monotonic_seconds(void) {
 static void touch(void) { atomic_store(&last_use, monotonic_seconds()); }
 static void wake(void) {
     int saved = errno;
+    pthread_mutex_lock(&wake_mutex);
     if (wake_pipe[1] >= 0) (void)write(wake_pipe[1], "x", 1);
+    pthread_mutex_unlock(&wake_mutex);
     errno = saved;
 }
-static void cancel_signal(int sig) { (void)sig; cancel_requested = 1; wake(); }
+void myfm_archive_fuse_cancel(void) {
+    atomic_store(&cancel_requested, 1);
+    atomic_fetch_or(&handles, RETIRING);
+    wake();
+}
 static int reserve_handle(void) {
     unsigned current = atomic_load(&handles);
     do {
@@ -60,7 +74,7 @@ static void *lease_watch(void *unused) {
     while (!atomic_load(&stopping)) {
         unsigned current = atomic_load(&handles);
         long long left = LEASE_SECONDS - (monotonic_seconds() - atomic_load(&last_use));
-        if (cancel_requested) atomic_fetch_or(&handles, RETIRING);
+        if (atomic_load(&cancel_requested)) atomic_fetch_or(&handles, RETIRING);
         else if (left <= 0 && current == 0)
             atomic_compare_exchange_strong(&handles, &current, RETIRING);
         current = atomic_load(&handles);
@@ -95,7 +109,9 @@ static int open_cb(const char *path, struct fuse_file_info *fi) {
     if (result == 0) {
         fi->fh = handle;
         // Do not create a second unbounded decompressed page cache.
-        fi->direct_io = 1;
+        // Older kernels cannot mmap direct-I/O FUSE files. Retain normal
+        // reclaimable page caching there rather than breaking consumers.
+        fi->direct_io = direct_mmap;
         fi->keep_cache = 0;
     } else drop_handle();
     return result;
@@ -109,7 +125,18 @@ static int release_cb(const char *path, struct fuse_file_info *fi) {
     drop_handle(); return result;
 }
 static void *init_cb(struct fuse_conn_info *conn, struct fuse_config *cfg) {
+    conn->max_read = 1024 * 1024;
+    #ifdef FUSE_CAP_DIRECT_IO_ALLOW_MMAP
+    #if FUSE_VERSION >= FUSE_MAKE_VERSION(3,17)
+    if (set_feature) direct_mmap = set_feature(conn, FUSE_CAP_DIRECT_IO_ALLOW_MMAP);
+    #else
+    if (conn->capable & FUSE_CAP_DIRECT_IO_ALLOW_MMAP) {
+        conn->want |= FUSE_CAP_DIRECT_IO_ALLOW_MMAP; direct_mmap = 1;
+    }
+    #endif
+    #else
     (void)conn;
+    #endif
     cfg->entry_timeout = 0;
     cfg->attr_timeout = 0;
     cfg->negative_timeout = 0;
@@ -118,11 +145,12 @@ static void *init_cb(struct fuse_conn_info *conn, struct fuse_config *cfg) {
         kill(getpid(), SIGTERM);
     } else {
         watchdog_started = 1;
-        puts("READY"); fflush(stdout);
+        if (send(control_fd, "READY\n", 6, MSG_NOSIGNAL) != 6)
+            myfm_archive_fuse_cancel();
     }
     return state();
 }
-int myfm_archive_fuse(const char *mount, void *data) {
+int myfm_archive_fuse(const char *mount, void *data, int control) {
     // No mandatory runtime dependency; installations without fuse3 can fall
     // back to the existing bounded export mechanism.
     #if FUSE_VERSION >= FUSE_MAKE_VERSION(3,17)
@@ -135,25 +163,24 @@ int myfm_archive_fuse(const char *mount, void *data) {
     #if FUSE_VERSION >= FUSE_MAKE_VERSION(3,17)
     int (*main_fn)(int, char **, const struct fuse_operations *, size_t, struct libfuse_version *, void *);
     *(void **)(&main_fn) = dlsym(lib, "fuse_main_real_versioned");
+    *(void **)(&set_feature) = dlsym(lib, "fuse_set_feature_flag");
     #else
     int (*main_fn)(int, char **, const struct fuse_operations *, size_t, void *);
     *(void **)(&main_fn) = dlsym(lib, "fuse_main_real");
     #endif
     *(void **)(&context_fn) = dlsym(lib, "fuse_get_context");
     if (!main_fn || !context_fn) { dlclose(lib); return -ENOSYS; }
-    if (pipe2(wake_pipe, O_NONBLOCK | O_CLOEXEC) != 0) { dlclose(lib); return -errno; }
-    struct sigaction cancel = {0}, previous;
-    cancel.sa_handler = cancel_signal;
-    sigemptyset(&cancel.sa_mask);
-    if (sigaction(SIGUSR1, &cancel, &previous) != 0) {
-        close(wake_pipe[0]); close(wake_pipe[1]); dlclose(lib); return -errno;
-    }
+    pthread_mutex_lock(&wake_mutex);
+    int pipe_result = pipe2(wake_pipe, O_NONBLOCK | O_CLOEXEC);
+    pthread_mutex_unlock(&wake_mutex);
+    if (pipe_result != 0) { dlclose(lib); return -errno; }
+    control_fd = control;
     struct fuse_operations ops = {
         .getattr = getattr_cb, .readdir = readdir_cb,
         .open = open_cb, .read = read_cb, .release = release_cb, .init = init_cb
     };
     char *argv[] = {"myfm-archive-stream", "-f", "-s", "-o",
-        "ro,nodev,nosuid,noexec,default_permissions,auto_unmount", (char *)mount, NULL};
+        "ro,nodev,nosuid,noexec,default_permissions,auto_unmount,max_read=1048576", (char *)mount, NULL};
     #if FUSE_VERSION >= FUSE_MAKE_VERSION(3,17)
     struct libfuse_version version = {
         .major = FUSE_MAJOR_VERSION, .minor = FUSE_MINOR_VERSION,
@@ -165,9 +192,10 @@ int myfm_archive_fuse(const char *mount, void *data) {
     #endif
     atomic_store(&stopping, 1); wake();
     if (watchdog_started) pthread_join(watchdog, NULL);
-    sigaction(SIGUSR1, &previous, NULL);
+    pthread_mutex_lock(&wake_mutex);
     close(wake_pipe[0]); close(wake_pipe[1]);
     wake_pipe[0] = wake_pipe[1] = -1;
+    pthread_mutex_unlock(&wake_mutex);
     context_fn = NULL;
     dlclose(lib);
     return result;

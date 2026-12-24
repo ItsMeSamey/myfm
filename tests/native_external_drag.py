@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory(prefix="native-drag-", dir=root / ".tmp") as tm
     for name in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "QT_QPA_PLATFORMTHEME",
                  "QT_STYLE_OVERRIDE", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS"):
         env.pop(name, None)
-    env.update(QT_QPA_PLATFORM="xcb", MYFM_PRIVATE_DRAG_TEST="1",
+    env.update(QT_QPA_PLATFORM="xcb", MYFM_PRIVATE_DRAG_TEST="1", MYFM_TEST_DISABLE_STREAM_DRAG="1",
                MYFM_TEST_TRASH_HOME_ONLY="1", HOME=str(p / "home"),
                XDG_CONFIG_HOME=str(p / "config"), XDG_STATE_HOME=str(p / "state"),
                XDG_DATA_HOME=str(p / "data"), XDG_CACHE_HOME=str(p / "cache"),

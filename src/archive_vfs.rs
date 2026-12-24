@@ -480,7 +480,9 @@ extern "C" fn myfm_vfs_read(
         if buffer.is_null() || offset < 0 {
             return Err(-libc::EINVAL);
         }
-        let len = len.min(READ_LIMIT);
+        if len > READ_LIMIT {
+            return Err(-libc::EIO);
+        }
         // The kernel's output buffer need not contain initialized bytes.
         unsafe {
             ptr::write_bytes(buffer, 0, len);
@@ -497,30 +499,161 @@ extern "C" fn myfm_vfs_release(data: *mut c_void, handle: u64) -> i32 {
     })
 }
 unsafe extern "C" {
-    fn myfm_archive_fuse(mount: *const c_char, state: *mut c_void) -> i32;
+    fn myfm_archive_fuse(mount: *const c_char, state: *mut c_void, control: i32) -> i32;
+    fn myfm_archive_fuse_cancel();
 }
-pub(super) fn mount(path: &Path, payload: &str) -> Result<(), String> {
+struct EmptyDir {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+impl EmptyDir {
+    fn new(path: &Path) -> Result<Self, String> {
+        let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        if !path.is_absolute()
+            || !meta.is_dir()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.permissions().mode() & 0o777 != 0o700
+        {
+            return Err("Archive streaming needs a private directory".into());
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+}
+impl Drop for EmptyDir {
+    fn drop(&mut self) {
+        // Only remove our original empty inode after libfuse has unmounted.
+        if fs::symlink_metadata(&self.path)
+            .is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == (self.dev, self.ino))
+        {
+            let _ = fs::remove_dir(&self.path);
+        }
+    }
+}
+pub(super) fn mount(path: &Path, payload: &str, control: &Path) -> Result<(), String> {
+    use std::io::Read;
+    use std::net::Shutdown;
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram, UnixStream};
+    let parent = path.parent().ok_or("Missing private mount parent")?;
+    if path.file_name().and_then(|n| n.to_str()) != Some("files")
+        || control != parent.join("control")
+        || !parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("myfm-stream-"))
+    {
+        return Err("Invalid archive stream lease paths".into());
+    }
+    let _parent_guard = EmptyDir::new(parent)?;
+    let _mount_guard = EmptyDir::new(path)?;
     // Only a caller-created empty private directory; never mount over data.
-    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !path.is_absolute()
-        || !meta.is_dir()
-        || meta.uid() != unsafe { libc::geteuid() }
-        || meta.permissions().mode() & 0o777 != 0o700
-        || fs::read_dir(path)
-            .map_err(|e| e.to_string())?
-            .next()
-            .is_some()
+    if fs::read_dir(path)
+        .map_err(|e| e.to_string())?
+        .next()
+        .is_some()
     {
         return Err("Archive streaming needs an empty private mount directory".into());
     }
     let target = CString::new(path.as_os_str().as_bytes()).map_err(|_| "Invalid mount path")?;
-    let mut state = Mount::new(payload)?;
-    let result = unsafe { myfm_archive_fuse(target.as_ptr(), (&mut state as *mut Mount).cast()) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(format!("Archive streaming unavailable ({result})"))
+    let socket = UnixStream::connect(control).map_err(|e| e.to_string())?;
+    // An abstract Unix socket is an automatically released process slot.
+    // The limit covers accepted helpers even across MyFM restarts, without
+    // a lock file, persistent index or a resident daemon.
+    let _slot = (0..4)
+        .find_map(|i| {
+            let name = format!("myfm-archive-stream-{}-{i}", unsafe { libc::geteuid() });
+            let addr = SocketAddr::from_abstract_name(name.as_bytes()).ok()?;
+            UnixDatagram::bind_addr(&addr).ok()
+        })
+        .ok_or("Archive stream lease quota reached")?;
+    // libarchive decoders may honor archive-specified dictionaries. A
+    // separate helper must not let an unusually large dictionary consume
+    // the desktop's memory. Preserve any stricter inherited limit.
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut limit) } != 0 {
+        return Err("Cannot query archive helper memory limit".into());
     }
+    limit.rlim_cur = limit.rlim_cur.min(384 * 1024 * 1024);
+    if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } != 0 {
+        return Err("Cannot bound archive helper memory".into());
+    }
+    let mut peer = socket.try_clone().map_err(|e| e.to_string())?;
+    let finished = std::sync::Arc::new(AtomicBool::new(false));
+    let task_done = finished.clone();
+    let mount_started = std::sync::Arc::new(AtomicBool::new(false));
+    let started = mount_started.clone();
+    let watcher = std::thread::Builder::new()
+        .name("archive-drag-control".into())
+        .spawn(move || {
+            let mut accepted = false;
+            let mut bytes = [0u8; 8];
+            let mut cancel = false;
+            loop {
+                match peer.read(&mut bytes) {
+                    Ok(0) => {
+                        cancel = !accepted;
+                        break;
+                    }
+                    Ok(n) => {
+                        for &b in &bytes[..n] {
+                            if b == b'A' {
+                                accepted = true;
+                            }
+                            if b == b'C' {
+                                cancel = true;
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        cancel = !accepted;
+                        break;
+                    }
+                }
+                if cancel {
+                    break;
+                }
+            }
+            if cancel && !task_done.load(Ordering::Acquire) {
+                if !started.load(Ordering::Acquire) {
+                    CANCELLED.store(true, Ordering::Relaxed);
+                }
+                unsafe {
+                    myfm_archive_fuse_cancel();
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    let result = (|| {
+        let mut state = Mount::new(payload)?;
+        mount_started.store(true, Ordering::Release);
+        check_cancel()?;
+        let result = unsafe {
+            myfm_archive_fuse(
+                target.as_ptr(),
+                (&mut state as *mut Mount).cast(),
+                socket.as_raw_fd(),
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(format!("Archive streaming unavailable ({result})"))
+        }
+    })();
+    finished.store(true, Ordering::Release);
+    let _ = socket.shutdown(Shutdown::Both);
+    let _ = watcher.join();
+    result
 }
 
 #[cfg(test)]
