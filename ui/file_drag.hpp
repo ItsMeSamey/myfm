@@ -42,6 +42,15 @@ public:
         setState(QAbstractItemView::NoState);
         return drag->exec(Qt::CopyAction,Qt::CopyAction);
     }
+    Qt::DropAction exportVirtualItems(const char*type,const QByteArray&payload) {
+        if(payload.isEmpty()||!heldDrag())return Qt::IgnoreAction;
+        auto*drag=new QDrag(this);auto*mime=new QMimeData;
+        // A session receipt is not a local file URL. Never offer a
+        // fake path or let another program infer source deletion.
+        mime->setData(type,payload);drag->setMimeData(mime);
+        setState(QAbstractItemView::NoState);
+        return drag->exec(Qt::CopyAction,Qt::CopyAction);
+    }
 protected:
     void mousePressEvent(QMouseEvent *event) override {
         if(event->button()==Qt::LeftButton){
