@@ -43,12 +43,30 @@ private:
    p.setPen(palette().color(QPalette::HighlightedText));p.drawText(box,Qt::AlignCenter,text);
   }
  };
+ // Fixed single-line metrics keep long paths/error strings from widening
+ // or growing popup rows. Native label text/accessibility remains available;
+ // paint only the ellipsized visible text, tooltip holds the full summary.
+ class Line final:public QLabel {
+ public:
+  using QLabel::QLabel;
+  QSize minimumSizeHint()const override{return {0,fontMetrics().height()};}
+  QSize sizeHint()const override{return {fontMetrics().averageCharWidth()*12,fontMetrics().height()};}
+ protected:
+  void paintEvent(QPaintEvent*)override{
+   QPainter p(this);p.setFont(font());
+   const auto area=contentsRect();
+   const auto clipped=fontMetrics().elidedText(text(),Qt::ElideMiddle,area.width());
+   const auto align=QStyle::visualAlignment(layoutDirection(),Qt::AlignVCenter|Qt::AlignLeft);
+   style()->drawItemText(&p,area,align,palette(),isEnabled(),clipped,foregroundRole());
+  }
+ };
  struct Row {
-  QWidget *box=nullptr;
-  QLabel *title=nullptr,*detail=nullptr,*state=nullptr,*error=nullptr;
+  QWidget *box=nullptr,*activity=nullptr;
+  QLabel *icon=nullptr,*title=nullptr,*detail=nullptr,*state=nullptr,*summary=nullptr;
   QProgressBar *progress=nullptr;
   QPushButton *pause=nullptr,*cancel=nullptr;
-  bool resume=false;
+  State lastState=State::Running;
+  bool resume=false,initialized=false,wasPause=false,wasCancel=false;
  };
  OperationTasks* tasks_;
  IconResolver icon_;
@@ -89,13 +107,34 @@ private:
   if(t.unit!=QStringLiteral("bytes")&&!t.unit.isEmpty())text+=QStringLiteral(" ")+t.unit;
   return text;
  }
- static void assign(QLabel*l,const QString&text,int limit=320){
-  const auto display=text.size()>limit?text.left(limit)+QStringLiteral("…"):text;
-  if(l->text()!=display)l->setText(display);
-  const QString tooltip=text.size()>limit?QStringLiteral("<qt>")+text.left(4096).toHtmlEscaped()+QStringLiteral("</qt>"):QString();
-  if(l->toolTip()!=tooltip)l->setToolTip(tooltip);
-  l->setVisible(!display.isEmpty());
+ static QString joined(const QStringList&fields){
+  QStringList nonempty;for(const auto&field:fields)if(!field.isEmpty())nonempty.append(field);
+  return nonempty.join(QStringLiteral(" · "));
  }
+ static void assign(QLabel*l,QString text){
+  if(text.size()>4096){text.truncate(4096);text+=QStringLiteral("…");}
+  auto display=text;display.replace(QLatin1Char('\n'),QLatin1Char(' '));display.replace(QLatin1Char('\r'),QLatin1Char(' '));
+  if(l->text()!=display)l->setText(display);
+  const auto tooltip=text.isEmpty()?QString():QStringLiteral("<qt>%1</qt>").arg(text.toHtmlEscaped());
+  if(l->toolTip()!=tooltip)l->setToolTip(tooltip);
+ }
+ static QString shortState(State state){
+  if(state==State::Pausing)return tr("Pausing…");
+  if(state==State::Cancelling)return tr("Cancelling…");
+  return stateText(state);
+ }
+ int iconExtent()const{return qMax(button_->fontMetrics().height()-2,button_->style()->pixelMetric(QStyle::PM_SmallIconSize,nullptr,button_));}
+ void rowIcon(Row&r,State state){
+  const auto name=state==State::Completed?QStringLiteral("dialog-ok-apply"):state==State::Failed?QStringLiteral("dialog-error"):state==State::Cancelled?QStringLiteral("process-stop"):state==State::Paused?QStringLiteral("media-playback-pause"):QStringLiteral("view-task");
+  const auto fallback=state==State::Completed?QStyle::SP_DialogApplyButton:state==State::Failed?QStyle::SP_MessageBoxCritical:state==State::Cancelled?QStyle::SP_DialogCancelButton:state==State::Paused?QStyle::SP_MediaPause:QStyle::SP_FileDialogDetailedView;
+  const int size=iconExtent();r.icon->setFixedSize(size,size);
+  r.icon->setPixmap(icon_(name,fallback).pixmap(QSize(size,size),r.icon->devicePixelRatioF()));
+ }
+ void controlStyle(QPushButton*b,const QString&name,QStyle::StandardPixmap fallback,const QString&label){
+  const int size=iconExtent();b->setIconSize(QSize(size,size));b->setFixedSize(size+8,size+6);
+  b->setIcon(icon_(name,fallback));b->setAccessibleName(label);b->setToolTip(label);
+ }
+ void pauseStyle(Row&r){controlStyle(r.pause,r.resume?QStringLiteral("media-playback-start"):QStringLiteral("media-playback-pause"),r.resume?QStyle::SP_MediaPlay:QStyle::SP_MediaPause,r.resume?tr("Resume"):tr("Pause"));}
  static void nativeNotify(const QString&summary,const QString&body){
   // No local filenames, paths, error text, clipboard content or external
   // communication beyond the local desktop notification service. Its
@@ -118,7 +157,7 @@ private:
   if(contents_)return;
   contents_=new QWidget;
   contents_->setObjectName(QStringLiteral("taskPopup"));
-  auto *layout=new QVBoxLayout(contents_);layout->setContentsMargins(8,6,8,6);layout->setSpacing(6);
+  auto *layout=new QVBoxLayout(contents_);layout->setContentsMargins(6,4,6,4);layout->setSpacing(4);
   auto*top=new QHBoxLayout;top->setContentsMargins(0,0,0,0);
   auto*heading=new QLabel(tr("Tasks"),contents_);auto bold=heading->font();bold.setBold(true);heading->setFont(bold);
   top->addWidget(heading);top->addStretch();
@@ -126,8 +165,9 @@ private:
   clear_->setIcon(icon_(QStringLiteral("edit-clear"),QStyle::SP_DialogResetButton));
   connect(clear_,&QPushButton::clicked,this,[this]{tasks_->clearFinished();});top->addWidget(clear_);layout->addLayout(top);
   scroll_=new QScrollArea(contents_);scroll_->setWidgetResizable(true);scroll_->setFrameShape(QFrame::NoFrame);
+  scroll_->setObjectName(QStringLiteral("taskScroll"));scroll_->setFocusPolicy(Qt::StrongFocus);
   scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);ThinScrollStyle::install(scroll_,QPalette::Window);
-  rowHost_=new QWidget;rows_=new QVBoxLayout(rowHost_);rows_->setContentsMargins(0,0,0,0);rows_->setSpacing(7);
+  rowHost_=new QWidget;rows_=new QVBoxLayout(rowHost_);rows_->setContentsMargins(0,0,0,0);rows_->setSpacing(2);rows_->setSizeConstraint(QLayout::SetMinimumSize);
   empty_=new QLabel(tr("No file operations"),rowHost_);empty_->setObjectName(QStringLiteral("emptyTasks"));
   empty_->setAlignment(Qt::AlignCenter);rows_->addWidget(empty_);rows_->addStretch();
   scroll_->setWidget(rowHost_);layout->addWidget(scroll_);
@@ -135,28 +175,40 @@ private:
  }
  Row create(const Task&t){
   Row r;r.box=new QWidget(rowHost_);r.box->setObjectName(QStringLiteral("taskRow"));r.box->setProperty("taskId",QVariant::fromValue(t.id));
-  auto*column=new QVBoxLayout(r.box);column->setSpacing(4);column->setContentsMargins(3,2,3,5);
-  r.title=new QLabel(r.box);r.title->setWordWrap(true);r.title->setTextFormat(Qt::PlainText);r.title->setObjectName(QStringLiteral("taskTitle"));
-  auto f=r.title->font();f.setBold(true);r.title->setFont(f);column->addWidget(r.title);
-  r.detail=new QLabel(r.box);r.detail->setWordWrap(true);r.detail->setTextFormat(Qt::PlainText);r.detail->setObjectName(QStringLiteral("taskDetail"));column->addWidget(r.detail);
-  r.state=new QLabel(r.box);r.state->setWordWrap(true);r.state->setTextFormat(Qt::PlainText);r.state->setObjectName(QStringLiteral("taskState"));column->addWidget(r.state);
-  r.progress=new QProgressBar(r.box);r.progress->setObjectName(QStringLiteral("taskProgress"));r.progress->setTextVisible(false);column->addWidget(r.progress);
-  r.error=new QLabel(r.box);r.error->setWordWrap(true);r.error->setTextFormat(Qt::PlainText);r.error->setObjectName(QStringLiteral("taskError"));column->addWidget(r.error);
-  auto*control=new QHBoxLayout;control->setContentsMargins(0,0,0,0);control->setSpacing(5);control->addStretch();
-  r.pause=new QPushButton(tr("Pause"),r.box);r.pause->setObjectName(QStringLiteral("taskPause"));r.cancel=new QPushButton(tr("Cancel"),r.box);r.cancel->setObjectName(QStringLiteral("taskCancel"));
-  r.pause->setIcon(icon_(QStringLiteral("media-playback-pause"),QStyle::SP_MediaPause));r.cancel->setIcon(icon_(QStringLiteral("process-stop"),QStyle::SP_DialogCancelButton));
+  auto*column=new QVBoxLayout(r.box);column->setSpacing(2);column->setContentsMargins(2,1,2,1);
+  auto*top=new QHBoxLayout;top->setContentsMargins(0,0,0,0);top->setSpacing(5);
+  r.icon=new QLabel(r.box);top->addWidget(r.icon);
+  auto line=[&](const char*name){auto*l=new Line(r.box);l->setObjectName(QString::fromLatin1(name));l->setTextFormat(Qt::PlainText);l->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);return l;};
+  r.title=line("taskTitle");top->addWidget(r.title,1);
+  r.state=new QLabel(r.box);r.state->setObjectName(QStringLiteral("taskState"));r.state->setTextFormat(Qt::PlainText);top->addWidget(r.state);
+  r.summary=line("taskSummary");top->addWidget(r.summary,2);
+  r.pause=new QPushButton(r.box);r.pause->setObjectName(QStringLiteral("taskPause"));r.cancel=new QPushButton(r.box);r.cancel->setObjectName(QStringLiteral("taskCancel"));
+  for(auto*b:{r.pause,r.cancel}){b->setFlat(true);b->setAutoDefault(false);top->addWidget(b);}
+  pauseStyle(r);controlStyle(r.cancel,QStringLiteral("process-stop"),QStyle::SP_DialogCancelButton,tr("Cancel"));
   connect(r.pause,&QPushButton::clicked,this,[this,id=t.id]{auto i=widgets_.constFind(id);if(i==widgets_.cend())return;const bool resume=i->resume;if(resume)tasks_->resume(id);else tasks_->pause(id);});
   connect(r.cancel,&QPushButton::clicked,this,[this,id=t.id]{tasks_->cancel(id);});
-  control->addWidget(r.pause);control->addWidget(r.cancel);column->addLayout(control);
+  column->addLayout(top);
+  r.activity=new QWidget(r.box);auto*activity=new QHBoxLayout(r.activity);activity->setContentsMargins(iconExtent()+5,0,0,0);activity->setSpacing(5);
+  r.progress=new QProgressBar(r.activity);r.progress->setObjectName(QStringLiteral("taskProgress"));r.progress->setTextVisible(false);r.progress->setFixedHeight(qMax(5,button_->fontMetrics().height()/3));activity->addWidget(r.progress,1);
+  r.detail=line("taskDetail");activity->addWidget(r.detail,2);column->addWidget(r.activity);
   return r;
  }
- void update(Row&r,const Task&t){
-  assign(r.title,t.title);assign(r.detail,t.detail);assign(r.error,t.error);
-  const auto amount=progressText(t);
-  const auto state=t.state==State::Cancelling&&!t.cancelText.isEmpty()?t.cancelText:stateText(t.state);
-  assign(r.state,state+(amount.isEmpty()?QString():QStringLiteral(" · ")+amount)+(t.activity.isEmpty()?QString():QStringLiteral("\n")+t.activity));
+ bool update(Row&r,const Task&t){
   const bool running=active(t.state),known=t.total!=0;
-  r.progress->setVisible(running||known);
+  const bool resize=!r.initialized||active(r.lastState)!=running||r.wasPause!=t.canPause||r.wasCancel!=t.canCancel;
+  if(!r.initialized||r.lastState!=t.state){rowIcon(r,t.state);r.lastState=t.state;}
+  r.initialized=true;r.wasPause=t.canPause;r.wasCancel=t.canCancel;
+  const auto count=progressText(t);
+  const auto fullState=t.state==State::Cancelling&&!t.cancelText.isEmpty()?t.cancelText:stateText(t.state);
+  assign(r.title,t.title);const auto status=shortState(t.state);
+  if(r.state->text()!=status)r.state->setText(status);if(r.state->toolTip()!=fullState)r.state->setToolTip(fullState);
+  assign(r.summary,running?QString():joined({t.error,count,t.detail}));
+  // Preserve partial/error detail and original paths as a compact terminal
+  // summary (full text on hover). Running progress/controls never imply an
+  // unsupported cancel or pause. No terminal row allocates extra height.
+  assign(r.detail,running?joined({count,t.activity,t.detail}):QString());
+  r.summary->setVisible(!running);r.activity->setVisible(running);
+  r.progress->setVisible(running);
   if(known){
    constexpr int scale=1000;
    if(r.progress->maximum()!=scale)r.progress->setRange(0,scale);
@@ -169,13 +221,12 @@ private:
    if(r.progress->value()!=0)r.progress->setValue(0);
   }
   const bool resume=t.state==State::Paused||t.state==State::Pausing;
-  if(r.resume!=resume){r.resume=resume;r.pause->setText(resume?tr("Resume"):tr("Pause"));r.pause->setIcon(icon_(resume?QStringLiteral("media-playback-start"):QStringLiteral("media-playback-pause"),resume?QStyle::SP_MediaPlay:QStyle::SP_MediaPause));}
-  r.pause->setVisible(running&&t.canPause);
-  r.pause->setEnabled(t.state==State::Running||resume);
-  r.cancel->setVisible(running&&t.canCancel);
-  r.cancel->setEnabled(t.state!=State::Cancelling);
+  if(r.resume!=resume){r.resume=resume;pauseStyle(r);}
+  r.pause->setVisible(running&&t.canPause);r.pause->setEnabled(t.state==State::Running||resume);
+  r.cancel->setVisible(running&&t.canCancel);r.cancel->setEnabled(t.state!=State::Cancelling);
+  return resize;
  }
- void reconcile(){
+ void reconcile(bool geometryChanged=false){
   if(!open_)return;
   makeContents();
   QSet<quint64> present;
@@ -186,29 +237,38 @@ private:
    const auto&t=*i;if(active(t.state)!=current)continue;
    present.insert(t.id);order.append(t.id);
    auto found=widgets_.find(t.id);
-   if(found==widgets_.end())found=widgets_.insert(t.id,create(t));
-   update(*found,t);recent|=!current;
+   if(found==widgets_.end()){found=widgets_.insert(t.id,create(t));geometryChanged=true;}
+   geometryChanged|=update(*found,t);recent|=!current;
   }
   for(auto i=widgets_.begin();i!=widgets_.end();){
    if(present.contains(i.key())){++i;continue;}
-   i->box->hide();i->box->deleteLater();rows_->removeWidget(i->box);i=widgets_.erase(i);
+   i->box->hide();i->box->deleteLater();rows_->removeWidget(i->box);i=widgets_.erase(i);geometryChanged=true;
   }
   for(int i=0;i<order.size();++i){
    auto*box=widgets_.value(order.at(i)).box;
-   if(rows_->indexOf(box)!=i+1){rows_->removeWidget(box);rows_->insertWidget(i+1,box);}
+   if(rows_->indexOf(box)!=i+1){rows_->removeWidget(box);rows_->insertWidget(i+1,box);box->show();geometryChanged=true;}
   }
   empty_->setVisible(order.isEmpty());clear_->setEnabled(recent);
-  // Compact constrained popup, independent of file pane width. The scroll
-  // area doesn't impose its full content size on the native menu.
+  if(!geometryChanged)return;
+  // Use the larger space above/below the toolbar, bounded by the output.
+  // A native menu can position itself on either side of its anchor. Keep
+  // a little surrounding context instead of capping to half the screen.
   const QRect screen=button_->screen()->availableGeometry();
-  const int width=qMax(120,qMin(fontWidth(46),screen.width()-24));
-  const int height=qMax(64,qMin(fontHeight(22),screen.height()/2));
+  const int width=qMax(1,qMin(button_->fontMetrics().averageCharWidth()*84,screen.width()-24));
+  const int header=clear_->sizeHint().height()+16;
+  const int above=qMax(0,button_->mapToGlobal(QPoint(0,0)).y()-screen.top());
+  const int below=qMax(0,screen.bottom()-button_->mapToGlobal(QPoint(0,button_->height())).y());
+  const int available=qMax(1,qMin(screen.height()*4/5,qMax(above,below))-header);
   if(scroll_->minimumWidth()!=width||scroll_->maximumWidth()!=width)scroll_->setFixedWidth(width);
-  const int wanted=order.isEmpty()?fontHeight(3):qMin(height,qMax(fontHeight(7),rowHost_->sizeHint().height()));
+  rows_->invalidate();rows_->activate();
+  const int content=qMax(1,rows_->minimumSize().height());
+  const int wanted=qMin(available,order.isEmpty()?qMax(content,button_->fontMetrics().height()*2):content);
   if(scroll_->minimumHeight()!=wanted||scroll_->maximumHeight()!=wanted)scroll_->setFixedHeight(wanted);
+  // Explicit admission avoids disappearing/transient native scrollbars on
+  // QWidgetAction popups. The row host minimum is the actual visible rows.
+  const auto policy=content>wanted?Qt::ScrollBarAlwaysOn:Qt::ScrollBarAlwaysOff;
+  if(scroll_->verticalScrollBarPolicy()!=policy)scroll_->setVerticalScrollBarPolicy(policy);
  }
- int fontWidth(int chars)const{return button_->fontMetrics().horizontalAdvance(QString(chars,QLatin1Char('M')));}
- int fontHeight(int lines)const{return button_->fontMetrics().height()*lines;}
  void refresh(){
   int count=0;for(const auto&t:tasks_->rows())count+=active(t.state);
   button_->setCount(count);reconcile();
@@ -223,7 +283,7 @@ public:
   // Build the widget action before showing a native menu (Qt can decline
   // to popup an empty menu); no task row widget exists until first show.
   makeContents();
-  connect(menu_,&QMenu::aboutToShow,this,[this]{open_=true;reconcile();});
+  connect(menu_,&QMenu::aboutToShow,this,[this]{open_=true;reconcile(true);QTimer::singleShot(0,this,[this]{if(open_)scroll_->setFocus(Qt::PopupFocusReason);});});
   connect(menu_,&QMenu::aboutToHide,this,[this]{open_=false;});
   const QPointer<OperationTaskPanel> weak(this);
   tasks_->changed=[weak]{if(weak)weak->refresh();};
@@ -235,9 +295,11 @@ public:
   if(!contents_)return;
   clear_->setIcon(icon_(QStringLiteral("edit-clear"),QStyle::SP_DialogResetButton));
   for(auto i=widgets_.begin();i!=widgets_.end();++i){
-   i->pause->setIcon(icon_(i->resume?QStringLiteral("media-playback-start"):QStringLiteral("media-playback-pause"),i->resume?QStyle::SP_MediaPlay:QStyle::SP_MediaPause));
-   i->cancel->setIcon(icon_(QStringLiteral("process-stop"),QStyle::SP_DialogCancelButton));
+   rowIcon(*i,i->lastState);pauseStyle(*i);
+   controlStyle(i->cancel,QStringLiteral("process-stop"),QStyle::SP_DialogCancelButton,tr("Cancel"));
+   i->progress->setFixedHeight(qMax(5,button_->fontMetrics().height()/3));
+   if(auto*l=i->activity->layout())l->setContentsMargins(iconExtent()+5,0,0,0);
   }
-  reconcile();
+  reconcile(true);
  }
 };

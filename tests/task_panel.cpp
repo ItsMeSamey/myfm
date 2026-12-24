@@ -33,7 +33,7 @@ int main(int argc,char**argv){
  auto*state=row->findChild<QLabel*>("taskState");
  CHECK(bar&&bar->isVisible()&&bar->value()==250&&pause&&pause->isEnabled()&&cancel&&state);
  pause->click();CHECK(tasks.rows().first().state==OperationTasks::State::Pausing);
- tasks.acknowledge(id,"paused");CHECK(state->text().contains("Paused")&&pause->text().contains("Resume"));
+ tasks.acknowledge(id,"paused");CHECK(state->text().contains("Paused")&&pause->accessibleName().contains("Resume"));
  pause->click();CHECK(tasks.rows().first().state==OperationTasks::State::Running);
  cancel->click();CHECK(tasks.rows().first().state==OperationTasks::State::Cancelling&&!cancel->isEnabled()&&!pause->isEnabled());
  QByteArray commands;QElapsedTimer timer;timer.start();
@@ -42,7 +42,7 @@ int main(int argc,char**argv){
  }
  CHECK(commands=="pause\nresume\ncancel\n");
  tasks.acknowledge(id,"cancelled");tasks.finish(id,false,"Partial result: 1 item copied");
- CHECK(notifications.size()==1&&bar->value()==250&&!pause->isVisible()&&!cancel->isVisible()&&state->text().contains("Cancelled"));
+ CHECK(notifications.size()==1&&bar->value()==250&&!bar->isVisible()&&!pause->isVisible()&&!cancel->isVisible()&&state->text().contains("Cancelled"));
  tasks.finish(id,false,"duplicate completion");CHECK(notifications.size()==1);
  CHECK(!notifications.first().contains("/private/path"));
  button->menu()->hide();app.processEvents();
@@ -81,6 +81,31 @@ int main(int argc,char**argv){
  CHECK(tasks.rows().last().state==OperationTasks::State::Completed&&notifications.size()==5);
  const auto uncertain=tasks.begin("Archive");tasks.setCancelHandler(uncertain,[]{return true;},"Cancelling safely");tasks.cancel(uncertain);tasks.finish(uncertain,false,"Output published; original retained");
  CHECK(tasks.rows().last().state==OperationTasks::State::Failed&&notifications.size()==6);
+ // Compact completed rows and actual overflowing scrollbar in a narrow
+ // window with a larger system font. Use a bounded synthetic history;
+ // no file tasks/process creation beyond the harmless cat above.
+ auto*scroll=button->menu()->findChild<QScrollArea*>("taskScroll");CHECK(scroll);
+ tasks.clearFinished();app.processEvents();
+ window.resize(300,200);auto large=window.font();large.setPointSizeF(qMax(16.,large.pointSizeF()*1.5));window.setFont(large);
+ button->menu()->hide();app.processEvents();
+ quint64 newest=0;
+ for(int i=0;i<32;++i){newest=tasks.begin("Copy "+QString::number(i),QStringLiteral("/synthetic/long/path/").repeated(80),5,"items");tasks.finish(newest,i%2==0,i%2?QStringLiteral("Partial operation, source retained. ").repeated(40):QString());}
+ button->menu()->popup(button->mapToGlobal(QPoint(0,button->height())));app.processEvents();
+ CHECK(button->menu()->isVisible()&&scroll->isVisible());
+ auto*recent=getRow(newest);CHECK(recent);
+ CHECK(!recent->findChild<QProgressBar*>("taskProgress")->isVisible());
+ CHECK(recent->height()<=recent->fontMetrics().height()+10);
+ auto*summary=recent->findChild<QLabel*>("taskSummary");CHECK(summary&&summary->isVisible()&&summary->toolTip().contains("Partial operation"));
+ const auto screen=button->screen()->availableGeometry();CHECK(button->menu()->height()<=screen.height()&&button->menu()->width()<=screen.width());
+ auto*vertical=scroll->verticalScrollBar();CHECK(vertical->isVisible()&&vertical->maximum()>vertical->minimum()&&vertical->width()==ThinScrollStyle::extent);
+ vertical->setValue(vertical->minimum());const int start=vertical->value();
+ QKeyEvent page(QEvent::KeyPress,Qt::Key_PageDown,Qt::NoModifier);QApplication::sendEvent(scroll,&page);app.processEvents();
+ CHECK(vertical->value()>start);
+ vertical->setValue(vertical->minimum());
+ const auto center=scroll->viewport()->rect().center();
+ QWheelEvent wheel(center,scroll->viewport()->mapToGlobal(center),QPoint(),QPoint(0,-120),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+ QApplication::sendEvent(scroll->viewport(),&wheel);app.processEvents();CHECK(vertical->value()>start);
+ tasks.clearFinished();app.processEvents();CHECK(vertical->maximum()==0&&!vertical->isVisible());
  tasks.shutdown();worker.closeWriteChannel();CHECK(worker.waitForFinished(1500));
  button->menu()->hide();fprintf(stderr,"TASK_PANEL PASS progress, controls, hidden updates, recent clear and one-shot notifications\n");return 0;
 }
