@@ -139,11 +139,13 @@ class Desktop:
             return x+px,y+py
         return wait(aligned,f"matching compositor/client geometry: {ready.name}")
 
-    def drag(self, source, receiver, *, shift=False, ctrl=False, cancel=False, settle=.7, require_start=True):
+    def drag(self, source, receiver, *, shift=False, ctrl=False, cancel=False, settle=.7, require_start=True, via_transit=False):
         self.ipc("focus",id=source[1])
         sx,sy=self.geometry(source,"source")
         tx,ty=self.geometry(receiver,"target")
         assert (sx,sy)!=(tx,ty)
+        transit=self.geometry(receiver,"transit") if via_transit else None
+        if transit:assert transit!=(tx,ty)
         before=self.stats()["drags"]
         self.ipc("pointer",x=sx,y=sy)
         time.sleep(.10)
@@ -160,8 +162,17 @@ class Desktop:
                      "native start_drag admission",max(4,settle+2))
             else:time.sleep(settle)
             if modifier:self.ipc("key",code=modifier,pressed=True)
+            ox,oy=sx+dx,sy
+            if transit:
+                # Force the first entry into this viewport at the declared
+                # invalid header (or valid row for the inverse test), not
+                # a guessed desktop coordinate. Then move within that widget.
+                self.ipc("pointer",x=transit[0],y=transit[1])
+                time.sleep(.35)
+                assert self.stats()["drag_active"],"drag retired while over transit point"
+                ox,oy=transit
             for i in range(1,13):
-                self.ipc("pointer",x=sx+dx+(tx-sx-dx)*i//12,y=sy+(ty-sy)*i//12)
+                self.ipc("pointer",x=ox+(tx-ox)*i//12,y=oy+(ty-oy)*i//12)
                 time.sleep(.025)
             time.sleep(.55)
             if cancel:
@@ -296,17 +307,36 @@ os.execv(real,[real,*a])
                 info=trash/"info"/(src.name+".trashinfo")
                 assert info.is_file() and urllib.parse.quote(str(src),safe="/") in info.read_text()
                 d.stop(a)
-            elif name=="archive-sidebar":
+            elif name in ("archive-sidebar","archive-sidebar-invalid"):
                 env=client_env(case,"app")
+                env["WAYLAND_DEBUG"]="client"
                 dest=pathlib.Path(env["HOME"])
                 archive=case/"outer.zip"
                 with zipfile.ZipFile(archive,"w") as z:z.writestr(src.name,data)
+                original=archive.read_bytes()
                 loc="archive:/"+urllib.parse.quote(str(archive),safe="")+"!/"
-                a=launch(case,loc,env,"app","sidebar",[src.name],destination=dest)
-                d.drag(a,a,settle=1.2)
-                wait(lambda:contents(dest/src.name,data),"archive receipt copied within same MyFM process")
-                assert archive.is_file()
+                invalid=name=="archive-sidebar-invalid"
+                a=launch(case,loc,env,"app","sidebar-invalid" if invalid else "sidebar",[src.name],destination=dest)
+                d.drag(a,a,settle=1.2,via_transit=True)
+                if invalid:
+                    time.sleep(.6)
+                    assert not (dest/src.name).exists(),"invalid final header copied files"
+                else:
+                    wait(lambda:contents(dest/src.name,data),"archive receipt copied after invalid Places header")
+                assert archive.read_bytes()==original and src.read_bytes()==data
                 d.stop(a)
+                # Assert truthful native negotiation: a prior legal hover must
+                # not cause an invalid final target to be treated as Copy.
+                wire=(root/(name+"-app.log")).read_text(errors="replace")
+                accepts=re.findall(r"wl_data_offer#[0-9]+\.accept\([^,]+, ([^)]+)\)",wire)
+                assert any(x=="nil" for x in accepts) and any(x.startswith('"') for x in accepts),accepts
+                if invalid:
+                    assert accepts[-1]=="nil" and "wl_data_source#" in wire and ".cancelled()" in wire,accepts
+                    assert ".dnd_drop_performed()" not in wire,"invalid final target acknowledged a drop"
+                else:
+                    first_invalid=accepts.index("nil")
+                    assert any(x.startswith('"') for x in accepts[first_invalid+1:]),accepts
+                    assert re.search(r"wl_data_device#[0-9]+\.drop\(\)",wire),"no native drop after recovering valid target"
             elif name in ("local-cross","archive-cross"):
                 target=case/"receiver";target.mkdir()
                 env=client_env(case,"source");recv_env=client_env(case,"receiver-app")
@@ -375,7 +405,7 @@ def main():
     parser.add_argument("--same-process-only",action="store_true")
     parser.add_argument("--cases",nargs="+",default=["local-folder","local-cross","local-sidebar","local-tab",
                                                         "local-move","local-cancel","local-self-copy","local-self-noop","local-descendant","local-special",
-                                                        "local-trash","archive-sidebar","archive-cross","trash-out","mtp-out","mtp-in"])
+                                                        "local-trash","archive-sidebar","archive-sidebar-invalid","archive-cross","trash-out","mtp-out","mtp-in"])
     a=parser.parse_args()
     if a.inside:
         assert a.parent_pid_ns and os.readlink("/proc/self/ns/pid")!=a.parent_pid_ns
