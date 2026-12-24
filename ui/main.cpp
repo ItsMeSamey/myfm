@@ -970,27 +970,29 @@ class Window:public QMainWindow{
   auto*buttons=new QDialogButtonBox(QDialogButtonBox::Open|QDialogButtonBox::Cancel,d);l->addWidget(buttons);auto*open=buttons->button(QDialogButtonBox::Open);open->setEnabled(false);
   auto choices=std::make_shared<DesktopApps::Choices>();
   auto filter=[=](const QString&q){
-   QListWidgetItem*first=nullptr;
-   for(int i=0;i<apps->count();++i){auto*item=apps->item(i);const auto&c=choices->apps.at(item->data(Qt::UserRole).toInt());bool match=c.name.contains(q,Qt::CaseInsensitive)||c.id.contains(q,Qt::CaseInsensitive);item->setHidden(!match);if(match&&!first)first=item;}
-   if(!apps->currentItem()||apps->currentItem()->isHidden())apps->setCurrentItem(first);
-   open->setEnabled(apps->currentItem()&&!apps->currentItem()->isHidden());
+   QListWidgetItem*first=nullptr,*otherHeader=nullptr;bool otherVisible=false;
+   for(int i=0;i<apps->count();++i){auto*item=apps->item(i);int index=item->data(Qt::UserRole).toInt();if(index<0){otherHeader=item;continue;}const auto&c=choices->apps.at(index);bool match=c.name.contains(q,Qt::CaseInsensitive)||c.id.contains(q,Qt::CaseInsensitive);item->setHidden(!match);if(match&&!first)first=item;if(match&&!c.associated)otherVisible=true;}
+   if(otherHeader)otherHeader->setHidden(!otherVisible);
+   if(!apps->currentItem()||apps->currentItem()->isHidden()||apps->currentItem()->data(Qt::UserRole).toInt()<0)apps->setCurrentItem(first);
+   open->setEnabled(apps->currentItem()&&!apps->currentItem()->isHidden()&&apps->currentItem()->data(Qt::UserRole).toInt()>=0);
   };
   auto load=new QFutureWatcher<DesktopApps::Choices>(d);
   connect(load,&QFutureWatcher<DesktopApps::Choices>::finished,d,[=]{
-   *choices=load->result();load->deleteLater();int i=0;
+   *choices=load->result();load->deleteLater();int i=0;bool otherHeader=false;
    for(const auto&choice:choices->apps){
+    if(!choice.associated&&!otherHeader){otherHeader=true;auto*header=new QListWidgetItem("Other applications",apps);header->setData(Qt::UserRole,-1);header->setFlags(Qt::NoItemFlags);header->setForeground(apps->palette().brush(QPalette::PlaceholderText));}
     auto icon=choice.iconPath?QIcon(choice.icon):themed(choice.icon,themed("application-x-executable"));
     auto*item=new QListWidgetItem(icon,choice.preferred?choice.name+" (Default)":choice.name,apps);
     item->setData(Qt::UserRole,i++);item->setData(Qt::UserRole+1,choice.id);
     item->setToolTip(choice.description);
    }
    status->setText(!choices->error.isEmpty()?choices->error:choices->apps.isEmpty()?"No registered file applications found.":"Choose an installed application.");
-   if(apps->count())apps->setCurrentRow(0);filter(search->text());
+   filter(search->text());
   });
-  connect(apps,&QListWidget::currentItemChanged,d,[=](QListWidgetItem*item,QListWidgetItem*){open->setEnabled(item&&!item->isHidden());});
+  connect(apps,&QListWidget::currentItemChanged,d,[=](QListWidgetItem*item,QListWidgetItem*){open->setEnabled(item&&!item->isHidden()&&item->data(Qt::UserRole).toInt()>=0);});
   connect(search,&QLineEdit::textChanged,d,filter);
   auto launch=[=]{
-   auto*item=apps->currentItem();if(!open->isEnabled()||!item||item->isHidden())return;
+   auto*item=apps->currentItem();if(!open->isEnabled()||!item||item->isHidden()||item->data(Qt::UserRole).toInt()<0)return;
    auto application=choices->apps.at(item->data(Qt::UserRole).toInt()).app;
    open->setEnabled(false);apps->setEnabled(false);search->setEnabled(false);status->setText("Opening…");
    auto*worker=new QFutureWatcher<QString>(d);
