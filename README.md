@@ -21,9 +21,22 @@ Run the Python integration suites under `tests/` after building. Qt tests defaul
 
 Generated files in `build/`, `target/`, and `.tmp/` are ignored by Git.
 
+The optional archive stream test requires an existing usable FUSE installation and a private mount namespace. It is not part of ordinary package checks. To run it with existing permissions:
+
+```sh
+MYFM_TEST_STREAM_MOUNT=1 MYFM_TEST_PARENT_MNT_NS="$(readlink /proc/self/ns/mnt)" \
+  unshare --mount --propagation private -- python tests/archive_stream_mount.py
+```
+
+If the isolated namespace or FUSE device is unavailable, leave this test disabled; no additional privileges or live desktop mounts are required for ordinary tests.
+
 ## Archives and devices
 
 Double-click a supported archive to browse it in the normal grid. Nested ZIP/tar archives are streamed through libarchive without extracting complete archives to disk. Archive viewing is read-only; extraction explicitly uses fresh private staging and does not replace an existing destination. Selected members can be opened from a temporary private copy. Compression supports ZIP, tar, gzip/xz/bzip2/zstd tar and single-file xz/gzip/bzip2. RAR/7z reading is available when libarchive supports the archive's format; encrypted archives or nested formats requiring random access may fail with a clear error. MTP access uses libmtp; downloaded previews and archives are private temporary files, never an implicit network index.
+
+Copy and paste between MyFM archive and local views transfers directly to the destination. For external drag-and-drop, an optional read-only, private FUSE helper can expose selected entries as ordinary local paths and decode only the requested member bytes. This is enabled only when FUSE 3 headers were present at build time and the runtime library, helper, and device are available. FUSE is not a required dependency.
+
+The current streaming admission is deliberately conservative: top-level, unfiltered ZIP or TAR, at most 128 MiB per regular member, 512 MiB declared archive content and 64 selected regular files. Backward or distant seeks may require bounded re-decoding; there is no claim of constant-time random access or full-file CRC verification from partial reads. Nested, solid, filtered, larger or unsupported selections use the existing bounded temporary export instead; exports beyond its limits require explicit extraction. Accepted streaming leases expire after 30 minutes of inactivity and do not revoke an already-open file. There is no resident archive index or persistent archive cache.
 
 An Arch package recipe is included (`makepkg --syncdeps` only if you choose to install dependencies).
 

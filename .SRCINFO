@@ -1,7 +1,7 @@
 pkgbase = itsmesamey.myfm
 	pkgdesc = Lightweight Linux file manager with Rust filesystem backend and Qt interface
 	pkgver = 0.1.0
-	pkgrel = 22
+	pkgrel = 23
 	url = https://github.com/ItsMeSamey/myfm
 	arch = x86_64
 	license = MIT
@@ -34,6 +34,7 @@ pkgbase = itsmesamey.myfm
 	optdepends = poppler: PDF thumbnails
 	optdepends = itsmesamey.myterm: default terminal integration
 	optdepends = polkit: optional native administrator deletion authorization
+	optdepends = fuse3: optional archive drag streaming; must also be available when building
 	conflicts = myfm
 	options = !debug
 	options = !lto

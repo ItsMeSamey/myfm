@@ -6,6 +6,7 @@ import pathlib
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -13,6 +14,13 @@ import zipfile
 
 if os.environ.get("MYFM_TEST_STREAM_MOUNT") != "1":
     raise SystemExit("Explicit MYFM_TEST_STREAM_MOUNT=1 required for native private FUSE test")
+parent_namespace = os.environ.get("MYFM_TEST_PARENT_MNT_NS")
+if not parent_namespace or parent_namespace == os.readlink("/proc/self/ns/mnt"):
+    raise SystemExit("Run the fixture in a separate private mount namespace")
+with open("/proc/self/mountinfo") as info:
+    if any(any(part.startswith("shared:") for part in line.split(" - ", 1)[0].split()[6:])
+           for line in info):
+        raise SystemExit("Shared mount propagation is not allowed for this fixture")
 root = pathlib.Path(__file__).resolve().parents[1]
 core = pathlib.Path(os.environ.get("MYFM_CORE", root / "target/release/myfm-core")).resolve()
 base = pathlib.Path(os.environ.get("MYFM_TEST_STREAM_TMP", root / ".tmp")).resolve()
@@ -60,6 +68,13 @@ try:
     time.sleep(.1)
     visible = mount / "tree/media.bin"
     assert visible.stat().st_size == len(data)
+    # A separate receiving process opens the advertised ordinary local paths
+    # only after the accepted lease marker, rather than accessing the archive.
+    for path in (visible, mount / "tree/stored.bin"):
+        subprocess.run([sys.executable, "-c",
+            "import os,sys; f=os.open(sys.argv[1],os.O_RDONLY); "
+            "assert os.pread(f,257,12345)==bytes((i%251 for i in range(12345,12602))); os.close(f)",
+            str(path)], check=True, timeout=10)
     assert not (mount / "not-selected.txt").exists()
     try:
         probe = os.open(visible, os.O_WRONLY)

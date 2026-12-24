@@ -2,7 +2,7 @@
 pkgname=itsmesamey.myfm
 conflicts=('myfm')
 pkgver=0.1.0
-pkgrel=22
+pkgrel=23
 pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
@@ -10,7 +10,7 @@ license=('MIT')
 depends=('qt6-base' 'qt6-svg' 'libmtp' 'libarchive' 'glibc' 'libgcc' 'libstdc++' 'coreutils' 'util-linux' 'glib2' 'xdg-utils' 'udisks2' 'systemd' 'xz' 'gzip' 'bzip2' 'zstd' 'hicolor-icon-theme')
 makedepends=('rust' 'gcc' 'make' 'binutils' 'pkgconf')
 checkdepends=('python')
-optdepends=('breeze-icons: KDE Breeze MIME and folder icons' 'ffmpeg: video thumbnails' 'poppler: PDF thumbnails' 'itsmesamey.myterm: default terminal integration' 'polkit: optional native administrator deletion authorization')
+optdepends=('breeze-icons: KDE Breeze MIME and folder icons' 'ffmpeg: video thumbnails' 'poppler: PDF thumbnails' 'itsmesamey.myterm: default terminal integration' 'polkit: optional native administrator deletion authorization' 'fuse3: optional archive drag streaming; must also be available when building')
 options=('!debug' '!lto')
 source=()
 sha256sums=()
@@ -27,6 +27,11 @@ check(){
  # Optional true cross-process XDND gate uses an explicitly supplied
  # isolated Xvfb and existing libXtst; no new runtime/build dependency.
  if [[ -n "${MYFM_TEST_XVFB:-}" ]]; then MYFM_GUI="$startdir/build/myfm" python tests/native_external_drag.py; fi
+ # Explicit opt-in only. Refuse the mount test if an isolated mount namespace
+ # cannot be created using existing permissions; ordinary checks never mount.
+ if [[ "${MYFM_TEST_STREAM_MOUNT:-0}" == 1 ]]; then
+  MYFM_TEST_PARENT_MNT_NS="$(readlink /proc/self/ns/mnt)" unshare --mount --propagation private -- python tests/archive_stream_mount.py
+ fi
  rm -rf -- "$sandbox"
 }
 package(){
