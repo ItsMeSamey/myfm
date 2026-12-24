@@ -11,6 +11,7 @@ mod mtp_session;
 mod usage_shared;
 mod delete;
 mod task_control;
+mod self_copy;
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -380,9 +381,9 @@ impl ProgressTracker {
     }
 }
 fn transfer(src: &Path, dst: &Path, moving: bool) -> Result<(), String> {
-    transfer_progress(src, dst, moving, None, |_| {})
+    transfer_progress(src, dst, moving, None, |_| {}).map(|_|())
 }
-fn transfer_progress(src: &Path,dst:&Path,moving:bool,interval:Option<std::time::Duration>,mut progress:impl FnMut(&Path))->Result<(),String>{
+fn transfer_progress(src: &Path,dst:&Path,moving:bool,interval:Option<std::time::Duration>,mut progress:impl FnMut(&Path))->Result<PathBuf,String>{
     // cp -a and mv operate on the link itself, not its referent.
     // Only real source directories can recursively contain the destination.
     if fs::symlink_metadata(src).is_ok_and(|m| m.is_dir())
@@ -409,9 +410,24 @@ fn transfer_progress(src: &Path,dst:&Path,moving:bool,interval:Option<std::time:
         ]);
     }
     if fs::symlink_metadata(dst).is_ok() {
+        if !moving {
+            if let Some(target)=self_copy::duplicate(src,dst,interval,&mut progress)? {
+                return Ok(target);
+            }
+        }
         return Err(format!("Destination exists: {}", dst.display()));
     }
-    let mut child=cmd.arg("--").arg(src).arg(dst).spawn().map_err(|e|e.to_string())?;
+    let child=cmd.arg("--").arg(src).arg(dst).spawn().map_err(|e|e.to_string())?;
+    let status=wait_transfer(child,dst,interval,progress)?;
+    if !status.success()
+        || !dst.symlink_metadata().is_ok()
+        || (moving && src.symlink_metadata().is_ok())
+    {
+        return Err("Transfer failed or destination exists".into());
+    }
+    Ok(dst.to_owned())
+}
+fn wait_transfer(mut child:std::process::Child,dst:&Path,interval:Option<std::time::Duration>,mut progress:impl FnMut(&Path))->Result<std::process::ExitStatus,String>{
     let status=if let Some(interval)=interval {
         let mut next_report=std::time::Instant::now();
         loop {
@@ -427,13 +443,7 @@ fn transfer_progress(src: &Path,dst:&Path,moving:bool,interval:Option<std::time:
         // than imposing a 30ms poll round-trip on every fast rename.
         child.wait().map_err(|e|e.to_string())?
     };
-    if !status.success()
-        || !dst.symlink_metadata().is_ok()
-        || (moving && src.symlink_metadata().is_ok())
-    {
-        return Err("Transfer failed or destination exists".into());
-    }
-    Ok(())
+    Ok(status)
 }
 fn batch(op: &str, dest: &str, paths: &[String]) -> Result<(), String> {batch_impl(op,dest,paths,false,None)}
 fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_control::Control>)->Result<(),String>{
@@ -463,6 +473,7 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
             // records; the GUI distinguishes acknowledged cancellation.
             break;
         }
+        let mut actual_target=None;
         let result = match op {
             "copy" | "move" => {
                 let src = Path::new(p);
@@ -480,7 +491,7 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
                                     last_report=Some(current);
                                 }
                             }
-                        })
+                        }).map(|target|{actual_target=Some(target);})
                     },
                     None => Err("Invalid source".into()),
                 }
@@ -510,27 +521,23 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
             // Clipboard consumption is independent of whether obtaining an
             // undo identity succeeds after the move.
             println!("move-consumed {}",i);
-            let src=Path::new(p);
-            if let Some(name)=src.file_name() {
-                let moved=Path::new(dest).join(name);
-                if let Ok(identity)=undo::identity(&moved) {
+            if let Some(moved)=actual_target.as_ref() {
+                if let Ok(identity)=undo::identity(moved) {
                     println!("undo {}",json!({"from":moved.to_string_lossy(),"to":p,"identity":identity}));
                 }
             }
         }
         if success && bytes && op == "copy" {
-            let src=Path::new(p);
-            if let Some(name)=src.file_name() {
-                let copied=Path::new(dest).join(name);
-                if let Ok(meta)=fs::symlink_metadata(&copied) {
-                    if (meta.is_file()||meta.file_type().is_symlink()) && let Ok(identity)=undo::identity(&copied) {
+            if let Some(copied)=actual_target.as_ref() {
+                if let Ok(meta)=fs::symlink_metadata(copied) {
+                    if (meta.is_file()||meta.file_type().is_symlink()) && let Ok(identity)=undo::identity(copied) {
                         println!("undo-copy {}",json!({"from":copied.to_string_lossy(),"identity":identity}));
                     }
                 }
             }
         }
         if success&&bytes { match op {
-            "copy"|"move"=>{if op=="move"{println!("changed {}",json!({"path":p,"recursive":true}));}if let Some(name)=Path::new(p).file_name(){let target=Path::new(dest).join(name);println!("changed {}",json!({"path":target.to_string_lossy(),"recursive":true}));}},
+            "copy"|"move"=>{if op=="move"{println!("changed {}",json!({"path":p,"recursive":true}));}if let Some(target)=actual_target.as_ref(){println!("changed {}",json!({"path":target.to_string_lossy(),"recursive":true}));}},
             "trash"|"delete"=>println!("changed {}",json!({"path":p,"recursive":true})),
             _=>{},
         }}
