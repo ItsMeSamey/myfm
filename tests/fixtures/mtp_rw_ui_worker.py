@@ -1,7 +1,7 @@
 """Private MTP protocol substitute for the actual Qt window regression.
 No libmtp, USB, system device or user-data access is performed here.
 """
-import json, os, pathlib, struct, sys
+import json, os, pathlib, struct, sys, time
 
 fixture = pathlib.Path(os.environ["MYFM_MTP_RW_TEST_DIR"]).resolve()
 audit_path = pathlib.Path(os.environ["MYFM_MTP_RW_AUDIT"]).resolve()
@@ -9,6 +9,7 @@ real = pathlib.Path(os.environ["MYFM_MTP_RW_REAL_CORE"]).resolve()
 bad_receipt = os.environ.get("MYFM_MTP_RW_TEST_BAD_RECEIPT") == "1"
 tree_mode = os.environ.get("MYFM_MTP_TREE_UI_TEST") == "1"
 tree_fail = os.environ.get("MYFM_MTP_TREE_UI_FAIL") == "1"
+nav_mode = os.environ.get("MYFM_MTP_NAV_TEST") == "1"
 endpoint = "mtp:/99/1"
 writable = endpoint + "/3"
 owned = writable + "/4"
@@ -87,7 +88,11 @@ try:
             elif uri == writable:
                 latest=writable; frame(request,0,rows([("Owned",0,1,4)]))
             elif uri == owned:
-                latest=owned; frame(request,0,rows([(name,len(data),flags,obj) for obj,(name,data,flags) in entries.items() if obj != 51]))
+                listing=[(name,len(data),flags,obj) for obj,(name,data,flags) in entries.items() if obj != 51]
+                if nav_mode and req.get("listing"):
+                    frame(request,4,rows(listing[:1]));time.sleep(.55)
+                    frame(request,4,rows(listing[1:]))
+                latest=owned;frame(request,0,rows(listing))
             elif uri == readonly:
                 latest=readonly; name,data,flags=entries[51];frame(request,0,rows([(name,len(data),flags,51)]))
             else:
@@ -150,6 +155,7 @@ try:
                 audit(**event,result="rejected");frame(request,1,b"stale object");continue
             name,data,flags=entries[obj]
             if op=="get":
+                if nav_mode:time.sleep(.45)
                 assert not flags&1 and token is not None, event
                 dest=local(path);stage=local(req["stage"])
                 assert stage.parent.parent==dest.parent and stage.name=="payload.part" and stage.parent.name.startswith(".myfm-mtp-")

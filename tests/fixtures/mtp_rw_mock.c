@@ -99,6 +99,12 @@ LIBMTP_file_t *LIBMTP_new_file_t(void){return calloc(1,sizeof(LIBMTP_file_t));}
 void LIBMTP_destroy_file_t(LIBMTP_file_t*f){free(f->filename);free(f);}
 LIBMTP_file_t *LIBMTP_Get_Filemetadata(LIBMTP_mtpdevice_t*d,uint32_t id){
     (void)d;external_change();struct object*x=find(id);if(!x)return NULL;
+    if(id==14&&(mode("delayed-listing")||mode("failed-listing"))){
+        const char*release=getenv("MYFM_MTP_RW_LIST_RELEASE");if(!release)abort();
+        audit("listing-second-row-blocked");
+        for(int i=0;i<1000&&access(release,F_OK)!=0;i++)usleep(10000);
+        if(access(release,F_OK)!=0||mode("failed-listing")){fail(LIBMTP_ERROR_GENERAL);return NULL;}
+    }
     LIBMTP_file_t*f=LIBMTP_new_file_t();if(!f)abort();f->item_id=id;f->storage_id=x->storage;
     f->parent_id=x->parent==ROOT?0:x->parent;f->filename=strdup(x->name);f->filetype=x->folder?LIBMTP_FILETYPE_FOLDER:LIBMTP_FILETYPE_UNKNOWN;f->filesize=x->size;f->modificationdate=x->mtime;return f;
 }

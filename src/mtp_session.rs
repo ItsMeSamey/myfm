@@ -28,6 +28,7 @@ const OK: u32 = 0;
 const ERROR: u32 = 1;
 const LOST: u32 = 2;
 const PROGRESS: u32 = 3;
+const LISTING_BATCH: u32 = 4;
 const MAX_TICKETS: usize = 1024;
 const MAX_NAME: usize = 1024;
 #[repr(C)]
@@ -106,6 +107,54 @@ extern "C" fn emit(
     rows.names.extend_from_slice(bytes);
     0
 }
+// The normal scan receipt remains authoritative. Only navigation explicitly
+// opts into early display batches; mutation/preflight scans are unchanged.
+struct ListingStream<'a> {
+    id: u64,
+    out: &'a mut dyn Write,
+    first: usize,
+    last: Option<Instant>,
+    failed: bool,
+}
+struct ListingContext<'a,'b> {
+    rows: Rows,
+    stream: &'a mut ListingStream<'b>,
+}
+extern "C" fn listing_emit(ctx:*mut c_void,name:*const c_char,size:u64,mtime:i64,flags:u32,id:u32)->i32 {
+    if ctx.is_null(){return 1;}
+    let c=unsafe{&mut *ctx.cast::<ListingContext<'_,'_>>()};
+    if c.stream.failed{return 1;}
+    if emit((&mut c.rows as *mut Rows).cast(),name,size,mtime,flags,id)!=0{return 1;}
+    let now=Instant::now();
+    let len=c.rows.entries.len();
+    // First row immediately; later batches bounded by count and time on
+    // arriving rows. Never require a timer thread or concurrent MTP request.
+    if len-c.stream.first>=128 || c.stream.last.is_none_or(|t|now.duration_since(t)>=Duration::from_millis(40)){
+        c.stream.failed=write_listing_range(c.stream.out,c.stream.id,LISTING_BATCH,&c.rows,c.stream.first,len).is_err();
+        if c.stream.failed{return 1;}
+        c.stream.first=len;
+        c.stream.last=Some(now);
+    }
+    0
+}
+fn write_listing_range(out:&mut dyn Write,id:u64,status:u32,rows:&Rows,first:usize,end:usize)->io::Result<()> {
+    let entries=&rows.entries[first..end];
+    let start=entries.first().map_or(0,|e|e.offset as usize);
+    let last=entries.last().map_or(start,|e|e.offset as usize+e.len as usize);
+    let names=&rows.names[start..last];
+    let len=4+32*entries.len()+names.len();
+    out.write_all(&id.to_le_bytes())?;
+    out.write_all(&status.to_le_bytes())?;
+    out.write_all(&(len as u32).to_le_bytes())?;
+    out.write_all(&(entries.len() as u32).to_le_bytes())?;
+    for e in entries {
+        out.write_all(&e.size.to_le_bytes())?;
+        out.write_all(&e.mtime.to_le_bytes())?;
+        for n in [e.offset-start as u32,e.len,e.flags,e.reserved]{out.write_all(&n.to_le_bytes())?;}
+    }
+    out.write_all(names)?;
+    out.flush()
+}
 struct Progress<'a> {
     id: u64,
     out: &'a mut dyn Write,
@@ -130,6 +179,17 @@ extern "C" fn progress_emit(ctx: *mut c_void, sent: u64, total: u64) -> i32 {
     i32::from(p.failed)
 }
 impl Device {
+    fn scan_streaming(&self,storage:u32,parent:u32,id:u64,out:&mut dyn Write)->Result<Rows,(u32,String)>{
+        let mut stream=ListingStream{id,out,first:0,last:None,failed:false};
+        let mut context=ListingContext{rows:Rows::default(),stream:&mut stream};
+        let r=unsafe{mtp_session_request(self.0.as_ptr(),storage,parent,0,-1,std::ptr::null(),0,ROOT,std::ptr::null(),None,std::ptr::null_mut(),
+            listing_emit,(&mut context as *mut ListingContext<'_,'_>).cast())};
+        let rows=context.rows;
+        if r == -2 || stream.failed{return Err((LOST,"MTP device session lost or cancelled; reopen device from its root".into()));}
+        if rows.overflow{return Err(rejected("MTP directory exceeds bounded listing capacity"));}
+        if r!=0{return Err(rejected("MTP directory listing failed; incomplete entries are not admitted"));}
+        Ok(rows)
+    }
     fn request(
         &self, storage: u32, parent: u32, op: u32, fd: i32,
         name: Option<&CStr>, size: u64,
@@ -648,10 +708,12 @@ pub fn run(mount: &str) -> Result<(), String> {
             let wants_progress=request["progress"].as_bool()==Some(true);
             match op {
                 "scan" if admission.allowed_dir(&ids) => {
-                    let rows = match device.request(
-                        *ids.get(2).unwrap_or(&0),
-                        Admission::parent(&ids), 0, -1, None, 0,
-                    ) {
+                    let storage=*ids.get(2).unwrap_or(&0);
+                    let parent=Admission::parent(&ids);
+                    let listing=if request["listing"].as_bool()==Some(true){
+                        device.scan_streaming(storage,parent,id,&mut out)
+                    }else{device.request(storage,parent,0,-1,None,0)};
+                    let rows = match listing {
                         Ok(rows) => rows,
                         Err(error) => {
                             if ids.len()==2 {

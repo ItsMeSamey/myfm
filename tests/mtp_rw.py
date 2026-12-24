@@ -80,7 +80,7 @@ class Worker:
     def read(self):
         deadline = time.monotonic() + 8
         ident, status, n = struct.unpack("<QII", self.exact(16, deadline))
-        assert status <= 3 and n <= 64*1024*1024, (ident, status, n)
+        assert status <= 4 and n <= 64*1024*1024, (ident, status, n)
         return ident, status, self.exact(n, deadline)
 
     def send(self, op, uri, **fields):

@@ -30,7 +30,7 @@
 
  static bool mtpName(const QString&n){return !n.isEmpty()&&n!="."&&n!=".."&&!n.contains('/')&&!n.contains(QChar(0));}
  static QString mtpStorage(const QString&uri){const auto p=uri.split('/');return p.size()>=4?p.mid(0,4).join('/'):QString();}
- bool mtpListed()const{return !mtpBusy&&stableRows()&&mtp&&!mtp->busy()&&!mtp->token().isEmpty()&&mtpListingToken==mtp->token()&&mtpListingPath==path&&path.startsWith("mtp:/");}
+ bool mtpListed()const{return !mtpBusy&&stableRows()&&mtp&&!mtp->busy()&&!mtp->token().isEmpty()&&mtpListingToken==mtp->token()&&mtpListingPath==path&&mtp->listingReceipt(path)&&path.startsWith("mtp:/");}
  bool mtpValidDestination(const QString&dest)const{return mtpListed()&&!mtpStorage(dest).isEmpty()&&MtpSession::endpoint(dest)==MtpSession::endpoint(path)&&!(mtpStorageFlags.value(mtpStorage(dest))&128);}
  void recordMtpListing(const QString&uri){
   if(!mtp||!uri.startsWith("mtp:/")){mtpListingPath.clear();mtpListingToken.clear();return;}
@@ -79,8 +79,8 @@
   if(deviceChanged&&path.startsWith("mtp:/"))mtpListingToken.clear();
   if(!notice.isEmpty())status->setText(notice);
   if(!error.isEmpty())showOperationError(error);
-  if(shuttingDown)return;const auto origin=path;const auto requestGeneration=generation;
-  if(deviceChanged&&origin.startsWith("mtp:/")&&mtp&&!mtp->token().isEmpty())QTimer::singleShot(0,this,[this,origin,requestGeneration]{if(!shuttingDown&&!mtpBusy&&path==origin&&generation==requestGeneration)refresh();});
+  if(shuttingDown)return;resumeMtpNavigation();const auto origin=path;const auto requestGeneration=generation;
+  if(deviceChanged&&origin.startsWith("mtp:/")&&mtp&&!mtp->token().isEmpty()&&stableRows())QTimer::singleShot(0,this,[this,origin,requestGeneration]{if(!shuttingDown&&!mtpBusy&&path==origin&&generation==requestGeneration)refresh();});
   else refreshDeferredDirectory();
  }
  using MtpPinned=std::function<void(QString,QJsonArray)>;
