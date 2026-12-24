@@ -3,6 +3,7 @@
 //! never turn into inadvertent recursive scans. No second scanner.
 use super::{Meta, open_directory};
 use std::{
+    ffi::OsString,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -12,6 +13,7 @@ use std::{
 pub struct LeafRoot {
     /// Absolute user-visible path, without dereferencing the final component.
     pub path: PathBuf,
+    pub name: OsString,
     pub dev: u64,
     pub ino: u64,
     pub allocated: u64,
@@ -50,6 +52,7 @@ pub fn inspect_leaf_root(path: &Path) -> io::Result<Option<LeafRoot>> {
         return Ok(None);
     }
     Ok(Some(LeafRoot {
+        name: name.to_owned(),
         path,
         dev: meta.key.dev,
         ino: meta.key.ino,
@@ -68,11 +71,7 @@ impl LeafRoot {
             .unwrap_or_default()
             .as_secs();
         let parent = self.path.parent().unwrap_or(&self.path).to_string_lossy();
-        let name = self
-            .path
-            .file_name()
-            .unwrap_or(self.path.as_os_str())
-            .to_string_lossy();
+        let name = self.name.to_string_lossy();
         let mut leaf = json!({"name":name,"dsize":self.allocated,"asize":self.apparent});
         if self.notreg {
             leaf["notreg"] = json!(true);
