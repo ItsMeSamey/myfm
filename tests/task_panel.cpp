@@ -1,11 +1,70 @@
 #include "../ui/operation_task_panel.hpp"
 #include <cstdio>
+#include <QSocketNotifier>
+#include <unistd.h>
+
+
+// Opt-in native-platform fixture. A separate peer process takes real
+// compositor focus; private stdin commands only complete synthetic tasks.
+static int focusNotificationsFixture(QApplication&app,bool peer){
+ QMainWindow primary,secondary;
+ primary.setWindowTitle(peer?QStringLiteral("Task notification peer"):QStringLiteral("Task notification primary"));
+ primary.resize(360,240);primary.show();
+ if(peer)return app.exec();
+ secondary.setWindowTitle(QStringLiteral("Task notification secondary"));secondary.resize(360,240);
+ OperationTasks tasks;QStringList notifications;
+ OperationTaskPanel panel(&tasks,primary.addToolBar("Navigation"),[](const QString&,QStyle::StandardPixmap icon){return qApp->style()->standardIcon(icon);},
+  [&](const QString&title,const QString&body){notifications.append(title+" "+body);});
+ auto state=[]{
+  const auto title=QGuiApplication::focusWindow()?QGuiApplication::focusWindow()->title():QString();
+  fprintf(stdout,"TASK_FOCUS_STATE %s %s\n",QGuiApplication::applicationState()==Qt::ApplicationActive?"active":"inactive",qPrintable(title));fflush(stdout);
+ };
+ QObject::connect(&app,&QGuiApplication::applicationStateChanged,&primary,[state](Qt::ApplicationState){state();});
+ QObject::connect(&app,&QGuiApplication::focusWindowChanged,&primary,[state](QWindow*){state();});
+ QSocketNotifier input(STDIN_FILENO,QSocketNotifier::Read,&primary);QByteArray pending;
+ QObject::connect(&input,&QSocketNotifier::activated,&primary,[&]{
+  char bytes[512];const auto n=::read(STDIN_FILENO,bytes,sizeof(bytes));
+  if(n<=0){input.setEnabled(false);app.quit();return;}
+  pending.append(bytes,n);
+  while(pending.contains('\n')){
+   const auto end=pending.indexOf('\n');const auto command=pending.left(end);pending.remove(0,end+1);
+   if(command=="show-secondary"){secondary.show();continue;}
+   if(command=="state"){state();continue;}
+   if(command=="quit"){app.quit();return;}
+   if(command!="foreground"&&command!="background"){app.exit(2);return;}
+   const bool focused=command=="foreground";const auto before=notifications.size();
+   if((QGuiApplication::applicationState()==Qt::ApplicationActive)!=focused){app.exit(3);return;}
+   const auto completed=tasks.begin("Delete",QStringLiteral("/private/fixture"),2,"items");
+   tasks.progress(completed,1,2,"items");
+   if(notifications.size()!=before){app.exit(4);return;}
+   tasks.finish(completed,true);tasks.finish(completed,true);
+   const auto failed=tasks.begin("Delete");
+   tasks.finish(failed,false,QStringLiteral("Private inline error"));
+   const auto cancelled=tasks.begin("Copy from device",{},2,"items");
+   tasks.acknowledge(cancelled,"cancelled");tasks.finish(cancelled,false);tasks.finish(cancelled,false);
+   const auto&rows=tasks.rows();
+   if(rows.size()<3||tasks.active()||
+      rows.at(rows.size()-3).state!=OperationTasks::State::Completed||rows.at(rows.size()-3).done!=2||
+      rows.at(rows.size()-2).state!=OperationTasks::State::Failed||rows.at(rows.size()-2).error!=QStringLiteral("Private inline error")||
+      rows.last().state!=OperationTasks::State::Cancelled||
+      notifications.size()!=before+(focused?0:3)){app.exit(5);return;}
+   if(!focused&&(!notifications.at(before).contains("completed")||!notifications.at(before+1).contains("failed")||
+      !notifications.at(before+2).contains("cancelled")||notifications.at(before).contains("/private/fixture")||
+      notifications.at(before+1).contains("Private inline error"))){app.exit(6);return;}
+   fprintf(stdout,"TASK_FOCUS_NOTIFY_PASS %s delta=%lld total=%lld\n",command.constData(),
+           static_cast<long long>(notifications.size()-before),static_cast<long long>(notifications.size()));fflush(stdout);
+  }
+ });
+ state();return app.exec();
+}
 
 // Private Qt test with no real file operations and an injected notification
 // sink. A harmless cat process captures control protocol bytes. No host
 // notification service, clipboard, device, or user filesystem access.
 int main(int argc,char**argv){
  QApplication app(argc,argv);
+ if(app.arguments().contains("--focus-notifications")||app.arguments().contains("--focus-peer"))
+  return focusNotificationsFixture(app,app.arguments().contains("--focus-peer"));
  QMainWindow window;
  auto*toolbar=window.addToolBar("Navigation");
  OperationTasks tasks;
@@ -14,6 +73,11 @@ int main(int argc,char**argv){
   [&](const QString&title,const QString&body){notifications.append(title+" "+body);});
  auto fail=[](int line){fprintf(stderr,"TASK_PANEL FAIL line %d\n",line);return 1;};
  #define CHECK(test) do{if(!(test))return fail(__LINE__);}while(false)
+ qsizetype expectedNotifications=0;
+ auto finish=[&](quint64 task,bool success,QString error={}){
+  if(QGuiApplication::applicationState()!=Qt::ApplicationActive)++expectedNotifications;
+  tasks.finish(task,success,std::move(error));
+ };
  auto*button=toolbar->findChild<QToolButton*>("operationTasksButton");
  CHECK(button&&button->menu());
  QProcess worker;worker.start("/bin/cat",QStringList());CHECK(worker.waitForStarted(1500));
@@ -41,10 +105,10 @@ int main(int argc,char**argv){
   worker.waitForReadyRead(100);commands+=worker.readAllStandardOutput();
  }
  CHECK(commands=="pause\nresume\ncancel\n");
- tasks.acknowledge(id,"cancelled");tasks.finish(id,false,"Partial result: 1 item copied");
- CHECK(notifications.size()==1&&bar->value()==250&&!bar->isVisible()&&!pause->isVisible()&&!cancel->isVisible()&&state->text().contains("Cancelled"));
- tasks.finish(id,false,"duplicate completion");CHECK(notifications.size()==1);
- CHECK(!notifications.first().contains("/private/path"));
+ tasks.acknowledge(id,"cancelled");finish(id,false,"Partial result: 1 item copied");
+ CHECK(notifications.size()==expectedNotifications&&bar->value()==250&&!bar->isVisible()&&!pause->isVisible()&&!cancel->isVisible()&&state->text().contains("Cancelled"));
+ tasks.finish(id,false,"duplicate completion");CHECK(notifications.size()==expectedNotifications);
+ if(!notifications.isEmpty())CHECK(!notifications.first().contains("/private/path"));
  button->menu()->hide();app.processEvents();
  const auto other=tasks.begin("Extract","Test",0,{});
  CHECK(other&&button->accessibleName().contains("1")&&!getRow(other));
@@ -53,8 +117,8 @@ int main(int argc,char**argv){
  CHECK(!otherRow->findChild<QToolButton*>("taskPause")->isVisible()&&!otherRow->findChild<QToolButton*>("taskCancel")->isVisible());
  auto*clear=button->menu()->findChild<QPushButton*>("clearFinishedTasks");CHECK(clear&&clear->isEnabled());clear->click();app.processEvents();
  CHECK(!getRow(id)&&getRow(other)==otherRow&&tasks.active());
- tasks.finish(other,false,"Not extracted");CHECK(notifications.size()==2&&notifications.last().contains("failed"));
- const auto third=tasks.begin("Rename");tasks.finish(third,true);CHECK(notifications.size()==3&&notifications.last().contains("completed"));
+ const auto otherBefore=notifications.size();finish(other,false,"Not extracted");CHECK(notifications.size()==expectedNotifications);if(notifications.size()>otherBefore)CHECK(notifications.last().contains("failed"));
+ const auto third=tasks.begin("Rename");const auto thirdBefore=notifications.size();finish(third,true);CHECK(notifications.size()==expectedNotifications);if(notifications.size()>thirdBefore)CHECK(notifications.last().contains("completed"));
  clear->click();app.processEvents();CHECK(tasks.rows().isEmpty()&&button->accessibleName()=="Tasks");
  // A group owns its progress and a safe-boundary cancellation callback,
  // rather than treating native child replies as terminal user operations.
@@ -67,20 +131,20 @@ int main(int argc,char**argv){
  tasks.setCancelHandler(group,[&]{++cancellations;return true;},"Cancelling after current selected item");
  tasks.progress(group,1,3,"items");tasks.activity(group,"Current selection: 2 / 4 MiB");
  app.processEvents();
- CHECK(button->menu()->isVisible()&&tasks.rows().size()==1&&tasks.rows().last().id==group&&notifications.size()==3);
+ CHECK(button->menu()->isVisible()&&tasks.rows().size()==1&&tasks.rows().last().id==group&&notifications.size()==expectedNotifications);
  auto*groupRow=getRow(group);CHECK(groupRow);
  auto*groupCancel=groupRow->findChild<QToolButton*>("taskCancel");CHECK(groupCancel&&groupCancel->isVisible());
- groupCancel->click();CHECK(cancellations==1&&tasks.active()&&notifications.size()==3&&!groupCancel->isEnabled());
+ groupCancel->click();CHECK(cancellations==1&&tasks.active()&&notifications.size()==expectedNotifications&&!groupCancel->isEnabled());
  tasks.progress(group,2,3,"items");tasks.activity(group,"Current selection completed");
- CHECK(notifications.size()==3&&tasks.rows().last().state==OperationTasks::State::Cancelling);
- tasks.acknowledge(group,"cancelled");tasks.finish(group,false,"Two selected roots completed; third not started");
- CHECK(notifications.size()==4&&tasks.rows().last().state==OperationTasks::State::Cancelled&&tasks.rows().last().done==2);
+ CHECK(notifications.size()==expectedNotifications&&tasks.rows().last().state==OperationTasks::State::Cancelling);
+ tasks.acknowledge(group,"cancelled");finish(group,false,"Two selected roots completed; third not started");
+ CHECK(notifications.size()==expectedNotifications&&tasks.rows().last().state==OperationTasks::State::Cancelled&&tasks.rows().last().done==2);
  // Late successful publication and uncertain failure must not be reported
  // as acknowledged cancellation merely because the user requested it.
- const auto late=tasks.begin("Archive");tasks.setCancelHandler(late,[]{return true;},"Cancelling safely");tasks.cancel(late);tasks.finish(late,true);
- CHECK(tasks.rows().last().state==OperationTasks::State::Completed&&notifications.size()==5);
- const auto uncertain=tasks.begin("Archive");tasks.setCancelHandler(uncertain,[]{return true;},"Cancelling safely");tasks.cancel(uncertain);tasks.finish(uncertain,false,"Output published; original retained");
- CHECK(tasks.rows().last().state==OperationTasks::State::Failed&&notifications.size()==6);
+ const auto late=tasks.begin("Archive");tasks.setCancelHandler(late,[]{return true;},"Cancelling safely");tasks.cancel(late);finish(late,true);
+ CHECK(tasks.rows().last().state==OperationTasks::State::Completed&&notifications.size()==expectedNotifications);
+ const auto uncertain=tasks.begin("Archive");tasks.setCancelHandler(uncertain,[]{return true;},"Cancelling safely");tasks.cancel(uncertain);finish(uncertain,false,"Output published; original retained");
+ CHECK(tasks.rows().last().state==OperationTasks::State::Failed&&notifications.size()==expectedNotifications);
  // Compact completed rows and actual overflowing scrollbar in a narrow
  // window with a larger system font. Use a bounded synthetic history;
  // no file tasks/process creation beyond the harmless cat above.
@@ -89,7 +153,7 @@ int main(int argc,char**argv){
  window.resize(300,200);auto large=window.font();large.setPointSizeF(qMax(16.,large.pointSizeF()*1.5));window.setFont(large);
  button->menu()->hide();app.processEvents();
  quint64 newest=0;
- for(int i=0;i<32;++i){newest=tasks.begin("Copy "+QString::number(i),QStringLiteral("/synthetic/long/path/").repeated(80),5,"items");tasks.finish(newest,i%2==0,i%2?QStringLiteral("Partial operation, source retained. ").repeated(40):QString());}
+ for(int i=0;i<32;++i){newest=tasks.begin("Copy "+QString::number(i),QStringLiteral("/synthetic/long/path/").repeated(80),5,"items");finish(newest,i%2==0,i%2?QStringLiteral("Partial operation, source retained. ").repeated(40):QString());}
  button->menu()->popup(button->mapToGlobal(QPoint(0,button->height())));app.processEvents();
  CHECK(button->menu()->isVisible()&&scroll->isVisible());
  auto*recent=getRow(newest);CHECK(recent);
@@ -115,5 +179,6 @@ int main(int argc,char**argv){
  QApplication::sendEvent(scroll->viewport(),&wheel);app.processEvents();CHECK(vertical->value()>start);
  tasks.clearFinished();app.processEvents();CHECK(vertical->maximum()==0&&!vertical->isVisible());
  tasks.shutdown();worker.closeWriteChannel();CHECK(worker.waitForFinished(1500));
+ CHECK(notifications.size()==expectedNotifications);
  button->menu()->hide();fprintf(stderr,"TASK_PANEL PASS progress, controls, hidden updates, recent clear and one-shot notifications\n");return 0;
 }

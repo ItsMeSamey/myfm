@@ -147,8 +147,11 @@ private:
   QDBusConnection::sessionBus().asyncCall(message,2000);
  }
  void finished(const Task&t){
-  // Task registry's terminal callback is exactly once. Notify regardless of
-  // popup/exposure; cancelled operations remain visible but are not success.
+  // Task registry's terminal callback is exactly once; task rows and inline
+  // errors are independent of desktop notifications. Sample native app focus
+  // at completion, including other windows and popups of this instance.
+  // Visibility alone is not focus (e.g. another app can cover this window).
+  if(QGuiApplication::applicationState()==Qt::ApplicationActive)return;
   // Use generic status, never untrusted title/error paths in notification.
   if(t.state==State::Completed)notify_(tr("File operation completed"),tr("Open MyFM Tasks for details."));
   else if(t.state==State::Failed)notify_(tr("File operation failed"),tr("Open MyFM Tasks for details."));
