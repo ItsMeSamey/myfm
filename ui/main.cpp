@@ -1523,6 +1523,36 @@ class Window:public QMainWindow{
   if(trashBrowsePath(parent)&&trashBrowsePath(child)&&trashBrowseParent(child)==parent)return trashLabel(child);
   return {};
  }
+ static QItemSelectionModel::SelectionFlags historySelectionFlags(const QAbstractItemView*target){
+  QItemSelectionModel::SelectionFlags flags=QItemSelectionModel::ClearAndSelect;
+  if(target&&target->selectionBehavior()==QAbstractItemView::SelectRows)flags|=QItemSelectionModel::Rows;
+  return flags;
+ }
+ HistorySelection historyChildSelection(const QString&child)const{
+  if(child.isEmpty()||child==path||!view)return {};
+  if(path==trashPath&&view==list&&trashBrowsePath(child)&&trashBrowseParent(child)==path){
+   // The displayed Trash name need not be unique. Only the retained root
+   // receipt identifies a folder which was actually browsed.
+   const auto target=trashTarget(child);if(!target||!target->parts.isEmpty())return {};
+   const auto matches=trashModel.match(trashModel.index(0,0),TrashPathRole,target->root.stored,-1,Qt::MatchExactly);
+   for(const auto&i:matches)if(i.data(TrashIdentityRole).toString()==target->root.identity&&i.data(TrashFolderRole).toBool())return historySelection(i);
+   return {};
+  }
+  if(view!=grid)return {};
+  if(path.startsWith("mtp:/")&&child.startsWith(path+"/")){
+   // A typed immediate child is only resolvable from an already-admitted
+   // listing owned by this session, never from a previously cached label.
+   if(!mtpListed())return {};
+   const auto suffix=child.mid(path.size()+1);bool ok=false;const auto object=suffix.toUInt(&ok);
+   if(!ok||!object||QString::number(object)!=suffix)return {};
+   for(int row=0;row<model.rowCount();++row)if(model.object(row)==object&&mtpChildFolder(row)==child)return historySelection(model.index(row,0));
+   return {};
+  }
+  const auto name=historyChildName(path,child);if(name.isEmpty())return {};
+  const auto row=model.findVisibleName(name);
+  if(row<0||(!model.dir(row)&&!archivePath(child)))return {};
+  return historySelection(model.index(row,0));
+ }
  void rememberHistoryView(const QString&destination){
   if(destination==path||!stableRows()||activeUsage()||!view||activeTab<0||activeTab>=tabStates.size()||pos<0||pos>=history.size()||history[pos]!=path)return;
   auto&t=tabStates[activeTab];if(pendingViewRestore&&pendingViewRestore->tab==t.identity&&pendingViewRestore->generation==generation&&pendingViewRestore->path==path)return;
@@ -1530,7 +1560,7 @@ class Window:public QMainWindow{
   if(view->currentIndex().isValid()&&view->selectionModel()->isSelected(view->currentIndex()))saved.selected=historySelection(view->currentIndex());
   // Opening an immediate child using a breadcrumb or typed location may
   // not have selected it first. Remember that exact departing entry too.
-  if(view==grid){const auto child=historyChildName(path,destination);if(!child.isEmpty()){const auto row=model.findVisibleName(child);if(row>=0&&(model.dir(row)||archivePath(destination)))saved.selected=historySelection(model.index(row,0));}}
+  const auto child=historyChildSelection(destination);if(!child.name.isEmpty())saved.selected=child;
   t.historyViews.insert(pos,std::move(saved));
  }
  QModelIndex historySelectionIndex(const HistorySelection&saved)const{
@@ -1539,15 +1569,39 @@ class Window:public QMainWindow{
    const auto matches=trashModel.match(trashModel.index(0,0),Qt::DisplayRole,saved.name,-1,Qt::MatchExactly);
    for(const auto&i:matches){const auto current=historySelection(i);if(!current.name.isEmpty()&&current.identity==saved.identity&&current.directory==saved.directory&&current.symlink==saved.symlink)return i;}return {};
   }
-  if(view!=grid)return {};const auto row=model.findVisibleName(saved.name);if(row<0)return {};auto i=model.index(row,0);const auto current=historySelection(i);
+  if(view!=grid)return {};
+  if(path.startsWith("mtp:/")){
+   // Different MTP objects can have equal names. Restore only the exact
+   // object in the same currently admitted session.
+   if(!mtpListed()||saved.identity!=mtp->token()||!saved.object)return {};
+   int row=model.findVisibleName(saved.name);
+   if(row<0||model.object(row)!=saved.object){
+    row=-1;
+    for(int n=0;n<model.rowCount();++n)if(model.object(n)==saved.object){row=n;break;}
+   }
+   if(row<0)return {};
+   const auto i=model.index(row,0);const auto current=historySelection(i);
+   if(current.name==saved.name&&current.identity==saved.identity&&current.object==saved.object&&current.directory==saved.directory&&current.symlink==saved.symlink)return i;
+   return {};
+  }
+  const auto row=model.findVisibleName(saved.name);if(row<0)return {};auto i=model.index(row,0);const auto current=historySelection(i);
   if(current.name!=saved.name||current.identity!=saved.identity||current.object!=saved.object||current.directory!=saved.directory||current.symlink!=saved.symlink)return {};
   return i;
  }
  void restoreHistoryView(int cursor,const QString&departed){
-  if(cursor<0||cursor!=pos||activeUsage()||!view||activeTab<0||activeTab>=tabStates.size()||!stableRows())return;
-  auto&t=tabStates[activeTab];const auto found=t.historyViews.constFind(cursor);HistoryViewState saved;
-  if(found!=t.historyViews.cend())saved=*found;
-  else if(view==grid){const auto child=historyChildName(path,departed);if(!child.isEmpty()){const auto row=model.findVisibleName(child);if(row>=0&&(model.dir(row)||archivePath(departed)))saved.selected=historySelection(model.index(row,0));}}
+  if((cursor>=0&&cursor!=pos)||activeUsage()||!view||activeTab<0||activeTab>=tabStates.size()||!stableRows())return;
+  auto&t=tabStates[activeTab];HistoryViewState saved;
+  if(cursor>=0){
+   const auto found=t.historyViews.constFind(cursor);
+   if(found!=t.historyViews.cend())saved=*found;
+   else saved.selected=historyChildSelection(departed);
+  }else{
+   // Up and a direct parent breadcrumb are ordinary new history entries.
+   // Highlight the exact departed child without applying any scroll state
+   // from unrelated forward/back entries or a different route.
+   saved.selected=historyChildSelection(departed);
+   if(saved.selected.name.isEmpty())return;
+  }
   const auto id=generation,tab=activeTabIdentity();const auto route=path;auto target=QPointer<QAbstractItemView>(view);
   // Retain a correct saved view even if the user switches tabs before the
   // item-view layout has admitted the new model geometry.
@@ -1566,7 +1620,7 @@ class Window:public QMainWindow{
   const auto index=historySelectionIndex(saved.selected);
   pendingViewRestore.reset();target->verticalScrollBar()->setValue(saved.scroll);
   if(index.isValid()){
-   target->selectionModel()->setCurrentIndex(index,QItemSelectionModel::ClearAndSelect);
+   target->selectionModel()->setCurrentIndex(index,historySelectionFlags(target));
    if(!target->viewport()->rect().intersects(target->visualRect(index)))target->scrollTo(index,QAbstractItemView::EnsureVisible);
   }
   saveTab();
@@ -1664,7 +1718,7 @@ class Window:public QMainWindow{
  if(path==state.path)pendingViewRestore=ViewRestore{restoredTab,restoredGeneration,path};
  QTimer::singleShot(0,this,[this,v,state,restoredGeneration,restoredTab]{
   if(pendingViewRestore&&pendingViewRestore->tab==restoredTab&&pendingViewRestore->generation==restoredGeneration&&pendingViewRestore->path==state.path)pendingViewRestore.reset();
-  if(!v||view!=v||path!=state.path||generation!=restoredGeneration||activeTabIdentity()!=restoredTab)return;v->verticalScrollBar()->setValue(state.scroll);if(!state.selected.isEmpty()&&!v->selectionModel()->hasSelection()){auto matches=v->model()->match(v->model()->index(0,0),Qt::DisplayRole,state.selected,2,Qt::MatchExactly);if(matches.size()==1)v->selectionModel()->setCurrentIndex(matches.first(),QItemSelectionModel::ClearAndSelect);}});}else saveTab();}if(!rebuildBreadcrumbs){backAction->setEnabled(pos>0);forwardAction->setEnabled(pos+1<history.size());return;}address->setText(locationDisplay(p));while(auto*i=crumbLayout->takeAt(0)){if(i->widget())i->widget()->deleteLater();delete i;}auto add=[this,p](QString label,QString target){auto*b=new QToolButton(crumbs);b->setText(label);b->setToolButtonStyle(Qt::ToolButtonTextOnly);b->setAutoRaise(true);if(target==p){auto f=b->font();f.setBold(true);b->setFont(f);}connect(b,&QToolButton::clicked,this,[this,target]{navigate(target);});crumbLayout->addWidget(b);};auto separator=[this]{auto*sep=new QLabel("›",crumbs);sep->setAlignment(Qt::AlignCenter);sep->setFixedWidth(14);sep->setStyleSheet("color:palette(placeholder-text);");sep->setAttribute(Qt::WA_TransparentForMouseEvents);crumbLayout->addWidget(sep);};if(trashBrowsePath(p)){
+  if(!v||view!=v||path!=state.path||generation!=restoredGeneration||activeTabIdentity()!=restoredTab)return;v->verticalScrollBar()->setValue(state.scroll);if(!state.selected.isEmpty()&&!v->selectionModel()->hasSelection()){auto matches=v->model()->match(v->model()->index(0,0),Qt::DisplayRole,state.selected,2,Qt::MatchExactly);if(matches.size()==1)v->selectionModel()->setCurrentIndex(matches.first(),historySelectionFlags(v));}});}else saveTab();}if(!rebuildBreadcrumbs){backAction->setEnabled(pos>0);forwardAction->setEnabled(pos+1<history.size());return;}address->setText(locationDisplay(p));while(auto*i=crumbLayout->takeAt(0)){if(i->widget())i->widget()->deleteLater();delete i;}auto add=[this,p](QString label,QString target){auto*b=new QToolButton(crumbs);b->setText(label);b->setToolButtonStyle(Qt::ToolButtonTextOnly);b->setAutoRaise(true);if(target==p){auto f=b->font();f.setBold(true);b->setFont(f);}connect(b,&QToolButton::clicked,this,[this,target]{navigate(target);});crumbLayout->addWidget(b);};auto separator=[this]{auto*sep=new QLabel("›",crumbs);sep->setAlignment(Qt::AlignCenter);sep->setFixedWidth(14);sep->setStyleSheet("color:palette(placeholder-text);");sep->setAttribute(Qt::WA_TransparentForMouseEvents);crumbLayout->addWidget(sep);};if(trashBrowsePath(p)){
   add(QStringLiteral("Trash"),trashPath);if(auto target=trashTarget(p)){auto uri=trashBrowsePrefix+target->token;separator();add(target->root.label,uri);for(const auto&part:target->parts){uri=trashBrowseChild(uri,part);separator();add(part,uri);}}
  }else if(archivePath(p)){
   auto outer=archiveOuter(p);auto parent=archiveOrigins.value(outer,QFileInfo(outer).absolutePath());
@@ -2937,6 +2991,9 @@ public:
   const int deviceTab=activeTab;addTab(local);const int localTab=activeTab;
   if(!until([&]{return at(local);}))return 364;
   tabs->setCurrentIndex(deviceTab);if(!until([&]{return at(storage);}))return 365;
+  grid->selectionModel()->clearSelection();
+  const auto typedChild=historyChildSelection(owned);
+  if(typedChild.object!=4||typedChild.identity!=mtp->token())return 384;
   navigate(owned);
   if(path!=owned||stableRows()||!address->text().endsWith("Storage / Owned")||!windowTitle().startsWith("Owned"))return 366;
   if(!until([&]{return model.rowCount()>0&&!stableRows()&&status->text().startsWith("Loading");}))return 367;
@@ -2944,6 +3001,15 @@ public:
   tabs->setCurrentIndex(localTab);if(activeTab!=localTab)return 369;
   tabs->setCurrentIndex(deviceTab);if(activeTab!=deviceTab||path!=owned)return 370;
   if(!until([&]{return at(owned)&&find("alpha.txt").isValid()&&find("move.txt").isValid();}))return 371;
+  backAction->trigger();if(!until([&]{return at(storage);}))return 385;
+  // A tab switch may have reconnected the device. Exercise the exact
+  // typed-child history within the now-current session, not the old one.
+  grid->selectionModel()->clearSelection();const auto currentTyped=historyChildSelection(owned);
+  if(currentTyped.object!=4||currentTyped.identity!=mtp->token())return 386;
+  navigate(owned);if(!until([&]{return at(owned);}))return 387;
+  backAction->trigger();
+  if(!until([&]{const auto index=grid->currentIndex();return at(storage)&&index.isValid()&&grid->selectionModel()->isSelected(index)&&model.object(index.row())==currentTyped.object&&mtp->token()==currentTyped.identity;}))return 388;
+  forwardAction->trigger();if(!until([&]{return at(owned);}))return 389;
   // Supersede a slow listing with Back and Forward. Old partial rows may
   // never populate the newly selected directory.
   navigate(owned,false,true);if(!until([&]{return model.rowCount()>0&&!stableRows();}))return 372;
@@ -3132,13 +3198,19 @@ public:
   if(!toolbarClick(forwardAction)||!until([&]{return at(child)&&picked(leaf);})||qAbs(grid->verticalScrollBar()->value()-childScroll)>1){qApp->exit(268);return;}
   if(!toolbarClick(backAction)||!until([&]{return at(directory)&&picked(targetName);})||qAbs(grid->verticalScrollBar()->value()-parentScroll)>1){qApp->exit(269);return;}
   if(!toolbarClick(forwardAction)||!until([&]{return at(child)&&picked(leaf);})){qApp->exit(270);return;}
+  grid->setFocus();QKeyEvent up(QEvent::KeyPress,Qt::Key_Up,Qt::AltModifier);QApplication::sendEvent(grid,&up);
+  QKeyEvent upRelease(QEvent::KeyRelease,Qt::Key_Up,Qt::AltModifier);QApplication::sendEvent(grid,&upRelease);
+  if(!until([&]{return at(directory)&&picked(targetName);})||!toolbarClick(backAction)||!until([&]{return at(child)&&picked(leaf);})){qApp->exit(274);return;}
+  QToolButton*parentCrumb=nullptr;for(auto*b:crumbs->findChildren<QToolButton*>())if(b->text()==QFileInfo(directory).fileName())parentCrumb=b;
+  if(!parentCrumb){qApp->exit(275);return;}parentCrumb->click();
+  if(!until([&]{return at(directory)&&picked(targetName);})||!toolbarClick(backAction)||!until([&]{return at(child)&&picked(leaf);})){qApp->exit(276);return;}
   // The owned fixture's old name no longer exists; Back must not highlight
   // whatever index now occupies the old row.
   if(!QDir(directory).rename(targetName,"renamed-departed")){qApp->exit(271);return;}
   invalidate(directory);if(!toolbarClick(backAction)||!until([&]{return at(directory)&&find("renamed-departed").isValid();})){qApp->exit(272);return;}
   QEventLoop settle;QTimer::singleShot(100,&settle,&QEventLoop::quit);settle.exec();
   if(grid->selectionModel()->hasSelection()||find(targetName).isValid()){qApp->exit(273);return;}
-  fprintf(stderr,"BACK_HISTORY PASS keyboard and toolbar Back, Forward exact child selection and scroll, deleted/renamed target not selected\n");qApp->exit(0);
+  fprintf(stderr,"BACK_HISTORY PASS keyboard and toolbar Back, Forward exact child selection and scroll, Up and breadcrumb parent selection, deleted/renamed target not selected\n");qApp->exit(0);
  }
  void tabIdentityFixture(const QString&directory){
   const auto archive=QDir(directory).filePath("outer.zip"),other=QDir(directory).filePath("other");
@@ -5019,6 +5091,10 @@ if(app.arguments().contains("--trash-activation-test"))QTimer::singleShot(1500,&
  if(!click(v,text)||!preview("kept in trash")||QFileInfo::exists(text.data(TrashOriginalRole).toString())){app.exit(79);return;}
  if(!click(v,folder)||!wait([&]{return g->isVisible()&&find(g,"child.txt").isValid();})){app.exit(80);return;}
  const auto rootUri=address->text();if(!trashBrowsePath(rootUri)||rootUri.contains(stored)||!QFileInfo::exists(stored)||QFileInfo::exists(original)){app.exit(78);return;}
+ auto pickedTrashRoot=[&]{const auto rows=v->selectionModel()->selectedRows(0);
+  return v->isVisible()&&address->text()=="Trash"&&rows.size()==1&&rows.first().data(TrashPathRole).toString()==stored&&v->selectionModel()->selectedIndexes().size()==v->model()->columnCount();};
+ if(!act("Alt+Left")||!wait(pickedTrashRoot)||!act("Alt+Right")||!wait([&]{return g->isVisible()&&address->text()==rootUri;})){app.exit(148);return;}
+ if(!act("Alt+Up")||!wait(pickedTrashRoot)||!act("Alt+Left")||!wait([&]{return g->isVisible()&&address->text()==rootUri;})){app.exit(149);return;}
  auto sub=find(g,"sub");if(!sub.isValid()||(g->model()->flags(sub)&Qt::ItemIsEditable)||!(g->model()->flags(sub)&Qt::ItemIsDragEnabled)){app.exit(135);return;}
  if(!click(g,sub)||!wait([&]{return find(g,"deep").isValid();})||!click(g,find(g,"deep"))||!wait([&]{return find(g,"deep.txt").isValid();})){app.exit(136);return;}
  const auto deepUri=address->text();if(!deepUri.endsWith("/sub/deep")){app.exit(137);return;}
@@ -5047,7 +5123,7 @@ if(app.arguments().contains("--trash-activation-test"))QTimer::singleShot(1500,&
  bool headerSeen=false,headerValid=false;QTimer::singleShot(0,&w,[&]{for(auto*widget:QApplication::topLevelWidgets())if(auto*m=qobject_cast<QMenu*>(widget);m&&m->isVisible()){auto a=m->actions();if(a.size()==4){headerSeen=true;headerValid=!a[0]->isEnabled()&&a[0]->isChecked()&&a[1]->isEnabled();a[1]->trigger();}m->close();break;}});
  v->header()->customContextMenuRequested(QPoint(20,8));
  if(!headerSeen||!headerValid||v->isColumnHidden(0)||!v->isColumnHidden(1)||!(QSettings("ItsMeSamey","myfm").value("trashHiddenColumns").toInt()&2)){app.exit(85);return;}
- fprintf(stderr,"TRASH_ACTIVATION PASS nested read-only routes, history/selection, symlink refusal, root invalidation, top-level preview and columns\n");app.exit(0);
+ fprintf(stderr,"TRASH_ACTIVATION PASS nested read-only routes, full-row Back/Up restoration, history/selection, symlink refusal, root invalidation, top-level preview and columns\n");app.exit(0);
 });
 if(app.arguments().contains("--trash-ui-test"))QTimer::singleShot(1500,&w,[&]{
  auto dir=QDir(app.arguments().value(1)).canonicalPath();
