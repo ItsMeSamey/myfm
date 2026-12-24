@@ -153,18 +153,34 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='archive-') as tmp:
  assert 'payload.zip' in scan(uri(tar));assert 'deep' in scan(uri(tar,'payload.zip')+'!/')
  # Drag export uses aggregate caller budgets and never publishes incomplete members.
  dragroot=d/'drag';dragroot.mkdir()
+ def stamp(path):
+  st=path.stat()
+  return ':'.join(map(str,(st.st_dev,st.st_ino,st.st_ctime_ns//10**9,st.st_ctime_ns%10**9,st.st_size,st.st_mtime_ns//10**9,st.st_mtime_ns%10**9)))
+ selected_stamp=stamp(outer)
  f=dragroot/'nested.txt'
- assert command('archive-export',nested+enc('deep/nested.txt'),f,'file',12,1).stdout.strip()==b'12 1'
+ assert command('archive-export',nested+enc('deep/nested.txt'),f,'file',12,1,selected_stamp).stdout.strip()==b'12 1'
  assert f.read_bytes()==b'nested hello'
- assert command('archive-export',nested+enc('deep/nested.txt'),dragroot/'too-small','file',11,1,check=False).returncode!=0
+ assert command('archive-export',nested+enc('deep/nested.txt'),dragroot/'too-small','file',11,1,selected_stamp,check=False).returncode!=0
  assert not (dragroot/'too-small').exists()
  folder=dragroot/'deep'
- assert command('archive-export',nested+enc('deep'),folder,'directory',12,2).stdout.strip()==b'12 2'
+ assert command('archive-export',nested+enc('deep'),folder,'directory',12,2,selected_stamp).stdout.strip()==b'12 2'
  assert (folder/'nested.txt').read_bytes()==b'nested hello'
- assert command('archive-export',nested+enc('deep'),dragroot/'nodes','directory',12,1,check=False).returncode!=0
+ assert command('archive-export',nested+enc('deep'),dragroot/'nodes','directory',12,1,selected_stamp,check=False).returncode!=0
  assert not (dragroot/'nodes').exists()
- assert command('archive-export',nested+enc('deep'),dragroot/'bytes','directory',11,10,check=False).returncode!=0
+ assert command('archive-export',nested+enc('deep'),dragroot/'bytes','directory',11,10,selected_stamp,check=False).returncode!=0
  assert not (dragroot/'bytes').exists()
+ # A replacement archive at the same path cannot satisfy the selected stamp.
+ chosen=d/'chosen.zip'
+ chosen.write_bytes(outer.read_bytes())
+ old_stamp=stamp(chosen)
+ replacement=d/'replacement.zip';replacement.write_bytes(outer.read_bytes());replacement.replace(chosen)
+ selected_nested=uri(chosen,'dir/inner.zip')+'!/'
+ for member,kind in [('deep/nested.txt','file'),('deep','directory')]:
+  target=dragroot/('stale-'+kind)
+  result=command('archive-export',selected_nested+enc(member),target,kind,100,10,old_stamp,check=False)
+  assert result.returncode!=0 and b'changed' in result.stderr and not target.exists()
+  assert command('archive-export',selected_nested+enc(member),target,kind,100,10,stamp(chosen)).returncode==0
+
  # Compression output format and no-overwrite publication.
  src=d/'src';src.mkdir();(src/'file.txt').write_text('abc')
  for suffix in ('.zip','.tar.gz','.tar.xz','.tar','.tar.zst','.tar.bz2','.xz'):

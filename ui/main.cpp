@@ -982,6 +982,9 @@ class Window:public QMainWindow{
   }
   if(items.isEmpty())return;
   const auto archiveRows=archiveSelectionPayload();if(archiveRows.isEmpty())return;
+  QHash<QString,QString> identities;
+  for(const auto&row:archiveRows){const auto object=row.toObject();identities.insert(object["uri"].toString(),object["identity"].toString());}
+  for(auto&item:items){item.identity=identities.value(item.uri);if(item.identity.isEmpty()){showOperationError("Archive selection changed");return;}}
   const auto archivePayload=QJsonDocument(archiveRows).toJson(QJsonDocument::Compact);
   auto lease=DragLeases::instance()->begin(core);
   if(!lease){showOperationError("Archive drag storage is busy or full; use Extract for large transfers");return;}

@@ -822,13 +822,14 @@ fn staging_in(parent: &Path) -> Result<Stage, String> {
 }
 
 pub fn member(uri: &str, dest: &Path) -> Result<(), String> {
-    member_limited(uri, dest, MAX_MEMBER_BYTES).map(|_| ())
+    member_limited(uri, dest, MAX_MEMBER_BYTES, None).map(|_| ())
 }
-fn member_limited(uri: &str, dest: &Path, budget: u64) -> Result<u64, String> {
+fn member_limited(uri: &str, dest: &Path, budget: u64, expected: Option<&str>) -> Result<u64, String> {
     let dest = resolved_dest(dest)?;
     let dest = dest.as_path();
     let loc = parse(uri)?;
     let mut r = reader(&loc)?;
+    let source = export_source(&loc, &r, expected)?;
     let h = r.find(&loc.member)?;
     let stage = staging(dest)?;
     let limit = MAX_MEMBER_BYTES.min(budget).min(available(&fd_path(&stage.1)));
@@ -841,6 +842,7 @@ fn member_limited(uri: &str, dest: &Path, budget: u64) -> Result<u64, String> {
     r.unique_remaining(&loc.member)?;
     r.finish()?;
     check_cancel()?;
+    verify_export_source(&loc, expected, source.as_ref())?;
     stage.publish_entry(&stage.1,std::ffi::OsStr::new("member"),out,dest)?;
     Ok(bytes)
 }
@@ -848,7 +850,7 @@ pub fn extract(uri: &str, dest: &Path) -> Result<(), String> {
     extract_limited(uri, dest, MAX_EXTRACT_BYTES, usize::MAX).map(|_| ())
 }
 fn extract_limited(uri: &str, dest: &Path, budget: u64, node_budget: usize) -> Result<(u64, usize), String> {
-    extract_impl(uri, dest, budget, node_budget, false, false,None).map(|(bytes, nodes, _)| (bytes,nodes))
+    extract_impl(uri, dest, budget, node_budget, false, false,None,None).map(|(bytes, nodes, _)| (bytes,nodes))
 }
 
 fn archive_stem(name: &str) -> String {
@@ -868,6 +870,19 @@ fn reader_file(reader:&Reader)->Result<&File,String>{
     if let Some(nested)=&reader._source{return reader_file(&nested.parent);}
     Err("Missing archive source".into())
 }
+// Keep a duplicate of the actual outer reader descriptor across finish().
+fn export_source(loc:&Location, reader:&Reader, expected:Option<&str>) -> Result<Option<File>,String> {
+    let Some(expected)=expected else{return Ok(None);};
+    let pinned=reader_file(reader)?.try_clone().map_err(|e|e.to_string())?;
+    check_transfer_source(loc,expected,&pinned)?;
+    Ok(Some(pinned))
+}
+fn verify_export_source(loc:&Location, expected:Option<&str>, pinned:Option<&File>) -> Result<(),String> {
+    if let Some(expected)=expected {
+        check_transfer_source(loc,expected,pinned.ok_or("Missing archive export source")?)?;
+    }
+    Ok(())
+}
 fn reader_source(reader: &Reader) -> Result<fs::Metadata,String> {
     if let Some(file) = &reader._file {return file.metadata().map_err(|e| e.to_string());}
     if let Some(nested) = &reader._source {return reader_source(&nested.parent);}
@@ -875,12 +890,12 @@ fn reader_source(reader: &Reader) -> Result<fs::Metadata,String> {
 }
 
 pub fn extract_here(uri: &str, dest: &Path, trash: bool,expected:Option<&str>) -> Result<(),String> {
-    let (_,_,published) = extract_impl(uri,dest,MAX_EXTRACT_BYTES,usize::MAX,true,trash,expected)?;
+    let (_,_,published) = extract_impl(uri,dest,MAX_EXTRACT_BYTES,usize::MAX,true,trash,expected,None)?;
     println!("{}", published.display());
     Ok(())
 }
 
-fn extract_impl(uri: &str, dest: &Path, budget: u64, node_budget: usize, smart: bool, trash: bool,expected:Option<&str>) -> Result<(u64, usize, PathBuf), String> {
+fn extract_impl(uri: &str, dest: &Path, budget: u64, node_budget: usize, smart: bool, trash: bool,expected:Option<&str>,export_expected:Option<&str>) -> Result<(u64, usize, PathBuf), String> {
     let dest = if smart {dest.canonicalize().map_err(|e|e.to_string())?} else {resolved_dest(dest)?};
     let loc = parse(uri)?;
     // A destructive action is only meaningful for a real local archive,
@@ -895,6 +910,7 @@ fn extract_impl(uri: &str, dest: &Path, budget: u64, node_budget: usize, smart: 
         Some(identity)
     } else {None};
     let mut r = reader(&loc)?;
+    let export_reader = export_source(&loc, &r, export_expected)?;
     let source_signature = if smart {Some(file_signature(&reader_source(&r)?))} else {None};
     if trash_identity.as_ref().is_some_and(|expected|
         crate::undo::identity(&loc.outer).as_ref() != Ok(expected)) {
@@ -994,6 +1010,7 @@ fn extract_impl(uri: &str, dest: &Path, budget: u64, node_budget: usize, smart: 
             dest.join(archive_stem(name))
         }
     }else{dest};
+    verify_export_source(&loc, export_expected, export_reader.as_ref())?;
     let published=stage.publish_entry(&stage.1,std::ffi::OsStr::new("contents"),root,&to)?;
     finish_extraction(initial-remaining,nodes,published,&loc,trash_identity.as_deref())
 }
@@ -1133,13 +1150,13 @@ pub fn transfer_paste(dest: &Path, rows: &[String]) -> Result<(), String> {
 
 // A drag only promises a local, read-only copy. Bound the entire group at the
 // caller and enforce both byte and entry budgets for every publication here.
-pub fn export(uri: &str, dest: &Path, kind: &str, bytes: u64, nodes: usize) -> Result<(), String> {
+pub fn export(uri: &str, dest: &Path, kind: &str, bytes: u64, nodes: usize, expected: &str) -> Result<(), String> {
     let bytes = bytes.min(512 * 1024 * 1024);
     let nodes = nodes.min(10_000);
     if nodes == 0 { return Err("Archive export entry limit reached".into()); }
     let (written, count) = match kind {
-        "file" => (member_limited(uri, dest, bytes)?, 1),
-        "directory" => extract_limited(uri, dest, bytes, nodes)?,
+        "file" => (member_limited(uri, dest, bytes, Some(expected))?, 1),
+        "directory" => {let (bytes,nodes,_) = extract_impl(uri,dest,bytes,nodes,false,false,None,Some(expected))?; (bytes,nodes)},
         _ => return Err("Invalid archive export kind".into()),
     };
     println!("{written} {count}");

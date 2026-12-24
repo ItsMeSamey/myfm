@@ -187,7 +187,7 @@ public:
         QTimer::singleShot(std::chrono::minutes(30),this,[this,lease]()mutable{const auto bytes=lease->used;const auto nodes=lease->nodes;retained.removeOne(lease);clean(std::move(lease),bytes,nodes);});
     }
 };
-struct ArchiveDragItem { QString uri,name; bool directory=false; };
+struct ArchiveDragItem { QString uri,name; bool directory=false; QString identity; };
 class ArchiveDragJob final : public QObject {
     QString core;
     QList<ArchiveDragItem> items;
@@ -213,7 +213,7 @@ class ArchiveDragJob final : public QObject {
         const auto&item=items.at(next);
         const auto dest=lease->dir.filePath(item.name);
         worker.start(core,{"archive-export",item.uri,dest,item.directory?"directory":"file",
-            QString::number(lease->budget-lease->used),QString::number(lease->nodeBudget-lease->nodes)});
+            QString::number(lease->budget-lease->used),QString::number(lease->nodeBudget-lease->nodes),item.identity});
     }
 public:
     ArchiveDragJob(QString program,QList<ArchiveDragItem> exports,std::shared_ptr<DragLease> storage,
