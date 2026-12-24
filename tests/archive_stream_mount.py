@@ -125,6 +125,7 @@ try:
     os.close(dirfd); dirfd = None
     assert proc.wait(timeout=10) == 0, proc.stderr.read()
     report = proc.stderr.read().decode()
+    assert "STREAM_RETIRE handles=0" in report, report
     line = next(line for line in report.splitlines() if line.startswith("STREAM_WORK "))
     work = dict(item.split("=") for item in line.split()[1:])
     print("Native archive member work:", work)
@@ -156,7 +157,17 @@ finally:
                 proc.kill()
                 proc.wait()
     # Never recursively clean a mount that failed to retire.
-    if not os.path.ismount(mount):
+    if proc and proc.returncode:
+        print("Native helper stderr on failure:", proc.stderr.read().decode(errors="replace"), file=sys.stderr)
+    def mounted():
+        # os.path.ismount can return false for a disconnected FUSE endpoint.
+        with open("/proc/self/mountinfo") as info:
+            return any(line.split(" - ",1)[0].split()[4] == str(mount) for line in info)
+    if mounted():
+        # This process already proved a private user/mount/PID namespace;
+        # unmount only the exact fixture mount, never a user mount.
+        subprocess.run(["fusermount3", "-u", "--", str(mount)], check=False, timeout=10)
+    if not mounted():
         shutil.rmtree(fixture)
     else:
-        raise RuntimeError(f"Private test mount retained for manual cleanup: {mount}")
+        print(f"Private fixture mount retained until namespace exit: {mount}", file=sys.stderr)
