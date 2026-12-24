@@ -10,7 +10,8 @@ bad_receipt = os.environ.get("MYFM_MTP_RW_TEST_BAD_RECEIPT") == "1"
 tree_mode = os.environ.get("MYFM_MTP_TREE_UI_TEST") == "1"
 tree_fail = os.environ.get("MYFM_MTP_TREE_UI_FAIL") == "1"
 nav_mode = os.environ.get("MYFM_MTP_NAV_TEST") == "1"
-endpoint = "mtp:/99/1"
+nav_fail = os.environ.get("MYFM_MTP_NAV_FAIL_TEST", "")
+endpoint = "mtp:/99/2" if nav_fail=="other" and sys.argv[1:]==["mtp-session","mtp:/99/2"] else "mtp:/99/1"
 writable = endpoint + "/3"
 owned = writable + "/4"
 readonly = endpoint + "/5"
@@ -79,7 +80,7 @@ next_ticket = 100
 latest = None
 tickets = {}
 tree_plan = None
-audit(op="open")
+audit(op="open",endpoint=endpoint)
 frame(0, 0)
 try:
     for line in sys.stdin:
@@ -160,6 +161,8 @@ try:
                 audit(**event,result="rejected");frame(request,1,b"stale object");continue
             name,data,flags=entries[obj]
             if op=="get":
+                if nav_fail and endpoint=="mtp:/99/1":
+                    audit(**event,result="transport-lost");time.sleep(.35);sys.exit(0)
                 if nav_mode:time.sleep(.45)
                 assert not flags&1 and token is not None, event
                 dest=local(path);stage=local(req["stage"])
