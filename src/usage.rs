@@ -60,6 +60,12 @@ pub fn scan(root: &Path) -> io::Result<()> {
                 message,
                 ..
             }) => {
+                // Keep legacy terminal records for known partial rows, but
+                // preserve failure status for an incomplete scan.
+                for row in rows.values() {
+                    emit(&mut out, row, true)?;
+                }
+                out.flush()?;
                 return Err(io::Error::other(
                     message.unwrap_or_else(|| "disk usage incomplete".into()),
                 ));
