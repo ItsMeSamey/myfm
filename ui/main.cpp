@@ -1,4 +1,5 @@
 #include <limits>
+#include <cerrno>
 #include <QtWidgets>
 #include <QtConcurrent>
 #include <QtEndian>
@@ -206,7 +207,7 @@ public:
   auto flags=QAbstractTableModel::flags(i);
   if(i.isValid()&&mutationAllowed&&!trashBrowsePath(basePath)){
    flags|=Qt::ItemIsEditable;
-   if(safe(i.row())&&(basePath.startsWith('/')||archivePath(basePath)||(basePath.startsWith("mtp:/")&&basePath.count('/')>=3&&!dir(i.row()))))flags|=Qt::ItemIsDragEnabled;
+   if(safe(i.row())&&(basePath.startsWith('/')||archivePath(basePath)||(basePath.startsWith("mtp:/")&&basePath.count('/')>=3)))flags|=Qt::ItemIsDragEnabled;
   }
   return flags;
  }
@@ -1472,13 +1473,14 @@ public:
   if(safeItem){if(model.dir(index.row())){const auto target=mtpChildFolder(index.row());if(!target.isEmpty())add(&menu,"Open in New Tab","tab-new","",[this,target]{addTab(target);});}else add(&menu,"Open","document-open","",[this,index]{activate(index);});menu.addSeparator();}
   if(writable&&!item){auto*create=menu.addMenu(menuIcon("list-add",QStyle::SP_FileDialogNewFolder),"Create New");add(create,"Folder","folder-new","Ctrl+Shift+N",[this]{operation("mkdir");});}
   if(safeItem&&!mtpStorage(path).isEmpty()){
-   const auto files=mtpSelectionRows(false,false),movable=mtpSelectionRows(false,true);
-   auto*cutAction=add(&menu,"Cut","edit-cut","Ctrl+X",[this]{operation("cut");});cutAction->setEnabled(mtpMoveRows(movable));cutAction->setToolTip("Moving requires regular files with known sizes and delete access");
-   auto*copyAction=add(&menu,"Copy","edit-copy","Ctrl+C",[this]{operation("copy");});copyAction->setEnabled(!files.isEmpty());copyAction->setToolTip("Device folder transfer is not yet supported");
+   const auto files=mtpSelectionRows(true,false),movable=mtpSelectionRows(false,true);
+   auto*cutAction=add(&menu,"Cut","edit-cut","Ctrl+X",[this]{operation("cut");});cutAction->setEnabled(mtpMoveRows(movable));cutAction->setToolTip("Moving requires regular files with known sizes and delete access. Copy folders, then separately confirm deletion.");
+   auto*copyAction=add(&menu,"Copy","edit-copy","Ctrl+C",[this]{operation("copy");});copyAction->setEnabled(!files.isEmpty());copyAction->setToolTip("Copy device files or complete folder trees");
   }
   if(compatiblePaste(path,QApplication::clipboard()->mimeData()))add(&menu,"Paste","edit-paste","Ctrl+V",[this]{operation("paste");});
   if(writable&&safeItem&&mtpSelectionRows(true,false).size()==1)add(&menu,"Rename","edit-rename","F2",[this]{operation("rename");});
-  if(writable&&!item)add(&menu,"Upload Files…","document-import","",[this]{const auto source=path;const auto gen=generation;auto files=QFileDialog::getOpenFileNames(this,"Upload regular files",QDir::homePath());if(path==source&&generation==gen&&!files.isEmpty())uploadMtpFiles(source,files);});
+  if(writable&&!item){add(&menu,"Upload Files…","document-import","",[this]{const auto source=path;const auto gen=generation;auto files=QFileDialog::getOpenFileNames(this,"Upload files",QDir::homePath());if(path==source&&generation==gen&&!files.isEmpty())uploadMtpFiles(source,files);});
+   add(&menu,"Upload Folder…","folder-open","",[this]{const auto source=path;const auto gen=generation;auto folder=QFileDialog::getExistingDirectory(this,"Upload folder",QDir::homePath());if(path==source&&generation==gen&&!folder.isEmpty())uploadMtpFiles(source,{folder});});}
   if(safeItem&&!mtpSelectionRows(true,true).isEmpty()){menu.addSeparator();add(&menu,"Delete permanently…","edit-delete","Delete",[this]{operation("delete");});}
   if(!menu.actions().isEmpty())menu.exec(v->viewport()->mapToGlobal(point));return;
  }
@@ -1688,7 +1690,7 @@ protected:
 }if(!stableRows()&&((grid&&obj==grid->viewport())||(list&&obj==list->viewport()))&&(event->type()==QEvent::MouseButtonPress||event->type()==QEvent::MouseButtonRelease||event->type()==QEvent::MouseButtonDblClick||event->type()==QEvent::DragEnter||event->type()==QEvent::DragMove||event->type()==QEvent::Drop||event->type()==QEvent::KeyPress)){event->ignore();return true;}if(obj==crumbs&&event->type()==QEvent::MouseButtonRelease&&static_cast<QMouseEvent*>(event)->button()==Qt::LeftButton){editLocation();return true;}if(grid&&obj==grid->viewport()&&event->type()==QEvent::Hide)cancelArchiveDrag();if(grid&&obj==grid->viewport()&&(event->type()==QEvent::Leave||event->type()==QEvent::Hide||event->type()==QEvent::Wheel))hideHover();if(obj&&obj->objectName()=="newFolderEditor"&&event->type()==QEvent::KeyPress&&static_cast<QKeyEvent*>(event)->key()==Qt::Key_Escape){auto*editor=static_cast<QWidget*>(obj);editor->parentWidget()->deleteLater();grid->setFocus();return true;}if(grid&&obj==grid->viewport()&&event->type()==QEvent::Resize){hideHover();queueGridLayout(true);}if(grid&&obj==grid->viewport()&&event->type()==QEvent::Show&&layoutDirty)queueGridLayout();if(grid&&obj==grid&&gridDelegate&&(event->type()==QEvent::FontChange||event->type()==QEvent::ApplicationFontChange||event->type()==QEvent::StyleChange)){gridDelegate->invalidateLayout();queueGridLayout();}if(grid&&obj==grid->viewport()&&event->type()==QEvent::ToolTip){QToolTip::hideText();return true;}if(address&&obj==address){if(event->type()==QEvent::KeyPress&&static_cast<QKeyEvent*>(event)->key()==Qt::Key_Escape){cancelLocationEdit(true);return true;}if(event->type()==QEvent::FocusOut&&static_cast<QFocusEvent*>(event)->reason()!=Qt::PopupFocusReason)cancelLocationEdit();}if(event->type()==QEvent::MouseButtonRelease){auto*e=static_cast<QMouseEvent*>(event);if(e->button()==Qt::MiddleButton){if(tabs&&obj==tabs){int index=tabs->tabAt(e->position().toPoint());if(index>=0){closeTab(index);return true;}}if(grid&&obj==grid->viewport()&&(path.startsWith('/')||archivePath(path)||trashBrowsePath(path)||path.startsWith("mtp:/"))){auto i=grid->indexAt(e->position().toPoint());if(i.isValid()&&model.safe(i.row())&&model.dir(i.row())){addTab(path.startsWith("mtp:/")?mtpChildFolder(i.row()):trashBrowsePath(path)?trashBrowseChild(path,model.file(i.row())):archivePath(path)?archiveChild(path,model.file(i.row())):QDir(path).filePath(model.file(i.row())));return true;}}if(side&&obj==side->viewport()){auto*i=side->itemAt(e->position().toPoint());if(i){auto p=i->data(0,Qt::UserRole).toString();if(!p.isEmpty()){addTab(p);return true;}}}}}if(grid&&obj==grid->viewport()&&event->type()==QEvent::Wheel){auto*e=static_cast<QWheelEvent*>(event);if(e->modifiers()&Qt::ControlModifier){int delta=e->angleDelta().y();if(delta){int size=qBound(24,grid->iconSize().width()+(delta>0?8:-8),160);if(size!=grid->iconSize().width()){grid->setIconSize(QSize(size,size));gridDelegate->invalidateLayout();grid->doItemsLayout();gestureCurrent.icon=size;queueGestureSettings();grid->viewport()->update();}}e->accept();return true;}}if(grid&&obj==grid->viewport()&&path.startsWith("mtp:/")&&(event->type()==QEvent::DragEnter||event->type()==QEvent::DragMove||event->type()==QEvent::Drop||event->type()==QEvent::DragLeave)){
  if(event->type()==QEvent::DragLeave){gridDelegate->setDropTarget({});return true;}auto*e=static_cast<QDropEvent*>(event);const auto i=grid->indexAt(e->position().toPoint());const auto child=i.isValid()?mtpChildFolder(i.row()):QString();const auto dest=child.isEmpty()?path:child;const auto*m=e->mimeData();
  if(!mtpValidDestination(dest)||!m->hasUrls()||m->hasFormat(archiveClipboardMime)||m->hasFormat(trashClipboardMime)||m->hasFormat(mtpClipboardMime)){e->ignore();return true;}
- if(event->type()==QEvent::Drop){gridDelegate->setDropTarget({});auto files=localClipboardFiles(m,true);if(files.isEmpty()){showOperationError("Only local regular files can be uploaded; folder transfers are not yet supported");e->ignore();return true;}uploadMtpFiles(dest,files);}else gridDelegate->setDropTarget(child.isEmpty()?QModelIndex():i);
+ if(event->type()==QEvent::Drop){gridDelegate->setDropTarget({});auto files=localClipboardFiles(m,true);if(files.isEmpty()){showOperationError("Upload local files or folders; symlinks and special files are not supported");e->ignore();return true;}uploadMtpFiles(dest,files);}else gridDelegate->setDropTarget(child.isEmpty()?QModelIndex():i);
  e->setDropAction(Qt::CopyAction);e->accept();return true;
  }if(side&&obj==side->viewport()&&(event->type()==QEvent::DragEnter||event->type()==QEvent::DragMove||event->type()==QEvent::Drop)){
  auto*e=static_cast<QDropEvent*>(event);if(e->mimeData()->hasFormat(mtpClipboardMime)){const auto payload=e->mimeData()->data(mtpClipboardMime);auto*i=side->itemAt(e->position().toPoint());const auto dest=i?i->data(0,Qt::UserRole).toString():QString();if(!mtpBusy&&!admittedMtpPayload(payload).isEmpty()&&dest.startsWith('/')){if(event->type()==QEvent::Drop)downloadMtpPayload(payload,dest,true);e->setDropAction(Qt::CopyAction);e->accept();}else e->ignore();return true;}e->ignore();return true;
@@ -1709,7 +1711,7 @@ public:
   auto at=[&](const QString&uri){return path==uri&&stableRows()&&!mtpBusy&&(!uri.startsWith("mtp:/")||mtpListed());};
   auto go=[&](const QString&uri){navigate(uri,true,true);return until([&]{return at(uri);});};
   auto bytes=[&](const QString&name){QFile file(QDir(local).filePath(name));return file.open(QIODevice::ReadOnly)?file.readAll():QByteArray();};
-  auto approve=[&](QTimer&timer,const QString&title){timer.setInterval(10);connect(&timer,&QTimer::timeout,this,[title]{if(auto*d=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());d&&d->windowTitle()==title)if(auto*b=d->button(QMessageBox::Yes))b->click();});timer.start();};
+  auto approve=[&](QTimer&timer,const QString&title){timer.setInterval(10);connect(&timer,&QTimer::timeout,this,[title]{if(auto*d=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());d&&(d->windowTitle()==title||(title=="Delete permanently"&&d->windowTitle()=="Delete device folder permanently")))if(auto*b=d->button(QMessageBox::Yes))b->click();});timer.start();};
   auto nameDialog=[&](const QString&name){QTimer::singleShot(0,this,[name]{if(auto*d=qobject_cast<QInputDialog*>(QApplication::activeModalWidget())){d->setTextValue(name);d->accept();}});};
   const QString mount="mtp:/99/1",storage=mount+"/3",folder=storage+"/4";
   if(!until([&]{return at(mount)&&find("Storage").isValid();}))return 322;
@@ -1737,6 +1739,51 @@ public:
   if(compatiblePaste(path,QApplication::clipboard()->mimeData())||mtpValidDestination(path)||!select({"protected.txt"})||!mtpSelectionRows(true,true).isEmpty())return 343;
   operation("mkdir");if(mtpBusy||mtp->token()!=session)return 344;
   fprintf(stderr,"MYFM_MTP_RW_UI_OK receipt=%s\n",bad?"refused":"verified");return 0;
+ }
+ int mtpTreeUiFixture(){
+  const auto root=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath();
+  const auto scratch=QDir(qEnvironmentVariable("MYFM_MTP_RW_TEST_DIR")).canonicalPath();
+  if(root.isEmpty()||scratch.isEmpty()||!scratch.startsWith(root+"/")||QFileInfo(core).canonicalFilePath()!=root+"/target/release/myfm-core"||QCoreApplication::arguments().value(1)!="mtp:/99/1")return 345;
+  const auto local=QDir(scratch).filePath("download");if(!QFileInfo(local).isDir())return 346;
+  auto until=[&](auto predicate){QElapsedTimer elapsed;elapsed.start();while(!predicate()&&elapsed.elapsed()<6000){QEventLoop wait;QTimer::singleShot(10,&wait,&QEventLoop::quit);wait.exec();}return predicate();};
+  auto find=[&](const QString&name){auto rows=model.match(model.index(0,0),Qt::DisplayRole,name,1,Qt::MatchExactly);return rows.isEmpty()?QModelIndex():rows.first();};
+  auto select=[&](const QStringList&names){grid->selectionModel()->clearSelection();for(const auto&name:names){auto i=find(name);if(!i.isValid())return false;grid->selectionModel()->setCurrentIndex(i,QItemSelectionModel::NoUpdate);grid->selectionModel()->select(i,QItemSelectionModel::Select);}return !names.isEmpty();};
+  auto at=[&](const QString&uri){return path==uri&&stableRows()&&!mtpBusy&&(!uri.startsWith("mtp:/")||mtpListed());};
+  auto go=[&](const QString&uri){navigate(uri,true,true);return until([&]{return at(uri);});};
+  auto bytes=[&](const QString&name){QFile file(QDir(local).filePath(name));return file.open(QIODevice::ReadOnly)?file.readAll():QByteArray();};
+  auto noStage=[&]{return QDir(local).entryList({".myfm-mtp-*"},QDir::Dirs|QDir::Hidden|QDir::NoDotAndDotDot).isEmpty();};
+  const QString mount="mtp:/99/1",storage=mount+"/3",folder=storage+"/4";
+  if(!until([&]{return at(mount)&&find("Storage").isValid();}))return 347;
+  activate(find("Storage"));if(!until([&]{return at(storage)&&find("Owned").isValid();}))return 348;
+  activate(find("Owned"));if(!until([&]{return at(folder)&&find("RemoteTree").isValid()&&find("alpha.txt").isValid();}))return 349;
+  const auto session=mtp->token();
+  QApplication::clipboard()->clear();if(!select({"RemoteTree"}))return 350;operation("cut");
+  if(mtpBusy||!ownedMtpClipboard.isEmpty())return 351;
+  if(!select({"RemoteTree","alpha.txt"}))return 352;operation("copy");
+  if(!until([&]{return !mtpBusy&&!ownedMtpClipboard.isEmpty();})||!go(local)||!compatiblePaste(path,QApplication::clipboard()->mimeData()))return 353;
+  operation("paste");if(!until([&]{return !mtpBusy&&noStage();}))return 354;
+  const bool failed=qEnvironmentVariableIntValue("MYFM_MTP_TREE_UI_FAIL")!=0;
+  if(failed){if(QFileInfo::exists(QDir(local).filePath("RemoteTree"))||!go(folder)||!find("RemoteTree").isValid()||!find("alpha.txt").isValid())return 355;fprintf(stderr,"MYFM_MTP_TREE_UI_FAIL_OK\n");return 0;}
+  if(bytes("RemoteTree/nested/child.txt")!="tree-child"||bytes("RemoteTree/top.txt")!="top"||bytes("alpha.txt")!="alpha"||!QFileInfo(QDir(local).filePath("RemoteTree/EmptyInside")).isDir())return 356;
+  if(!go(folder)||mtp->token()!=session)return 357;
+  auto*m=new QMimeData;m->setUrls({QUrl::fromLocalFile(QDir(scratch).filePath("upload-tree")),QUrl::fromLocalFile(QDir(scratch).filePath("upload-single.txt"))});QApplication::clipboard()->setMimeData(m);
+  if(!compatiblePaste(path,m))return 358;operation("paste");
+  if(!until([&]{return at(folder)&&find("upload-tree").isValid()&&find("upload-single.txt").isValid();}))return 359;
+  auto remove=[&](bool approveTree){if(!select({"RemoteTree","alpha.txt"}))return false;
+   bool sawPlan=false,validPlan=false;QTimer answer;answer.setInterval(10);connect(&answer,&QTimer::timeout,this,[&]{
+    auto*d=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());if(!d)return;
+    if(d->windowTitle()=="Delete permanently"){if(auto*b=d->button(QMessageBox::Yes))b->click();return;}
+    if(d->windowTitle()=="Delete device folder permanently"){
+     sawPlan=true;const auto content=d->text();validPlan=content.contains("RemoteTree")&&content.contains("2 file(s)")&&content.contains("3 folder(s)")&&content.contains("13 known bytes");
+     if(auto*b=d->button(approveTree&&validPlan?QMessageBox::Yes:QMessageBox::Cancel))b->click();
+    }
+   });answer.start();operation("delete");
+   const bool finished=until([&]{return at(folder)&&sawPlan&&(approveTree?(!find("RemoteTree").isValid()&&!find("alpha.txt").isValid()):(find("RemoteTree").isValid()&&find("alpha.txt").isValid()));});
+   return finished&&validPlan;
+  };
+  if(!remove(false))return 360;if(!remove(true))return 361;
+  if(mtp->token()!=session||!find("upload-tree").isValid()||!find("upload-single.txt").isValid())return 362;
+  fprintf(stderr,"MYFM_MTP_TREE_UI_OK\n");return 0;
  }
  void openWithFixture(const QStringList& files){openWith(files);}
  void openPropertiesFixture(const QString& file){showProperties(file);}
@@ -1916,7 +1963,7 @@ if(app.arguments().contains("--rename-ui-test")){
  if(!file.open(QIODevice::WriteOnly|QIODevice::NewOnly))return 13;
  file.write("inline rename acceptance");
 }
-if(app.arguments().contains("--mtp-rw-ui-test")){
+if(app.arguments().contains("--mtp-rw-ui-test")||app.arguments().contains("--mtp-tree-ui-test")){
  const auto root=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath();
  const auto scratch=QDir(qEnvironmentVariable("MYFM_MTP_RW_TEST_DIR")).canonicalPath();
  QFile mock(root+"/target/release/myfm-core");
@@ -2404,6 +2451,7 @@ if(app.arguments().contains("--archive-extract-ui-test")){
  });timer->start();
 }
 if(app.arguments().contains("--mtp-rw-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpRwFixture());});
+if(app.arguments().contains("--mtp-tree-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpTreeUiFixture());});
 if(app.arguments().contains("--archive-ui-test")){
  auto*timer=new QTimer(&w);timer->setInterval(25);auto start=std::make_shared<QElapsedTimer>();start->start();auto step=std::make_shared<int>(0);auto mtpLast=std::make_shared<QString>();
  QObject::connect(timer,&QTimer::timeout,&w,[&,timer,start,step,mtpLast]{

@@ -9,8 +9,25 @@
  QByteArray ownedMtpClipboard,ownedMtpDrag;
  QJsonArray mtpDeferredRelease;
  struct MtpRowsWork{QString token,origin;quint64 generation=0;QJsonArray rows;int next=0;};
- struct MtpGetWork{QString token,dest;QJsonArray rows;int next=0;bool moving=false;QByteArray payload;};
- struct MtpPutWork{QString token,dest;QStringList paths;int next=0;};
+ struct MtpGetWork{QString token,dest;QJsonArray rows;int next=0;quint64 files=0,folders=0;bool moving=false;QByteArray payload;};
+ struct MtpPutWork{QString token,dest;QStringList paths;QList<bool> directories;int next=0;quint64 files=0,folders=0;};
+ struct MtpTreeCounts{quint64 files=0,folders=0,bytes=0,unknown=0;};
+ struct MtpDeleteWork{QString token;QJsonArray rows;QList<int> order;int preflight=0,next=0,planRow=-1;QString planToken;MtpTreeCounts planCounts,total;bool attempted=false;};
+ static std::optional<MtpTreeCounts> mtpTreeCounts(const QJsonObject&o){
+  const auto f=o["files"].toInteger(-1),d=o["folders"].toInteger(-1),b=o["bytes"].toInteger(-1),u=o["unknownSizes"].toInteger(-1);
+  if(f<0||d<1||b<0||u<0||u>f||f>100000||d>100000||f+d>100000)return {};
+  return MtpTreeCounts{quint64(f),quint64(d),quint64(b),quint64(u)};
+ }
+ static bool addMtpCounts(MtpTreeCounts&to,const MtpTreeCounts&from){
+  constexpr auto max=quint64(std::numeric_limits<qint64>::max());
+  if(from.files>max-to.files||from.folders>max-to.folders||from.bytes>max-to.bytes||from.unknown>max-to.unknown)return false;
+  to.files+=from.files;to.folders+=from.folders;to.bytes+=from.bytes;to.unknown+=from.unknown;return true;
+ }
+ static QString mtpCountText(const MtpTreeCounts&counts){
+  return QString("%1 file(s), %2 folder(s), %3 known bytes (%4 unknown file sizes)").arg(counts.files).arg(counts.folders).arg(counts.bytes).arg(counts.unknown);
+ }
+ static QString mtpPlanToken(const QJsonObject&o){bool ok=false;const auto n=o["token"].toString().toULongLong(&ok);return ok&&n?QString::number(n):QString();}
+
  static bool mtpName(const QString&n){return !n.isEmpty()&&n!="."&&n!=".."&&!n.contains('/')&&!n.contains(QChar(0));}
  static QString mtpStorage(const QString&uri){const auto p=uri.split('/');return p.size()>=4?p.mid(0,4).join('/'):QString();}
  bool mtpListed()const{return !mtpBusy&&stableRows()&&mtp&&!mtp->busy()&&!mtp->token().isEmpty()&&mtpListingToken==mtp->token()&&mtpListingPath==path&&path.startsWith("mtp:/");}
@@ -81,17 +98,17 @@
   if(rows.isEmpty()||!beginMtpWork())return;auto work=std::make_shared<MtpRowsWork>();work->token=mtp->token();work->origin=path;work->generation=generation;work->rows=std::move(rows);pinMtpNext(work,done);
  }
  void copyMtpSelection(bool moving){
-  auto rows=mtpSelectionRows(false,moving);if(rows.isEmpty()||(moving&&!mtpMoveRows(rows))){showOperationError("Select supported device files; moving requires known sizes and delete access");return;}
+  auto rows=mtpSelectionRows(!moving,moving);if(rows.isEmpty()||(moving&&!mtpMoveRows(rows))){showOperationError("Select device files or folders to copy; moving requires regular files with known sizes and delete access");return;}
   const auto request=clipboardGeneration;
   pinMtpRows(rows,[this,moving,request](QString token,QJsonArray rows){
    if(request!=clipboardGeneration){releaseMtpRows(token,rows);endMtpWork();return;}
    const auto old=QJsonDocument::fromJson(ownedMtpClipboard).object();releaseMtpRows(old["session"].toString(),old["rows"].toArray());
    ownedMtpClipboard=mtpPayload(token,rows,moving);auto*m=new QMimeData;m->setData(mtpClipboardMime,ownedMtpClipboard);m->setData("application/x-kde-cutselection",moving?"1":"0");clipboardPaths.clear();copied.clear();cut=moving;QApplication::clipboard()->setMimeData(m);
-   endMtpWork(false,{},QString("%1 %2 device file(s)").arg(moving?"Cut":"Copied").arg(rows.size()));
+   endMtpWork(false,{},QString("%1 %2 device item(s)").arg(moving?"Cut":"Copied").arg(rows.size()));
   });
  }
- static QStringList localClipboardFiles(const QMimeData*m,bool regular=false){
-  if(!m||!m->hasUrls())return {};QStringList result;QSet<QString> seen;for(const auto&url:m->urls()){const auto file=url.toLocalFile();if(!url.isLocalFile()||!file.startsWith('/')||file.contains(QChar(0)) )return {};if(regular){QFileInfo info(file);if(!info.isFile()||info.isSymLink())return {};}if(!seen.contains(file)){seen.insert(file);result<<file;}if(regular&&result.size()>maxMtpItems)return {};}
+ static QStringList localClipboardFiles(const QMimeData*m,bool device=false){
+  if(!m||!m->hasUrls())return {};QStringList result;QSet<QString> seen;for(const auto&url:m->urls()){auto file=url.toLocalFile();if(!url.isLocalFile()||!file.startsWith('/')||file.contains(QChar(0)))return {};if(device){while(file.size()>1&&file.endsWith('/'))file.chop(1);QFileInfo info(file);if((!info.isFile()&&!info.isDir())||info.isSymLink()||!mtpName(info.fileName()))return {};}if(!seen.contains(file)){seen.insert(file);result<<file;}if(device&&result.size()>maxMtpItems)return {};}
   return result;
  }
  static bool clipboardMoving(const QMimeData*m){return m&&(m->data("application/x-kde-cutselection")=="1"||m->data("x-special/gnome-copied-files").startsWith("cut\n"));}
@@ -108,7 +125,7 @@
   invalidate(work->dest);if(usageSession)usageSession->invalidate(work->dest,true);
   if(path==work->dest)markDirectoryDirty();
   if(!error.isEmpty())error=QString("%1 — %2 of %3 complete; remaining sources were not removed").arg(error).arg(work->next).arg(work->rows.size());
-  const bool refreshDevice=work->moving;endMtpWork(refreshDevice,error,error.isEmpty()?QString("%1 %2 device file(s)").arg(work->moving?"Moved":"Downloaded").arg(work->next):QString());
+  const bool refreshDevice=work->moving;endMtpWork(refreshDevice,error,error.isEmpty()?QString("%1 %2 files and %3 folders (%4 selected items)").arg(work->moving?"Moved":"Downloaded").arg(work->files).arg(work->folders).arg(work->next):QString());
  }
  static QString mtpLocalIdentity(const QString&file){
   struct stat st{};if(::lstat(QFile::encodeName(file).constData(),&st)!=0||!S_ISREG(st.st_mode))return {};
@@ -120,50 +137,155 @@
   const auto row=work->rows[work->next].toObject();const auto name=row["name"].toString(),uri=row["uri"].toString(),ticket=row["ticket"].toString();
   if(!mtpName(name)||ticket.isEmpty()){finishMtpGet(work,"Invalid selected device file");return;}
   const auto dest=QDir(work->dest).filePath(name);
-  mtp->request("get",uri,dest,[this,work,row,uri,ticket,dest](QByteArray reply){
-   if(!work->moving){++work->next;mtpGetNext(work);return;}
+  const bool folder=row["folder"].toBool();
+  if(folder&&work->moving){finishMtpGet(work,"Folder moves are not supported");return;}
+  mtp->request(folder?"get-tree":"get",uri,dest,[this,work,row,uri,ticket,dest,folder](QByteArray reply){
+   if(!work->moving){
+    if(folder){auto counts=mtpTreeCounts(QJsonDocument::fromJson(reply).object());if(!counts){finishMtpGet(work,"Device returned an invalid folder completion report; verify the destination before retrying");return;}work->files+=counts->files;work->folders+=counts->folders;}
+    else ++work->files;
+    ++work->next;mtpGetNext(work);return;
+   }
    // Source removal is a separate checked operation, and only follows a
    // successful no-clobber copy whose published inode still matches its
    // native receipt. Unknown-size transfers can be copied, never moved.
    bool ok=false;const auto size=row["size"].toString().toULongLong(&ok);const auto receipt=QString::fromUtf8(reply).trimmed();
    if(!ok||!mtpKnownSize(size)||receipt.isEmpty()||mtpLocalIdentity(dest)!=receipt||receipt.split(':').value(4)!=QString::number(size)||mtp->token()!=work->token){finishMtpGet(work,"Copy retained; could not verify destination for source removal");return;}
-   mtp->request("delete",uri,{},[this,work](QByteArray){++work->next;mtpGetNext(work);},[this,work](QString error){finishMtpGet(work,"Copy retained; device source removal failed: "+error);},ticket);
+   mtp->request("delete",uri,{},[this,work](QByteArray){++work->files;++work->next;mtpGetNext(work);},[this,work](QString error){finishMtpGet(work,"Copy retained; device source removal failed: "+error);},ticket);
   },[this,work](QString error){finishMtpGet(work,error);},ticket);
  }
  void downloadMtpPayload(const QByteArray&data,const QString&dest,bool forceCopy=false){
   const auto admitted=admittedMtpPayload(data);if(admitted.isEmpty()||!dest.startsWith('/')||!QFileInfo(dest).isDir()){showOperationError("Device clipboard selection expired or incompatible destination");return;}
   const auto rows=admitted["rows"].toArray();const bool moving=!forceCopy&&admitted["moving"].toBool();
+  // Validate every top-level name and local collision before the first
+  // write. Individual tree requests then preflight all descendants and
+  // atomically publish complete roots; earlier completed roots are retained.
+  QSet<QString> names;for(const auto&v:rows){const auto row=v.toObject();const auto name=row["name"].toString();const auto key=name.toCaseFolded();
+   if(!mtpName(name)||row["ticket"].toString().isEmpty()||names.contains(key)){showOperationError("Device selection contains invalid or colliding destination names");return;}names.insert(key);
+   struct stat st{};const auto target=QFile::encodeName(QDir(dest).filePath(name));
+   if(::lstat(target.constData(),&st)==0||errno!=ENOENT){showOperationError("A download destination already exists or cannot be checked; choose another folder");return;}
+  }
   const auto requestGeneration=generation;const auto origin=path;
   if(moving){if(!mtpMoveRows(rows)){showOperationError("Cannot safely move this selection");return;}QMessageBox confirm(QMessageBox::Warning,"Move from device",QString("Copy %1 file(s) here and permanently remove their device originals only after verified downloads? Device deletion cannot be undone.").arg(rows.size()),QMessageBox::Yes|QMessageBox::Cancel,this);confirm.setDefaultButton(QMessageBox::Cancel);confirm.setTextFormat(Qt::PlainText);if(confirm.exec()!=QMessageBox::Yes||generation!=requestGeneration||path!=origin||admittedMtpPayload(data).isEmpty())return;}
   if(!beginMtpWork())return;auto work=std::make_shared<MtpGetWork>();work->token=admitted["session"].toString();work->dest=dest;work->rows=rows;work->moving=moving;work->payload=data;mtpGetNext(work);
  }
  void finishMtpPut(const std::shared_ptr<MtpPutWork>&work,QString error={}){
   if(!error.isEmpty())error=QString("%1 — %2 of %3 uploaded; unprocessed files were left unchanged").arg(error).arg(work->next).arg(work->paths.size());
-  endMtpWork(true,error,error.isEmpty()?QString("Uploaded %1 file(s)").arg(work->next):QString());
+  endMtpWork(true,error,error.isEmpty()?QString("Uploaded %1 files and %2 folders (%3 selected items)").arg(work->files).arg(work->folders).arg(work->next):QString());
+ }
+ static QString mtpUploadCollision(const QByteArray&raw,const QStringList&paths){
+  if(raw.size()<4)return "Invalid MTP destination listing";
+  const auto*p=reinterpret_cast<const uchar*>(raw.constData());const quint64 count=qFromLittleEndian<quint32>(p),base=4+32*count;
+  if(count>1000000||base>quint64(raw.size()))return "Invalid MTP destination listing";
+  QSet<QString> names;for(const auto&path:paths)names.insert(QFileInfo(path).fileName().toCaseFolded());
+  for(quint64 i=0;i<count;++i){const auto*entry=p+4+32*i;const quint64 offset=qFromLittleEndian<quint32>(entry+16),length=qFromLittleEndian<quint32>(entry+20);
+   if(offset>quint64(raw.size())-base||length>quint64(raw.size())-base-offset)return "Invalid MTP destination name";
+   if(names.contains(QString::fromUtf8(reinterpret_cast<const char*>(p+base+offset),qsizetype(length)).toCaseFolded()))return "A selected upload name already exists on the device";
+  }return {};
+ }
+ void mtpPutOne(const std::shared_ptr<MtpPutWork>&work){
+  if(shuttingDown)return;if(!mtp||mtp->token()!=work->token){finishMtpPut(work,"Device session expired");return;}
+  const bool folder=work->directories[work->next];mtp->request(folder?"put-tree":"put",work->dest,work->paths[work->next],[this,work,folder](QByteArray reply){
+   if(folder){auto counts=mtpTreeCounts(QJsonDocument::fromJson(reply).object());if(!counts){finishMtpPut(work,"Device returned an invalid folder completion report; refresh before retrying");return;}work->files+=counts->files;work->folders+=counts->folders;}
+   else ++work->files;
+   ++work->next;mtpPutNext(work);
+  },[this,work](QString error){finishMtpPut(work,error);});
  }
  void mtpPutNext(const std::shared_ptr<MtpPutWork>&work){
   if(shuttingDown)return;if(!mtp||mtp->token()!=work->token){finishMtpPut(work,"Device session expired");return;}if(work->next>=work->paths.size()){finishMtpPut(work);return;}
-  // A mutation invalidates the latest admitted folder. Re-scan before
-  // every next upload; the backend rejects collisions and stale parents.
-  mtp->request("scan",work->dest,{},[this,work](QByteArray){
-   mtp->request("put",work->dest,work->paths[work->next],[this,work](QByteArray){++work->next;mtpPutNext(work);},[this,work](QString error){finishMtpPut(work,error);});
-  },[this,work](QString error){finishMtpPut(work,error);});
+  // First listing preflights collisions for the entire set, off the GUI
+  // thread. Re-scan before each later root because mutation invalidates
+  // destination admission; the native worker preflights each subtree.
+  mtp->request("scan",work->dest,{},[this,work](QByteArray listing){
+   if(work->next){mtpPutOne(work);return;}
+   auto*w=new QFutureWatcher<QString>(this);connect(w,&QFutureWatcherBase::finished,this,[this,w,work]{auto error=w->result();w->deleteLater();if(shuttingDown)return;if(!error.isEmpty())finishMtpPut(work,error);else mtpPutOne(work);});
+   w->setFuture(QtConcurrent::run([listing=std::move(listing),paths=work->paths]{return mtpUploadCollision(listing,paths);}));
+  },[this,work](QString error){finishMtpPut(work,error);},{},false,true);
  }
  void uploadMtpFiles(const QString&dest,const QStringList&files){
-  if(!mtpValidDestination(dest)||files.isEmpty()||files.size()>maxMtpItems){showOperationError("Choose a writable device folder and regular files");return;}
-  for(const auto&file:files){QFileInfo info(file);if(!info.isAbsolute()||!info.isFile()||info.isSymLink()){showOperationError("Only local regular files can be uploaded; folders are not yet supported");return;}}
-  if(!beginMtpWork())return;mtpListingToken.clear();auto work=std::make_shared<MtpPutWork>();work->token=mtp->token();work->dest=dest;work->paths=files;mtpPutNext(work);
+  if(!mtpValidDestination(dest)||files.isEmpty()||files.size()>maxMtpItems){showOperationError("Choose a writable device folder and local files or folders");return;}
+  QSet<QString> names;QList<bool> directories;
+  for(const auto&file:files){QFileInfo info(file);const auto name=info.fileName(),key=name.toCaseFolded();if(!info.isAbsolute()||(!info.isFile()&&!info.isDir())||info.isSymLink()||!mtpName(name)||names.contains(key)){showOperationError("Upload selection contains a symlink, unsupported item or colliding name");return;}names.insert(key);directories.append(info.isDir());}
+  if(!beginMtpWork())return;mtpListingToken.clear();auto work=std::make_shared<MtpPutWork>();work->token=mtp->token();work->dest=dest;work->paths=files;work->directories=directories;mtpPutNext(work);
  }
- void mtpDeleteNext(const std::shared_ptr<MtpRowsWork>&work){
-  if(shuttingDown)return;if(work->next>=work->rows.size()){releaseMtpRows(work->token,work->rows);endMtpWork(true,{},QString("Deleted %1 device item(s)").arg(work->next));return;}
-  if(!mtp||mtp->token()!=work->token){releaseMtpRows(work->token,work->rows);endMtpWork(true,"Device session expired; remaining items were not removed");return;}
-  const auto row=work->rows[work->next].toObject();mtp->request("delete",row["uri"].toString(),{},[this,work](QByteArray){++work->next;mtpDeleteNext(work);},[this,work](QString error){releaseMtpRows(work->token,work->rows);endMtpWork(true,QString("%1 — %2 of %3 removed").arg(error).arg(work->next).arg(work->rows.size()));},row["ticket"].toString());
+ void finishMtpDelete(const std::shared_ptr<MtpDeleteWork>&work,QString error={}){
+  releaseMtpRows(work->token,work->rows);
+  if(!error.isEmpty())error=work->attempted?QString("%1 — %2 of %3 selected items completely removed; remaining items were not started and the last requested item may have changed").arg(error).arg(work->next).arg(work->rows.size()):error+QStringLiteral(" — no items were removed");
+  endMtpWork(work->attempted,error,error.isEmpty()?QString("Deleted %1 selected device item(s)").arg(work->next):QString());
+ }
+ void cancelMtpDelete(const std::shared_ptr<MtpDeleteWork>&work,QString message){
+  if(work->planRow>=0&&!work->planToken.isEmpty()&&mtp&&mtp->token()==work->token){
+   const auto row=work->rows[work->planRow].toObject();const auto plan=std::exchange(work->planToken,QString{});work->planRow=-1;
+   mtp->request("cancel-tree-plan",row["uri"].toString(),{},[this,work,message](QByteArray){finishMtpDelete(work,message);},[this,work,message](QString error){finishMtpDelete(work,message+". "+error);},plan);return;
+  }
+  finishMtpDelete(work,message);
+ }
+ bool readMtpDeletePlan(const std::shared_ptr<MtpDeleteWork>&work,int index,const QByteArray&reply){
+  const auto object=QJsonDocument::fromJson(reply).object();const auto token=mtpPlanToken(object);const auto counts=mtpTreeCounts(object);
+  if(token.isEmpty())return false;
+  work->planRow=index;work->planToken=token;if(!counts)return false;work->planCounts=*counts;return true;
+ }
+ void confirmMtpTree(const std::shared_ptr<MtpDeleteWork>&work,int index){
+  if(!mtp||mtp->token()!=work->token||work->planRow!=index||work->planToken.isEmpty()){cancelMtpDelete(work,"Device folder plan expired");return;}
+  const auto row=work->rows[index].toObject();const auto summary=mtpCountText(work->planCounts);
+  QMessageBox confirm(QMessageBox::Warning,"Delete device folder permanently",QString("Permanently delete the device folder “%1” and all its contents?\n\n%2 (including the selected folder).\n\nThe device cannot undo this deletion.").arg(row["name"].toString(),summary),QMessageBox::Yes|QMessageBox::Cancel,this);
+  confirm.setDefaultButton(QMessageBox::Cancel);confirm.setTextFormat(Qt::PlainText);
+  if(confirm.exec()!=QMessageBox::Yes){cancelMtpDelete(work,"Stopped at folder confirmation");return;}
+  if(mtp->token()!=work->token){cancelMtpDelete(work,"Device session expired");return;}
+  const auto plan=std::exchange(work->planToken,QString{});work->planRow=-1;work->attempted=true;mtpListingToken.clear();
+  mtp->request("delete-tree",row["uri"].toString(),{},[this,work](QByteArray reply){
+   if(!mtpTreeCounts(QJsonDocument::fromJson(reply).object())){finishMtpDelete(work,"Invalid device deletion completion report; refresh before retrying");return;}
+   ++work->next;mtpDeleteNext(work);
+  },[this,work](QString error){finishMtpDelete(work,error);},plan,true);
+ }
+ void mtpDeleteNext(const std::shared_ptr<MtpDeleteWork>&work){
+  if(shuttingDown)return;if(work->next>=work->order.size()){finishMtpDelete(work);return;}
+  if(!mtp||mtp->token()!=work->token){cancelMtpDelete(work,"Device session expired");return;}
+  const int index=work->order[work->next];const auto row=work->rows[index].toObject();
+  if(row["folder"].toBool()){
+   if(work->planRow==index&&!work->planToken.isEmpty()){confirmMtpTree(work,index);return;}
+   // There is only one live native plan. Other selected folder previews
+   // were checked before mutation; each gets a fresh exact plan and
+   // explicit confirmation immediately before its own deletion.
+   work->planRow=-1;work->planToken.clear();
+   mtp->request("plan-delete-tree",row["uri"].toString(),{},[this,work,index](QByteArray reply){if(!readMtpDeletePlan(work,index,reply)){cancelMtpDelete(work,"Invalid device folder deletion plan");return;}confirmMtpTree(work,index);},[this,work](QString error){finishMtpDelete(work,error);},row["ticket"].toString());return;
+  }
+  work->attempted=true;mtpListingToken.clear();
+  mtp->request("delete",row["uri"].toString(),{},[this,work](QByteArray){++work->next;mtpDeleteNext(work);},[this,work](QString error){finishMtpDelete(work,error);},row["ticket"].toString());
+ }
+ void preflightMtpDelete(const std::shared_ptr<MtpDeleteWork>&work){
+  if(shuttingDown)return;if(!mtp||mtp->token()!=work->token){cancelMtpDelete(work,"Device session expired");return;}
+  while(work->preflight<work->rows.size()){
+   const int index=work->preflight++;const auto row=work->rows[index].toObject();
+   if(!row["folder"].toBool()){
+    bool ok=false;const auto size=row["size"].toString().toULongLong(&ok);const bool known=ok&&mtpKnownSize(size);
+    if(!addMtpCounts(work->total,MtpTreeCounts{1,0,known?size:0,known?0ull:1ull})){cancelMtpDelete(work,"Selected device sizes exceed the confirmation limit");return;}
+    continue;
+   }
+   // Preflight every folder before the first destructive request. The
+   // latest native plan replaces the prior one, so retain only its token.
+   work->planRow=-1;work->planToken.clear();
+   mtp->request("plan-delete-tree",row["uri"].toString(),{},[this,work,index](QByteArray reply){
+    if(!readMtpDeletePlan(work,index,reply)||!addMtpCounts(work->total,work->planCounts)){cancelMtpDelete(work,"Invalid or oversized device folder deletion plan");return;}
+    preflightMtpDelete(work);
+   },[this,work](QString error){finishMtpDelete(work,error);},row["ticket"].toString());return;
+  }
+  // Reuse the last complete plan to avoid re-enumerating that tree. All
+  // other folders are freshly planned before their individual approval.
+  if(work->planRow>=0)work->order.append(work->planRow);
+  for(int i=0;i<work->rows.size();++i)if(i!=work->planRow&&work->rows[i].toObject()["folder"].toBool())work->order.append(i);
+  for(int i=0;i<work->rows.size();++i)if(!work->rows[i].toObject()["folder"].toBool())work->order.append(i);
+  // A single folder already has its exact plan. One precise approval
+  // suffices; the aggregate step is reserved for multiple selected roots.
+  if(work->rows.size()==1&&work->planRow>=0){mtpDeleteNext(work);return;}
+  const auto detail=work->total.folders?QStringLiteral("Each selected folder will require confirmation of its exact current tree plan. "):QString();
+  QMessageBox confirm(QMessageBox::Warning,"Delete permanently",QString("Permanently delete %1 selected device item(s)?\n\n%2.\n\n%3This does not use Trash and cannot be undone.").arg(work->rows.size()).arg(mtpCountText(work->total),detail),QMessageBox::Yes|QMessageBox::Cancel,this);
+  confirm.setDefaultButton(QMessageBox::Cancel);confirm.setTextFormat(Qt::PlainText);
+  if(confirm.exec()!=QMessageBox::Yes){cancelMtpDelete(work,"Deletion canceled");return;}if(mtp->token()!=work->token){cancelMtpDelete(work,"Device session expired");return;}
+  mtpDeleteNext(work);
  }
  void deleteMtpSelection(){
   auto rows=mtpSelectionRows(true,true);if(rows.isEmpty()){showOperationError("No safely deletable device items selected");return;}
-  pinMtpRows(rows,[this](QString token,QJsonArray rows){QMessageBox confirm(QMessageBox::Warning,"Delete permanently",QString("Permanently delete %1 selected device item(s)? Only empty folders can be removed. This does not use Trash and cannot be undone.").arg(rows.size()),QMessageBox::Yes|QMessageBox::Cancel,this);confirm.setDefaultButton(QMessageBox::Cancel);confirm.setTextFormat(Qt::PlainText);
-   if(confirm.exec()!=QMessageBox::Yes||mtp->token()!=token){releaseMtpRows(token,rows);endMtpWork();return;}mtpListingToken.clear();auto work=std::make_shared<MtpRowsWork>();work->token=token;work->rows=rows;mtpDeleteNext(work);
-  });
+  pinMtpRows(rows,[this](QString token,QJsonArray rows){auto work=std::make_shared<MtpDeleteWork>();work->token=token;work->rows=rows;preflightMtpDelete(work);});
  }
  void mtpNamedMutation(const QString&op){
   if(!mtpValidDestination(path))return;const auto source=path,token=mtp->token();const auto requestGeneration=generation;QString uri=source,initial;
@@ -178,10 +300,10 @@
   if(op=="copy"||op=="cut"){copyMtpSelection(op=="cut");return;}
   if(op=="delete"||op=="trash"){deleteMtpSelection();return;}
   if(op=="mkdir"||op=="rename"){mtpNamedMutation(op);return;}
-  if(op=="paste"){const auto*m=QApplication::clipboard()->mimeData();if(!compatiblePaste(path,m)){showOperationError("Copy local regular files first; device-to-device and moving local files to MTP are not supported");return;}uploadMtpFiles(path,localClipboardFiles(m,true));}
+  if(op=="paste"){const auto*m=QApplication::clipboard()->mimeData();if(!compatiblePaste(path,m)){showOperationError("Copy local files or folders first; device-to-device and moving local originals to MTP are not supported");return;}uploadMtpFiles(path,localClipboardFiles(m,true));}
  }
  void startMtpDrag(){
-  if(!mtpListed())return;const auto rows=mtpSelectionRows(false,false);if(rows.isEmpty()){showOperationError("Only regular device files can be dragged");return;}
+  if(!mtpListed())return;const auto rows=mtpSelectionRows(true,false);if(rows.isEmpty()){showOperationError("Select device files or folders to copy");return;}
   pinMtpRows(rows,[this](QString token,QJsonArray rows){
    endMtpWork();if(!grid||!grid->heldDrag()||mtp->token()!=token){releaseMtpRows(token,rows);return;}
    ownedMtpDrag=mtpPayload(token,rows,false);grid->exportVirtualItems(mtpClipboardMime,ownedMtpDrag);ownedMtpDrag.clear();releaseMtpRows(token,rows);
