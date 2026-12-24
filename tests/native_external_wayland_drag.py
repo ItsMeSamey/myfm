@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import socket
 import subprocess
 import sys
@@ -76,7 +75,7 @@ install=root/"install"
 (install/"build").mkdir(parents=True)
 (install/"target/release").mkdir(parents=True)
 app=install/"build/myfm"
-shutil.copy2(gui,app)
+subprocess.run(["cp","--reflink=auto",gui,app],check=True)
 script=install/"target/release/myfm-core"
 script.write_text("#!/bin/sh\ncase \"$1\" in devices|mtp*) printf '[]\\n'; exit 0;; esac\n"
                   "case \"$1\" in batch|batch-task|batch-progress) if [ -n \"$MYFM_TEST_FAIL_BATCH\" ]; then "
@@ -162,6 +161,11 @@ try:
         finally:
             button(False);key(mod,False)
         wait(lambda:not stats()["drag_active"],"native drag retirement")
+    # The guarded native test entry requires the readiness file's parent
+    # to be a strict descendant of the fixture root. Keep these receipts
+    # outside both visible source and destination trees.
+    points=root/"points"
+    points.mkdir(mode=0o700)
     for outgoing in (True,False):
         for action in (("copy","move","move-only") if outgoing else ("copy","move","move-only","mixed","fail-copy")):
             tag=("out-" if outgoing else "in-")+action
@@ -175,7 +179,7 @@ try:
             name="external % 日本語.txt"
             origin=src/name;expected=dst/name
             body=(tag+" synthetic exact bytes\n").encode();origin.write_bytes(body)
-            fmready=root/f"{tag}-fm.json";peerready=root/f"{tag}-peer.json";result=root/f"{tag}-result.json"
+            fmready=points/f"{tag}-fm.json";peerready=root/f"{tag}-peer.json";result=root/f"{tag}-result.json"
             plan={"ready":str(fmready),"kind":"source" if outgoing else "blank",
                   "names":[name] if outgoing else [],"tag":f"MYFM_{tag}"}
             fmenv=dict(clientenv,MYFM_PRIVATE_DND_PLAN=json.dumps(plan))
