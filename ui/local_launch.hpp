@@ -14,7 +14,7 @@ enum class Kind { Data, Script, Binary, Desktop };
 struct File {
     QString path, resolved, identity;
     Kind kind=Kind::Data;
-    bool executable=false, desktopTrusted=false;
+    bool executable=false, desktopTrusted=false, terminalAvailable=false;
     bool runnable() const {
         return kind==Kind::Desktop?desktopTrusted:
             executable&&(kind==Kind::Binary||kind==Kind::Script);
@@ -88,6 +88,7 @@ inline File inspect(const QString& path,bool registry=true) {
         size_t i=2;while(i<size_t(n)&&(prefix[i]==' '||prefix[i]=='\t'))++i;
         if(i<size_t(n)&&prefix[i]=='/')result.kind=Kind::Script;
     }
+    result.terminalAvailable=result.runnable()&&result.kind!=Kind::Desktop&&!QStandardPaths::findExecutable("myterm").isEmpty();
     return result;
 }
 inline bool same(const File& f,const File& now) {

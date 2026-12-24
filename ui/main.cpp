@@ -1759,10 +1759,29 @@ class Window:public QMainWindow{
   d->setInformativeText(QFileInfo(file.path).fileName());
   auto*edit=d->addButton("Open as Text",QMessageBox::AcceptRole);
   auto*run=d->addButton("Run",QMessageBox::ActionRole);
-  auto*terminal=file.kind!=LocalLaunch::Kind::Desktop&&!LocalLaunch::terminalProgram().isEmpty()?d->addButton("Run in Terminal",QMessageBox::ActionRole):nullptr;
+  auto*terminal=file.terminalAvailable?d->addButton("Run in Terminal",QMessageBox::ActionRole):nullptr;
   auto*cancel=d->addButton(QMessageBox::Cancel);d->setDefaultButton(edit);d->setEscapeButton(cancel);
   connect(d,&QMessageBox::finished,this,[this,d,file,edit,run,terminal]{auto*button=d->clickedButton();if(button==edit)openLocalFiles({file.path},true,true);else if(button==run||(terminal&&button==terminal))launchLocalFile(file,button==terminal);});
   d->QDialog::open();
+ }
+ struct LocalProbe{QString path;quint64 generation,serial;QFuture<LocalLaunch::File> future;};
+ std::optional<LocalProbe> localProbe;quint64 localProbeSerial=0;
+ QFuture<LocalLaunch::File> probeLocalFile(const QString&file){
+  if(localProbe&&localProbe->path==file&&localProbe->generation==generation&&localProbe->future.isRunning())return localProbe->future;
+  const auto serial=++localProbeSerial;
+  auto future=QtConcurrent::run([file]{return LocalLaunch::inspect(file);});
+  localProbe=LocalProbe{file,generation,serial,future};
+  auto*cleanup=new QFutureWatcher<LocalLaunch::File>(this);
+  connect(cleanup,&QFutureWatcherBase::finished,this,[this,cleanup,serial]{if(localProbe&&localProbe->serial==serial)localProbe.reset();cleanup->deleteLater();});
+  cleanup->setFuture(future);return future;
+ }
+ void openInspectedLocalContext(QFuture<LocalLaunch::File> future){
+  if(shuttingDown)return;auto*worker=new QFutureWatcher<LocalLaunch::File>(this);
+  connect(worker,&QFutureWatcherBase::finished,this,[this,worker]{
+   const auto f=worker->result();worker->deleteLater();if(shuttingDown)return;
+   if(f.kind==LocalLaunch::Kind::Script||f.kind==LocalLaunch::Kind::Desktop)openLocalFiles({f.path},true,true);
+   else if(f.runnable())launchLocalFile(f);else openLocalFiles({f.path});
+  });worker->setFuture(future);
  }
  void activateLocalFile(QString file){
   if(shuttingDown)return;
@@ -1774,7 +1793,7 @@ class Window:public QMainWindow{
     else askRunLocalFile(file);
    }else openLocalFiles({file.path},true,file.kind==LocalLaunch::Kind::Script||file.kind==LocalLaunch::Kind::Desktop);
   });
-  worker->setFuture(QtConcurrent::run([file=std::move(file)]{return LocalLaunch::inspect(file);}));
+  worker->setFuture(probeLocalFile(file));
  }
  void openLocalFiles(QStringList targets,bool allowChooser=true,bool textOnly=false){
   targets.removeDuplicates();if(targets.isEmpty()||shuttingDown)return;
@@ -2116,21 +2135,29 @@ public:
   if(selectedFiles.isEmpty()&&selectedFolders.isEmpty()&&complete)selectedFiles<<target;
   const auto clicked=target;
   const bool single=complete&&selectedFolders.isEmpty()&&selectedFiles.size()==1&&selectedFiles.first()==clicked;
-  const auto executable=single?LocalLaunch::inspect(clicked):LocalLaunch::File{};
-  add(&menu,"Open","document-open","",[this,selectedFiles,selectedFolders,complete,single,executable]{
+  const auto inspection=single?probeLocalFile(clicked):QFuture<LocalLaunch::File>{};
+  add(&menu,"Open","document-open","",[this,selectedFiles,selectedFolders,complete,single,inspection]{
    if(!complete){showOperationError("One or more selected filenames cannot be represented safely");return;}
-   // Single-item Run behavior must not silently turn mixed Open into
-   // execution. Preserve all selected folders as ordinary tabs and group
-   // selected files through the asynchronous desktop association launcher.
-   if(single&&(executable.kind==LocalLaunch::Kind::Script||executable.kind==LocalLaunch::Kind::Desktop))
-    openLocalFiles(selectedFiles,true,true);
-   else if(single&&executable.runnable())launchLocalFile(executable);
+   // A single file may use its exact inspected executable behavior. Mixed
+   // Open never runs a binary implicitly; folders use ordinary tabs.
+   if(single)openInspectedLocalContext(inspection);
    else if(!selectedFiles.isEmpty())openLocalFiles(selectedFiles);
    for(const auto&dir:selectedFolders)addTab(dir);
   });
-  if(executable.runnable()){
-   add(&menu,"Run","system-run","",[this,executable]{if(executable.kind==LocalLaunch::Kind::Desktop)askRunLocalFile(executable);else launchLocalFile(executable);});
-   if(executable.kind!=LocalLaunch::Kind::Desktop&&!LocalLaunch::terminalProgram().isEmpty())add(&menu,"Run in Terminal","utilities-terminal","",[this,executable]{launchLocalFile(executable,true);});
+  if(single){
+   // Keep the ordinary menu stable and immediately usable. Hidden actions
+   // appear only once, for a real runnable type, after background admission.
+   // Parent the watcher to this stack menu so dismissal invalidates delivery.
+   auto admitted=std::make_shared<LocalLaunch::File>();
+   auto*run=add(&menu,"Run","system-run","",[this,admitted]{if(admitted->kind==LocalLaunch::Kind::Desktop)askRunLocalFile(*admitted);else launchLocalFile(*admitted);});
+   auto*terminal=add(&menu,"Run in Terminal","utilities-terminal","",[this,admitted]{launchLocalFile(*admitted,true);});
+   run->setVisible(false);terminal->setVisible(false);
+   auto*probe=new QFutureWatcher<LocalLaunch::File>(&menu);
+   connect(probe,&QFutureWatcherBase::finished,&menu,[this,probe,admitted,run,terminal,contextGeneration,contextPath,clicked]{
+    const auto file=probe->result();probe->deleteLater();
+    if(shuttingDown||generation!=contextGeneration||path!=contextPath||file.path!=clicked||!file.runnable())return;
+    *admitted=file;run->setVisible(true);terminal->setVisible(file.terminalAvailable);
+   });probe->setFuture(inspection);
   }if(!clicked.isEmpty()&&archiveFile(clicked)){add(&menu,"Browse Archive","package-x-generic","",[this,clicked]{browseArchive(clicked);});add(&menu,"Extract Archive","package-x-generic","",[this,clicked]{extractArchive(archiveRoot(clicked));});const auto expected=trashActionIdentity(clicked);add(&menu,"Extract and Trash","user-trash","",[this,clicked,expected]{extractArchive(archiveRoot(clicked),true,false,expected);})->setEnabled(!expected.isEmpty());}}if(folder){add(&menu,"Open in New Tab","tab-new","",[this,target]{addTab(target);});if(local)add(&menu,"Open in New Window","window-new","",[this,target]{openWindow(target);});}menu.addSeparator();}
  if(local&&!item){auto*create=menu.addMenu(menuIcon("list-add",QStyle::SP_FileDialogNewFolder),"Create New");add(create,"Folder","folder-new","Ctrl+Shift+N",[this]{operation("mkdir");});add(create,"Text File","document-new","",[this]{const auto parent=path;const auto requestGeneration=generation,tab=activeTabIdentity();bool ok=false;auto n=askFileName(this,"New file","File name",QStringLiteral("New File.txt"),QStringLiteral("Create"),&ok);if(!ok)return;if(n.isEmpty()||n.contains('/')||n=="."||n==".."||n.contains(QChar(0))){showOperationError("Invalid filename");return;}if(!stableRows()||path!=parent||generation!=requestGeneration||activeTabIdentity()!=tab)return;job({"new-file",QDir(parent).filePath(n)},[this](auto){refresh();});});}
  if(item){if(local)add(&menu,"Cut","edit-cut","Ctrl+X",[this]{operation("cut");});add(&menu,"Copy","edit-copy","Ctrl+C",[this]{operation("copy");});}if(compatiblePaste(path,QApplication::clipboard()->mimeData()))add(&menu,"Paste","edit-paste","Ctrl+V",[this]{operation("paste");});if(local&&item)add(&menu,"Rename","edit-rename","F2",[this]{operation("rename");});
