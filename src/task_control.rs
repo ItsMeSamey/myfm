@@ -37,10 +37,14 @@ impl Control {
                     "resume" => apply(&worker, Command::Run),
                     "cancel" => {
                         apply(&worker, Command::Cancel);
+                        println!("task-command cancel");
+                        let _ = io::stdout().flush();
                         return;
                     }
-                    _ => {}
+                    _ => continue,
                 }
+                println!("task-command {line}");
+                let _ = io::stdout().flush();
             }
             // Owner lost: stop before starting another item.
             apply(&worker, Command::Cancel);

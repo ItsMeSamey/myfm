@@ -70,10 +70,11 @@ def exercise(mode, cancel):
 
         try:
             wait_for(marker.exists)
-            command("cancel" if cancel else "pause")
-            # Wait until the command-reader can receive before allowing the
-            # indivisible child to exit. The fixture never kills a transfer.
-            time.sleep(0.1)
+            request = "cancel" if cancel else "pause"
+            command(request)
+            # This acknowledgement is from the real command reader, not a
+            # timing guess; the current child remains held until admitted.
+            await_line("task-command " + request)
             with gate.open("w") as pipe:
                 pipe.write("continue\n")
             await_line("task-state cancelled" if cancel else "task-state paused")

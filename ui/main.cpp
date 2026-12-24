@@ -1644,7 +1644,8 @@ public:
  void recordUndoIdentity(QString from,QString to,QByteArray b){auto identity=QString::fromUtf8(b).trimmed();if(!identity.isEmpty())undoMoves.append({from,to,identity});}
  bool undoBusy=false;void undoLast(){if(mtpBusy||batchActive||undoBusy||undoMoves.isEmpty())return;undoBusy=true;const auto undoIndex=undoMoves.size()-1;auto u=undoMoves.at(undoIndex);auto*p=new QProcess(this);const auto task=operationTasks.begin("Undo file operation",u.from);connect(p,&QProcess::finished,this,[this,p,u,undoIndex,task](int code,QProcess::ExitStatus st){undoBusy=false;auto error=QString::fromUtf8(p->readAllStandardError());operationTasks.finish(task,!code&&st==QProcess::NormalExit,error);if(!code&&st==QProcess::NormalExit){undoMoves.removeAt(undoIndex);if(usageSession){usageSession->invalidate(u.from,true);usageSession->invalidate(u.to,true);}if(!activeUsage())refresh();}else showOperationError(error);p->deleteLater();});connect(p,&QProcess::errorOccurred,this,[this,p,task](QProcess::ProcessError e){if(e==QProcess::FailedToStart){undoBusy=false;operationTasks.finish(task,false,p->errorString());showOperationError(p->errorString());p->deleteLater();}});p->start(core,u.trashed?QStringList{"undo-trash",u.from,u.identity}:u.copied?QStringList{"undo-copy",u.from,u.identity}:QStringList{"undo-move",u.from,u.to,u.identity});}
  void batch(QString op,QString dest,QStringList paths,bool clipboardMove=false){
-  if(mtpBusy||!stableRows()||trashBrowsePath(path)||paths.isEmpty()||batchActive)return;
+  if(mtpBusy||!stableRows()||trashBrowsePath(path)||paths.isEmpty())return;
+  if(batchActive){showOperationError("Another file operation is still running. See Tasks.");return;}
   batchActive=true;
   auto*p=new QProcess(this);
   const bool controlled=op!="archive-clipboard-copy"&&op!="trash-clipboard-copy"&&op!="trash-clipboard-move";
