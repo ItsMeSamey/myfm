@@ -315,7 +315,7 @@
  void mtpNamedMutation(const QString&op){
   if(!mtpValidDestination(path))return;const auto source=path,token=mtp->token();const auto requestGeneration=generation;QString uri=source,initial;
   if(op=="rename"){const auto rows=mtpSelectionRows(true,false);if(rows.size()!=1)return;const auto row=rows.first().toObject();uri=row["uri"].toString();initial=row["name"].toString();}
-  bool ok=false;const auto name=QInputDialog::getText(this,op=="rename"?"Rename device item":"New device folder","Name",QLineEdit::Normal,op=="rename"?initial:QStringLiteral("New Folder"),&ok);
+  bool ok=false;const auto name=askFileName(this,op=="rename"?"Rename device item":"New device folder",op=="rename"?"New name":"Folder name",op=="rename"?initial:QStringLiteral("New Folder"),op=="rename"?"Rename":"Create",&ok);
   if(!ok||name==initial)return;if(!mtpName(name)){showOperationError("Invalid device filename");return;}
   if(path!=source||generation!=requestGeneration||mtp->token()!=token||!mtpValidDestination(source)||!beginMtpWork())return;mtpListingToken.clear();beginMtpTask(op=="rename"?QStringLiteral("Rename device item"):QStringLiteral("Create device folder"),source,1,false);
   mtp->request(op,uri,name,[this](QByteArray){endMtpWork(true,{},"Device updated");},[this](QString error){endMtpWork(true,error);});
