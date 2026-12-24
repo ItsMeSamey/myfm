@@ -26,3 +26,5 @@ PKGCONFIG += gio-2.0
 HEADERS += ui/open_with.hpp
 
 HEADERS += ui/properties_dialog.hpp
+
+HEADERS += ui/file_drag.hpp
