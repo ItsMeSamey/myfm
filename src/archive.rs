@@ -8,7 +8,7 @@ use std::{
     io::{self, Write},
     os::unix::{
         ffi::OsStrExt,
-        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        fs::{MetadataExt, OpenOptionsExt},
         io::AsRawFd,
     },
     path::{Path, PathBuf},
@@ -1097,8 +1097,8 @@ pub fn transfer_paste(dest: &Path, rows: &[String]) -> Result<(), String> {
             nodes = nodes.checked_add(rest.split('/').count()).filter(|n| *n <= MAX_MEMBERS)
                 .ok_or("Archive clipboard entry limit reached")?;
             if h.dir {
-                if !explicit_dirs.insert(h.path) { return Err("Duplicate archive directory".into()); }
                 directory_chain(root,Path::new(subpath))?;
+                if !explicit_dirs.insert(h.path) { return Err("Duplicate archive directory".into()); }
             } else {
                 let file=member_file(root,Path::new(subpath))?;
                 let bytes=reader.copy(file,&mut scratch,remaining)?;
