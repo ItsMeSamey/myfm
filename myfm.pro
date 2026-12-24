@@ -32,3 +32,5 @@ HEADERS += ui/file_drag.hpp
 HEADERS += ui/mtp_operations.hpp ui/menu_geometry_fixture.hpp
 
 HEADERS += ui/inline_rename.hpp ui/operation_tasks.hpp ui/operation_task_panel.hpp ui/compact_switch.hpp
+
+HEADERS += ui/selection_band.hpp ui/secondary_dialogs.hpp
