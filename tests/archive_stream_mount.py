@@ -34,7 +34,7 @@ mount = lease / "files"
 control = lease / "control"
 lease.mkdir(mode=0o700)
 mount.mkdir(mode=0o700)
-proc = peer = fd = None
+proc = peer = fd = dirfd = None
 server = socket.socket(socket.AF_UNIX)
 try:
     assert len(os.fsencode(control)) < 108, "Use a short project-local MYFM_TEST_STREAM_TMP path"
@@ -103,6 +103,7 @@ try:
             if second is not None:
                 os.close(second)
     fd = os.open(visible, os.O_RDONLY)
+    dirfd = os.open(mount / "tree", os.O_RDONLY | os.O_DIRECTORY)
     # A canceled/expired lease denies new opens, but the fd held by a
     # recipient remains usable until it closes. No timed forced unmount.
     peer.sendall(b"C")
@@ -119,6 +120,9 @@ try:
     assert os.pread(fd, 70, len(data)-70) == data[-70:]
     assert proc.poll() is None
     os.close(fd); fd = None
+    assert proc.poll() is None, "open directory was revoked during retirement"
+    assert sorted(os.listdir(dirfd)) == ["media.bin", "stored.bin"]
+    os.close(dirfd); dirfd = None
     assert proc.wait(timeout=10) == 0, proc.stderr.read()
     report = proc.stderr.read().decode()
     line = next(line for line in report.splitlines() if line.startswith("STREAM_WORK "))
@@ -132,6 +136,8 @@ try:
 finally:
     if fd is not None:
         os.close(fd)
+    if dirfd is not None:
+        os.close(dirfd)
     if peer:
         try:
             peer.sendall(b"C")

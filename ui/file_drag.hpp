@@ -216,13 +216,21 @@ class ArchiveStreamLease final : public QObject {
         // pathname may be a live mount and must never be recursively removed.
         if((peer&&!disconnected)||ready||!root.isValid())return;
         server.close();
-        auto remove=[](const QString&path,const struct stat&expected){
-            const auto bytes=QFile::encodeName(path);struct stat current{};
-            if(::lstat(bytes.constData(),&current)==0&&S_ISDIR(current.st_mode)&&
-               current.st_dev==expected.st_dev&&current.st_ino==expected.st_ino)::rmdir(bytes.constData());
+        auto cleanup=[mount=mountPath(),parent=root.path(),mountExpected=mountIdentity,
+                      parentExpected=rootIdentity,hasMount=mountPinned,hasParent=rootPinned]{
+            auto remove=[](const QString&path,const struct stat&expected){
+                const auto bytes=QFile::encodeName(path);struct stat current{};
+                if(::lstat(bytes.constData(),&current)==0&&S_ISDIR(current.st_mode)&&
+                   current.st_dev==expected.st_dev&&current.st_ino==expected.st_ino)::rmdir(bytes.constData());
+            };
+            if(hasMount)remove(mount,mountExpected);
+            if(hasParent)remove(parent,parentExpected);
         };
-        if(mountPinned)remove(mountPath(),mountIdentity);
-        if(rootPinned)remove(root.path(),rootIdentity);
+        // A helper may have died during FUSE initialization, so even a
+        // pathname stat can transiently enter the kernel's disconnected
+        // mount path. Keep that cleanup off the GUI thread.
+        if(peer&&disconnected) (void)QtConcurrent::run(std::move(cleanup));
+        else cleanup();
     }
     void fail(){
         if(decided)return;

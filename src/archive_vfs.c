@@ -27,6 +27,7 @@ static void *state(void) { return context_fn()->private_data; }
 // leases, but never revokes an already-open file merely because a timer fired.
 #define RETIRING (1u << 31)
 #define LEASE_SECONDS 1800
+#define TOTAL_OPEN_LIMIT 64
 static atomic_uint handles;
 static atomic_llong last_use;
 static atomic_int stopping;
@@ -62,6 +63,7 @@ static int reserve_handle(void) {
     unsigned current = atomic_load(&handles);
     do {
         if (current & RETIRING) return -ESTALE;
+        if (current >= TOTAL_OPEN_LIMIT) return -EMFILE;
     } while (!atomic_compare_exchange_weak(&handles, &current, current + 1));
     return 0;
 }
@@ -95,6 +97,22 @@ static void *lease_watch(void *unused) {
 
 static int getattr_cb(const char *path, struct stat *st, struct fuse_file_info *fi) {
     (void)fi; touch(); return myfm_vfs_attr(state(), path, st);
+}
+static int opendir_cb(const char *path, struct fuse_file_info *fi) {
+    (void)fi;
+    int admitted=reserve_handle();
+    if (admitted) return admitted;
+    touch();
+    struct stat st;
+    int result=myfm_vfs_attr(state(),path,&st);
+    if (result==0 && !S_ISDIR(st.st_mode)) result=-ENOTDIR;
+    if (result!=0) drop_handle();
+    return result;
+}
+static int releasedir_cb(const char *path, struct fuse_file_info *fi) {
+    (void)path; (void)fi;
+    drop_handle();
+    return 0;
 }
 static int readdir_cb(const char *path, void *buf, fuse_fill_dir_t fill, off_t off,
                       struct fuse_file_info *fi, enum fuse_readdir_flags flags) {
@@ -198,6 +216,7 @@ int myfm_archive_fuse(const char *mount, void *data, int control) {
     control_fd = control;
     struct fuse_operations ops = {
         .getattr = getattr_cb, .readdir = readdir_cb,
+        .opendir = opendir_cb, .releasedir = releasedir_cb,
         .open = open_cb, .read = read_cb, .release = release_cb, .init = init_cb
     };
     char *argv[] = {"myfm-archive-stream", "-f", "-s", "-o",

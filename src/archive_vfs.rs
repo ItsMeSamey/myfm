@@ -178,6 +178,17 @@ fn index(
         if h.regular && h.size > MAX_MEMBER_REPLAY {
             return Err("Archive streamed member exceeds size limit".into());
         }
+        if h.regular && h.size == 0 {
+            // The kernel never asks for bytes from a file advertised as
+            // empty. Check its terminal decoder status before publishing it.
+            let mut byte = [0u8; 1];
+            if read_member(&mut reader, &mut byte)
+                .map_err(|_| "Cannot validate empty archive member")?
+                != 0
+            {
+                return Err("Archive member size does not match its data".into());
+            }
+        }
         found.insert(root.to_owned());
         insert_node(
             &mut nodes,
@@ -577,6 +588,17 @@ impl EmptyDir {
             ino: meta.ino(),
         })
     }
+    fn verify(&self) -> Result<(), String> {
+        let meta = fs::symlink_metadata(&self.path).map_err(|e| e.to_string())?;
+        if !meta.is_dir()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.permissions().mode() & 0o777 != 0o700
+            || (meta.dev(), meta.ino()) != (self.dev, self.ino)
+        {
+            return Err("Private archive stream directory changed".into());
+        }
+        Ok(())
+    }
 }
 impl Drop for EmptyDir {
     fn drop(&mut self) {
@@ -615,6 +637,22 @@ pub(super) fn mount(path: &Path, payload: &str, control: &Path) -> Result<(), St
     }
     let target = CString::new(path.as_os_str().as_bytes()).map_err(|_| "Invalid mount path")?;
     let socket = UnixStream::connect(control).map_err(|e| e.to_string())?;
+    let mut credential: libc::ucred = unsafe { mem::zeroed() };
+    let mut credential_size = mem::size_of::<libc::ucred>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut credential as *mut libc::ucred).cast(),
+            &mut credential_size,
+        )
+    } != 0
+        || credential_size as usize != mem::size_of::<libc::ucred>()
+        || credential.uid != unsafe { libc::geteuid() }
+    {
+        return Err("Archive stream controller credential mismatch".into());
+    }
     if unsafe { myfm_archive_fuse_available() } == 0 {
         return Err("Optional archive FUSE helper unavailable".into());
     }
@@ -695,6 +733,17 @@ pub(super) fn mount(path: &Path, payload: &str, control: &Path) -> Result<(), St
         .map_err(|e| e.to_string())?;
     let result = (|| {
         let mut state = Mount::new(payload)?;
+        // Indexing may take time. Recheck both original inodes and mount
+        // emptiness immediately before passing the path to libfuse.
+        _parent_guard.verify()?;
+        _mount_guard.verify()?;
+        if fs::read_dir(path)
+            .map_err(|e| e.to_string())?
+            .next()
+            .is_some()
+        {
+            return Err("Private archive stream mount is no longer empty".into());
+        }
         mount_started.store(true, Ordering::Release);
         check_cancel()?;
         let result = unsafe {
@@ -758,12 +807,14 @@ mod tests {
         let mut source = create_file(&path).unwrap();
         let bytes: Vec<_> = (0..200_000).map(|v| (v % 251) as u8).collect();
         append_tar(&mut source, "tree/a", &bytes);
+        append_tar(&mut source, "tree/empty", b"");
         append_tar(&mut source, "other", b"not selected");
         source.write_all(&[0; 1024]).unwrap();
         drop(source);
         let mut mount = Mount::new(&payload(&path, "tree", "directory")).unwrap();
         assert!(!mount.nodes.contains_key("/other"));
         assert!(mount.nodes["/tree"].dir);
+        assert_eq!(mount.nodes["/tree/empty"].size, 0);
         let node = &mount.nodes["/tree/a"];
         mount.handles.insert(
             1,
