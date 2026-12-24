@@ -499,8 +499,8 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
             "trash" => {
                 if bytes {
                     match trash::move_record(p) {
-                        Ok(Some((file,identity))) => {
-                            println!("undo-trash {}",json!({"from":file,"to":p,"identity":identity}));
+                        Ok(Some((file,identity,info))) => {
+                            println!("undo-trash {}",json!({"from":file,"to":p,"identity":identity,"info":info}));
                             Ok(())
                         }
                         Ok(None) => Ok(()),
@@ -747,7 +747,7 @@ fn main() -> ExitCode {
             }
             "undo-move" => undo::reverse(Path::new(arg(2)?), Path::new(arg(3)?), arg(4)?),
             "undo-copy" => undo::uncopy(Path::new(arg(2)?), arg(3)?),
-            "undo-trash" => undo::untrash(Path::new(arg(2)?), arg(3)?),
+            "undo-trash" => trash::undo_restore(arg(2)?,arg(3)?,arg(4)?,arg(5)?),
             "rename" => {
                 let s = std::ffi::CString::new(arg(2)?).map_err(|e| e.to_string())?;
                 let d = std::ffi::CString::new(arg(3)?).map_err(|e| e.to_string())?;

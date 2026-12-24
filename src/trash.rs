@@ -8,11 +8,7 @@ use std::{
     },
     path::{Path, PathBuf},
 };
-pub fn move_record(path: &str) -> Result<Option<(String,String)>,String> {
-    move_record_checked(path,None)
-}
-pub fn move_record_checked(path: &str, expected: Option<&str>) -> Result<Option<(String,String)>,String> {
-    if let Some(id) = expected { return checked_archive_trash(Path::new(path), id).map(Some); }
+pub fn move_record(path: &str) -> Result<Option<(String,String,String)>,String> {
     let previous:HashSet<String>=items().into_iter()
         .filter(|item|item["original"].as_str()==Some(path))
         .filter_map(|item|item["file"].as_str().map(str::to_owned)).collect();
@@ -21,14 +17,19 @@ pub fn move_record_checked(path: &str, expected: Option<&str>) -> Result<Option<
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned());
     }
-    let found:Vec<String>=items().into_iter()
+    let mut found=items().into_iter()
         .filter(|item|item["original"].as_str()==Some(path))
-        .filter_map(|item|item["file"].as_str().map(str::to_owned))
-        .filter(|file|!previous.contains(file)).collect();
-    if found.len()!=1 {return Ok(None);}
-    let file=&found[0];
-    let id=super::undo::identity(Path::new(file))?;
-    Ok(Some((file.clone(),id)))
+        .filter(|item|item["file"].as_str().is_some_and(|file|!previous.contains(file)));
+    let Some(row)=found.next() else{return Ok(None);};
+    if found.next().is_some(){return Ok(None);}
+    let file=row["file"].as_str().ok_or("Missing Trash path")?;
+    let identity=row["identity"].as_str().ok_or("Missing Trash identity")?;
+    let info=row["info_identity"].as_str().ok_or("Missing Trash metadata identity")?;
+    Ok(Some((file.to_owned(),identity.to_owned(),info.to_owned())))
+}
+pub fn move_record_checked(path: &str, expected: Option<&str>) -> Result<Option<(String,String)>,String> {
+    if let Some(id) = expected { return checked_archive_trash(Path::new(path), id).map(Some); }
+    move_record(path).map(|row|row.map(|(file,id,_)|(file,id)))
 }
 // Only the checked Extract-and-Trash path uses this transaction. The
 // ordinary Trash action keeps GIO's broader filesystem handling.
@@ -300,6 +301,22 @@ fn checked_delete_entry(entry: &Value) -> Result<(), String> {
 // Boundary callback is monomorphized to a no-op in production; the private
 // unit test replaces metadata at this exact point without racing a thread.
 fn checked_delete_entry_after_detach(entry:&Value, after_detach:impl FnOnce()) -> Result<(),String> {
+    checked_trash_entry_after_detach(entry,None,after_detach)
+}
+pub fn undo_restore(stored:&str, expected:&str, expected_info:&str, original:&str)->Result<(),String>{
+    let entry=items().into_iter().find(|e|e["file"].as_str()==Some(stored)&&e["identity"].as_str()==Some(expected)&&e["info_identity"].as_str()==Some(expected_info)&&e["original"].as_str()==Some(original))
+        .ok_or("Trash item, metadata or original path changed since operation; undo refused")?;
+    let dst=Path::new(original);
+    if !dst.is_absolute()||dst.components().any(|c|matches!(c,std::path::Component::ParentDir)){return Err("Invalid original Trash path".into());}
+    let parent=dst.parent().ok_or("Missing original parent")?;
+    // An undo may only publish into the recorded, existing directory. Do
+    // not create paths or follow a new symlink while undoing a mutation.
+    let handle=browse_open(libc::AT_FDCWD,parent,true,false).map_err(|e|format!("Cannot open original directory: {e}"))?;
+    let target=held_path(&handle).join(dst.file_name().ok_or("Missing original filename")?);
+    if fs::symlink_metadata(&target).is_ok(){return Err("Original path already exists; undo refused".into());}
+    checked_trash_entry_after_detach(&entry,Some((&target,dst)),||{})
+}
+fn checked_trash_entry_after_detach(entry:&Value, restore:Option<(&Path,&Path)>, after_detach:impl FnOnce()) -> Result<(),String> {
     use std::os::fd::AsRawFd;
     let stored=Path::new(entry["file"].as_str().ok_or("Invalid Trash item")?);
     let info=Path::new(entry["info"].as_str().ok_or("Invalid Trash metadata")?);
@@ -364,12 +381,24 @@ fn checked_delete_entry_after_detach(entry:&Value, after_detach:impl FnOnce()) -
     let staged_meta=fs::symlink_metadata(&payload).map_err(|e|retain(&e.to_string()))?;
     if detached_stamp(&staged_meta)!=object_stamp{return Err(retain("Staged Trash item changed; no deletion"));}
     let staged_identity=browse_identity(&staged_meta);
-    if let Err(e)=crate::delete::remove_checked(&payload,Some(&staged_identity)){return Err(retain(&format!("Trash deletion incomplete: {e}")));}
-    if !detached_matches(&staged_info,info_stamp){return Err(format!("Trash item deleted; metadata changed, retained for recovery at {}",recovery.display()));}
-    let staged_meta=fs::symlink_metadata(&staged_info).map_err(|e|format!("Trash item deleted; metadata retained at {}: {e}",recovery.display()))?;
-    if detached_stamp(&staged_meta)!=info_stamp{return Err(format!("Trash item deleted; changed metadata retained at {}",recovery.display()));}
+    let completed=if let Some((target,original))=restore {
+        // Destination conflicts are still no-replace at publication time.
+        // The exact original path was recorded at trash time, not obtained
+        // from mutable metadata at undo time. Both members are now detached.
+        if let Err(e)=rename_noreplace(&payload,target){return Err(retain(&format!("Undo could not restore to {}: {e}",original.display())));}
+        if !detached_matches(target,object_stamp)||!object.metadata().is_ok_and(|m|detached_stamp(&m)==object_stamp){
+            return Err(retain(&format!("Restored path changed; inspect {}",original.display())));
+        }
+        "Trash item restored"
+    }else{
+        if let Err(e)=crate::delete::remove_checked(&payload,Some(&staged_identity)){return Err(retain(&format!("Trash deletion incomplete: {e}")));}
+        "Trash item deleted"
+    };
+    if !detached_matches(&staged_info,info_stamp){return Err(format!("{completed}; metadata changed, retained for recovery at {}",recovery.display()));}
+    let staged_meta=fs::symlink_metadata(&staged_info).map_err(|e|format!("{completed}; metadata retained at {}: {e}",recovery.display()))?;
+    if detached_stamp(&staged_meta)!=info_stamp{return Err(format!("{completed}; changed metadata retained at {}",recovery.display()));}
     let staged_identity=browse_identity(&staged_meta);
-    crate::delete::remove_checked(&staged_info,Some(&staged_identity)).map_err(|e|format!("Trash item deleted; metadata retained at {}: {e}",recovery.display()))
+    crate::delete::remove_checked(&staged_info,Some(&staged_identity)).map_err(|e|format!("{completed}; metadata retained at {}: {e}",recovery.display()))
 }
 
 // One bounded, immutable confirmation snapshot sent on stdin; no ARG_MAX

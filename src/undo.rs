@@ -35,13 +35,6 @@ pub fn uncopy(file: &Path, expected: &str) -> Result<(), String> {
     }
     Ok(())
 }
-pub fn untrash(file:&Path, expected:&str)->Result<(),String>{
-    if identity(file)?!=expected {
-        return Err("Trash item changed since deletion; undo refused".into());
-    }
-    super::trash::change("restore",&file.to_string_lossy())
-}
-
 pub fn rename_record(from: &Path, to: &Path) -> Result<(), String> {
     let s = CString::new(from.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
     let d = CString::new(to.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
