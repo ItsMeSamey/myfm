@@ -4,6 +4,7 @@
 #include <QtWidgets>
 #include <QtDBus/QDBusConnection>
 #include <QtDBus/QDBusMessage>
+#include <QtDBus/QDBusPendingCall>
 #include <functional>
 #include <limits>
 
