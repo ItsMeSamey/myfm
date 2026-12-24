@@ -265,11 +265,6 @@ impl Reader {
         }
     }
     fn local(path: &Path) -> Result<Self, String> {
-        let mut r = Self::new(
-            path.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("archive"),
-        )?;
         // Inspect the resolved inode without opening it for I/O. A FIFO
         // named *.zip otherwise blocks in open before metadata validation,
         // and a device node can have side effects merely by being opened.
@@ -280,12 +275,15 @@ impl Reader {
             .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
             .open(path)
             .map_err(|e| e.to_string())?;
+        Self::pinned(&pinned, path.file_name().and_then(|s| s.to_str()).unwrap_or("archive"))
+    }
+    fn pinned(pinned: &File, name: &str) -> Result<Self, String> {
+        let mut r = Self::new(name)?;
         if !pinned.metadata().map_err(|e| e.to_string())?.is_file() {
             return Err("Archive is not a regular file".into());
         }
         let f = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
             .map_err(|e| e.to_string())?;
-        drop(pinned);
         // Borrow the descriptor until the archive reader has been freed.
         let fd = f.as_raw_fd();
         r._file = Some(f);
@@ -471,6 +469,16 @@ fn check_transfer_source(l: &Location, expected: &str, f: &File) -> Result<(), S
         return Err("Source archive changed since Copy; copy the selection again".into());
     }
     Ok(())
+}
+#[cfg(myfm_fuse3)]
+#[path = "archive_vfs.rs"]
+mod vfs;
+
+pub fn mount_stream(mount: &Path, items: &str, control: &Path) -> Result<(), String> {
+    #[cfg(myfm_fuse3)]
+    { vfs::mount(mount, items, control) }
+    #[cfg(not(myfm_fuse3))]
+    { let _ = (mount, items, control); Err("Optional FUSE archive streaming is unavailable".into()) }
 }
 fn reader(l: &Location) -> Result<Reader, String> {
     let mut r = Reader::local(&l.outer)?;
