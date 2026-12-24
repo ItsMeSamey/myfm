@@ -24,6 +24,7 @@
 #include <cmath>
 #include <vector>
 #include <algorithm>
+#include <array>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -289,11 +290,26 @@ private:
  mutable bool layoutScrollbarVisible=false;
  mutable QFont layoutFont;mutable QFontMetrics layoutMetrics{QFont()};mutable int layoutLineSpacing=0;
  mutable QVector<quint8> rowLines;
+ struct LayoutKey{int width,columns,count,icon,iconWidth;QFont font;friend bool operator==(const LayoutKey&,const LayoutKey&)=default;};
+ std::optional<LayoutKey> submittedLayout;
+ bool interactiveResize=false,geometryPending=false;
  // Only the current model owns these measurements. Two bytes per name,
- // and no more than half a MiB even in excessively large directories.
- // Zero is unknown; 65535 is saturated and never mistaken for a short name.
- static constexpr int maxLabelAdvances=262144;
+ // plus bounded exact wrapping results for two recently admitted widths.
+ static constexpr int maxLabelAdvances=262144, maxWrappedLabels=131072;
  mutable QVector<quint16> labelAdvances;
+ struct WrapCache{int width=-1;QVector<quint8> lines;};
+ mutable std::array<WrapCache,2> wraps;
+ mutable int activeWrap=0;
+ struct PaintedLabel{
+  int width,maxLines;QTextLayout layout;QVarLengthArray<QTextLine,3> lines;QString abbreviated;
+  PaintedLabel(const QString&name,const QFont&font,int width,int maxLines,const QFontMetrics&metrics):width(width),maxLines(maxLines),layout(name,font){
+   QTextOption opt;opt.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);opt.setAlignment(Qt::AlignHCenter);layout.setTextOption(opt);layout.setCacheEnabled(true);
+   layout.beginLayout();qreal y=0;while(lines.size()<maxLines){auto line=layout.createLine();if(!line.isValid())break;line.setLineWidth(width);line.setPosition(QPointF(0,y));y+=line.height();lines.append(line);}layout.endLayout();
+   if(!lines.isEmpty()&&lines.last().textStart()+lines.last().textLength()<name.size())abbreviated=metrics.elidedText(name.mid(lines.last().textStart()),Qt::ElideMiddle,width);
+  }
+ };
+ mutable QCache<int,PaintedLabel> paintedLabels{192};
+ mutable quint64 submissions=0,wrapShapes=0,paintShapes=0;bool collectResizeStats=false;
  int labelLines(QListView*v,int row,int width)const{
   QString name;
   const quint16 known=row<labelAdvances.size()?labelAdvances[row]:0;
@@ -304,33 +320,68 @@ private:
    if(row<labelAdvances.size())labelAdvances[row]=quint16(qBound<qint64>(qint64(1),qint64(advance)+1,qint64(65535)));
    if(advance<=width)return 1;
   }
+  auto&cache=wraps[activeWrap].lines;
+  if(row<cache.size()&&cache[row])return cache[row];
   if(name.isNull())name=v->model()->index(row,0).data().toString();
+  if(collectResizeStats)++wrapShapes;
   QTextLayout layout(name,layoutFont);QTextOption opt;opt.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);layout.setTextOption(opt);layout.beginLayout();
-  int count=0;while(count<3){auto line=layout.createLine();if(!line.isValid())break;line.setLineWidth(width);++count;}layout.endLayout();return qMax(1,count);
+  int count=0;while(count<3){auto line=layout.createLine();if(!line.isValid())break;line.setLineWidth(width);++count;}layout.endLayout();
+  const int result=qMax(1,count);if(row<cache.size())cache[row]=quint8(result);return result;
+ }
+ LayoutKey targetLayout(QListView*v,bool coarse)const{
+  const int count=v->model()?v->model()->rowCount():0,icon=v->iconSize().height(),iconWidth=v->iconSize().width();
+  const int available=availableWidth(v),base=cellSize(iconWidth).width(),cols=qMax(1,available/base);
+  int width=count>cols?qMax(base,available/cols):base;
+  // Large directories still reflow during the drag, but sub-cell pixel
+  // changes must not restart Qt's entire batched IconMode geometry. Round
+  // down (never overflow the viewport), preserve columns and equal widths.
+  // Release restores the exact distribution; small lists remain exact live.
+  if(coarse&&count>=4096&&count>cols){const int quantum=count>=50000?8:4;width=base+(width-base)/quantum*quantum;}
+  return {width,cols,count,icon,iconWidth,v->font()};
+ }
+ void applyLayout(QListView*v,const LayoutKey&key)const{
+  const bool metricsChanged=layoutLineSpacing==0||layoutFont!=key.font;
+  const bool namesChanged=metricsChanged||layoutCount!=key.count;
+  if(metricsChanged){layoutFont=key.font;layoutMetrics=QFontMetrics(layoutFont);layoutLineSpacing=layoutMetrics.lineSpacing();}
+  if(namesChanged||labelAdvances.size()!=qMin(key.count,maxLabelAdvances)){
+   labelAdvances.fill(0,qMin(key.count,maxLabelAdvances));for(auto&cache:wraps){cache.width=-1;cache.lines.clear();}paintedLabels.clear();
+  }
+  if(namesChanged||layoutWidth!=key.width||layoutColumns!=key.columns||layoutIcon!=key.icon)rowLines.fill(0,key.count/key.columns+(key.count%key.columns!=0));
+  const int wrapWidth=qMax(1,key.width-14);
+  if(wraps[activeWrap].width!=wrapWidth){
+   activeWrap=1-activeWrap;
+   auto&cache=wraps[activeWrap];if(cache.width!=wrapWidth){cache.width=wrapWidth;cache.lines.fill(0,qMin(key.count,maxWrappedLabels));}
+  }
+  layoutWidth=key.width;layoutColumns=key.columns;layoutIcon=key.icon;layoutIconWidth=key.iconWidth;layoutCount=key.count;layoutViewportWidth=v->viewport()->width();layoutScrollbarVisible=v->verticalScrollBar()->isVisible();
  }
  void ensureLayout(QListView*v)const{
   const int count=v->model()?v->model()->rowCount():0,icon=v->iconSize().height(),iconWidth=v->iconSize().width(),viewportWidth=v->viewport()->width();
-  const bool scrollbarVisible=v->verticalScrollBar()->isVisible();
-  const auto font=v->font();
-  const bool metricsChanged=layoutLineSpacing==0||layoutFont!=font;
-  // This hot path is called for every index by QListView. Do not rebuild
-  // QFontMetrics, query scrollbar size hints, or lay out text per index
-  // once this viewport's geometry is known.
-  if(!metricsChanged&&layoutWidth>0&&layoutViewportWidth==viewportWidth&&layoutScrollbarVisible==scrollbarVisible&&layoutIcon==icon&&layoutIconWidth==iconWidth&&layoutCount==count)return;
-  const int available=availableWidth(v),base=cellSize(iconWidth).width(),cols=qMax(1,available/base);
-  const int width=count>cols?qMax(base,available/cols):base;
-  const bool namesChanged=metricsChanged||layoutCount!=count;
-  if(metricsChanged){layoutFont=font;layoutMetrics=QFontMetrics(font);layoutLineSpacing=layoutMetrics.lineSpacing();}
-  if(namesChanged||labelAdvances.size()!=qMin(count,maxLabelAdvances))labelAdvances.fill(0,qMin(count,maxLabelAdvances));
-  if(namesChanged||layoutWidth!=width||layoutColumns!=cols||layoutIcon!=icon)rowLines.fill(0,count/cols+(count%cols!=0));
-  layoutWidth=width;layoutColumns=cols;layoutIcon=icon;layoutIconWidth=iconWidth;layoutCount=count;layoutViewportWidth=viewportWidth;layoutScrollbarVisible=scrollbarVisible;
+  const bool sameModel=layoutLineSpacing!=0&&layoutFont==v->font()&&layoutWidth>0&&layoutIcon==icon&&layoutIconWidth==iconWidth&&layoutCount==count;
+  // During a live drag paint/thumbnail queries must see the admitted grid
+  // geometry, not invalidate its row heights on every intervening pixel.
+  if(sameModel&&(interactiveResize||(layoutViewportWidth==viewportWidth&&layoutScrollbarVisible==v->verticalScrollBar()->isVisible())))return;
+  applyLayout(v,targetLayout(v,interactiveResize));
  }
 public:
- void invalidateLayout(){layoutWidth=layoutViewportWidth=-1;layoutCount=-1;rowLines.clear();QVector<quint16>().swap(labelAdvances);layoutLineSpacing=0;}
+ void beginResizeStats(){submissions=wrapShapes=paintShapes=0;collectResizeStats=true;}
+ void printResizeStats()const{fprintf(stderr,"SIDEBAR_LAYOUT submissions=%llu wrap_shapes=%llu paint_shapes=%llu\n",qulonglong(submissions),qulonglong(wrapShapes),qulonglong(paintShapes));}
+ bool resizing()const{return interactiveResize;}
+ void setInteractiveResize(bool value){interactiveResize=value;}
+ int resizeInterval(QListView*v)const{return interactiveResize&&v->model()&&v->model()->rowCount()>=4096?33:16;}
+ void setGeometryPending(){geometryPending=true;}
+ bool admitLayout(QListView*v,bool force){
+  const auto key=targetLayout(v,interactiveResize);geometryPending=false;
+  if(!force&&submittedLayout&&*submittedLayout==key&&layoutWidth==key.width&&layoutColumns==key.columns&&layoutCount==key.count&&layoutIcon==key.icon&&layoutIconWidth==key.iconWidth&&layoutFont==key.font)return false;
+  applyLayout(v,key);submittedLayout=key;if(collectResizeStats)++submissions;return true;
+ }
+ void invalidateLayout(){layoutWidth=layoutViewportWidth=-1;layoutCount=-1;rowLines.clear();QVector<quint16>().swap(labelAdvances);for(auto&cache:wraps){cache.width=-1;QVector<quint8>().swap(cache.lines);}paintedLabels.clear();layoutLineSpacing=0;submittedLayout.reset();}
  void invalidateLabels(int first,int last){
   if(first<0||last<first||layoutWidth<=0){invalidateLayout();return;}
   const auto end=qMin<int>(last+1,labelAdvances.size());
   for(int row=first;row<end;++row)labelAdvances[row]=0;
+  for(auto&cache:wraps){const int n=qMin<int>(last+1,cache.lines.size());for(int row=first;row<n;++row)cache.lines[row]=0;}
+  // Renames/model reorder must not retain an old shaped name.
+  paintedLabels.clear();
   const auto rowEnd=qMin<int>(last/layoutColumns+1,rowLines.size());
   for(int row=first/layoutColumns;row<rowEnd;++row)rowLines[row]=0;
  }
@@ -366,8 +417,8 @@ private:
    // Same epoch alone is insufficient for reorders/model resets; the
    // persistent identity must still resolve to the original path.
    if(v&&index.isValid()&&index.model()==v->model()&&self->directory+"/"+index.data().toString()==key){
-    const auto rect=v->visualRect(index).intersected(v->viewport()->rect());
-    if(!rect.isEmpty())v->viewport()->update(rect);
+    if(self->interactiveResize||self->geometryPending)v->viewport()->update();
+    else{const auto rect=v->visualRect(index).intersected(v->viewport()->rect());if(!rect.isEmpty())v->viewport()->update(rect);}
    }
   }
   // An old decode may free the slot a newly visible directory needed;
@@ -417,27 +468,27 @@ public:
   themed("emblem-readonly",themed("object-locked",themed("dialog-error",QApplication::style()->standardIcon(QStyle::SP_MessageBoxWarning)))).paint(p,QRect(ir.right()-badge+1,ir.bottom()-badge+1,badge,badge));
  }
  p->setPen(o.palette.color(i==dropTarget?QPalette::HighlightedText:QPalette::Text));
- QTextLayout layout(name,o.font);
- QTextOption opt;opt.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);opt.setAlignment(Qt::AlignHCenter);
- layout.setTextOption(opt);
  auto textRect=r.adjusted(5,size+13,-5,-3);
- QVarLengthArray<QTextLine,3> lines;layout.beginLayout();qreal y=0;
  const int maxLines=qBound(1,textRect.height()/qMax(1,o.fontMetrics.lineSpacing()),3);
- while(lines.size()<maxLines){
-  auto line=layout.createLine();if(!line.isValid())break;
-  line.setLineWidth(textRect.width());line.setPosition(QPointF(0,y));y+=line.height();lines.append(line);
+ if(textRect.width()>0){
+  const int width=textRect.width();
+  auto*label=paintedLabels.object(i.row());std::unique_ptr<PaintedLabel> temporary;
+  if(!label||label->width!=width||label->maxLines!=maxLines||label->layout.font()!=o.font||label->layout.text()!=name){
+   if(collectResizeStats)++paintShapes;
+   temporary=std::make_unique<PaintedLabel>(name,o.font,width,maxLines,o.fontMetrics);label=temporary.get();
+   const int cost=qMax(1,int(name.size()/64)+1);
+   if(cost<=paintedLabels.maxCost()){paintedLabels.insert(i.row(),temporary.release(),cost);label=paintedLabels.object(i.row());}
+  }
+  p->save();p->setClipRect(textRect);
+  if(label)for(int n=0;n<label->lines.size();++n){
+   auto line=label->lines[n];
+   if(n==label->lines.size()-1&&!label->abbreviated.isNull()){
+    QRectF textLine(textRect.left(),textRect.top()+line.y(),textRect.width(),line.height());p->drawText(textLine,Qt::AlignCenter|Qt::TextSingleLine,label->abbreviated);
+   }else line.draw(p,textRect.topLeft());
+  }
+  p->restore();
  }
- layout.endLayout();
- p->save();p->setClipRect(textRect);
- for(int n=0;n<lines.size();++n){
-  auto line=lines[n];
-  if(n==lines.size()-1&&line.textStart()+line.textLength()<name.size()){
-   auto abbreviated=o.fontMetrics.elidedText(name.mid(line.textStart()),Qt::ElideMiddle,textRect.width());
-   QRectF textLine(textRect.left(),textRect.top()+line.y(),textRect.width(),line.height());
-   p->drawText(textLine,Qt::AlignCenter|Qt::TextSingleLine,abbreviated);
-  }else line.draw(p,textRect.topLeft());
- }
- p->restore();p->restore();}
+ p->restore();}
 
 };
 // Keep native QSplitter drag behavior. Only the small grip is custom
@@ -721,7 +772,7 @@ class Window:public QMainWindow{
  struct StoredSession{QVector<StoredTab> tabs;int active=0;QByteArray geometry;friend bool operator==(const StoredSession&,const StoredSession&)=default;};
  std::optional<StoredSession> storedSession; QVector<TabState> tabStates; int activeTab=0; bool restoringTab=false;QTimer sessionTimer;
  struct GestureSettings{int sidebar=185,icon=64;friend bool operator==(const GestureSettings&,const GestureSettings&)=default;};
- GestureSettings gestureCurrent,gestureStored;QTimer gestureTimer,gridLayoutTimer; QLabel *status; QLabel *hoverInfo=nullptr; bool layoutDirty=false,visualExposed=true,devicesDirty=false,detectDevicesDirty=false,trashIconDirty=false,themeDirty=false;
+ GestureSettings gestureCurrent,gestureStored;QTimer gestureTimer,gridLayoutTimer; QLabel *status; QLabel *hoverInfo=nullptr; bool layoutDirty=false,gridLayoutForce=false,visualExposed=true,devicesDirty=false,detectDevicesDirty=false,trashIconDirty=false,themeDirty=false;
  QPointer<QWindow> exposureWindow;quint64 exposureEpoch=0;QString deferredDirectory,deferredError;int deviceQueries=0,trashQueries=0; std::unique_ptr<QTemporaryDir> archiveFiles; QHash<QString,QString> archiveOrigins; QFileSystemWatcher watcher,themeWatcher,trashWatcher; QTimer themeDelay; QTimer debounce,deviceDelay,usageDelay,trashIconDelay; bool trashFull=false;quint64 trashIconGeneration=0; QString path; QString pending;bool pendingRecord=false;int pendingCursor=-1; QHash<QString,QByteArray> directoryCache; QStringList cacheLru; qsizetype cacheBytes=0; QStringList history; int pos=-1; quint64 generation=0; QProcess *scan=nullptr; QProcess *deviceMonitor=nullptr; MtpSession*mtp=nullptr;QPointer<QProcess>mtpProbe;UsageSession*usageSession=nullptr;QString core;  QString copied; QStringList clipboardPaths; bool cut=false; bool batchActive=false;bool shuttingDown=false;
  using Callback=std::function<void(QByteArray)>;
  void cancelInlineRename(){if(!grid)return;if(auto*editor=grid->findChild<QWidget*>("myfmInlineRenameEditor")){QKeyEvent escape(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);QApplication::sendEvent(editor,&escape);}}
@@ -746,14 +797,14 @@ class Window:public QMainWindow{
 
  void editLocation(){cancelInlineRename();address->setText(locationDisplay(path));location->setCurrentWidget(address);address->setFocus();address->selectAll();}
  void queueGridLayout(bool resize=false){
-  if(shuttingDown||!grid)return;layoutDirty=true;
+  if(shuttingDown||!grid||!gridDelegate)return;layoutDirty=true;gridLayoutForce|=!resize;gridDelegate->setGeometryPending();
   if(!visualExposed||!grid->isVisible())return;
   // QListView::Fixed removes Qt's duplicate automatic resize layout.
   // Keep the opaque splitter fully live, but admit only one explicit
   // geometry layout per ~60Hz frame, using the most recent viewport size.
   // Model and font changes take priority and need no resize debounce.
   if(gridLayoutTimer.isActive()){if(!resize&&gridLayoutTimer.remainingTime()>0)gridLayoutTimer.start(0);return;}
-  gridLayoutTimer.start(resize?16:0);
+  gridLayoutTimer.start(resize?gridDelegate->resizeInterval(grid):0);
  }
  void queueTrashIcon(){if(visualExposed)trashIconDelay.start();else trashIconDirty=true;}
  void queueUsageDeviceRefresh(){if(visualExposed)usageDelay.start();else devicesDirty=true;}
@@ -1609,7 +1660,12 @@ protected:
  bool event(QEvent*e)override{if(e->type()==QEvent::ApplicationPaletteChange)queueThemeRefresh();return QMainWindow::event(e);}
  void changeEvent(QEvent*e)override{QMainWindow::changeEvent(e);if(e->type()==QEvent::ActivationChange){refreshNavigationChrome();}else if(e->type()==QEvent::WindowStateChange)syncExposure();else if(e->type()==QEvent::StyleChange){queueChromeMetrics();queueThemeRefresh();}else if(e->type()==QEvent::FontChange||e->type()==QEvent::ApplicationFontChange){queueChromeMetrics();if(polishedFont!=qApp->font())queueThemeRefresh();}else if(e->type()==QEvent::PaletteChange||e->type()==QEvent::ApplicationPaletteChange||e->type()==QEvent::ThemeChange)queueThemeRefresh();}
  void closeEvent(QCloseEvent*e)override{if(!shuttingDown)persistSession(true);QMainWindow::closeEvent(e);if(e->isAccepted())retire();}
- bool eventFilter(QObject*obj,QEvent*event)override{if(shuttingDown)return false;if(obj==exposureWindow.data()&&event->type()==QEvent::Expose){syncExposure();return false;}if(obj==exposureWindow.data()&&event->type()==QEvent::DevicePixelRatioChange){queueChromeMetrics();if(gridDelegate){gridDelegate->invalidateLayout();queueGridLayout();}return false;}if(obj==exposureWindow.data()&&event->type()==QEvent::ThemeChange){queueThemeRefresh();return false;}if((obj==side||obj==navigationToolbar)&&(event->type()==QEvent::FontChange||event->type()==QEvent::StyleChange||event->type()==QEvent::ApplicationFontChange))queueChromeMetrics();if(event->type()==QEvent::MouseButtonPress&&((side&&obj==side->viewport())||(tabs&&obj==tabs)))cancelInlineRename();if(!stableRows()&&((grid&&obj==grid->viewport())||(list&&obj==list->viewport()))&&(event->type()==QEvent::MouseButtonPress||event->type()==QEvent::MouseButtonRelease||event->type()==QEvent::MouseButtonDblClick||event->type()==QEvent::DragEnter||event->type()==QEvent::DragMove||event->type()==QEvent::Drop||event->type()==QEvent::KeyPress)){event->ignore();return true;}if(obj==crumbs&&event->type()==QEvent::MouseButtonRelease&&static_cast<QMouseEvent*>(event)->button()==Qt::LeftButton){editLocation();return true;}if(grid&&obj==grid->viewport()&&event->type()==QEvent::Hide)cancelArchiveDrag();if(grid&&obj==grid->viewport()&&(event->type()==QEvent::Leave||event->type()==QEvent::Hide||event->type()==QEvent::Wheel))hideHover();if(obj&&obj->objectName()=="newFolderEditor"&&event->type()==QEvent::KeyPress&&static_cast<QKeyEvent*>(event)->key()==Qt::Key_Escape){auto*editor=static_cast<QWidget*>(obj);editor->parentWidget()->deleteLater();grid->setFocus();return true;}if(grid&&obj==grid->viewport()&&event->type()==QEvent::Resize){hideHover();queueGridLayout(true);}if(grid&&obj==grid->viewport()&&event->type()==QEvent::Show&&layoutDirty)queueGridLayout();if(grid&&obj==grid&&gridDelegate&&(event->type()==QEvent::FontChange||event->type()==QEvent::ApplicationFontChange||event->type()==QEvent::StyleChange)){gridDelegate->invalidateLayout();queueGridLayout();}if(grid&&obj==grid->viewport()&&event->type()==QEvent::ToolTip){QToolTip::hideText();return true;}if(address&&obj==address){if(event->type()==QEvent::KeyPress&&static_cast<QKeyEvent*>(event)->key()==Qt::Key_Escape){cancelLocationEdit(true);return true;}if(event->type()==QEvent::FocusOut&&static_cast<QFocusEvent*>(event)->reason()!=Qt::PopupFocusReason)cancelLocationEdit();}if(event->type()==QEvent::MouseButtonRelease){auto*e=static_cast<QMouseEvent*>(event);if(layoutDirty&&e->button()==Qt::LeftButton&&obj->objectName()=="placesResizeHandle")queueGridLayout();if(e->button()==Qt::MiddleButton){if(tabs&&obj==tabs){int index=tabs->tabAt(e->position().toPoint());if(index>=0){closeTab(index);return true;}}if(grid&&obj==grid->viewport()&&(path.startsWith('/')||archivePath(path)||trashBrowsePath(path))){auto i=grid->indexAt(e->position().toPoint());if(i.isValid()&&model.safe(i.row())&&model.dir(i.row())){addTab(trashBrowsePath(path)?trashBrowseChild(path,model.file(i.row())):archivePath(path)?archiveChild(path,model.file(i.row())):QDir(path).filePath(model.file(i.row())));return true;}}if(side&&obj==side->viewport()){auto*i=side->itemAt(e->position().toPoint());if(i){auto p=i->data(0,Qt::UserRole).toString();if(!p.isEmpty()){addTab(p);return true;}}}}}if(grid&&obj==grid->viewport()&&event->type()==QEvent::Wheel){auto*e=static_cast<QWheelEvent*>(event);if(e->modifiers()&Qt::ControlModifier){int delta=e->angleDelta().y();if(delta){int size=qBound(24,grid->iconSize().width()+(delta>0?8:-8),160);if(size!=grid->iconSize().width()){grid->setIconSize(QSize(size,size));gridDelegate->invalidateLayout();grid->doItemsLayout();gestureCurrent.icon=size;queueGestureSettings();grid->viewport()->update();}}e->accept();return true;}}if(grid&&obj==grid->viewport()&&path.startsWith('/')){if(event->type()==QEvent::DragEnter||event->type()==QEvent::DragMove){auto*e=static_cast<QDropEvent*>(event);if(e->mimeData()->hasUrls()||e->mimeData()->hasFormat(archiveClipboardMime)){auto i=grid->indexAt(e->position().toPoint());gridDelegate->setDropTarget(i.isValid()&&model.dir(i.row())?i:QModelIndex());e->acceptProposedAction();return true;}}if(event->type()==QEvent::DragLeave){gridDelegate->setDropTarget({});return true;}if(event->type()==QEvent::Drop){gridDelegate->setDropTarget({});auto*e=static_cast<QDropEvent*>(event);if(e->mimeData()->hasFormat(archiveClipboardMime)){auto i=grid->indexAt(e->position().toPoint());auto dest=i.isValid()&&model.dir(i.row())&&model.safe(i.row())?QDir(path).filePath(model.file(i.row())):path;pasteArchiveSelection(e->mimeData()->data(archiveClipboardMime),dest);if(auto*source=dynamic_cast<FileGrid*>(e->source()))source->archiveCopiedDirectly();e->setDropAction(Qt::CopyAction);e->accept();return true;}QStringList paths;for(auto u:e->mimeData()->urls())if(u.isLocalFile())paths<<u.toLocalFile();if(!paths.isEmpty()){auto i=grid->indexAt(e->position().toPoint());auto dest=i.isValid()&&model.dir(i.row())?QDir(path).filePath(model.file(i.row())):path;const bool localSource=dynamic_cast<FileGrid*>(e->source())&&e->mimeData()->hasFormat(FileGrid::localMarker);
+ bool eventFilter(QObject*obj,QEvent*event)override{if(shuttingDown)return false;if(obj==exposureWindow.data()&&event->type()==QEvent::Expose){syncExposure();return false;}if(obj==exposureWindow.data()&&event->type()==QEvent::DevicePixelRatioChange){queueChromeMetrics();if(gridDelegate){gridDelegate->invalidateLayout();queueGridLayout();}return false;}if(obj==exposureWindow.data()&&event->type()==QEvent::ThemeChange){queueThemeRefresh();return false;}if((obj==side||obj==navigationToolbar)&&(event->type()==QEvent::FontChange||event->type()==QEvent::StyleChange||event->type()==QEvent::ApplicationFontChange))queueChromeMetrics();if(event->type()==QEvent::MouseButtonPress&&((side&&obj==side->viewport())||(tabs&&obj==tabs)))cancelInlineRename();if(gridDelegate&&obj&&obj->objectName()=="placesResizeHandle"){
+ if(event->type()==QEvent::MouseButtonPress&&static_cast<QMouseEvent*>(event)->button()==Qt::LeftButton)gridDelegate->setInteractiveResize(true);
+ if((event->type()==QEvent::MouseButtonRelease&&static_cast<QMouseEvent*>(event)->button()==Qt::LeftButton)||event->type()==QEvent::UngrabMouse||event->type()==QEvent::Hide||event->type()==QEvent::WindowDeactivate){
+  if(gridDelegate->resizing()){gridDelegate->setInteractiveResize(false);queueGridLayout(true);}
+ }
+}if(!stableRows()&&((grid&&obj==grid->viewport())||(list&&obj==list->viewport()))&&(event->type()==QEvent::MouseButtonPress||event->type()==QEvent::MouseButtonRelease||event->type()==QEvent::MouseButtonDblClick||event->type()==QEvent::DragEnter||event->type()==QEvent::DragMove||event->type()==QEvent::Drop||event->type()==QEvent::KeyPress)){event->ignore();return true;}if(obj==crumbs&&event->type()==QEvent::MouseButtonRelease&&static_cast<QMouseEvent*>(event)->button()==Qt::LeftButton){editLocation();return true;}if(grid&&obj==grid->viewport()&&event->type()==QEvent::Hide)cancelArchiveDrag();if(grid&&obj==grid->viewport()&&(event->type()==QEvent::Leave||event->type()==QEvent::Hide||event->type()==QEvent::Wheel))hideHover();if(obj&&obj->objectName()=="newFolderEditor"&&event->type()==QEvent::KeyPress&&static_cast<QKeyEvent*>(event)->key()==Qt::Key_Escape){auto*editor=static_cast<QWidget*>(obj);editor->parentWidget()->deleteLater();grid->setFocus();return true;}if(grid&&obj==grid->viewport()&&event->type()==QEvent::Resize){hideHover();queueGridLayout(true);}if(grid&&obj==grid->viewport()&&event->type()==QEvent::Show&&layoutDirty)queueGridLayout();if(grid&&obj==grid&&gridDelegate&&(event->type()==QEvent::FontChange||event->type()==QEvent::ApplicationFontChange||event->type()==QEvent::StyleChange)){gridDelegate->invalidateLayout();queueGridLayout();}if(grid&&obj==grid->viewport()&&event->type()==QEvent::ToolTip){QToolTip::hideText();return true;}if(address&&obj==address){if(event->type()==QEvent::KeyPress&&static_cast<QKeyEvent*>(event)->key()==Qt::Key_Escape){cancelLocationEdit(true);return true;}if(event->type()==QEvent::FocusOut&&static_cast<QFocusEvent*>(event)->reason()!=Qt::PopupFocusReason)cancelLocationEdit();}if(event->type()==QEvent::MouseButtonRelease){auto*e=static_cast<QMouseEvent*>(event);if(e->button()==Qt::MiddleButton){if(tabs&&obj==tabs){int index=tabs->tabAt(e->position().toPoint());if(index>=0){closeTab(index);return true;}}if(grid&&obj==grid->viewport()&&(path.startsWith('/')||archivePath(path)||trashBrowsePath(path))){auto i=grid->indexAt(e->position().toPoint());if(i.isValid()&&model.safe(i.row())&&model.dir(i.row())){addTab(trashBrowsePath(path)?trashBrowseChild(path,model.file(i.row())):archivePath(path)?archiveChild(path,model.file(i.row())):QDir(path).filePath(model.file(i.row())));return true;}}if(side&&obj==side->viewport()){auto*i=side->itemAt(e->position().toPoint());if(i){auto p=i->data(0,Qt::UserRole).toString();if(!p.isEmpty()){addTab(p);return true;}}}}}if(grid&&obj==grid->viewport()&&event->type()==QEvent::Wheel){auto*e=static_cast<QWheelEvent*>(event);if(e->modifiers()&Qt::ControlModifier){int delta=e->angleDelta().y();if(delta){int size=qBound(24,grid->iconSize().width()+(delta>0?8:-8),160);if(size!=grid->iconSize().width()){grid->setIconSize(QSize(size,size));gridDelegate->invalidateLayout();grid->doItemsLayout();gestureCurrent.icon=size;queueGestureSettings();grid->viewport()->update();}}e->accept();return true;}}if(grid&&obj==grid->viewport()&&path.startsWith('/')){if(event->type()==QEvent::DragEnter||event->type()==QEvent::DragMove){auto*e=static_cast<QDropEvent*>(event);if(e->mimeData()->hasUrls()||e->mimeData()->hasFormat(archiveClipboardMime)){auto i=grid->indexAt(e->position().toPoint());gridDelegate->setDropTarget(i.isValid()&&model.dir(i.row())?i:QModelIndex());e->acceptProposedAction();return true;}}if(event->type()==QEvent::DragLeave){gridDelegate->setDropTarget({});return true;}if(event->type()==QEvent::Drop){gridDelegate->setDropTarget({});auto*e=static_cast<QDropEvent*>(event);if(e->mimeData()->hasFormat(archiveClipboardMime)){auto i=grid->indexAt(e->position().toPoint());auto dest=i.isValid()&&model.dir(i.row())&&model.safe(i.row())?QDir(path).filePath(model.file(i.row())):path;pasteArchiveSelection(e->mimeData()->data(archiveClipboardMime),dest);if(auto*source=dynamic_cast<FileGrid*>(e->source()))source->archiveCopiedDirectly();e->setDropAction(Qt::CopyAction);e->accept();return true;}QStringList paths;for(auto u:e->mimeData()->urls())if(u.isLocalFile())paths<<u.toLocalFile();if(!paths.isEmpty()){auto i=grid->indexAt(e->position().toPoint());auto dest=i.isValid()&&model.dir(i.row())?QDir(path).filePath(model.file(i.row())):path;const bool localSource=dynamic_cast<FileGrid*>(e->source())&&e->mimeData()->hasFormat(FileGrid::localMarker);
  const bool move=!e->mimeData()->hasFormat(FileGrid::archiveMarker)&&(e->proposedAction()==Qt::MoveAction||(localSource&&e->modifiers().testFlag(Qt::ShiftModifier)));
  batch(move?"move":"copy",dest,paths);e->acceptProposedAction();return true;}}}if(side&&obj==side->viewport()&&event->type()==QEvent::MouseButtonRelease){auto*m=static_cast<QMouseEvent*>(event);auto i=side->indexAt(m->position().toPoint());if(m->button()==Qt::LeftButton&&DeviceDelegate::ejectable(i)&&sidebarDelegate->ejectRect(side->visualRect(i)).contains(m->position().toPoint())){auto d=i.data(Qt::UserRole+1).toString();job({"unmount",d},[this](auto){devices();});return true;}}return QMainWindow::eventFilter(obj,event);}
 public:
@@ -1668,7 +1724,7 @@ public:
   scan=nullptr;deviceMonitor=nullptr;
  }
  ~Window()override{retire();}
- Window(){connect(QApplication::clipboard(),&QClipboard::dataChanged,this,[this]{++clipboardGeneration;});gridLayoutTimer.setSingleShot(true);gridLayoutTimer.setTimerType(Qt::PreciseTimer);connect(&gridLayoutTimer,&QTimer::timeout,this,[this]{if(shuttingDown||!grid||!visualExposed||!grid->isVisible())return;layoutDirty=false;grid->doItemsLayout();});trashPath="trash:/";core=QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("../lib/myfm/myfm-core");if(!QFileInfo::exists(core))core=QCoreApplication::applicationDirPath()+"/../target/release/myfm-core";usageSession=new UsageSession(core,this);mtp=new MtpSession(core,this);mtp->sessionLost=[this](QString mount){if(shuttingDown)return;if(MtpSession::endpoint(path)==mount){++generation;model.clear();path=mount;pending.clear();clearNavigationIntent();commitHistory(path,true,-1);model.setBase(path);gridDelegate->setDirectory(path);updateLocation(path);showOperationError("MTP session ended; open the device root again");}};mtp->sessionClosed=[this]{if(!shuttingDown)devices();};setWindowTitle("myfm");resize(1150,700);{QSettings settings("ItsMeSamey","myfm");restoreGeometry(settings.value("geometry").toByteArray());storedSession=readStoredSession(settings);}sessionTimer.setSingleShot(true);sessionTimer.setInterval(400);connect(&sessionTimer,&QTimer::timeout,this,[this]{persistSession();});gestureTimer.setSingleShot(true);gestureTimer.setInterval(400);connect(&gestureTimer,&QTimer::timeout,this,[this]{flushGestureSettings();});auto*toolbar=addToolBar("Navigation");navigationToolbar=toolbar;toolbar->setObjectName("navigationToolbar");refreshNavigationChrome();toolbar->installEventFilter(this);toolbar->setMovable(false);auto action=[&](QString label,QKeySequence key,auto fn){auto*a=toolbar->addAction(label);a->setShortcut(key);connect(a,&QAction::triggered,this,fn);return a;};backAction=action("Back",QKeySequence("Alt+Left"),[this]{if(pos>0)navigate(history[pos-1],false,false,pos-1);});forwardAction=action("Forward",QKeySequence("Alt+Right"),[this]{if(pos+1<history.size())navigate(history[pos+1],false,false,pos+1);});liveActionIcon(backAction,"go-previous",QStyle::SP_ArrowLeft);liveActionIcon(forwardAction,"go-next",QStyle::SP_ArrowRight);auto*up=action("Up",QKeySequence("Alt+Up"),[this]{if(activeUsage()&&path.isEmpty())return;if(path==trashPath)navigate(QDir::homePath());else if(trashBrowsePath(path))navigate(trashBrowseParent(path));else if(archivePath(path)){auto parent=archiveParent(path);if(parent==QFileInfo(archiveOuter(path)).absolutePath())parent=archiveOrigins.value(archiveOuter(path),parent);navigate(parent);}else if(path.startsWith("mtp:/")){auto p=path.lastIndexOf('/');if(path.count('/')>2)navigate(path.left(p));else navigate(QDir::homePath());}else navigate(QDir(path).absoluteFilePath(".."));});liveActionIcon(up,"go-up",QStyle::SP_ArrowUp);auto*enter=new QAction(this);enter->setShortcut(QKeySequence(Qt::Key_Return));enter->setShortcutContext(Qt::WidgetShortcut);connect(enter,&QAction::triggered,this,[this]{if(view&&view->currentIndex().isValid())activate(view->currentIndex());});auto*reload=action("Refresh",QKeySequence::Refresh,[this]{refresh();devices();});liveActionIcon(reload,"view-refresh",QStyle::SP_BrowserReload);toolbar->setToolButtonStyle(Qt::ToolButtonIconOnly);location=new QStackedWidget;location->setObjectName("locationStack");location->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);address=new QLineEdit;address->setObjectName("locationEditor");address->installEventFilter(this);crumbs=new QWidget;crumbs->setObjectName("breadcrumbs");crumbs->installEventFilter(this);crumbLayout=new QHBoxLayout(crumbs);crumbLayout->setContentsMargins(4,0,4,0);crumbLayout->setSpacing(0);location->addWidget(crumbs);location->addWidget(address);toolbar->addWidget(location);auto*editLocation=new QAction(this);editLocation->setShortcut(QKeySequence("Ctrl+L"));addAction(editLocation);connect(editLocation,&QAction::triggered,this,[this]{this->editLocation();});connect(address,&QLineEdit::returnPressed,this,[this]{auto p=address->text();if(p.isEmpty())return;address->setText(locationDisplay(path));location->setCurrentWidget(crumbs);if(view)view->setFocus();openLocation(p);});emptyTrashAction=action("Empty Trash",QKeySequence(),[this]{if(path==trashPath&&trashFull)operation("empty");});emptyTrashAction->setObjectName("emptyTrashAction");liveActionIcon(emptyTrashAction,"user-trash",QStyle::SP_TrashIcon);emptyTrashAction->setVisible(false);emptyTrashAction->setEnabled(false);
+ Window(){connect(QApplication::clipboard(),&QClipboard::dataChanged,this,[this]{++clipboardGeneration;});gridLayoutTimer.setSingleShot(true);gridLayoutTimer.setTimerType(Qt::PreciseTimer);connect(&gridLayoutTimer,&QTimer::timeout,this,[this]{if(shuttingDown||!grid||!visualExposed||!grid->isVisible())return;layoutDirty=false;const bool force=std::exchange(gridLayoutForce,false);if(gridDelegate->admitLayout(grid,force))grid->doItemsLayout();});trashPath="trash:/";core=QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("../lib/myfm/myfm-core");if(!QFileInfo::exists(core))core=QCoreApplication::applicationDirPath()+"/../target/release/myfm-core";usageSession=new UsageSession(core,this);mtp=new MtpSession(core,this);mtp->sessionLost=[this](QString mount){if(shuttingDown)return;if(MtpSession::endpoint(path)==mount){++generation;model.clear();path=mount;pending.clear();clearNavigationIntent();commitHistory(path,true,-1);model.setBase(path);gridDelegate->setDirectory(path);updateLocation(path);showOperationError("MTP session ended; open the device root again");}};mtp->sessionClosed=[this]{if(!shuttingDown)devices();};setWindowTitle("myfm");resize(1150,700);{QSettings settings("ItsMeSamey","myfm");restoreGeometry(settings.value("geometry").toByteArray());storedSession=readStoredSession(settings);}sessionTimer.setSingleShot(true);sessionTimer.setInterval(400);connect(&sessionTimer,&QTimer::timeout,this,[this]{persistSession();});gestureTimer.setSingleShot(true);gestureTimer.setInterval(400);connect(&gestureTimer,&QTimer::timeout,this,[this]{flushGestureSettings();});auto*toolbar=addToolBar("Navigation");navigationToolbar=toolbar;toolbar->setObjectName("navigationToolbar");refreshNavigationChrome();toolbar->installEventFilter(this);toolbar->setMovable(false);auto action=[&](QString label,QKeySequence key,auto fn){auto*a=toolbar->addAction(label);a->setShortcut(key);connect(a,&QAction::triggered,this,fn);return a;};backAction=action("Back",QKeySequence("Alt+Left"),[this]{if(pos>0)navigate(history[pos-1],false,false,pos-1);});forwardAction=action("Forward",QKeySequence("Alt+Right"),[this]{if(pos+1<history.size())navigate(history[pos+1],false,false,pos+1);});liveActionIcon(backAction,"go-previous",QStyle::SP_ArrowLeft);liveActionIcon(forwardAction,"go-next",QStyle::SP_ArrowRight);auto*up=action("Up",QKeySequence("Alt+Up"),[this]{if(activeUsage()&&path.isEmpty())return;if(path==trashPath)navigate(QDir::homePath());else if(trashBrowsePath(path))navigate(trashBrowseParent(path));else if(archivePath(path)){auto parent=archiveParent(path);if(parent==QFileInfo(archiveOuter(path)).absolutePath())parent=archiveOrigins.value(archiveOuter(path),parent);navigate(parent);}else if(path.startsWith("mtp:/")){auto p=path.lastIndexOf('/');if(path.count('/')>2)navigate(path.left(p));else navigate(QDir::homePath());}else navigate(QDir(path).absoluteFilePath(".."));});liveActionIcon(up,"go-up",QStyle::SP_ArrowUp);auto*enter=new QAction(this);enter->setShortcut(QKeySequence(Qt::Key_Return));enter->setShortcutContext(Qt::WidgetShortcut);connect(enter,&QAction::triggered,this,[this]{if(view&&view->currentIndex().isValid())activate(view->currentIndex());});auto*reload=action("Refresh",QKeySequence::Refresh,[this]{refresh();devices();});liveActionIcon(reload,"view-refresh",QStyle::SP_BrowserReload);toolbar->setToolButtonStyle(Qt::ToolButtonIconOnly);location=new QStackedWidget;location->setObjectName("locationStack");location->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);address=new QLineEdit;address->setObjectName("locationEditor");address->installEventFilter(this);crumbs=new QWidget;crumbs->setObjectName("breadcrumbs");crumbs->installEventFilter(this);crumbLayout=new QHBoxLayout(crumbs);crumbLayout->setContentsMargins(4,0,4,0);crumbLayout->setSpacing(0);location->addWidget(crumbs);location->addWidget(address);toolbar->addWidget(location);auto*editLocation=new QAction(this);editLocation->setShortcut(QKeySequence("Ctrl+L"));addAction(editLocation);connect(editLocation,&QAction::triggered,this,[this]{this->editLocation();});connect(address,&QLineEdit::returnPressed,this,[this]{auto p=address->text();if(p.isEmpty())return;address->setText(locationDisplay(path));location->setCurrentWidget(crumbs);if(view)view->setFocus();openLocation(p);});emptyTrashAction=action("Empty Trash",QKeySequence(),[this]{if(path==trashPath&&trashFull)operation("empty");});emptyTrashAction->setObjectName("emptyTrashAction");liveActionIcon(emptyTrashAction,"user-trash",QStyle::SP_TrashIcon);emptyTrashAction->setVisible(false);emptyTrashAction->setEnabled(false);
  auto*find=action("Search",QKeySequence("Ctrl+F"),[this]{searchFiles();});find->setObjectName("searchAction");liveActionIcon(find,"edit-find");addAction(find);
  auto*usage=action("Live Disk Usage",QKeySequence("Ctrl+Shift+U"),[this]{openUsage(path.startsWith('/')?path:QString());});usage->setObjectName("diskUsageAction");liveActionIcon(usage,"view-statistics",QStyle::SP_DriveHDIcon);addAction(usage);auto*h=new QAction("Show Hidden Files",this);liveActionIcon(h,"view-hidden-files");hiddenAction=h;h->setObjectName("hiddenAction");h->setShortcut(QKeySequence("Ctrl+H"));addAction(h);connect(h,&QAction::toggled,this,[this,h](bool checked){if(activeUsage()){QSignalBlocker block(h);h->setChecked(!checked);return;}model.showHidden(checked);QSettings settings("ItsMeSamey","myfm");settings.setValue("showHidden",checked);});h->setCheckable(true);{QSettings settings("ItsMeSamey","myfm");bool hidden=settings.value("showHidden",false).toBool();h->setChecked(hidden);model.showHidden(hidden);model.sort(qBound(0,settings.value("sortColumn",0).toInt(),2),settings.value("sortOrder",0).toInt()==1?Qt::DescendingOrder:Qt::AscendingOrder);}
  auto*central=new QWidget;auto*layout=new QVBoxLayout(central);layout->setContentsMargins(0,0,0,0);layout->setSpacing(0);auto*tabRow=new QWidget;tabStrip=tabRow;tabRow->setObjectName("tabStrip");auto*tabLayout=new QHBoxLayout(tabRow);tabLayout->setContentsMargins(0,0,0,0);tabLayout->setSpacing(2);tabs=new CompactTabs;tabs->setTabsClosable(false);tabs->installEventFilter(this);tabs->setFixedHeight(27);tabs->setIconSize(QSize(16,16));tabs->setExpanding(false);tabs->setMovable(true);connect(tabs,&QTabBar::tabMoved,this,[this](int from,int to){tabStates.move(from,to);if(activeTab==from)activeTab=to;else if(from<activeTab&&to>=activeTab)--activeTab;else if(from>activeTab&&to<=activeTab)++activeTab;sessionTimer.start();});tabs->setDocumentMode(true);tabs->setUsesScrollButtons(true);tabs->setElideMode(Qt::ElideRight);tabs->addTab(themed("folder"),"Home");tabStates.append(TabState{});tabLayout->addWidget(tabs,1);auto*plus=new QToolButton;plus->setIcon(themed("list-add"));plus->setToolTip("New tab (Ctrl+T)");plus->setFixedSize(26,26);tabLayout->addWidget(plus);tabRow->setFixedHeight(28);connect(plus,&QToolButton::clicked,this,[this]{addTab(path);});connect(tabs,&QTabBar::currentChanged,this,[this](int i){switchTab(i);});connect(tabs,&QTabBar::tabCloseRequested,this,[this](int i){closeTab(i);});auto*newTab=new QAction(this);newTab->setShortcut(QKeySequence("Ctrl+T"));addAction(newTab);connect(newTab,&QAction::triggered,this,[this]{addTab(path);});for(int direction:{-1,1}){auto*a=new QAction(this);a->setShortcut(QKeySequence(direction==1?"Ctrl+Tab":"Ctrl+Shift+Tab"));addAction(a);connect(a,&QAction::triggered,this,[this,direction]{tabs->setCurrentIndex((tabs->currentIndex()+direction+tabs->count())%tabs->count());});}auto*close=new QAction(this);close->setShortcut(QKeySequence("Ctrl+W"));addAction(close);connect(close,&QAction::triggered,this,[this]{closeTab(activeTab);});auto*split=new PlacesSplitter;layout->addWidget(split,1);setCentralWidget(central);side=new QTreeWidget;ThinScrollStyle::install(side,QPalette::Window);side->setHeaderHidden(true);side->setObjectName("placesSidebar");refreshNavigationChrome();side->setRootIsDecorated(false);side->setUniformRowHeights(false);side->setIndentation(0);side->setItemsExpandable(false);side->setExpandsOnDoubleClick(false);side->setMouseTracking(true);side->viewport()->installEventFilter(this);side->installEventFilter(this);side->setMinimumWidth(PlacesSplitter::sideMinimum);sidebarDelegate=new DeviceDelegate(side);side->setItemDelegate(sidebarDelegate);side->setIconSize(QSize(chromeNormal.sideIcon,chromeNormal.sideIcon));split->addWidget(side);auto*places=new QTreeWidgetItem(side,{"Places"});places->setFlags(Qt::ItemIsEnabled);auto font=places->font(0);font.setBold(true);places->setFont(0,font);struct Place{QString label,path,icon;};QList<Place> standard{{"Home",QDir::homePath(),"go-home"},{"Desktop",QStandardPaths::writableLocation(QStandardPaths::DesktopLocation),"user-desktop"},{"Documents",QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation),"folder-documents"},{"Downloads",QStandardPaths::writableLocation(QStandardPaths::DownloadLocation),"folder-download"},{"Music",QStandardPaths::writableLocation(QStandardPaths::MusicLocation),"folder-music"},{"Pictures",QStandardPaths::writableLocation(QStandardPaths::PicturesLocation),"folder-pictures"},{"Videos",QStandardPaths::writableLocation(QStandardPaths::MoviesLocation),"folder-videos"}};auto*other=new QTreeWidgetItem(side,{"Bookmarks"});other->setFlags(Qt::ItemIsEnabled);other->setFont(0,font);QSet<QString> added;for(auto place:standard){if(place.path.isEmpty()||added.contains(place.path)||(place.path!=trashPath&&!QFileInfo(place.path).isDir()))continue;added.insert(place.path);auto*i=new QTreeWidgetItem(places,{place.label});i->setData(0,Qt::UserRole,place.path);setSidebarIcon(i,place.icon,style()->standardIcon(place.path==trashPath?QStyle::SP_TrashIcon:QStyle::SP_DirIcon));}{QSettings settings("ItsMeSamey","myfm");for(auto p:settings.value("bookmarks").toStringList()){auto*i=new QTreeWidgetItem(other,{QFileInfo(p).fileName()});i->setData(0,Qt::UserRole,p);setSidebarIcon(i,"folder-bookmark");i->setData(0,Qt::UserRole+10,true);}}places->setExpanded(true);other->setExpanded(true);other->setHidden(other->childCount()==0);auto*trashPlace=new QTreeWidgetItem(side,{"Trash"});trashPlace->setData(0,Qt::UserRole,trashPath);setSidebarIcon(trashPlace,"user-trash",style()->standardIcon(QStyle::SP_TrashIcon));auto*deviceRoot=new QTreeWidgetItem(side,{"Devices"});devicesGroup=deviceRoot;deviceRoot->setFlags(Qt::ItemIsEnabled);deviceRoot->setFont(0,font);auto*rootPlace=new QTreeWidgetItem(deviceRoot,{"Root"});rootPlace->setData(0,Qt::UserRole,QStringLiteral("/"));rootPlace->setData(0,Qt::UserRole+2,true);rootPlace->setData(0,Qt::UserRole+13,true);setSidebarIcon(rootPlace,"drive-harddisk-root",style()->standardIcon(QStyle::SP_DriveHDIcon));deviceRoot->setExpanded(true);
@@ -1931,6 +1987,7 @@ if(app.arguments().contains("--sidebar-resize-cadence-test"))QTimer::singleShot(
  w.resize(1280,760);settle(800);
  auto selected=g->model()->index(5,0);g->selectionModel()->setCurrentIndex(selected,QItemSelectionModel::ClearAndSelect);
  const auto name=selected.data().toString();const auto beforeRows=g->model()->rowCount();
+ auto*stats=static_cast<GridDelegate*>(g->itemDelegate());stats->beginResizeStats();
  int resets=0;QObject observer;QObject::connect(g->model(),&QAbstractItemModel::modelReset,&observer,[&]{++resets;});
  const auto pressAt=grip->rect().center(),pressGlobal=grip->mapToGlobal(pressAt);
  QMouseEvent press(QEvent::MouseButtonPress,pressAt,pressGlobal,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(grip,&press);
@@ -1958,6 +2015,7 @@ if(app.arguments().contains("--sidebar-resize-cadence-test"))QTimer::singleShot(
    if(!rect.isValid()||rect.x()!=column.x()||rect.width()!=first.width()||rect.y()!=row.y()||rect.height()!=row.height()){app.exit(248);return;}
  }
  auto p95=[](QVector<qint64> v){std::sort(v.begin(),v.end());return double(v.at((v.size()-1)*95/100))/1000000.;};
+ stats->printResizeStats();
  fprintf(stderr,"SIDEBAR_RESIZE PASS rows=%d columns=%d exact=%d handler_p95_ms=%.3f frame_p95_ms=%.3f model_resets=%d\n",beforeRows,cols,first.width(),p95(handler),p95(frames),resets);
  app.exit(0);
 });
