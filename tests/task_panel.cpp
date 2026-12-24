@@ -58,10 +58,17 @@ int main(int argc,char**argv){
  clear->click();app.processEvents();CHECK(tasks.rows().isEmpty()&&button->accessibleName()=="Tasks");
  // A group owns its progress and a safe-boundary cancellation callback,
  // rather than treating native child replies as terminal user operations.
+ // Ensure the menu is open after clearing its last recent row. Inserting
+ // a new QWidget into an already visible Qt layout queues the child's
+ // show event. Let that event run, as a real user would between clicks.
+ if(!button->menu()->isVisible())button->menu()->popup(button->mapToGlobal(QPoint(0,button->height())));
+ app.processEvents();CHECK(button->menu()->isVisible());
  unsigned cancellations=0;const auto group=tasks.begin("Copy from device","Private destination",3,"items");
  tasks.setCancelHandler(group,[&]{++cancellations;return true;},"Cancelling after current selected item");
  tasks.progress(group,1,3,"items");tasks.activity(group,"Current selection: 2 / 4 MiB");
- auto*groupRow=getRow(group);CHECK(groupRow&&notifications.size()==3);
+ app.processEvents();
+ CHECK(button->menu()->isVisible()&&tasks.rows().size()==1&&tasks.rows().last().id==group&&notifications.size()==3);
+ auto*groupRow=getRow(group);CHECK(groupRow);
  auto*groupCancel=groupRow->findChild<QPushButton*>("taskCancel");CHECK(groupCancel&&groupCancel->isVisible());
  groupCancel->click();CHECK(cancellations==1&&tasks.active()&&notifications.size()==3&&!groupCancel->isEnabled());
  tasks.progress(group,2,3,"items");tasks.activity(group,"Current selection completed");
