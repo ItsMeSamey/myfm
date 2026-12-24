@@ -353,8 +353,10 @@ def pty_gate(work):
             pump(.03)
         assert (folder / "inside-proof").is_file(), "queued Enter approved deletion"
         os.write(master, b"\x1b")
-        tail.clear()
-        wait_for(b"inside-proof")
+        # Line-diff rendering need not repaint the unchanged target row after
+        # dismissal. The following actual resize forces a complete redraw.
+        pump(.2)
+        assert proc.poll() is None
         print("LDU_REAL_PTY_STALE_CONFIRM_INPUT_REJECTED", flush=True)
         tail.clear()
         resize(10, 48)
