@@ -802,6 +802,9 @@ struct Subscription {
     path: PathBuf,
     root: Option<u64>,
     cross: bool,
+    // Refresh intent survives paused/stopped resolution until an active view
+    // actually requests its selected filesystem scope.
+    force_pending: bool,
     mode: Mode,
     revision: u64,
     status: &'static str,
@@ -827,7 +830,6 @@ enum Job {
         id: u64,
         epoch: u64,
         path: PathBuf,
-        force: bool,
     },
     Scan {
         token: u64,
@@ -843,7 +845,6 @@ enum Message {
     Resolved {
         id: u64,
         epoch: u64,
-        force: bool,
         result: io::Result<(PathBuf, Vec<(OsString, Meta)>)>,
     },
     Chunk {
@@ -1027,15 +1028,9 @@ fn worker(queue: Arc<Mutex<mpsc::Receiver<Job>>>, events: mpsc::SyncSender<Messa
             Err(_) => return,
         };
         let msg = match job {
-            Job::Resolve {
+            Job::Resolve { id, epoch, path } => Message::Resolved {
                 id,
                 epoch,
-                path,
-                force,
-            } => Message::Resolved {
-                id,
-                epoch,
-                force,
                 result: resolve(path),
             },
             Job::Scan {
@@ -1255,12 +1250,12 @@ impl Engine {
             Ok(parent)
         }
     }
-    fn force(&mut self, root: Id, cancel_inflight: bool) {
+    fn force(&mut self, root: Id, cross: bool, cancel_inflight: bool) {
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
             let d = self.arena.directory(id);
             for &c in &d.children {
-                if self.arena.node(c).dir() {
+                if self.arena.node(c).dir() && (cross || self.arena.key(c).dev == d.key.dev) {
                     stack.push(c);
                 }
             }
@@ -1502,6 +1497,7 @@ impl Engine {
                         path: PathBuf::from(path),
                         root: None,
                         cross,
+                        force_pending: force,
                         mode: Mode::Active,
                         revision: 0,
                         status: "scanning",
@@ -1514,7 +1510,6 @@ impl Engine {
                     id: view,
                     epoch,
                     path: PathBuf::from(path),
-                    force,
                 });
             }
             "pause" | "stop" => {
@@ -1561,7 +1556,11 @@ impl Engine {
                     let root = s.root.and_then(|t| self.arena.live(t));
                     let cross = s.cross;
                     if let Some(root) = root {
+                        let force = std::mem::take(&mut s.force_pending);
                         self.arena.touch(root);
+                        if force {
+                            self.force(root, cross, false);
+                        }
                         self.seed(root, cross);
                     } else if !self.subs[&view].resolving {
                         let s = self.subs.get_mut(&view).unwrap();
@@ -1570,7 +1569,6 @@ impl Engine {
                             id: view,
                             epoch: s.epoch,
                             path: s.path.clone(),
-                            force: false,
                         });
                     }
                 }
@@ -1695,7 +1693,7 @@ impl Engine {
                     self.arena.update_meta(id, m);
                     if m.dir {
                         if recursive {
-                            self.force(id, true);
+                            self.force(id, true, true);
                         } else {
                             self.arena.reset_listing(id);
                         }
@@ -1732,7 +1730,6 @@ impl Engine {
         &mut self,
         view: u64,
         epoch: u64,
-        force: bool,
         result: io::Result<(PathBuf, Vec<(OsString, Meta)>)>,
         out: &mut impl Write,
     ) -> io::Result<()> {
@@ -1752,8 +1749,9 @@ impl Engine {
                 let active = s.mode == Mode::Active;
                 self.arena.touch(id);
                 if active {
+                    let force = std::mem::take(&mut s.force_pending);
                     if force {
-                        self.force(id, false);
+                        self.force(id, cross, false);
                     }
                     self.seed(id, cross);
                 }
@@ -2036,14 +2034,9 @@ pub fn session() -> io::Result<()> {
                 engine.command(v, &mut out)?;
                 out.flush()?;
             }
-            Ok(Message::Resolved {
-                id,
-                epoch,
-                force,
-                result,
-            }) => {
+            Ok(Message::Resolved { id, epoch, result }) => {
                 engine.inflight -= 1;
-                engine.resolved(id, epoch, force, result, &mut out)?;
+                engine.resolved(id, epoch, result, &mut out)?;
             }
             Ok(Message::Chunk {
                 token,
@@ -2143,14 +2136,9 @@ mod tests {
             };
             self.e.inflight -= 1;
             match job {
-                Job::Resolve {
-                    id,
-                    epoch,
-                    path,
-                    force,
-                } => self
+                Job::Resolve { id, epoch, path } => self
                     .e
-                    .resolved(id, epoch, force, resolve(path), &mut self.out)
+                    .resolved(id, epoch, resolve(path), &mut self.out)
                     .unwrap(),
                 Job::Scan {
                     token,
@@ -2433,6 +2421,7 @@ mod tests {
                     path: PathBuf::from("/fixture"),
                     root: Some(tok),
                     cross,
+                    force_pending: false,
                     mode: Mode::Active,
                     revision: 0,
                     status: "scanning",
@@ -2463,6 +2452,131 @@ mod tests {
         assert_eq!(row(2)["allocated"], 22);
         assert_eq!(row(2)["excluded"], false);
     }
+    #[test]
+    fn filesystem_refresh_preserves_cached_other_mount_and_its_view() {
+        let mut e = Engine::new(MAX_CACHE, 2);
+        let root = e
+            .arena
+            .allocate(NONE, b"", fake_meta(1, 1, true, false, 1))
+            .unwrap();
+        e.arena.root = Some(root);
+        let local = e
+            .arena
+            .allocate(root, b"local", fake_meta(1, 2, true, false, 2))
+            .unwrap();
+        e.arena.add_child(root, local, false);
+        let mount = e
+            .arena
+            .allocate(root, b"mount", fake_meta(2, 1, true, false, 3))
+            .unwrap();
+        e.arena.add_child(root, mount, false);
+        let nested = e
+            .arena
+            .allocate(mount, b"nested", fake_meta(2, 2, true, false, 4))
+            .unwrap();
+        e.arena.add_child(mount, nested, false);
+        let leaf = e
+            .arena
+            .allocate(nested, b"leaf", fake_meta(2, 3, false, false, 20))
+            .unwrap();
+        e.arena.add_child(nested, leaf, false);
+        for id in [local, nested, mount, root] {
+            e.arena.set_state(id, Listing::Done, 0);
+        }
+        for (view, id, cross) in [(1, root, false), (2, mount, false), (3, root, true)] {
+            e.subs.insert(
+                view,
+                Subscription {
+                    epoch: view,
+                    request: view,
+                    resolving: false,
+                    path: e.arena.path(id),
+                    root: Some(e.arena.token(id)),
+                    cross,
+                    force_pending: false,
+                    mode: Mode::Active,
+                    revision: 0,
+                    status: "scanning",
+                    reset: true,
+                },
+            );
+        }
+        let before = [mount, nested].map(|id| {
+            let d = e.arena.directory(id);
+            (d.generation, d.rev, d.pair())
+        });
+        e.force(root, false, false);
+        for id in [local, root] {
+            assert_eq!(e.arena.directory(id).state, Listing::Unknown);
+            assert!(e.arena.directory(id).queued);
+        }
+        for (i, id) in [mount, nested].into_iter().enumerate() {
+            let d = e.arena.directory(id);
+            assert_eq!((d.generation, d.rev, d.pair()), before[i]);
+            assert_eq!(d.state, Listing::Done);
+            assert!(!d.queued);
+        }
+        // Include mounted folders is explicitly a different refresh scope.
+        e.force(root, true, false);
+        for id in [mount, nested] {
+            assert_eq!(e.arena.directory(id).state, Listing::Unknown);
+            assert!(e.arena.directory(id).queued);
+        }
+    }
+
+    #[test]
+    fn refresh_intent_survives_pause_and_stop_before_root_resolution() {
+        for race in ["paused", "stopped_queued", "stopped_inflight"] {
+            let f = Fixture::new();
+            let child = f.0.join("child");
+            fs::create_dir(&child).unwrap();
+            let payload = child.join("payload");
+            fs::write(&payload, b"a").unwrap();
+            let mut h = Harness::new(MAX_CACHE);
+            h.subscribe(1, &f.0, false, 1);
+            h.drain();
+            let old = h.opened.clone();
+            let old_size = h.rows(1)["child"]["apparent"].as_u64().unwrap();
+            // Changing a regular file in-place does not change directory membership;
+            // only a requested refresh should discover these bytes.
+            fs::write(&payload, vec![b'z'; 8192]).unwrap();
+            h.command(json!({"op":"subscribe","version":PROTOCOL,"id":1,"path":f.0.to_str().unwrap(),"request":2,"force":true}));
+            if race == "stopped_inflight" {
+                h.e.claim(&h.tx);
+                let Job::Resolve { id, epoch, path } = h.rx.try_recv().unwrap() else {
+                    panic!("missing resolver");
+                };
+                h.command(json!({"op":"stop","id":1,"request":2}));
+                h.e.inflight -= 1;
+                h.e.resolved(id, epoch, resolve(path), &mut h.out).unwrap();
+                assert_eq!(h.e.subs[&1].mode, Mode::Stopped);
+            } else if race == "stopped_queued" {
+                h.command(json!({"op":"stop","id":1,"request":2}));
+                assert_eq!(h.e.subs[&1].mode, Mode::Stopped);
+                assert!(!h.e.subs[&1].resolving);
+            } else {
+                h.command(json!({"op":"pause","id":1,"request":2}));
+                assert!(h.step()); // resolver completes, but refresh must remain parked
+                assert_eq!(h.e.subs[&1].mode, Mode::Paused);
+            }
+            h.drain();
+            assert!(h.e.subs[&1].force_pending);
+            assert_eq!(h.opened, old);
+            h.command(json!({"op":"resume","id":1,"request":2}));
+            h.drain();
+            assert_eq!(h.opened[&f.0], old[&f.0] + 1);
+            assert_eq!(h.opened[&child], old[&child] + 1);
+            assert_eq!(h.rows(1)["child"]["apparent"], old_size + 8191);
+            assert_eq!(h.state(1), "complete");
+            assert!(!h.e.subs[&1].force_pending);
+            let refreshed = h.opened.clone();
+            h.command(json!({"op":"pause","id":1,"request":2}));
+            h.command(json!({"op":"resume","id":1,"request":2}));
+            h.drain();
+            assert_eq!(h.opened, refreshed); // consume the force exactly once
+        }
+    }
+
     #[test]
     fn stale_cursor_rejects_replaced_directory_and_symlink() {
         let f = Fixture::new();

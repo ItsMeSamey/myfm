@@ -165,6 +165,24 @@ with tempfile.TemporaryDirectory(dir=root / ".tmp") as directory:
         s.wait(lambda: s.states.get(1) == "complete")
         assert "link" in s.named(1) and "file-0000" not in s.named(1)
 
+        # Refresh regular file content without a directory membership change.
+        # Pause racing root resolution or a cursor, then resume; refresh intent
+        # must be honored regardless of the worker's event ordering.
+        refreshed = p / "refresh-area"
+        (refreshed / "nested").mkdir(parents=True)
+        payload = refreshed / "nested" / "payload"
+        payload.write_bytes(b"a")
+        s.subscribe(5, refreshed, 1)
+        s.wait(lambda:s.states.get(5)=="complete")
+        prior = s.named(5)["nested"]["apparent"]
+        payload.write_bytes(b"z" * 8192)
+        s.send(op="subscribe",version=1,id=5,request=2,path=str(refreshed),force=True)
+        s.send(op="pause",id=5,request=2)
+        s.wait(lambda:s.states.get(5)=="paused")
+        s.send(op="resume",id=5,request=2)
+        s.wait(lambda:s.states.get(5)=="complete")
+        assert s.named(5)["nested"]["apparent"] == prior + 8191
+
         # Let the last stdout burst settle; the persistent worker must park
         # without a polling timer and never write a cache file to disk.
         time.sleep(0.25)
