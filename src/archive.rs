@@ -352,6 +352,14 @@ impl Reader {
                 self.skipped += 1;
                 continue;
             };
+            // Tar created from "." commonly contains an explicit root
+            // directory. It is metadata, not an unsafe child or a payload.
+            if unsafe { archive_entry_filetype(e) == libc::S_IFDIR
+                && archive_entry_hardlink(e).is_null() && archive_entry_symlink(e).is_null() }
+                && !raw.starts_with('/') && raw.split('/').all(|c| c.is_empty() || c == ".")
+                && !raw.is_empty() {
+                continue;
+            }
             let path = if raw == "data"
                 && self.raw.is_some()
                 && unsafe { archive_format(self.a) } == FORMAT_RAW
@@ -684,6 +692,9 @@ fn staging(dest: &Path) -> Result<Stage, String> {
         .unwrap_or(Path::new("."));
     // Pin the canonical parent chosen by the user. The staging tree is fresh
     // mode 0700, and we never create symlinks/device nodes inside it.
+    staging_in(parent)
+}
+fn staging_in(parent: &Path) -> Result<Stage, String> {
     let parent = parent.canonicalize().map_err(|e| e.to_string())?;
     let mut pattern = CString::new(parent.join(".myfm-extract-XXXXXX").as_os_str().as_bytes())
         .map_err(|_| "Invalid destination")?
@@ -727,11 +738,57 @@ pub fn extract(uri: &str, dest: &Path) -> Result<(), String> {
     extract_limited(uri, dest, MAX_EXTRACT_BYTES, usize::MAX).map(|_| ())
 }
 fn extract_limited(uri: &str, dest: &Path, budget: u64, node_budget: usize) -> Result<(u64, usize), String> {
-    let dest = resolved_dest(dest)?;
-    let dest = dest.as_path();
+    extract_impl(uri, dest, budget, node_budget, false, false).map(|(bytes, nodes, _)| (bytes,nodes))
+}
+
+fn archive_stem(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    for suffix in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tgz", ".tbz2", ".txz", ".zip", ".tar", ".7z", ".rar", ".gz", ".xz", ".bz2", ".zst", ".cpio", ".ar", ".iso"] {
+        if lower.ends_with(suffix) {
+            return safe_name(&name[..name.len()-suffix.len()]).unwrap_or_else(|| "Archive".into());
+        }
+    }
+    safe_name(name).map(|s| format!("{s} extracted")).unwrap_or_else(|| "Archive".into())
+}
+fn file_signature(meta: &fs::Metadata) -> (u64,u64,i64,i64,u64,u32) {
+    (meta.dev(),meta.ino(),meta.ctime(),meta.ctime_nsec(),meta.size(),meta.mode())
+}
+fn reader_source(reader: &Reader) -> Result<fs::Metadata,String> {
+    if let Some(file) = &reader._file {return file.metadata().map_err(|e| e.to_string());}
+    if let Some(nested) = &reader._source {return reader_source(&nested.parent);}
+    Err("Missing archive source".into())
+}
+
+pub fn extract_here(uri: &str, dest: &Path, trash: bool) -> Result<(),String> {
+    let (_,_,published) = extract_impl(uri,dest,MAX_EXTRACT_BYTES,usize::MAX,true,trash)?;
+    println!("{}", published.display());
+    Ok(())
+}
+
+fn extract_impl(uri: &str, dest: &Path, budget: u64, node_budget: usize, smart: bool, trash: bool) -> Result<(u64, usize, PathBuf), String> {
+    let dest = if smart {dest.canonicalize().map_err(|e|e.to_string())?} else {resolved_dest(dest)?};
     let loc = parse(uri)?;
+    // A destructive action is only meaningful for a real local archive,
+    // never a nested member or a symlink to a different source inode.
+    let trash_identity = if trash {
+        if !smart || !loc.nested.is_empty() || !loc.member.is_empty() ||
+            !fs::symlink_metadata(&loc.outer).map_err(|e|e.to_string())?.is_file() {
+            return Err("Extract and Trash requires a regular local archive".into());
+        }
+        Some(crate::undo::identity(&loc.outer)?)
+    } else {None};
     let mut r = reader(&loc)?;
-    let stage = staging(dest)?;
+    let source_signature = if smart {Some(file_signature(&reader_source(&r)?))} else {None};
+    if trash_identity.as_ref().is_some_and(|expected|
+        crate::undo::identity(&loc.outer).as_ref() != Ok(expected)) {
+        return Err("Archive changed before extraction".into());
+    }
+    if let Some(expected) = source_signature {
+        if !fs::metadata(&loc.outer).is_ok_and(|m| file_signature(&m)==expected) {
+            return Err("Archive changed before extraction".into());
+        }
+    }
+    let stage = if smart {staging_in(&dest)?} else {staging(&dest)?};
     let root = stage.0.join("contents");
     fs::DirBuilder::new()
         .mode(0o700)
@@ -784,6 +841,7 @@ fn extract_limited(uri: &str, dest: &Path, budget: u64, node_budget: usize) -> R
             }
             let mut out = create_file(&path).map_err(|e| e.to_string())?;
             remaining -= r.copy(&mut out, &mut scratch, remaining)?;
+            out.flush().map_err(|e|e.to_string())?;
         }
     }
     if r.skipped != 0 {
@@ -794,8 +852,48 @@ fn extract_limited(uri: &str, dest: &Path, budget: u64, node_budget: usize) -> R
         return Err("Archive directory not found".into());
     }
     check_cancel()?;
-    publish(&root, dest)?;
-    Ok((initial - remaining, nodes))
+    if let Some(expected) = source_signature {
+        if !fs::metadata(&loc.outer).is_ok_and(|m| file_signature(&m)==expected) {
+            return Err("Archive changed during extraction".into());
+        }
+    }
+    let (from,to) = if smart {
+        if !loc.member.is_empty() {
+            (&root, dest.join(loc.member.rsplit('/').next().unwrap()))
+        } else {
+            let mut entries = fs::read_dir(&root).map_err(|e|e.to_string())?;
+            let first = entries.next().transpose().map_err(|e|e.to_string())?
+                .ok_or("Archive is empty; no files extracted")?;
+            if entries.next().transpose().map_err(|e|e.to_string())?.is_none() {
+                let single = first.path();
+                let to = dest.join(first.file_name());
+                publish(&single,&to).map_err(|e| format!("Cannot extract to {}: {e}",to.display()))?;
+                return finish_extraction(initial-remaining,nodes,to,&loc,trash_identity.as_deref());
+            }
+            let name = loc.nested.last().map(|s|s.rsplit('/').next().unwrap())
+                .or_else(||loc.outer.file_name().and_then(|s|s.to_str())).unwrap_or("Archive");
+            (&root,dest.join(archive_stem(name)))
+        }
+    } else {(&root,dest)};
+    publish(from,&to).map_err(|e|format!("Cannot extract to {}: {e}",to.display()))?;
+    finish_extraction(initial-remaining,nodes,to,&loc,trash_identity.as_deref())
+}
+
+fn finish_extraction(bytes:u64,nodes:usize,published:PathBuf,loc:&Location,trash_identity:Option<&str>) -> Result<(u64,usize,PathBuf),String> {
+    if let Some(expected) = trash_identity {
+        // Do not remove a new or modified archive or trash after cancellation.
+        // Destination is already committed; report partial success if trash fails.
+        if CANCELLED.load(Ordering::Relaxed) ||
+            !crate::undo::identity(&loc.outer).is_ok_and(|id|id==expected) {
+            return Err(format!("Extracted to {}, but archive changed or extraction was cancelled; source not trashed",published.display()));
+        }
+        let path=loc.outer.to_str().ok_or("Invalid archive source")?;
+        crate::trash::move_record_checked(path,Some(expected)).map_err(|e|format!("Extracted to {}, but could not trash source: {e}",published.display()))?;
+        if crate::undo::identity(&loc.outer).is_ok_and(|id|id==expected) {
+            return Err(format!("Extracted to {}, but source remains",published.display()));
+        }
+    }
+    Ok((bytes,nodes,published))
 }
 
 /// Copy sibling virtual archive entries in one streaming pass. Only final

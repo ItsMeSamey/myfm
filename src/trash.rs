@@ -9,9 +9,15 @@ use std::{
     path::{Path, PathBuf},
 };
 pub fn move_record(path: &str) -> Result<Option<(String,String)>,String> {
+    move_record_checked(path,None)
+}
+pub fn move_record_checked(path: &str, expected: Option<&str>) -> Result<Option<(String,String)>,String> {
     let previous:HashSet<String>=items().into_iter()
         .filter(|item|item["original"].as_str()==Some(path))
         .filter_map(|item|item["file"].as_str().map(str::to_owned)).collect();
+    if expected.is_some_and(|id| !super::undo::identity(Path::new(path)).is_ok_and(|now| now==id)) {
+        return Err("Source changed before moving to Trash".into());
+    }
     let output=std::process::Command::new("gio").args(["trash","--"]).arg(path)
         .output().map_err(|e|e.to_string())?;
     if !output.status.success() {
