@@ -17,7 +17,7 @@ QMAKE_LFLAGS += -Wl,--gc-sections
 HEADERS += ui/sharp_style.hpp
 
 HEADERS += ui/visual_admission.hpp
-HEADERS += ui/chrome_metrics.hpp
+HEADERS += ui/chrome_metrics.hpp ui/system_palette.hpp
 
 HEADERS += ui/thin_scroll.hpp
 

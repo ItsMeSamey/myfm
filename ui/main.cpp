@@ -9,6 +9,7 @@
 #include "thin_scroll.hpp"
 #include "visual_admission.hpp"
 #include "chrome_metrics.hpp"
+#include "system_palette.hpp"
 #include "open_with.hpp"
 #include "properties_dialog.hpp"
 #include "file_drag.hpp"
@@ -132,16 +133,25 @@ static void refreshTooltipPalette(){
  if(QToolTip::palette()!=tip)QToolTip::setPalette(tip);
 }
 static void applySystemTheme(){
+ const bool systemPalette=SystemPalette::apply();
  refreshTooltipPalette();
  ++themeRevision;
- // The platform theme owns QApplication's palette. Never install a
- // manual palette; a local icon theme choice must not suppress live colors.
+ // With a native platform theme, its palette is authoritative. The
+ // generic MyWM fallback reads actual configured KDE colors first.
  QStringList roots=QIcon::themeSearchPaths();
  for(auto root:QStandardPaths::locateAll(QStandardPaths::GenericDataLocation,"icons",QStandardPaths::LocateDirectory))if(!roots.contains(root))roots<<root;
  if(!roots.contains("/usr/share/icons"))roots<<"/usr/share/icons";
  if(roots!=QIcon::themeSearchPaths())QIcon::setThemeSearchPaths(roots);
  static bool configuredOverride=false;
- const auto configured=configuredIconTheme(roots);
+ auto configured=configuredIconTheme(roots);
+ // A stale Breeze variant after a configured palette transition would
+ // otherwise render white symbolic icons on a light surface (or reverse).
+ // Preserve other explicit custom icon themes.
+ if(systemPalette&&(configured=="breeze"||configured=="breeze-dark")){
+  const auto p=qApp->palette();
+  const auto contrasting=p.color(QPalette::Window).lightness()<p.color(QPalette::WindowText).lightness()?QStringLiteral("breeze-dark"):QStringLiteral("breeze");
+  for(const auto&root:roots)if(QFileInfo(QDir(root).filePath(contrasting+"/index.theme")).isFile()){configured=contrasting;break;}
+ }
  if(!configured.isEmpty()){
   if(QIcon::themeName()!=configured)QIcon::setThemeName(configured);
   configuredOverride=true;
@@ -2445,6 +2455,32 @@ if(app.arguments().contains("--external-drag-ui-test")){
  w.setGeometry(0,0,1000,750);
 }
 std::unique_ptr<UsageIpc> usageIpc;if(!testLaunch||app.arguments().contains("--usage-ipc-test"))usageIpc=std::make_unique<UsageIpc>([&w](QString p){w.openUsage(p,true);w.show();w.raise();w.activateWindow();},&w);w.show();
+if(app.arguments().contains("--system-palette-test"))QTimer::singleShot(400,&w,[&]{
+ const auto root=QDir(QCoreApplication::applicationDirPath()+"/../.tmp").canonicalPath(),scratch=QDir(qEnvironmentVariable("MYFM_PRIVATE_SYSTEM_PALETTE")).canonicalPath();
+ const auto config=kdeIconConfigPath();
+ if(root.isEmpty()||!scratch.startsWith(root+"/")||QFileInfo(config).absolutePath()!=scratch+"/config"||!SystemPalette::needsKdeFallback()){app.exit(250);return;}
+ auto*grid=w.findChild<QListView*>("fileGrid");auto*side=w.findChild<QTreeWidget*>("placesSidebar");
+ if(!grid||!side){app.exit(251);return;}
+ const auto verify=[&](bool dark){
+  const auto p=qApp->palette();const auto window=dark?QColor(29,32,35):QColor(228,231,233),base=dark?QColor(18,20,22):QColor(246,248,250),ink=dark?QColor(243,241,239):QColor(26,29,31);
+  const QString expected=dark?"breeze-dark":"breeze";bool icon=true;
+  if(QFileInfo("/usr/share/icons/"+expected+"/index.theme").isFile())icon=QIcon::themeName()==expected;
+  return p.color(QPalette::Window)==window&&p.color(QPalette::WindowText)==ink&&p.color(QPalette::Base)==base&&grid->palette().color(QPalette::Base)==base&&side->palette().color(QPalette::Text)==ink&&icon;
+ };
+ const auto replace=[&](const char*name){
+  QFile source(scratch+"/"+QString::fromLatin1(name));QSaveFile target(config);
+  if(!source.open(QIODevice::ReadOnly)||!target.open(QIODevice::WriteOnly))return false;
+  const auto bytes=source.readAll();return target.write(bytes)==bytes.size()&&target.commit();
+ };
+ auto settle=[](){QEventLoop loop;QTimer::singleShot(450,&loop,&QEventLoop::quit);loop.exec();};
+ if(!verify(true)||!replace("light")){app.exit(252);return;}settle();
+ if(!verify(false)||!replace("dark")){app.exit(253);return;}settle();
+ if(!verify(true)){app.exit(254);return;}
+ if(!QFile::remove(config)){app.exit(255);return;}settle();
+ if(qApp->palette().color(QPalette::Window)==QColor(29,32,35)||!replace("dark")){app.exit(256);return;}settle();
+ if(!verify(true)){app.exit(257);return;}
+ fprintf(stderr,"SYSTEM_PALETTE PASS generic fallback dark/light, palette-matched Breeze icons, atomic replacement, removal/recreation\n");app.exit(0);
+});
 if(app.arguments().contains("--external-drag-ui-test")){
  auto*timer=new QTimer(&w);timer->setInterval(50);auto ticks=std::make_shared<int>(0);
  QObject::connect(timer,&QTimer::timeout,&w,[&,timer,ticks]{
