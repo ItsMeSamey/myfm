@@ -50,6 +50,39 @@ fn parse(line: &str) -> Option<(Command, u64)> {
     Some((command, epoch))
 }
 
+// All commands are short, newline-framed records (the largest is
+// "resume " plus a u64). Do not admit an unterminated final record when
+// the owner disappears, and do not accumulate oversized malformed input.
+fn read_command(reader: &mut impl BufRead) -> io::Result<Option<(Command, u64)>> {
+    let mut record = [0u8; 32];
+    let mut used = 0;
+    let mut overflow = false;
+    loop {
+        let bytes = reader.fill_buf()?;
+        if bytes.is_empty() {
+            return Ok(None); // including an incomplete final record
+        }
+        let newline = bytes.iter().position(|&b| b == b'\n');
+        let count = newline.unwrap_or(bytes.len());
+        if !overflow && count <= record.len() - used {
+            record[used..used + count].copy_from_slice(&bytes[..count]);
+            used += count;
+        } else {
+            overflow = true;
+        }
+        reader.consume(count + if newline.is_some() { 1 } else { 0 });
+        if newline.is_some() {
+            if !overflow {
+                if let Some(command) = std::str::from_utf8(&record[..used]).ok().and_then(parse) {
+                    return Ok(Some(command));
+                }
+            }
+            used = 0;
+            overflow = false;
+        }
+    }
+}
+
 fn apply(shared: &Shared, command: Command, epoch: u64) -> bool {
     let (lock, changed) = &**shared;
     let accepted = lock.lock().unwrap().advance(command, epoch);
@@ -75,13 +108,17 @@ impl Control {
         ));
         let worker = shared.clone();
         std::thread::spawn(move || {
-            for line in io::stdin().lock().lines() {
-                let Ok(line) = line else { break };
-                let Some((command, epoch)) = parse(&line) else { continue };
+            let mut input = io::stdin().lock();
+            while let Ok(Some((command, epoch))) = read_command(&mut input) {
                 if !apply(&worker, command, epoch) {
                     continue;
                 }
-                println!("task-command {line}");
+                let name = match command {
+                    Command::Run => "resume",
+                    Command::Pause => "pause",
+                    Command::Cancel => "cancel",
+                };
+                println!("task-command {name} {epoch}");
                 let _ = io::stdout().flush();
                 if command == Command::Cancel {
                     return;
@@ -179,6 +216,33 @@ mod tests {
         assert!(apply(&shared, Command::Run, 4));
         assert_eq!(next(), ("running".to_owned(), 4));
         assert!(worker.join().unwrap());
+    }
+
+    #[test]
+    fn eof_partial_resume_does_not_unpause_worker() {
+        use std::io::{BufReader, Cursor};
+        let shared = paused();
+        let control = Control(shared.clone());
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            control.boundary_with(|state, epoch| tx.send((state.to_owned(), epoch)).unwrap())
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), ("paused".to_owned(), 1));
+        // Tiny buffer exercises split records. EOF arrives after bytes
+        // which would be a valid Resume only if incorrectly treated as a
+        // complete line. No command reaches apply before owner_lost.
+        let mut input = BufReader::with_capacity(3, Cursor::new(b"resume 2"));
+        assert_eq!(read_command(&mut input).unwrap(), None);
+        owner_lost(&shared);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), ("cancelled".to_owned(), 1));
+        assert!(!worker.join().unwrap());
+        // Drain oversized and malformed complete records without a heap
+        // buffer, then accept the next exact framed command; reject EOF
+        // even when a complete command preceded the partial record.
+        let data = format!("{}\nresume 0\npause 3\nresume 4", "x".repeat(129));
+        let mut input = BufReader::with_capacity(3, Cursor::new(data.into_bytes()));
+        assert_eq!(read_command(&mut input).unwrap(), Some((Command::Pause, 3)));
+        assert_eq!(read_command(&mut input).unwrap(), None);
     }
 
     #[test]
