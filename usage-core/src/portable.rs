@@ -55,16 +55,20 @@ pub(super) fn open_directory(path: &Path) -> io::Result<File> {
 
 #[allow(clippy::unnecessary_cast)] // Stat field widths and signs vary across Unix.
 fn from_stat(stat: Stat) -> Meta {
-    let dir = FileType::from_raw_mode(stat.st_mode) == FileType::Directory;
+    let kind = FileType::from_raw_mode(stat.st_mode);
+    let dir = kind == FileType::Directory;
     Meta {
         key: Key {
             dev: stat.st_dev as u64,
             ino: stat.st_ino as u64,
         },
-        bytes: u64::try_from(stat.st_blocks).unwrap_or(0).saturating_mul(512),
+        bytes: u64::try_from(stat.st_blocks)
+            .unwrap_or(0)
+            .saturating_mul(512),
         apparent: u64::try_from(stat.st_size).unwrap_or(0),
         dir,
         link: !dir && stat.st_nlink > 1,
+        notreg: !dir && kind != FileType::RegularFile,
         membership: if dir {
             Membership {
                 mtime: stat.st_mtime as i64,
@@ -96,7 +100,9 @@ impl DirectoryCursor {
 
     pub(super) fn next_record(&mut self) -> io::Result<Option<io::Result<(OsString, Meta)>>> {
         loop {
-            let Some(entry) = self.0.read() else { return Ok(None); };
+            let Some(entry) = self.0.read() else {
+                return Ok(None);
+            };
             // A directory-stream error is fatal: rustix Dir permanently
             // stops after it, and a partial listing must not look complete.
             let entry = entry.map_err(io::Error::from)?;
@@ -108,8 +114,10 @@ impl DirectoryCursor {
             let fd = self.0.fd().map_err(io::Error::from)?;
             // A child disappearing during enumeration is only a child
             // metadata error; allow the remaining entries to be scanned.
-            return Ok(Some(retry(|| statat(fd, name, AtFlags::SYMLINK_NOFOLLOW))
-                .map(|stat| (name.to_os_string(), from_stat(stat)))));
+            return Ok(Some(
+                retry(|| statat(fd, name, AtFlags::SYMLINK_NOFOLLOW))
+                    .map(|stat| (name.to_os_string(), from_stat(stat))),
+            ));
         }
     }
 }
@@ -172,11 +180,16 @@ mod tests {
     fn anchored_cursor_keeps_renamed_directory_and_never_follows_symlink() {
         struct Fixture(std::path::PathBuf);
         impl Drop for Fixture {
-            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
         }
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".tmp");
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.tmp");
         fs::create_dir_all(&dir).unwrap();
-        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let fixture = Fixture(dir.join(format!("portable-{}-{nonce}", std::process::id())));
         fs::create_dir(&fixture.0).unwrap();
         let root = fs::canonicalize(&fixture.0).unwrap();

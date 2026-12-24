@@ -24,7 +24,11 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
-use std::{ffi::CString, fs::{File, ReadDir}, os::fd::{AsRawFd, FromRawFd, OwnedFd}};
+use std::{
+    ffi::CString,
+    fs::{File, ReadDir},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+};
 #[cfg(target_os = "linux")]
 type DirectoryCursor = ReadDir;
 #[cfg(target_os = "linux")]
@@ -1002,9 +1006,13 @@ fn enumerate(path: &Path, key: Key, cursor: Option<DirectoryCursor>) -> ListingC
             r.directory_meta = Some(observed);
             r.opened_membership = Some(observed.membership);
             #[cfg(target_os = "linux")]
-            { fs::read_dir(format!("/proc/self/fd/{}", f.as_raw_fd())) }
+            {
+                fs::read_dir(format!("/proc/self/fd/{}", f.as_raw_fd()))
+            }
             #[cfg(not(target_os = "linux"))]
-            { DirectoryCursor::open(&f) }
+            {
+                DirectoryCursor::open(&f)
+            }
         })(),
     };
     let mut it = match it {
@@ -1017,9 +1025,9 @@ fn enumerate(path: &Path, key: Key, cursor: Option<DirectoryCursor>) -> ListingC
     };
     for _ in 0..CHUNK {
         #[cfg(target_os = "linux")]
-        let next = it.next().map(|v| v.and_then(|entry| {
-            entry.metadata().map(|m| (entry.file_name(), Meta::from(m)))
-        }));
+        let next = it.next().map(|v| {
+            v.and_then(|entry| entry.metadata().map(|m| (entry.file_name(), Meta::from(m))))
+        });
         #[cfg(not(target_os = "linux"))]
         let next = match it.next_record() {
             Ok(next) => next,
@@ -1059,7 +1067,7 @@ fn enumerate(path: &Path, key: Key, cursor: Option<DirectoryCursor>) -> ListingC
                     len: bytes.len() as u16,
                     meta,
                 });
-            },
+            }
         }
     }
     r.cursor = Some(it);
@@ -1689,7 +1697,9 @@ impl Engine {
                     fs::symlink_metadata(child).map(Meta::from)
                 }
                 #[cfg(not(target_os = "linux"))]
-                { portable::stat_child(&f, OsStr::from_bytes(n)) }
+                {
+                    portable::stat_child(&f, OsStr::from_bytes(n))
+                }
             } else if path == Path::new("/") {
                 open_directory(path)?.metadata().map(Meta::from)
             } else {
@@ -2639,7 +2649,9 @@ pub struct Session {
 #[cfg(target_os = "linux")]
 fn create_wake() -> io::Result<Wake> {
     let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-    if fd < 0 { return Err(io::Error::last_os_error()); }
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
