@@ -510,12 +510,19 @@ fn transfer_item(listed: &HashMap<String,Value>, row: &Value, dest: &Path, movin
     if moving && src.metadata.dev() == fs::metadata(dest).map_err(|e| e.to_string())?.dev() {
         // Same-filesystem move is an atomic, non-overwriting rename. Only the
         // root move consumes its .trashinfo; moving descendants keeps it.
-        rename_noreplace(&source, &target).map_err(|e| e.to_string())?;
-        if !fs::symlink_metadata(&target).is_ok_and(|m|same_object(&browse_identity(&m),expected)) {
-            let rolled_back=rename_noreplace(&target,&source).is_ok();
-            return Err(if rolled_back{"Trash item changed during move; operation rolled back".into()}else{"Trash item changed during move; destination retained for recovery".into()});
+        match rename_noreplace(&source, &target) {
+            Ok(())=>{
+                if !fs::symlink_metadata(&target).is_ok_and(|m|same_object(&browse_identity(&m),expected)) {
+                    let rolled_back=rename_noreplace(&target,&source).is_ok();
+                    return Err(if rolled_back{"Trash item changed during move; operation rolled back".into()}else{"Trash item changed during move; destination retained for recovery".into()});
+                }
+                return Ok((target, remove_info(&src, expected_info).err().map(|e| format!("Item moved, but Trash metadata cleanup failed: {e}"))));
+            }
+            // Separate mounts can report the same st_dev even when the
+            // kernel cannot rename between them. Use the safe staged path.
+            Err(e) if e.raw_os_error()==Some(libc::EXDEV)=>{},
+            Err(e)=>return Err(e.to_string()),
         }
-        return Ok((target, remove_info(&src, expected_info).err().map(|e| format!("Item moved, but Trash metadata cleanup failed: {e}"))));
     }
     // Stage in the destination filesystem. A copy failure, conflict, or
     // changed source leaves the original Trash object and metadata intact.
