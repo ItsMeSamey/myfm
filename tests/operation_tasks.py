@@ -71,19 +71,25 @@ def exercise(mode, cancel):
         try:
             wait_for(marker.exists)
             request = "cancel" if cancel else "pause"
-            command(request)
+            command(request + " 1")
             # This acknowledgement is from the real command reader, not a
             # timing guess; the current child remains held until admitted.
-            await_line("task-command " + request)
+            await_line("task-command " + request + " 1")
             with gate.open("w") as pipe:
                 pipe.write("continue\n")
-            await_line("task-state cancelled" if cancel else "task-state paused")
+            await_line("task-state cancelled 1" if cancel else "task-state paused 1")
             assert (dst / "first").read_text() == "first"
             assert not (dst / "second").exists()
             assert (src / "second").exists()
             if not cancel:
-                command("resume")
-                await_line("task-state running")
+                # A duplicate epoch must not resume the worker. A newer
+                # Pause is acknowledged even though it is already asleep.
+                command("resume 1")
+                command("pause 2")
+                await_line("task-state paused 2")
+                assert not (dst / "second").exists()
+                command("resume 3")
+                await_line("task-state running 3")
             assert proc.wait(timeout=8) == 0, proc.stderr.read()
             for name in names[1:]:
                 assert (dst / name).exists() != cancel

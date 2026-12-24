@@ -87,7 +87,7 @@ static int focusNotificationsFixture(QApplication&app,bool peer,bool secondInsta
    const auto failed=tasks.begin("Delete");
    tasks.finish(failed,false,QStringLiteral("Private inline error"));
    const auto cancelled=tasks.begin("Copy from device",{},2,"items");
-   tasks.acknowledge(cancelled,"cancelled");tasks.finish(cancelled,false);tasks.finish(cancelled,false);
+   tasks.acknowledgeCancellation(cancelled);tasks.finish(cancelled,false);tasks.finish(cancelled,false);
    const auto&rows=tasks.rows();
    if(rows.size()<3||tasks.active()||
       rows.at(rows.size()-3).state!=OperationTasks::State::Completed||rows.at(rows.size()-3).done!=2||
@@ -159,15 +159,22 @@ int main(int argc,char**argv){
  auto*state=row->findChild<QLabel*>("taskState");
  CHECK(bar&&bar->isVisible()&&bar->value()==250&&pause&&pause->isEnabled()&&cancel&&state);
  pause->click();CHECK(tasks.rows().first().state==OperationTasks::State::Pausing);
- tasks.acknowledge(id,"paused");CHECK(state->text().contains("Paused")&&pause->accessibleName().contains("Resume"));
+ pause->click();CHECK(tasks.rows().first().state==OperationTasks::State::Running);
+ pause->click();CHECK(tasks.rows().first().state==OperationTasks::State::Pausing);
+ // Pause1's delayed boundary acknowledgement must not complete Pause3.
+ for(const QByteArray&stale:{QByteArray("paused"),QByteArray("paused 1"),QByteArray("running 2"),QByteArray("paused 03"),QByteArray("paused 4")}){
+  tasks.acknowledge(id,stale);CHECK(tasks.rows().first().state==OperationTasks::State::Pausing);
+ }
+ tasks.acknowledge(id,"paused 3");CHECK(state->text().contains("Paused")&&pause->accessibleName().contains("Resume"));
  pause->click();CHECK(tasks.rows().first().state==OperationTasks::State::Running);
  cancel->click();CHECK(tasks.rows().first().state==OperationTasks::State::Cancelling&&!cancel->isEnabled()&&!pause->isEnabled());
  QByteArray commands;QElapsedTimer timer;timer.start();
- while(commands.size()<qstrlen("pause\nresume\ncancel\n")&&timer.elapsed()<1500){
+ const QByteArray expected="pause 1\nresume 2\npause 3\nresume 4\ncancel 5\n";
+ while(commands.size()<expected.size()&&timer.elapsed()<1500){
   worker.waitForReadyRead(100);commands+=worker.readAllStandardOutput();
  }
- CHECK(commands=="pause\nresume\ncancel\n");
- tasks.acknowledge(id,"cancelled");finish(id,false,"Partial result: 1 item copied");
+ CHECK(commands==expected);
+ tasks.acknowledge(id,"cancelled 5");finish(id,false,"Partial result: 1 item copied");
  CHECK(notifications.size()==expectedNotifications&&bar->value()==250&&!bar->isVisible()&&!pause->isVisible()&&!cancel->isVisible()&&state->text().contains("Cancelled"));
  tasks.finish(id,false,"duplicate completion");CHECK(notifications.size()==expectedNotifications);
  if(!notifications.isEmpty())CHECK(!notifications.first().contains("/private/path"));
@@ -199,7 +206,7 @@ int main(int argc,char**argv){
  groupCancel->click();CHECK(cancellations==1&&tasks.active()&&notifications.size()==expectedNotifications&&!groupCancel->isEnabled());
  tasks.progress(group,2,3,"items");tasks.activity(group,"Current selection completed");
  CHECK(notifications.size()==expectedNotifications&&tasks.rows().last().state==OperationTasks::State::Cancelling);
- tasks.acknowledge(group,"cancelled");finish(group,false,"Two selected roots completed; third not started");
+ tasks.acknowledgeCancellation(group);finish(group,false,"Two selected roots completed; third not started");
  CHECK(notifications.size()==expectedNotifications&&tasks.rows().last().state==OperationTasks::State::Cancelled&&tasks.rows().last().done==2);
  // Late successful publication and uncertain failure must not be reported
  // as acknowledged cancellation merely because the user requested it.
@@ -207,6 +214,15 @@ int main(int argc,char**argv){
  CHECK(tasks.rows().last().state==OperationTasks::State::Completed&&notifications.size()==expectedNotifications);
  const auto uncertain=tasks.begin("Archive");tasks.setCancelHandler(uncertain,[]{return true;},"Cancelling safely");tasks.cancel(uncertain);finish(uncertain,false,"Output published; original retained");
  CHECK(tasks.rows().last().state==OperationTasks::State::Failed&&notifications.size()==expectedNotifications);
+ // A stale or untagged worker cancellation must not mark completion as
+ // cancelled; a failed send must not advance the epoch or GUI intent.
+ const auto stale=tasks.begin("Copy",{},1,"items",&worker,true);tasks.pause(stale);tasks.cancel(stale);
+ tasks.acknowledge(stale,"cancelled 1");tasks.acknowledge(stale,"cancelled");tasks.acknowledgeCancellation(stale);finish(stale,true);
+ CHECK(tasks.rows().last().state==OperationTasks::State::Completed&&notifications.size()==expectedNotifications);
+ QProcess absent;
+ const auto failedSend=tasks.begin("Copy",{},1,"items",&absent,true);tasks.pause(failedSend);tasks.cancel(failedSend);
+ CHECK(tasks.row(failedSend)->state==OperationTasks::State::Running&&tasks.row(failedSend)->controlEpoch==0);
+ finish(failedSend,false,"Worker unavailable");
  // Compact completed rows and actual overflowing scrollbar in a narrow
  // window with a larger system font. Use a bounded synthetic history;
  // no file tasks/process creation beyond the harmless cat above.

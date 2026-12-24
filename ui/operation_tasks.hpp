@@ -9,6 +9,7 @@
 #include <QPointer>
 #include <QProcess>
 #include <functional>
+#include <limits>
 
 // GUI-thread registry. File mutations remain in the existing worker; the
 // registry stores bounded presentation state, never owns another worker.
@@ -17,7 +18,7 @@ public:
  enum class State {Running,Pausing,Paused,Cancelling,Completed,Failed,Cancelled};
  struct Task {
   quint64 id=0; QString title,detail,error,unit; State state=State::Running;
-  quint64 done=0,total=0; bool canPause=false,canCancel=false; QString activity,cancelText;
+  quint64 done=0,total=0; bool canPause=false,canCancel=false; QString activity,cancelText;quint64 controlEpoch=0;
  };
  // Zero means membership/order changed; otherwise only that row changed.
  std::function<void(quint64)> changed;
@@ -46,19 +47,29 @@ public:
   auto*t=find(id);if(!t||finished(t->state)||!handler)return;
   customCancels.insert(id,std::move(handler));t->canCancel=true;t->cancelText=std::move(text);emitChanged(id);
  }
- void pause(quint64 id){auto*t=find(id);if(t&&t->canPause&&t->state==State::Running&&send(id,"pause\n")){t->state=State::Pausing;emitChanged(id);}}
- void resume(quint64 id){auto*t=find(id);if(t&&t->canPause&&(t->state==State::Pausing||t->state==State::Paused)&&send(id,"resume\n")){t->state=State::Running;emitChanged(id);}}
+ void pause(quint64 id){auto*t=find(id);if(t&&t->canPause&&t->state==State::Running&&send(id,"pause")){t=find(id);if(t&&!finished(t->state)){t->state=State::Pausing;emitChanged(id);}}}
+ void resume(quint64 id){auto*t=find(id);if(t&&t->canPause&&(t->state==State::Pausing||t->state==State::Paused)&&send(id,"resume")){t=find(id);if(t&&!finished(t->state)){t->state=State::Running;emitChanged(id);}}}
  void cancel(quint64 id){
   auto*t=find(id);if(!t||!t->canCancel||finished(t->state)||t->state==State::Cancelling)return;
-  auto handler=customCancels.value(id);const bool accepted=handler?handler():send(id,"cancel\n");
+  auto handler=customCancels.value(id);const bool accepted=handler?handler():send(id,"cancel");
   t=find(id);if(accepted&&t&&!finished(t->state)){t->state=State::Cancelling;emitChanged(id);}
  }
  void acknowledge(quint64 id,const QByteArray&state){
   auto*t=find(id);if(!t||finished(t->state))return;
-  if(state=="paused"&&t->state==State::Pausing){t->state=State::Paused;emitChanged(id);}
-  else if(state=="cancelled")cancelled.insert(id);
-  // Ignore stale running/paused responses; GUI commands are ordered on
-  // stdin and a resume may have already superseded a pause.
+  if(!controls.contains(id))return;
+  const auto separator=state.indexOf(' ');if(separator<0)return;
+  const auto command=state.left(separator),rawEpoch=state.mid(separator+1);bool ok=false;
+  const auto epoch=rawEpoch.toULongLong(&ok);
+  if(!ok||rawEpoch!=QByteArray::number(epoch)||epoch!=t->controlEpoch)return;
+  if(command=="paused"&&epoch&&t->state==State::Pausing){t->state=State::Paused;emitChanged(id);}
+  else if(command=="cancelled")cancelled.insert(id);
+  // Running is already the GUI's intent after a successful Resume write.
+  // Never apply an acknowledgement from a superseded Pause or Resume.
+ }
+ // Virtual archive/device operations own their cancellation locally and
+ // have no stdin pause protocol. Do not accept bare states from workers.
+ void acknowledgeCancellation(quint64 id){
+  auto*t=find(id);if(t&&!finished(t->state)&&!controls.contains(id))cancelled.insert(id);
  }
  bool finish(quint64 id,bool success,QString error={}){
   auto*t=find(id);if(!t||finished(t->state))return false;
@@ -77,7 +88,15 @@ private:
  QList<Task> tasks; QHash<quint64,QPointer<QProcess>> controls; QHash<quint64,std::function<bool()>> customCancels; QSet<quint64> cancelled;
  quint64 serial=0;int activeCount_=0;bool stopped=false;
  Task*find(quint64 id){if(!id||stopped)return nullptr;for(auto&t:tasks)if(t.id==id)return &t;return nullptr;}
- bool send(quint64 id,const QByteArray&command){auto p=controls.value(id);return p&&p->state()!=QProcess::NotRunning&&p->write(command)==command.size();}
+ bool send(quint64 id,const QByteArray&command){
+  auto*t=find(id);auto p=controls.value(id);
+  if(!t||!p||p->state()==QProcess::NotRunning||t->controlEpoch==std::numeric_limits<quint64>::max())return false;
+  const auto epoch=t->controlEpoch+1;
+  const auto wire=command+' '+QByteArray::number(epoch)+'\n';
+  if(p->write(wire)!=wire.size())return false;
+  t=find(id);if(!t||finished(t->state))return false;
+  t->controlEpoch=epoch;return true;
+ }
  void emitChanged(quint64 row=0){if(!stopped&&changed)changed(row);}
  void trim(){int count=0;for(auto it=tasks.rbegin();it!=tasks.rend();++it)if(finished(it->state))++count;
   for(auto it=tasks.begin();it!=tasks.end()&&count>32;){if(finished(it->state)){it=tasks.erase(it);--count;}else ++it;}}

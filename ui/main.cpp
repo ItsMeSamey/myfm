@@ -1435,7 +1435,7 @@ class Window:public QMainWindow{
    // a signal or a local click. A late commit is success; partial/uncertain
    // publication (including Extract and Trash) remains Failed with details.
    const bool cleanCancel=cancelled&&*cancelled&&code&&st==QProcess::NormalExit&&error.trimmed()==QStringLiteral("Archive operation cancelled");
-   if(task){if(cleanCancel)operationTasks.acknowledge(task,"cancelled");operationTasks.finish(task,success,error);}
+   if(task){if(cleanCancel)operationTasks.acknowledgeCancellation(task);operationTasks.finish(task,success,error);}
    p->deleteLater();
    if(!success){if(!quiet&&!cleanCancel)showOperationError(error);if(failed)failed();return;}
    if(usageSession){if(op=="rename"||op=="rename-record"){usageSession->invalidate(args.value(1),true);usageSession->invalidate(args.value(2),true);}else if(op=="mkdir")usageSession->invalidate(args.value(1),true);else if(op=="copy"||op=="move"){if(op=="move")usageSession->invalidate(args.value(1),true);usageSession->invalidate(args.value(2),true);}}
