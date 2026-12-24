@@ -17,7 +17,7 @@ public:
  enum class State {Running,Pausing,Paused,Cancelling,Completed,Failed,Cancelled};
  struct Task {
   quint64 id=0; QString title,detail,error,unit; State state=State::Running;
-  quint64 done=0,total=0; bool canPause=false,canCancel=false;
+  quint64 done=0,total=0; bool canPause=false,canCancel=false; QString activity,cancelText;
  };
  std::function<void()> changed;
  std::function<void(const Task&)> terminal;
@@ -37,9 +37,18 @@ public:
   if(t->done==done&&t->total==total&&t->unit==unit)return;
   t->done=total?qMin(done,total):done;t->total=total;t->unit=std::move(unit);emitChanged();
  }
+ void activity(quint64 id,QString text){auto*t=find(id);if(t&&!finished(t->state)&&t->activity!=text){t->activity=std::move(text);emitChanged();}}
+ void setCancelHandler(quint64 id,std::function<bool()> handler,QString text){
+  auto*t=find(id);if(!t||finished(t->state)||!handler)return;
+  customCancels.insert(id,std::move(handler));t->canCancel=true;t->cancelText=std::move(text);emitChanged();
+ }
  void pause(quint64 id){auto*t=find(id);if(t&&t->canPause&&t->state==State::Running&&send(id,"pause\n")){t->state=State::Pausing;emitChanged();}}
  void resume(quint64 id){auto*t=find(id);if(t&&t->canPause&&(t->state==State::Pausing||t->state==State::Paused)&&send(id,"resume\n")){t->state=State::Running;emitChanged();}}
- void cancel(quint64 id){auto*t=find(id);if(t&&t->canCancel&&!finished(t->state)&&t->state!=State::Cancelling&&send(id,"cancel\n")){t->state=State::Cancelling;emitChanged();}}
+ void cancel(quint64 id){
+  auto*t=find(id);if(!t||!t->canCancel||finished(t->state)||t->state==State::Cancelling)return;
+  auto handler=customCancels.value(id);const bool accepted=handler?handler():send(id,"cancel\n");
+  t=find(id);if(accepted&&t&&!finished(t->state)){t->state=State::Cancelling;emitChanged();}
+ }
  void acknowledge(quint64 id,const QByteArray&state){
   auto*t=find(id);if(!t||finished(t->state))return;
   if(state=="paused"&&t->state==State::Pausing){t->state=State::Paused;emitChanged();}
@@ -52,13 +61,13 @@ public:
   const bool wasCancelled=cancelled.remove(id)>0;
   t->state=wasCancelled?State::Cancelled:success?State::Completed:State::Failed;
   t->error=std::move(error);if(t->state==State::Completed&&t->total)t->done=t->total;
-  t->canPause=t->canCancel=false;controls.remove(id);
+  t->canPause=t->canCancel=false;t->activity.clear();controls.remove(id);customCancels.remove(id);
   auto result=*t;trim();emitChanged();if(!stopped&&terminal)terminal(result);return wasCancelled;
  }
  void clearFinished(){tasks.removeIf([](const Task&t){return finished(t.state);});emitChanged();}
- void shutdown(){stopped=true;changed={};terminal={};controls.clear();cancelled.clear();}
+ void shutdown(){stopped=true;changed={};terminal={};controls.clear();customCancels.clear();cancelled.clear();}
 private:
- QList<Task> tasks; QHash<quint64,QPointer<QProcess>> controls; QSet<quint64> cancelled;
+ QList<Task> tasks; QHash<quint64,QPointer<QProcess>> controls; QHash<quint64,std::function<bool()>> customCancels; QSet<quint64> cancelled;
  quint64 serial=0;bool stopped=false;
  Task*find(quint64 id){if(!id||stopped)return nullptr;for(auto&t:tasks)if(t.id==id)return &t;return nullptr;}
  bool send(quint64 id,const QByteArray&command){auto p=controls.value(id);return p&&p->state()!=QProcess::NotRunning&&p->write(command)==command.size();}

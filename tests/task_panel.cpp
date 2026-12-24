@@ -56,6 +56,24 @@ int main(int argc,char**argv){
  tasks.finish(other,false,"Not extracted");CHECK(notifications.size()==2&&notifications.last().contains("failed"));
  const auto third=tasks.begin("Rename");tasks.finish(third,true);CHECK(notifications.size()==3&&notifications.last().contains("completed"));
  clear->click();app.processEvents();CHECK(tasks.rows().isEmpty()&&button->accessibleName()=="Tasks");
+ // A group owns its progress and a safe-boundary cancellation callback,
+ // rather than treating native child replies as terminal user operations.
+ unsigned cancellations=0;const auto group=tasks.begin("Copy from device","Private destination",3,"items");
+ tasks.setCancelHandler(group,[&]{++cancellations;return true;},"Cancelling after current selected item");
+ tasks.progress(group,1,3,"items");tasks.activity(group,"Current selection: 2 / 4 MiB");
+ auto*groupRow=getRow(group);CHECK(groupRow&&notifications.size()==3);
+ auto*groupCancel=groupRow->findChild<QPushButton*>("taskCancel");CHECK(groupCancel&&groupCancel->isVisible());
+ groupCancel->click();CHECK(cancellations==1&&tasks.active()&&notifications.size()==3&&!groupCancel->isEnabled());
+ tasks.progress(group,2,3,"items");tasks.activity(group,"Current selection completed");
+ CHECK(notifications.size()==3&&tasks.rows().last().state==OperationTasks::State::Cancelling);
+ tasks.acknowledge(group,"cancelled");tasks.finish(group,false,"Two selected roots completed; third not started");
+ CHECK(notifications.size()==4&&tasks.rows().last().state==OperationTasks::State::Cancelled&&tasks.rows().last().done==2);
+ // Late successful publication and uncertain failure must not be reported
+ // as acknowledged cancellation merely because the user requested it.
+ const auto late=tasks.begin("Archive");tasks.setCancelHandler(late,[]{return true;},"Cancelling safely");tasks.cancel(late);tasks.finish(late,true);
+ CHECK(tasks.rows().last().state==OperationTasks::State::Completed&&notifications.size()==5);
+ const auto uncertain=tasks.begin("Archive");tasks.setCancelHandler(uncertain,[]{return true;},"Cancelling safely");tasks.cancel(uncertain);tasks.finish(uncertain,false,"Output published; original retained");
+ CHECK(tasks.rows().last().state==OperationTasks::State::Failed&&notifications.size()==6);
  tasks.shutdown();worker.closeWriteChannel();CHECK(worker.waitForFinished(1500));
  button->menu()->hide();fprintf(stderr,"TASK_PANEL PASS progress, controls, hidden updates, recent clear and one-shot notifications\n");return 0;
 }

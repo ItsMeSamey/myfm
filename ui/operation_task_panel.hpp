@@ -153,7 +153,8 @@ private:
  void update(Row&r,const Task&t){
   assign(r.title,t.title);assign(r.detail,t.detail);assign(r.error,t.error);
   const auto amount=progressText(t);
-  assign(r.state,stateText(t.state)+(amount.isEmpty()?QString():QStringLiteral(" · ")+amount));
+  const auto state=t.state==State::Cancelling&&!t.cancelText.isEmpty()?t.cancelText:stateText(t.state);
+  assign(r.state,state+(amount.isEmpty()?QString():QStringLiteral(" · ")+amount)+(t.activity.isEmpty()?QString():QStringLiteral("\n")+t.activity));
   const bool running=active(t.state),known=t.total!=0;
   r.progress->setVisible(running||known);
   if(known){

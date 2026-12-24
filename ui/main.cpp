@@ -1139,7 +1139,7 @@ class Window:public QMainWindow{
   if(op=="restore")return "Restore from Trash";
   if(op=="archive")return "Compress archive";
   if(op=="archive-extract"||op=="archive-extract-here")return "Extract archive";
-  if(op=="archive-member")return "Open archive member";
+  if(op=="archive-member")return "Extract archive member";
   if(op=="rename"||op=="rename-record")return "Rename";
   if(op=="mkdir")return "Create folder";
   if(op=="new-file")return "Create file";
@@ -1157,10 +1157,34 @@ class Window:public QMainWindow{
  void job(QStringList args,Callback done={},bool quiet=false,std::function<void()> failed={}){
   if(shuttingDown)return;const auto op=args.value(0);if((op=="mtp-get"||op=="mtp-put")&&mtp){mtp->request(op=="mtp-get"?"get":"put",args.value(1),args.value(2),std::move(done),[this,quiet,failed](QString error){if(!quiet)showOperationError(error);if(failed)failed();});return;}auto*p=new QProcess(this);if(op=="mtp-detect")mtpProbe=p;const bool archiveWork=op=="archive-member"||op=="archive-extract"||op=="archive-extract-here"||op=="archive";
   const auto title=operationTitle(op);const auto task=title.isEmpty()?quint64(0):operationTasks.begin(title,args.value(1));
-  QPointer<QProgressDialog> progress;auto cancelled=archiveWork?std::make_shared<bool>(false):std::shared_ptr<bool>{};
-  if(archiveWork){auto*d=new QProgressDialog(op=="archive"?"Compressing archive…":(op=="archive-extract"||op=="archive-extract-here")?"Extracting archive…":"Opening archive member…","Cancel",0,0,this);d->setWindowModality(Qt::NonModal);d->setMinimumDuration(250);d->setAutoClose(false);d->setAutoReset(false);d->setValue(0);progress=d;connect(d,&QProgressDialog::canceled,p,[p,cancelled]{*cancelled=true;p->terminate();});}
-  connect(p,&QProcess::finished,this,[=,this](int code,QProcess::ExitStatus st){if(shuttingDown)return;if(mtpProbe==p)mtpProbe.clear();const auto out=p->readAllStandardOutput(),err=p->readAllStandardError();if(task)operationTasks.finish(task,!code&&st==QProcess::NormalExit,QString::fromUtf8(err));if(progress){progress->hide();progress->deleteLater();}p->deleteLater();if(code||st!=QProcess::NormalExit){if(!quiet&&(!cancelled||!*cancelled))showOperationError(QString::fromUtf8(err));if(failed)failed();return;}if(usageSession&&(!cancelled||!*cancelled)){if(op=="rename"||op=="rename-record"){usageSession->invalidate(args.value(1),true);usageSession->invalidate(args.value(2),true);}else if(op=="mkdir")usageSession->invalidate(args.value(1),true);else if(op=="copy"||op=="move"){if(op=="move")usageSession->invalidate(args.value(1),true);usageSession->invalidate(args.value(2),true);}}if(done&&(!cancelled||!*cancelled))done(out);});
-  connect(p,&QProcess::errorOccurred,this,[=,this](QProcess::ProcessError e){if(shuttingDown)return;if(e==QProcess::FailedToStart){if(task)operationTasks.finish(task,false,p->errorString());if(mtpProbe==p)mtpProbe.clear();if(progress){progress->hide();progress->deleteLater();}if(!quiet)showOperationError(p->errorString());if(failed)failed();p->deleteLater();}});p->start(core,args);
+  auto cancelled=archiveWork?std::make_shared<bool>(false):std::shared_ptr<bool>{};
+  // The native archive command installs a cooperative SIGTERM handler
+  // before mutation, checks cancellation before publication, and reaps its
+  // compression helper. Never forcibly kill an active archive operation.
+  if(archiveWork&&task)operationTasks.setCancelHandler(task,[p=QPointer<QProcess>(p),cancelled]{
+   if(!p||p->state()!=QProcess::Running)return false;*cancelled=true;p->terminate();return true;
+  },QStringLiteral("Cancelling archive safely"));
+  connect(p,&QProcess::finished,this,[=,this](int code,QProcess::ExitStatus st){
+   if(shuttingDown)return;if(mtpProbe==p)mtpProbe.clear();
+   const auto out=p->readAllStandardOutput(),err=p->readAllStandardError();
+   const bool success=!code&&st==QProcess::NormalExit;
+   const auto error=QString::fromUtf8(err);
+   // An exact native cancellation report is acknowledged, not guessed from
+   // a signal or a local click. A late commit is success; partial/uncertain
+   // publication (including Extract and Trash) remains Failed with details.
+   const bool cleanCancel=cancelled&&*cancelled&&code&&st==QProcess::NormalExit&&error.trimmed()==QStringLiteral("Archive operation cancelled");
+   if(task){if(cleanCancel)operationTasks.acknowledge(task,"cancelled");operationTasks.finish(task,success,error);}
+   p->deleteLater();
+   if(!success){if(!quiet&&!cleanCancel)showOperationError(error);if(failed)failed();return;}
+   if(usageSession){if(op=="rename"||op=="rename-record"){usageSession->invalidate(args.value(1),true);usageSession->invalidate(args.value(2),true);}else if(op=="mkdir")usageSession->invalidate(args.value(1),true);else if(op=="copy"||op=="move"){if(op=="move")usageSession->invalidate(args.value(1),true);usageSession->invalidate(args.value(2),true);}}
+   // If cancellation raced a successful temporary extraction for Open,
+   // don't launch an application the user no longer wants. Other successful
+   // archive publications still refresh the destination normally.
+   if(done&&(!(cancelled&&*cancelled)||op!="archive-member"))done(out);
+  });
+  connect(p,&QProcess::errorOccurred,this,[=,this](QProcess::ProcessError e){
+   if(shuttingDown)return;if(e==QProcess::FailedToStart){if(task)operationTasks.finish(task,false,p->errorString());if(mtpProbe==p)mtpProbe.clear();if(!quiet)showOperationError(p->errorString());if(failed)failed();p->deleteLater();}
+  });p->start(core,args);
  }
  void cancelArchiveDrag(){if(archiveDrag){auto job=archiveDrag;archiveDrag.clear();job->cancel();}}
  void startFileDrag(){
@@ -2157,18 +2181,34 @@ public:
   activate(find("Storage"));if(!until([&]{return at(storage)&&find("Owned").isValid();}))return 348;
   activate(find("Owned"));if(!until([&]{return at(folder)&&find("RemoteTree").isValid()&&find("alpha.txt").isValid();}))return 349;
   const auto session=mtp->token();
+  // Only in this guarded mock fixture: count registry terminal events
+  // directly, never contact a real desktop notification service.
+  auto terminalTasks=std::make_shared<QList<OperationTasks::Task>>();
+  operationTasks.terminal=[terminalTasks](const OperationTasks::Task&t){terminalTasks->append(t);};
+  auto terminal=[&](qsizetype count,OperationTasks::State state,quint64 done,quint64 total){
+   return terminalTasks->size()==count&&terminalTasks->last().state==state&&terminalTasks->last().done==done&&terminalTasks->last().total==total&&!operationTasks.active();
+  };
   QApplication::clipboard()->clear();if(!select({"RemoteTree"}))return 350;operation("cut");
   if(mtpBusy||!ownedMtpClipboard.isEmpty())return 351;
   if(!select({"RemoteTree","alpha.txt"}))return 352;operation("copy");
   if(!until([&]{return !mtpBusy&&!ownedMtpClipboard.isEmpty();})||!go(local)||!compatiblePaste(path,QApplication::clipboard()->mimeData()))return 353;
   operation("paste");if(!until([&]{return !mtpBusy&&noStage();}))return 354;
   const bool failed=qEnvironmentVariableIntValue("MYFM_MTP_TREE_UI_FAIL")!=0;
-  if(failed){if(QFileInfo::exists(QDir(local).filePath("RemoteTree"))||!go(folder)||!find("RemoteTree").isValid()||!find("alpha.txt").isValid())return 355;fprintf(stderr,"MYFM_MTP_TREE_UI_FAIL_OK\n");return 0;}
+  if(failed){if(terminalTasks->size()!=1||terminalTasks->last().state!=OperationTasks::State::Failed||operationTasks.active())return 392;if(QFileInfo::exists(QDir(local).filePath("RemoteTree"))||!go(folder)||!find("RemoteTree").isValid()||!find("alpha.txt").isValid())return 355;fprintf(stderr,"MYFM_MTP_TREE_UI_FAIL_OK\n");return 0;}
   if(bytes("RemoteTree/nested/child.txt")!="tree-child"||bytes("RemoteTree/top.txt")!="top"||bytes("alpha.txt")!="alpha"||!QFileInfo(QDir(local).filePath("RemoteTree/EmptyInside")).isDir())return 356;
+  if(!terminal(1,OperationTasks::State::Completed,2,2))return 393;
   if(!go(folder)||mtp->token()!=session)return 357;
   auto*m=new QMimeData;m->setUrls({QUrl::fromLocalFile(QDir(scratch).filePath("upload-tree")),QUrl::fromLocalFile(QDir(scratch).filePath("upload-single.txt"))});QApplication::clipboard()->setMimeData(m);
-  if(!compatiblePaste(path,m))return 358;operation("paste");
+  if(!compatiblePaste(path,m))return 358;
+  // Request cancellation while the destination preflight is in flight.
+  // No remote write may begin; the same live session remains usable.
+  operation("paste");if(!mtpTaskId||!mtpBusy)return 394;
+  operationTasks.cancel(mtpTaskId);
+  if(!until([&]{return at(folder)&&!find("upload-tree").isValid()&&!find("upload-single.txt").isValid();})||
+     !terminal(2,OperationTasks::State::Cancelled,0,2)||mtp->token()!=session)return 395;
+  operation("paste");
   if(!until([&]{return at(folder)&&find("upload-tree").isValid()&&find("upload-single.txt").isValid();}))return 359;
+  if(!terminal(3,OperationTasks::State::Completed,2,2))return 396;
   auto remove=[&](bool approveTree){if(!select({"RemoteTree","alpha.txt"}))return false;
    bool sawPlan=false,validPlan=false;QTimer answer;answer.setInterval(10);connect(&answer,&QTimer::timeout,this,[&]{
     auto*d=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());if(!d)return;
@@ -2181,7 +2221,10 @@ public:
    const bool finished=until([&]{return at(folder)&&sawPlan&&(approveTree?(!find("RemoteTree").isValid()&&!find("alpha.txt").isValid()):(find("RemoteTree").isValid()&&find("alpha.txt").isValid()));});
    return finished&&validPlan;
   };
-  if(!remove(false))return 360;if(!remove(true))return 361;
+  if(!remove(false))return 360;
+  if(!terminal(4,OperationTasks::State::Cancelled,0,2))return 397;
+  if(!remove(true))return 361;
+  if(!terminal(5,OperationTasks::State::Completed,2,2))return 398;
   if(mtp->token()!=session||!find("upload-tree").isValid()||!find("upload-single.txt").isValid())return 362;
   fprintf(stderr,"MYFM_MTP_TREE_UI_OK\n");return 0;
  }
