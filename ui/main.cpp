@@ -645,10 +645,33 @@ static int largeGridLayoutFixture(QApplication&app,int count){
   for(int row=last;row<count;++row){const auto size=hint(row);if(size.width()!=width||size.height()!=hint(last).height())return false;}
   return true;
  };
+ // Use native geometry and hit testing, not just the sizeHint oracle.
+ // During each stable-column leg scroll to a noninitial row and prove
+ // that the complete row fits the viewport and that selection resolves
+ // to the same identities. The final leg checks the incomplete last row.
+ auto visibleRow=[&](int columns,int width,int index){
+  const int start=index/columns*columns,end=qMin(count,start+columns);
+  const auto firstIndex=model.index(start,0);
+  elapsed.restart();
+  while(!view.visualRect(firstIndex).isValid()&&elapsed.elapsed()<20000)
+   app.processEvents(QEventLoop::AllEvents,10);
+  if(!view.visualRect(firstIndex).isValid())return false;
+  view.scrollTo(firstIndex,QAbstractItemView::PositionAtCenter);
+  app.processEvents(QEventLoop::AllEvents,10);
+  const auto first=view.visualRect(firstIndex);const auto bounds=view.viewport()->rect();
+  if(!first.isValid()||!bounds.contains(first.center()))return false;
+  for(int row=start;row<end;++row){
+   const auto i=model.index(row,0);const auto rect=view.visualRect(i);
+   if(!rect.isValid()||rect.width()!=width||rect.height()!=first.height()||rect.y()!=first.y()||
+      rect.left()<bounds.left()||rect.right()>bounds.right()||!bounds.contains(rect.center())||
+      view.indexAt(rect.center())!=i)return false;
+  }
+  return true;
+ };
  constexpr int firstColumns=6,secondColumns=7;
  if(!widthFor(firstColumns*base+36)||!apply(true)||hint(0).width()!=exactWidth())return 3;
  delegate->beginResizeStats();delegate->setInteractiveResize(true);delegate->setGeometryPending();
- if(!widthFor(firstColumns*base+39)||!apply()||hint(0).width()!=base||!consistentRows(firstColumns,base))return 4;
+ if(!widthFor(firstColumns*base+39)||!apply()||hint(0).width()!=base||!consistentRows(firstColumns,base)||!visibleRow(firstColumns,base,firstColumns*10))return 4;
  int admissions=1;
  // All of these widths preserve the normal column count. The old
  // quantized-width implementation submits entire geometry repeatedly.
@@ -656,13 +679,15 @@ static int largeGridLayoutFixture(QApplication&app,int count){
   delegate->setGeometryPending();
   if(!widthFor(firstColumns*base+remainder)||hint(0).width()!=base||apply())return 5;
  }
+ if(!visibleRow(firstColumns,base,firstColumns*10))return 13;
  delegate->setGeometryPending();
- if(!widthFor(secondColumns*base+28)||!apply()||!consistentRows(secondColumns,base))return 6;
+ if(!widthFor(secondColumns*base+28)||!apply()||!consistentRows(secondColumns,base)||!visibleRow(secondColumns,base,secondColumns*10))return 6;
  ++admissions;
  for(int remainder=base-4;remainder>=4;remainder-=4){
   delegate->setGeometryPending();
   if(!widthFor(secondColumns*base+remainder)||hint(0).width()!=base||apply())return 7;
  }
+ if(!visibleRow(secondColumns,base,secondColumns*10))return 14;
  // Release must keep the old row geometry until the one exact native
  // layout, then fill the remainder in every row including the last.
  delegate->setInteractiveResize(false);delegate->setGeometryPending();
@@ -680,7 +705,8 @@ static int largeGridLayoutFixture(QApplication&app,int count){
  while((!view.visualRect(model.index(0,0)).isValid()||view.visualRect(model.index(0,0)).width()!=exactWidth())&&elapsed.elapsed()<12000)
   app.processEvents(QEventLoop::AllEvents,10);
  const auto first=view.visualRect(model.index(0,0)),next=view.visualRect(model.index(secondColumns,0));
- if(!first.isValid()||!next.isValid()||first.width()!=exactWidth()||next.x()!=first.x()||next.y()<=first.y()||admissions!=4)return 12;
+ if(!first.isValid()||!next.isValid()||first.width()!=exactWidth()||next.x()!=first.x()||next.y()<=first.y()||admissions!=4||
+    !visibleRow(secondColumns,exactWidth(),count-1))return 12;
  delegate->printResizeStats();
  fprintf(stderr,"LARGE_GRID_LAYOUT PASS count=%d admissions=%d exact_width=%d\n",count,admissions,exactWidth());
  return 0;
