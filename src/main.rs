@@ -329,42 +329,6 @@ fn devices() -> Result<(), String> {
     println!("{}", json!(device_list()?));
     Ok(())
 }
-fn copy(src: &Path, dst: &Path) -> io::Result<()> {
-    let m = fs::symlink_metadata(src)?;
-    if m.file_type().is_symlink() {
-        return std::os::unix::fs::symlink(fs::read_link(src)?, dst);
-    }
-    if m.is_dir() {
-        fs::create_dir(dst)?;
-        for e in fs::read_dir(src)? {
-            let e = e?;
-            copy(&e.path(), &dst.join(e.file_name()))?;
-        }
-        fs::set_permissions(dst, m.permissions())?;
-        return Ok(());
-    }
-    if !m.is_file() {
-        return Err(io::Error::other("Unsupported file type"));
-    }
-    let mut input = fs::File::open(src)?;
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dst)?;
-    use std::os::fd::AsRawFd;
-    let result =
-        if unsafe { libc::ioctl(output.as_raw_fd(), 0x40049409u64, input.as_raw_fd()) } == 0 {
-            Ok(())
-        } else {
-            io::copy(&mut input, &mut output).map(|_| ())
-        };
-    if let Err(e) = result {
-        drop(output);
-        let _ = fs::remove_file(dst);
-        return Err(e);
-    }
-    fs::set_permissions(dst, m.permissions())
-}
 struct ProgressTracker {
     files: Vec<(PathBuf, u64)>,
     regular: bool,
@@ -415,13 +379,18 @@ impl ProgressTracker {
     }
 }
 fn transfer(src: &Path, dst: &Path, moving: bool) -> Result<(), String> {
-    transfer_progress(src, dst, moving, std::time::Duration::from_secs(1), |_| {})
+    transfer_progress(src, dst, moving, None, |_| {})
 }
-fn transfer_progress(src: &Path,dst:&Path,moving:bool,interval:std::time::Duration,mut progress:impl FnMut(&Path))->Result<(),String>{
-    if dst
-        .parent()
-        .and_then(|p| p.canonicalize().ok())
-        .is_some_and(|p| src.canonicalize().is_ok_and(|s| p.starts_with(s)))
+fn transfer_progress(src: &Path,dst:&Path,moving:bool,interval:Option<std::time::Duration>,mut progress:impl FnMut(&Path))->Result<(),String>{
+    // cp -a and mv operate on the link itself, not its referent.
+    // Only real source directories can recursively contain the destination.
+    if fs::symlink_metadata(src).is_ok_and(|m| m.is_dir())
+        && dst
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize().ok()
+            .is_some_and(|p| src.canonicalize().is_ok_and(|s| p.starts_with(s)))
     {
         return Err("Cannot copy into itself".into());
     }
@@ -442,14 +411,20 @@ fn transfer_progress(src: &Path,dst:&Path,moving:bool,interval:std::time::Durati
         return Err(format!("Destination exists: {}", dst.display()));
     }
     let mut child=cmd.arg("--").arg(src).arg(dst).spawn().map_err(|e|e.to_string())?;
-    let mut next_report=std::time::Instant::now();
-    let status=loop {
-        if let Some(status)=child.try_wait().map_err(|e|e.to_string())? {break status;}
-        if std::time::Instant::now()>=next_report {
-            progress(dst);
-            next_report=std::time::Instant::now()+interval;
+    let status=if let Some(interval)=interval {
+        let mut next_report=std::time::Instant::now();
+        loop {
+            if let Some(status)=child.try_wait().map_err(|e|e.to_string())? {break status;}
+            if std::time::Instant::now()>=next_report {
+                progress(dst);
+                next_report=std::time::Instant::now()+interval;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
         }
-        std::thread::sleep(std::time::Duration::from_millis(30));
+    } else {
+        // No byte progress is possible or requested: wait directly rather
+        // than imposing a 30ms poll round-trip on every fast rename.
+        child.wait().map_err(|e|e.to_string())?
     };
     if !status.success()
         || !dst.symlink_metadata().is_ok()
@@ -487,7 +462,7 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool)->Result<(),String>{
                 match src.file_name() {
                     Some(n) => {
                         let tracker=trackers.get(i).and_then(Option::as_ref);
-                        let interval=tracker.map_or(std::time::Duration::from_secs(1),ProgressTracker::interval);
+                        let interval=tracker.filter(|_|total>0).map(ProgressTracker::interval);
                         let mut last_report=None;
                         transfer_progress(src,&Path::new(dest).join(n),op=="move",interval,|target|{
                             if let Some(tracker)=tracker.filter(|_|total>0){
@@ -525,6 +500,9 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool)->Result<(),String>{
         }
         if success{done+=sizes.get(i).copied().unwrap_or(0);}
         if success && bytes && op == "move" {
+            // Clipboard consumption is independent of whether obtaining an
+            // undo identity succeeds after the move.
+            println!("move-consumed {}",i);
             let src=Path::new(p);
             if let Some(name)=src.file_name() {
                 let moved=Path::new(dest).join(name);
@@ -769,17 +747,7 @@ fn main() -> ExitCode {
                     Err(io::Error::last_os_error().to_string())
                 }
             }
-            "copy" => {
-                let s = Path::new(arg(2)?);
-                let d = Path::new(arg(3)?);
-                if d.parent()
-                    .and_then(|p| p.canonicalize().ok())
-                    .is_some_and(|p| s.canonicalize().is_ok_and(|s| p.starts_with(s)))
-                {
-                    return Err("Cannot copy into itself".into());
-                }
-                copy(s, d).map_err(ioerr)
-            }
+            "copy" => transfer(Path::new(arg(2)?), Path::new(arg(3)?), false),
             "trash" => {
                 run("gio", &["trash", "--", arg(2)?])?;
                 Ok(())

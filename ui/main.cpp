@@ -1302,7 +1302,7 @@ class Window:public QMainWindow{
  void copyClipboard(bool moving){auto*m=new QMimeData;QList<QUrl> urls;for(auto p:clipboardPaths)urls<<QUrl::fromLocalFile(p);m->setUrls(urls);QByteArray data=moving?"cut":"copy";for(auto u:urls)data+="\n"+u.toEncoded();m->setData("x-special/gnome-copied-files",data);m->setData("application/x-kde-cutselection",moving?"1":"0");QApplication::clipboard()->setMimeData(m);}
  void pasteClipboard(){if(!stableRows()||trashBrowsePath(path))return;auto*m=QApplication::clipboard()->mimeData();if(!m)return;bool moving=m->data("application/x-kde-cutselection")=="1"||m->data("x-special/gnome-copied-files").startsWith("cut\n");
   if(m->hasFormat(trashClipboardMime)){if(!path.startsWith('/')){showOperationError("Choose a local destination outside Trash");return;}auto rows=QJsonDocument::fromJson(m->data(trashClipboardMime)).array();QStringList paths;for(const auto&value:rows)paths<<QString::fromUtf8(QJsonDocument(value.toObject()).toJson(QJsonDocument::Compact));if(paths.isEmpty()){showOperationError("Invalid Trash clipboard selection");return;}batch(moving?"trash-clipboard-move":"trash-clipboard-copy",path,paths);return;}
-  if(!m->hasUrls())return;QStringList paths;for(auto u:m->urls())if(u.isLocalFile())paths<<u.toLocalFile();batch(moving?"move":"copy",path,paths);
+  if(!m->hasUrls())return;QStringList paths;for(auto u:m->urls())if(u.isLocalFile())paths<<u.toLocalFile();batch(moving?"move":"copy",path,paths,moving);
  }
 public:
  bool privilegedAvailable()const{
@@ -1360,8 +1360,8 @@ public:
  QStringList selection()const{if(!stableRows())return {};if(auto*u=activeUsage())return u->selection();QStringList paths;for(auto i:view->selectionModel()->selectedIndexes()){if(i.column()!=0)continue;if(path==trashPath)paths<<trashModel.index(i.row(),0).data(Qt::UserRole).toString();else if(model.safe(i.row()))paths<<(trashBrowsePath(path)?trashBrowseChild(path,model.file(i.row())):archivePath(path)?archiveChild(path,model.file(i.row())):QDir(path).filePath(model.file(i.row())));}if(paths.isEmpty()&&!selected().isEmpty())paths<<selected();return paths;}
  struct UndoMove{QString from,to,identity;bool copied=false,trashed=false;};QVector<UndoMove> undoMoves;
  void recordUndoIdentity(QString from,QString to,QByteArray b){auto identity=QString::fromUtf8(b).trimmed();if(!identity.isEmpty())undoMoves.append({from,to,identity});}
- bool undoBusy=false;void undoLast(){if(batchActive||undoBusy||undoMoves.isEmpty())return;undoBusy=true;auto u=undoMoves.last();auto*p=new QProcess(this);connect(p,&QProcess::finished,this,[this,p,u](int code,QProcess::ExitStatus st){undoBusy=false;if(!code&&st==QProcess::NormalExit){undoMoves.removeLast();if(usageSession){usageSession->invalidate(u.from,true);usageSession->invalidate(u.to,true);}if(!activeUsage())refresh();}else QMessageBox::warning(this,"Undo failed",QString::fromUtf8(p->readAllStandardError()));p->deleteLater();});connect(p,&QProcess::errorOccurred,this,[this,p](QProcess::ProcessError e){if(e==QProcess::FailedToStart){undoBusy=false;QMessageBox::warning(this,"Undo failed",p->errorString());p->deleteLater();}});p->start(core,u.trashed?QStringList{"undo-trash",u.from,u.identity}:u.copied?QStringList{"undo-copy",u.from,u.identity}:QStringList{"undo-move",u.from,u.to,u.identity});}
- void batch(QString op,QString dest,QStringList paths){
+ bool undoBusy=false;void undoLast(){if(batchActive||undoBusy||undoMoves.isEmpty())return;undoBusy=true;const auto undoIndex=undoMoves.size()-1;auto u=undoMoves.at(undoIndex);auto*p=new QProcess(this);connect(p,&QProcess::finished,this,[this,p,u,undoIndex](int code,QProcess::ExitStatus st){undoBusy=false;if(!code&&st==QProcess::NormalExit){undoMoves.removeAt(undoIndex);if(usageSession){usageSession->invalidate(u.from,true);usageSession->invalidate(u.to,true);}if(!activeUsage())refresh();}else QMessageBox::warning(this,"Undo failed",QString::fromUtf8(p->readAllStandardError()));p->deleteLater();});connect(p,&QProcess::errorOccurred,this,[this,p](QProcess::ProcessError e){if(e==QProcess::FailedToStart){undoBusy=false;QMessageBox::warning(this,"Undo failed",p->errorString());p->deleteLater();}});p->start(core,u.trashed?QStringList{"undo-trash",u.from,u.identity}:u.copied?QStringList{"undo-copy",u.from,u.identity}:QStringList{"undo-move",u.from,u.to,u.identity});}
+ void batch(QString op,QString dest,QStringList paths,bool clipboardMove=false){
   if(!stableRows()||trashBrowsePath(path)||paths.isEmpty()||batchActive)return;
   batchActive=true;
   auto*p=new QProcess(this);
@@ -1376,10 +1376,12 @@ public:
   const bool trashTransfer=op=="trash-clipboard-copy"||op=="trash-clipboard-move";
   const auto trashPayload=trashTransfer&&QApplication::clipboard()->mimeData()?QApplication::clipboard()->mimeData()->data(trashClipboardMime):QByteArray();
   const auto transferClipboardGeneration=clipboardGeneration;
+  const auto clipboardUrls=clipboardMove&&QApplication::clipboard()->mimeData()?QApplication::clipboard()->mimeData()->urls():QList<QUrl>();
   auto readProgress=[p,progress,recorded,consumed,this]{
 
    while(p->canReadLine()){
     auto raw=p->readLine().trimmed();
+    if(raw.startsWith("move-consumed ")){bool ok=false;auto item=raw.mid(14).toInt(&ok);if(ok&&item>=0)consumed->insert(item);continue;}
     if(raw.startsWith("trash-consumed ")){bool ok=false;auto item=raw.mid(15).toInt(&ok);if(ok&&item>=0)consumed->insert(item);continue;}
     if(raw.startsWith("trash-root ")){const auto o=QJsonDocument::fromJson(raw.mid(11)).object();const auto stored=o["stored"].toString(),old=o["old"].toString().section(':',0,1),identity=o["identity"].toString();for(auto it=trashBrowseRoots.begin();it!=trashBrowseRoots.end();){if(it->stored==stored&&it->identity.section(':',0,1)==old){if(identity.isEmpty()){it=trashBrowseRoots.erase(it);continue;}it->identity=identity;}++it;}continue;}
     if(raw.startsWith("changed ")){auto o=QJsonDocument::fromJson(raw.mid(8)).object();if(usageSession&&!o.isEmpty())usageSession->invalidate(o["path"].toString(),o["recursive"].toBool());continue;}
@@ -1415,7 +1417,23 @@ public:
    p->deleteLater();
    if(op=="move"||op=="copy"||op=="trash"||op=="trash-clipboard-copy"){
     undoMoves+=*recorded;
-    if(op=="move"&&!code){clipboardPaths.clear();copied.clear();}
+   }
+   // A drag-move is not a clipboard operation. For a paste, retain any
+   // failed items for retry, and never replace a newer clipboard.
+   if(clipboardMove&&!consumed->isEmpty()&&clipboardGeneration==transferClipboardGeneration){
+    auto*m=QApplication::clipboard()->mimeData();
+    if(m&&m->urls()==clipboardUrls){
+     QSet<QString> completed;for(auto i:*consumed)if(i>=0&&i<paths.size())completed.insert(paths.at(i));
+     QList<QUrl> remaining;for(const auto&url:clipboardUrls)if(!url.isLocalFile()||!completed.contains(url.toLocalFile()))remaining<<url;
+     clipboardPaths.clear();copied.clear();cut=!remaining.isEmpty();
+     if(remaining.isEmpty())QApplication::clipboard()->clear();
+     else {
+      auto*next=new QMimeData;next->setUrls(remaining);QByteArray data="cut";
+      for(const auto&url:remaining){data+="\n"+url.toEncoded();if(url.isLocalFile())clipboardPaths<<url.toLocalFile();}
+      if(!clipboardPaths.isEmpty())copied=clipboardPaths.first();
+      next->setData("x-special/gnome-copied-files",data);next->setData("application/x-kde-cutselection","1");QApplication::clipboard()->setMimeData(next);
+     }
+    }
    }
    if(op=="trash-clipboard-move"&&!consumed->isEmpty()&&clipboardGeneration==transferClipboardGeneration){
     auto*m=QApplication::clipboard()->mimeData();if(m&&m->data(trashClipboardMime)==trashPayload&&m->data("application/x-kde-cutselection")=="1"){
@@ -2563,6 +2581,37 @@ if(app.arguments().contains("--clipboard-test"))QTimer::singleShot(1400,&w,[&]{
    bool okay=QFileInfo::exists(QDir(dst).filePath("a.txt"))&&QFileInfo::exists(QDir(dst).filePath("b.txt"))&&QFileInfo::exists(QDir(src).filePath("a.txt"))&&QFileInfo::exists(QDir(src).filePath("b.txt"));
    app.exit(okay?0:47);
   });
+ });
+});
+if(app.arguments().contains("--cut-clipboard-test"))QTimer::singleShot(1400,&w,[&]{
+ auto src=QDir(app.arguments().value(1)).canonicalPath(),dst=QDir(app.arguments().value(3)).canonicalPath();
+ auto scratch=QDir(QCoreApplication::applicationDirPath()+"/../.tmp").canonicalPath();
+ auto*g=w.findChild<QListView*>("fileGrid");auto*address=w.findChild<QLineEdit*>("locationEditor");
+ if(!src.startsWith(scratch+"/")||!dst.startsWith(scratch+"/")||!g||!address){app.exit(42);return;}
+ QAction*cutAction=nullptr,*paste=nullptr,*editLocation=nullptr;
+ for(auto*a:w.actions()){if(a->shortcut()==QKeySequence("Ctrl+X"))cutAction=a;if(a->shortcut()==QKeySequence("Ctrl+V"))paste=a;if(a->shortcut()==QKeySequence("Ctrl+L"))editLocation=a;}
+ if(!cutAction||!paste||!editLocation){app.exit(43);return;}
+ QModelIndex a,b;
+ for(int i=0;i<g->model()->rowCount();++i){auto index=g->model()->index(i,0);if(index.data().toString()=="a.txt")a=index;if(index.data().toString()=="b.txt")b=index;}
+ if(!a.isValid()||!b.isValid()){app.exit(44);return;}
+ g->selectionModel()->setCurrentIndex(a,QItemSelectionModel::ClearAndSelect);g->selectionModel()->select(b,QItemSelectionModel::Select);
+ cutAction->trigger();editLocation->trigger();address->setText(dst);QMetaObject::invokeMethod(address,"returnPressed");
+ const bool partial=app.arguments().contains("--partial");
+ const bool newer=app.arguments().contains("--newer");
+ QTimer::singleShot(850,&w,[&,src,dst,paste,partial,newer]{
+  paste->trigger();
+  if(newer)QApplication::clipboard()->setText("newer clipboard");
+  auto*timer=new QTimer(&w);timer->setInterval(40);
+  QObject::connect(timer,&QTimer::timeout,&w,[&,timer,src,dst,partial,newer]{
+   if(auto*dialog=qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))dialog->accept();
+   const auto*data=QApplication::clipboard()->mimeData();
+   bool consumed=newer?QApplication::clipboard()->text()=="newer clipboard":
+    partial?data&&data->urls()==QList<QUrl>{QUrl::fromLocalFile(src+"/b.txt")}&&data->data("application/x-kde-cutselection")=="1":
+    !data||!data->hasUrls();
+   const bool moved=QFileInfo::exists(dst+"/a.txt")&&!QFileInfo::exists(src+"/a.txt")&&QFileInfo::exists(dst+"/b.txt")&&(QFileInfo::exists(src+"/b.txt")==partial);
+   if(consumed&&moved){timer->stop();app.exit(0);}
+  });
+  timer->start();QTimer::singleShot(6000,&w,[&,timer]{timer->stop();app.exit(47);});
  });
 });
 if(app.arguments().contains("--trash-clipboard-test"))QTimer::singleShot(850,&w,[&]{
