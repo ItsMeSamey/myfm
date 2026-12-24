@@ -20,6 +20,8 @@ class FileGrid final : public QListView {
     QPoint origin, clickOrigin;
     QElapsedTimer clickAge;
     bool tracking=false, consumed=false, directArchiveDrop=false, leftPress=false, revoked=false;
+    quint64 dragGesture_=1;
+    void advanceDragGesture(){if(++dragGesture_==0)++dragGesture_;}
     bool soleSelected(const QModelIndex&i)const{
         if(!i.isValid()||!selectionModel()->isSelected(i))return false;
         const auto selection=selectionModel()->selection();
@@ -32,12 +34,15 @@ public:
     static constexpr auto localMarker="application/x-myfm-local-drag";
     static constexpr auto archiveMarker="application/x-myfm-archive-copy";
     explicit FileGrid(QWidget *parent=nullptr):QListView(parent){}
-    bool heldDrag() const { return consumed && !revoked && (QApplication::mouseButtons() & Qt::LeftButton); }
+    quint64 dragGesture() const{return dragGesture_;}
+    bool heldDrag() const { return leftPress && consumed && !revoked && (QApplication::mouseButtons() & Qt::LeftButton); }
+    bool heldDrag(quint64 expected)const{return expected==dragGesture_&&heldDrag();}
     // Invalidate only this view's old press. Never let a delayed mouse move
     // or release act on a different folder/model after route replacement.
     // An already-running native QDrag owns its MIME data independently;
     // revocation only prevents a not-yet-admitted asynchronous export.
     void cancelRouteGesture() {
+        advanceDragGesture();
         if(!leftPress&&!tracking&&!consumed&&state()!=QAbstractItemView::DragSelectingState){forgetClick();return;}
         tracking=false;anchor=QPersistentModelIndex();previous.clear();forgetClick();
         revoked=true;consumed=leftPress||consumed;setState(QAbstractItemView::NoState);
@@ -60,18 +65,20 @@ public:
         setState(QAbstractItemView::NoState);
         return drag->exec(Qt::CopyAction,Qt::CopyAction);
     }
-    Qt::DropAction exportVirtualItems(const char*type,const QByteArray&payload) {
+    Qt::DropAction exportVirtualItems(const char*type,const QByteArray&payload,const QList<QUrl>&urls={}) {
         if(payload.isEmpty()||!heldDrag())return Qt::IgnoreAction;
         auto*drag=new QDrag(this);auto*mime=new QMimeData;
-        // A session receipt is not a local file URL. Never offer a
-        // fake path or let another program infer source deletion.
-        mime->setData(type,payload);drag->setMimeData(mime);
+        // A session receipt is not itself a local file URL. Only callers
+        // with verified physical paths may also supply URLs; never infer
+        // source deletion from an external drop.
+        mime->setData(type,payload);if(!urls.isEmpty())mime->setUrls(urls);drag->setMimeData(mime);
         setState(QAbstractItemView::NoState);
         return drag->exec(Qt::CopyAction,Qt::CopyAction);
     }
 protected:
     void mousePressEvent(QMouseEvent *event) override {
         if(event->button()==Qt::LeftButton){
+            advanceDragGesture();
             if(cancelPreparation)cancelPreparation();
             consumed=false;tracking=false;revoked=false;leftPress=true;previous.clear();anchor=QPersistentModelIndex();
             const auto hit=indexAt(event->position().toPoint());
@@ -108,10 +115,10 @@ protected:
             if(event->buttons()&Qt::LeftButton){event->accept();return;}
             // Native QDrag may consume the physical release itself. Resume
             // hover immediately on the next unpressed move.
-            consumed=false;revoked=false;leftPress=false;
+            advanceDragGesture();consumed=false;revoked=false;leftPress=false;
             if(cancelPreparation)cancelPreparation();
         }
-        if(!(event->buttons()&Qt::LeftButton)){leftPress=false;tracking=false;previous.clear();anchor=QPersistentModelIndex();}
+        if(!(event->buttons()&Qt::LeftButton)){if(leftPress)advanceDragGesture();leftPress=false;tracking=false;previous.clear();anchor=QPersistentModelIndex();}
         if(tracking && (event->buttons()&Qt::LeftButton)){
             if(!anchor.isValid()){cancelRouteGesture();event->accept();return;}
             if((event->position().toPoint()-origin).manhattanLength()<QApplication::startDragDistance()){
@@ -131,7 +138,7 @@ protected:
     }
     void mouseReleaseEvent(QMouseEvent *event) override {
         if(event->button()==Qt::LeftButton){
-            leftPress=false;tracking=false;anchor=QPersistentModelIndex();previous.clear();revoked=false;
+            advanceDragGesture();leftPress=false;tracking=false;anchor=QPersistentModelIndex();previous.clear();revoked=false;
             if(std::exchange(consumed,false)){
                 forgetClick();
                 if(cancelPreparation)cancelPreparation();
@@ -164,7 +171,7 @@ protected:
     void keyPressEvent(QKeyEvent *event) override {
         forgetClick();
         if(event->key()==Qt::Key_Escape&&consumed){
-            revoked=true;
+            advanceDragGesture();revoked=true;
             if(cancelPreparation)cancelPreparation();
             event->accept();return;
         }
