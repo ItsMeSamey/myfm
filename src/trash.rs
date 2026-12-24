@@ -9,6 +9,11 @@ use std::{
     path::{Path, PathBuf},
 };
 pub fn move_record(path: &str) -> Result<Option<(String,String,String)>,String> {
+    // GIO can succeed even when a different object has concurrently appeared
+    // at the same original name. Only issue an undo receipt for the exact
+    // pre-operation inode and unchanged rename-stable metadata.
+    let original=browse_open(libc::AT_FDCWD,Path::new(path),false,false).ok();
+    let original_stamp=original.as_ref().and_then(|f|f.metadata().ok()).map(|m|detached_stamp(&m));
     let previous:HashSet<String>=items().into_iter()
         .filter(|item|item["original"].as_str()==Some(path))
         .filter_map(|item|item["file"].as_str().map(str::to_owned)).collect();
@@ -25,6 +30,11 @@ pub fn move_record(path: &str) -> Result<Option<(String,String,String)>,String> 
     let file=row["file"].as_str().ok_or("Missing Trash path")?;
     let identity=row["identity"].as_str().ok_or("Missing Trash identity")?;
     let info=row["info_identity"].as_str().ok_or("Missing Trash metadata identity")?;
+    if !original_stamp.is_some_and(|stamp|
+        original.as_ref().and_then(|f|f.metadata().ok()).is_some_and(|m|detached_stamp(&m)==stamp)
+        && fs::symlink_metadata(file).is_ok_and(|m|detached_stamp(&m)==stamp&&browse_identity(&m)==identity)){
+        return Ok(None); // Successful Trash, but no trustworthy undo receipt.
+    }
     Ok(Some((file.to_owned(),identity.to_owned(),info.to_owned())))
 }
 pub fn move_record_checked(path: &str, expected: Option<&str>) -> Result<Option<(String,String)>,String> {
@@ -988,6 +998,26 @@ mod checked_archive_trash_tests {
 #[cfg(test)]
 mod checked_trash_delete_tests {
     use super::*;
+    #[test]
+    fn trash_undo_late_conflict_retains_exact_detached_pair(){
+        let work=std::env::current_dir().unwrap().join(".tmp");fs::create_dir_all(&work).unwrap();
+        let fixture=TransferStage::new(&work).unwrap();let trash=fixture.path.join("Trash");
+        let files=trash.join("files");let infos=trash.join("info");
+        fs::create_dir(&trash).unwrap();fs::create_dir(&files).unwrap();fs::create_dir(&infos).unwrap();
+        let stored=files.join("owned");let info=infos.join("owned.trashinfo");
+        let target=fixture.path.join("original");
+        fs::write(&stored,b"reviewed payload").unwrap();fs::write(&info,b"reviewed origin").unwrap();
+        let entry=json!({"file":stored,"info":info,"identity":browse_identity(&fs::symlink_metadata(&stored).unwrap()),"info_identity":browse_identity(&fs::symlink_metadata(&info).unwrap())});
+        let error=checked_trash_entry_after_detach(&entry,Some((&target,&target)),||{
+            assert!(!stored.exists());fs::write(&target,b"independent file").unwrap();
+        }).unwrap_err();
+        assert_eq!(fs::read(&target).unwrap(),b"independent file");assert!(!stored.exists()&&!info.exists());
+        let stages:Vec<_>=fs::read_dir(&trash).unwrap().map(|e|e.unwrap().path()).filter(|p|p.file_name().unwrap().to_string_lossy().starts_with(".myfm-delete-")).collect();
+        assert_eq!(stages.len(),1);
+        assert_eq!(fs::read(stages[0].join("payload")).unwrap(),b"reviewed payload");
+        assert_eq!(fs::read(stages[0].join("info")).unwrap(),b"reviewed origin");
+        assert!(error.contains(stages[0].to_str().unwrap()),"{error}");
+    }
     #[test]
     fn trash_post_detach_metadata_replacement_never_republishes_payload(){
         let work=std::env::current_dir().unwrap().join(".tmp");fs::create_dir_all(&work).unwrap();
