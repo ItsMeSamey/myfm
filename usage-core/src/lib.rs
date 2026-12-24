@@ -840,6 +840,7 @@ struct Subscription {
     resolving: bool,
     path: PathBuf,
     root: Option<u64>,
+    expected: Option<Key>,
     cross: bool,
     // Refresh intent survives paused/stopped resolution until an active view
     // actually requests its selected filesystem scope.
@@ -869,6 +870,7 @@ enum Job {
         id: u64,
         epoch: u64,
         path: PathBuf,
+        expected: Option<Key>,
     },
     Scan {
         token: u64,
@@ -968,21 +970,41 @@ fn open_directory(path: &Path) -> io::Result<File> {
     }
     Ok(unsafe { File::from_raw_fd(fd) })
 }
-fn resolve(path: PathBuf) -> io::Result<(PathBuf, Vec<(OsString, Meta)>)> {
+fn resolve(path: PathBuf, expected: Option<Key>) -> io::Result<(PathBuf, Vec<(OsString, Meta)>)> {
     if !path.is_absolute() {
         return Err(io::Error::other("usage root must be absolute"));
     }
-    let path = fs::canonicalize(path)?;
+    // Qt's ordinary path navigation retains normal canonicalization. A
+    // native child selected from the scan is an identity-bound capability:
+    // never canonicalize/follow a replacement symlink in any component.
+    let path = if expected.is_some() {
+        path
+    } else {
+        fs::canonicalize(path)?
+    };
     let mut p = PathBuf::from("/");
     let mut parts = vec![(OsString::new(), Meta::from(open_directory(&p)?.metadata()?))];
     for c in path.components() {
-        if let Component::Normal(n) = c {
-            if parts.len() >= MAX_DEPTH {
-                return Err(io::Error::other("usage path nesting limit"));
+        match c {
+            Component::RootDir => {}
+            Component::Normal(n) => {
+                if parts.len() >= MAX_DEPTH {
+                    return Err(io::Error::other("usage path nesting limit"));
+                }
+                p.push(n);
+                let m = Meta::from(open_directory(&p)?.metadata()?);
+                parts.push((n.to_owned(), m));
             }
-            p.push(n);
-            let m = Meta::from(open_directory(&p)?.metadata()?);
-            parts.push((n.to_owned(), m));
+            _ => return Err(io::Error::other("checked usage path must be canonical")),
+        }
+    }
+    if let Some(expected) = expected {
+        if p.as_os_str().as_bytes() != path.as_os_str().as_bytes()
+            || parts.last().is_none_or(|(_, meta)| meta.key != expected)
+        {
+            return Err(io::Error::other(
+                "selected usage directory changed identity",
+            ));
         }
     }
     Ok((path, parts))
@@ -1083,10 +1105,15 @@ fn worker(queue: Arc<Mutex<mpsc::Receiver<Job>>>, events: mpsc::SyncSender<Messa
             Err(_) => return,
         };
         let msg = match job {
-            Job::Resolve { id, epoch, path } => Message::Resolved {
+            Job::Resolve {
                 id,
                 epoch,
-                result: resolve(path),
+                path,
+                expected,
+            } => Message::Resolved {
+                id,
+                epoch,
+                result: resolve(path, expected),
             },
             Job::Scan {
                 token,
@@ -1505,12 +1532,13 @@ impl Engine {
         self.dirty = true;
     }
     fn command(&mut self, v: Value, out: &mut impl EventSink) -> io::Result<()> {
-        self.command_path(v, None, out)
+        self.command_path(v, None, None, out)
     }
     fn command_path(
         &mut self,
         v: Value,
         native_path: Option<PathBuf>,
+        expected: Option<Key>,
         out: &mut impl EventSink,
     ) -> io::Result<()> {
         let op = v["op"].as_str().unwrap_or("");
@@ -1554,6 +1582,7 @@ impl Engine {
                         resolving: true,
                         path: path.clone(),
                         root: None,
+                        expected,
                         cross,
                         force_pending: force,
                         mode: Mode::Active,
@@ -1568,6 +1597,7 @@ impl Engine {
                     id: view,
                     epoch,
                     path,
+                    expected,
                 });
             }
             "pause" | "stop" => {
@@ -1624,6 +1654,7 @@ impl Engine {
                             id: view,
                             epoch: s.epoch,
                             path: s.path.clone(),
+                            expected: s.expected,
                         });
                     }
                 }
@@ -2321,8 +2352,8 @@ fn run_engine(
             }
             Ok(Message::Native(request)) => {
                 out.command_space()?;
-                let (command, path) = request.into_command();
-                engine.command_path(command, path, out)?;
+                let (command, path, expected) = request.into_command();
+                engine.command_path(command, path, expected, out)?;
                 out.flush()?;
             }
             Ok(Message::Resolved { id, epoch, result }) => {
@@ -2360,6 +2391,18 @@ pub enum Request {
         cross_mounts: bool,
         force: bool,
     },
+    /// Navigate to a directory observed in an existing view. The raw path
+    /// must be canonical and still identify the exact observed inode;
+    /// replacement symlinks or directories cannot admit any child scan.
+    SubscribeChecked {
+        view: u64,
+        request: u64,
+        path: PathBuf,
+        cross_mounts: bool,
+        force: bool,
+        dev: u64,
+        ino: u64,
+    },
     Pause {
         view: u64,
         request: u64,
@@ -2386,7 +2429,7 @@ pub enum Request {
     },
 }
 impl Request {
-    fn into_command(self) -> (Value, Option<PathBuf>) {
+    fn into_command(self) -> (Value, Option<PathBuf>, Option<Key>) {
         match self {
             Self::Subscribe {
                 view,
@@ -2398,24 +2441,45 @@ impl Request {
                 json!({"op":"subscribe","version":PROTOCOL,"id":view,"request":request,
                         "cross_mounts":cross_mounts,"force":force}),
                 Some(path),
+                None,
             ),
-            Self::Pause { view, request } => {
-                (json!({"op":"pause","id":view,"request":request}), None)
-            }
-            Self::Resume { view, request } => {
-                (json!({"op":"resume","id":view,"request":request}), None)
-            }
+            Self::SubscribeChecked {
+                view,
+                request,
+                path,
+                cross_mounts,
+                force,
+                dev,
+                ino,
+            } => (
+                json!({"op":"subscribe","version":PROTOCOL,"id":view,"request":request,"cross_mounts":cross_mounts,"force":force}),
+                Some(path),
+                Some(Key { dev, ino }),
+            ),
+            Self::Pause { view, request } => (
+                json!({"op":"pause","id":view,"request":request}),
+                None,
+                None,
+            ),
+            Self::Resume { view, request } => (
+                json!({"op":"resume","id":view,"request":request}),
+                None,
+                None,
+            ),
             Self::Stop { view, request } => {
-                (json!({"op":"stop","id":view,"request":request}), None)
+                (json!({"op":"stop","id":view,"request":request}), None, None)
             }
             Self::Unsubscribe { view, request } => (
                 json!({"op":"unsubscribe","id":view,"request":request}),
                 None,
+                None,
             ),
             Self::Export { .. } => unreachable!("export dispatched by scheduler"),
-            Self::Invalidate { path, recursive } => {
-                (json!({"op":"invalidate","recursive":recursive}), Some(path))
-            }
+            Self::Invalidate { path, recursive } => (
+                json!({"op":"invalidate","recursive":recursive}),
+                Some(path),
+                None,
+            ),
         }
     }
 }
@@ -2871,9 +2935,14 @@ mod tests {
             };
             self.e.inflight -= 1;
             match job {
-                Job::Resolve { id, epoch, path } => self
+                Job::Resolve {
+                    id,
+                    epoch,
+                    path,
+                    expected,
+                } => self
                     .e
-                    .resolved(id, epoch, resolve(path), &mut self.out)
+                    .resolved(id, epoch, resolve(path, expected), &mut self.out)
                     .unwrap(),
                 Job::Scan {
                     token,
@@ -2941,6 +3010,66 @@ mod tests {
                 .unwrap()
                 .to_owned()
         }
+    }
+
+    #[test]
+    fn checked_native_navigation_rejects_symlink_or_replacement_before_scan() {
+        let fixture = Fixture::new();
+        let root = fs::canonicalize(&fixture.0).unwrap();
+        let selected = root.join("selected");
+        let renamed = root.join("renamed");
+        fs::create_dir(&selected).unwrap();
+        fs::write(selected.join("expected"), b"ok").unwrap();
+        let meta = fs::symlink_metadata(&selected).unwrap();
+        let key = Key {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+        let mut harness = Harness::new(MAX_CACHE);
+        // Even a symlink to the exact original directory must fail closed.
+        fs::rename(&selected, &renamed).unwrap();
+        std::os::unix::fs::symlink(&renamed, &selected).unwrap();
+        let checked = |request| Request::SubscribeChecked {
+            view: 1,
+            request,
+            path: selected.clone(),
+            cross_mounts: false,
+            force: false,
+            dev: key.dev,
+            ino: key.ino,
+        };
+        for request in [1, 2] {
+            if request == 2 {
+                fs::remove_file(&selected).unwrap();
+                fs::create_dir(&selected).unwrap();
+                fs::write(selected.join("wrong"), b"not admitted").unwrap();
+            }
+            let (command, path, expected) = checked(request).into_command();
+            harness
+                .e
+                .command_path(command, path, expected, &mut harness.out)
+                .unwrap();
+            harness.drain();
+            assert_eq!(harness.state(1), "error");
+            assert!(
+                harness.opened.is_empty(),
+                "checked failure queued a listing"
+            );
+            assert!(harness.rows(1).is_empty());
+        }
+        // Restore the actual observed object, then the checked request works.
+        fs::remove_dir_all(&selected).unwrap();
+        fs::rename(&renamed, &selected).unwrap();
+        let (command, path, expected) = checked(3).into_command();
+        harness
+            .e
+            .command_path(command, path, expected, &mut harness.out)
+            .unwrap();
+        harness.drain();
+        assert_eq!(harness.state(1), "complete");
+        assert_eq!(harness.opened.get(&selected), Some(&1));
+        assert!(harness.rows(1).contains_key("expected"));
+        assert!(!harness.rows(1).contains_key("wrong"));
     }
 
     #[test]
@@ -3329,6 +3458,7 @@ mod tests {
                     resolving: false,
                     path: PathBuf::from("/fixture"),
                     root: Some(tok),
+                    expected: None,
                     cross,
                     force_pending: false,
                     mode: Mode::Active,
@@ -3401,6 +3531,7 @@ mod tests {
                     resolving: false,
                     path: e.arena.path(id),
                     root: Some(e.arena.token(id)),
+                    expected: None,
                     cross,
                     force_pending: false,
                     mode: Mode::Active,
@@ -3452,12 +3583,19 @@ mod tests {
             h.command(json!({"op":"subscribe","version":PROTOCOL,"id":1,"path":f.0.to_str().unwrap(),"request":2,"force":true}));
             if race == "stopped_inflight" {
                 h.e.claim(&h.tx);
-                let Job::Resolve { id, epoch, path } = h.rx.try_recv().unwrap() else {
+                let Job::Resolve {
+                    id,
+                    epoch,
+                    path,
+                    expected,
+                } = h.rx.try_recv().unwrap()
+                else {
                     panic!("missing resolver");
                 };
                 h.command(json!({"op":"stop","id":1,"request":2}));
                 h.e.inflight -= 1;
-                h.e.resolved(id, epoch, resolve(path), &mut h.out).unwrap();
+                h.e.resolved(id, epoch, resolve(path, expected), &mut h.out)
+                    .unwrap();
                 assert_eq!(h.e.subs[&1].mode, Mode::Stopped);
             } else if race == "stopped_queued" {
                 h.command(json!({"op":"stop","id":1,"request":2}));
