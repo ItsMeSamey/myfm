@@ -1,5 +1,5 @@
 """Deletion metadata and explicit privilege admission, disposable only."""
-import os,pathlib,struct,subprocess,tempfile
+import json,os,pathlib,struct,subprocess,tempfile
 root=pathlib.Path(__file__).resolve().parents[1]
 core=root/'target/release/myfm-core'
 (root/'.tmp').mkdir(exist_ok=True)
@@ -36,4 +36,19 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='delete-access-') as d:
  env=dict(os.environ);env.pop('PKEXEC_UID',None)
  assert subprocess.run([core,'privileged-unlink',file,'0','0','0','0'],env=env,capture_output=True).returncode!=0
  assert file.read_text()=='not deleted' and (p/'link').is_symlink()
+ # Both the grid and disk-usage permanent-delete UI send this ordered
+ # no-follow identity list. A replacement must not be deleted even when
+ # another item from the same confirmed selection is still valid.
+ def identity(path):
+  st=path.lstat();sec,nsec=divmod(st.st_ctime_ns,1_000_000_000)
+  return f'{st.st_dev}:{st.st_ino}:{sec}:{nsec}:{st.st_size}:{st.st_mode}'
+ replaced=p/'replaced';replaced.write_text('original')
+ unchanged=p/'unchanged';unchanged.write_text('delete')
+ ids=json.dumps([identity(replaced),identity(unchanged)])
+ replaced.rename(p/'old-original');replaced.write_text('replacement')
+ result=subprocess.run([core,'batch-progress','delete',ids,replaced,unchanged],capture_output=True)
+ assert result.returncode!=0 and b'changed since confirmation' in result.stderr,result
+ assert replaced.read_text()=='replacement' and not unchanged.exists()
+ assert (p/'old-original').read_text()=='original'
+
 print('Deletion metadata: parent access, no-follow symlink, privileged refusal passed')
