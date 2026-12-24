@@ -122,20 +122,23 @@ static unsigned storage_access_flags(LIBMTP_mtpdevice_t*d,unsigned storage){
  }
  return 0;
 }
-static int session_list(LIBMTP_mtpdevice_t*d,unsigned storage,unsigned parent,session_emit_t emit,void*ctx){
+static unsigned normalize_parent(unsigned parent){return parent==0?LIBMTP_FILES_AND_FOLDERS_ROOT:parent;}
+static int session_list(LIBMTP_mtpdevice_t*d,unsigned storage,unsigned parent,int strict,session_emit_t emit,void*ctx){
  if(!storage){int r=LIBMTP_Get_Storage(d,LIBMTP_STORAGE_SORTBY_NOTSORTED);if(!r)for(LIBMTP_devicestorage_t*s=d->storage;s;s=s->next)if(emit(ctx,s->StorageDescription?s->StorageDescription:"Storage",s->MaxCapacity,0,1|storage_access_flags(d,s->id),s->id))return -1;return r;}
  uint32_t*handles=NULL;int count=LIBMTP_Get_Children(d,storage,parent,&handles);
- if(count<0||(count>0&&!handles)){free(handles);return -1;}
+ if(count<0||(count>0&&!handles)||(strict&&count>100000)){free(handles);return -1;}
  for(int i=0;i<count;i++){
   if(session_cancelled){free(handles);return -2;}
   LIBMTP_file_t*f=LIBMTP_Get_Filemetadata(d,handles[i]);
-  if(!f||f->item_id!=handles[i]||!f->filename){if(f)LIBMTP_destroy_file_t(f);free(handles);fputs("MTP child metadata missing/stale; listing not published\n",stderr);return -1;}
+  if(!f||f->item_id!=handles[i]||!f->filename||
+     (strict&&(f->storage_id!=storage||normalize_parent(f->parent_id)!=normalize_parent(parent)))){
+   if(f)LIBMTP_destroy_file_t(f);free(handles);fputs("MTP child metadata missing/stale; listing not published\n",stderr);return -1;
+  }
   int stopped=emit(ctx,f->filename,f->filesize,f->modificationdate,(f->filetype==LIBMTP_FILETYPE_FOLDER)|storage_access_flags(d,storage),f->item_id);LIBMTP_destroy_file_t(f);if(stopped){free(handles);return -1;}
  }
  free(handles);return 0;
 }
 struct expected_object {const char *name;uint64_t size;int64_t mtime;uint32_t folder;};
-static unsigned normalize_parent(unsigned parent){return parent==0?LIBMTP_FILES_AND_FOLDERS_ROOT:parent;}
 /* Verify the device's own object identity immediately before a mutation.
  * Root parents are represented as either 0 or UINT32_MAX by devices. */
 static LIBMTP_file_t *session_object(LIBMTP_mtpdevice_t*d,unsigned storage,unsigned id,unsigned parent,const struct expected_object *expected){
@@ -148,12 +151,14 @@ static LIBMTP_file_t *session_object(LIBMTP_mtpdevice_t*d,unsigned storage,unsig
  }
  return f;
 }
-static int session_folder_valid(LIBMTP_mtpdevice_t*d,unsigned storage,unsigned folder,unsigned parent){
+static int session_folder_valid(LIBMTP_mtpdevice_t*d,unsigned storage,unsigned folder,unsigned parent,const struct expected_object*expected){
  if(folder==LIBMTP_FILES_AND_FOLDERS_ROOT)return 1;
- LIBMTP_file_t*f=session_object(d,storage,folder,parent,NULL);if(!f)return 0;
+ LIBMTP_file_t*f=session_object(d,storage,folder,parent,expected);if(!f)return 0;
  int valid=f->filetype==LIBMTP_FILETYPE_FOLDER;LIBMTP_destroy_file_t(f);return valid;
 }
-/* op: 0 list, 1 download, 2 upload, 3 mkdir, 4 rename, 5 delete.
+/* op: 0 list, 1 download, 2 upload, 3 mkdir, 4 rename, 5 delete,
+ * 6 strict tree listing (every object must report its storage and parent),
+ * 7 inspect a single exact storage/parent object without relisting siblings.
  * -2 means the session is no longer safe (cancel/transport/PTP error).
  * -3 means a non-empty folder cannot be deleted. Never recursively delete.
  * Requests are never automatically repeated after an operation begins. */
@@ -163,14 +168,19 @@ int mtp_session_request(void *handle,unsigned storage,unsigned parent,unsigned o
  const struct transfer_progress transfer={progress,progress_ctx};
  unsigned access=storage_access_flags(d,storage);
  if((op>=2&&op<=4&&(access&128))||(op==5&&(access&4)))return -4;
- if(op==0)r=session_list(d,storage,parent,emit,ctx);
+ if(op==0||op==6)r=session_list(d,storage,parent,op==6,emit,ctx);
+ else if(op==7){
+  LIBMTP_file_t*f=session_object(d,storage,parent,expected_parent,expected);
+  if(f){r=emit(ctx,f->filename,f->filesize,f->modificationdate,
+    (f->filetype==LIBMTP_FILETYPE_FOLDER)|access,f->item_id);LIBMTP_destroy_file_t(f);}
+ }
  else if(op==1&&fd>=0){
   if(!expected)r=LIBMTP_Get_File_To_File_Descriptor(d,parent,fd,session_progress,&transfer);
   else {LIBMTP_file_t*f=session_object(d,storage,parent,expected_parent,expected);
    if(f){int folder=f->filetype==LIBMTP_FILETYPE_FOLDER;LIBMTP_destroy_file_t(f);if(!folder)r=LIBMTP_Get_File_To_File_Descriptor(d,parent,fd,session_progress,&transfer);}
   }
  }
- else if(op==2&&fd>=0&&name&&session_folder_valid(d,storage,parent,expected_parent)){
+ else if(op==2&&fd>=0&&name&&session_folder_valid(d,storage,parent,expected_parent,expected)){
   LIBMTP_file_t*f=LIBMTP_new_file_t();
   if(f){f->filename=strdup(name);if(f->filename){
    f->filesize=size;f->storage_id=storage;f->parent_id=parent==LIBMTP_FILES_AND_FOLDERS_ROOT?0:parent;f->filetype=LIBMTP_FILETYPE_UNKNOWN;
@@ -179,8 +189,8 @@ int mtp_session_request(void *handle,unsigned storage,unsigned parent,unsigned o
        emit(ctx,name,size,0,0,f->item_id)))r=-1;
   }LIBMTP_destroy_file_t(f);}
  }
- else if(op==3&&name&&session_folder_valid(d,storage,parent,expected_parent)){
-  char*copy=strdup(name);if(copy){uint32_t id=LIBMTP_Create_Folder(d,copy,parent==LIBMTP_FILES_AND_FOLDERS_ROOT?0:parent,storage);free(copy);r=id&&id!=LIBMTP_FILES_AND_FOLDERS_ROOT?0:-1;}
+ else if(op==3&&name&&session_folder_valid(d,storage,parent,expected_parent,expected)){
+  char*copy=strdup(name);if(copy){uint32_t id=LIBMTP_Create_Folder(d,copy,parent==LIBMTP_FILES_AND_FOLDERS_ROOT?0:parent,storage);free(copy);r=id&&id!=LIBMTP_FILES_AND_FOLDERS_ROOT&&!emit(ctx,name,0,0,1,id)?0:-1;}
  }
  else if(op==4&&name){
   LIBMTP_file_t*f=session_object(d,storage,parent,expected_parent,expected);
@@ -190,7 +200,13 @@ int mtp_session_request(void *handle,unsigned storage,unsigned parent,unsigned o
   LIBMTP_file_t*f=session_object(d,storage,parent,expected_parent,expected);
   if(f){int folder=f->filetype==LIBMTP_FILETYPE_FOLDER;LIBMTP_destroy_file_t(f);
    if(folder){uint32_t *children=NULL;int count=LIBMTP_Get_Children(d,storage,parent,&children);free(children);
-    if(count>0)r=-3;else if(count==0&&!session_cancelled)r=LIBMTP_Delete_Object(d,parent);
+    if(count>0)r=-3;else if(count==0&&!session_cancelled){
+     /* Narrow the race: recheck the directory's exact identity after
+      * observing emptiness. MTP still has no atomic delete-if-empty. */
+     LIBMTP_file_t*again=session_object(d,storage,parent,expected_parent,expected);
+     if(again){int same_folder=again->filetype==LIBMTP_FILETYPE_FOLDER;LIBMTP_destroy_file_t(again);
+      if(same_folder&&!session_cancelled)r=LIBMTP_Delete_Object(d,parent);}
+    }
    }else if(!session_cancelled)r=LIBMTP_Delete_Object(d,parent);
   }
  }

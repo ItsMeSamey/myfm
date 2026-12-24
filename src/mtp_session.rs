@@ -1,6 +1,7 @@
 //! A single opened MTP device session. Android object handles are session
 //! scoped; never reopen a device behind an existing handle or retry transfers.
 use super::Entry;
+mod tree;
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -609,6 +610,7 @@ pub fn run(mount: &str) -> Result<(), String> {
     File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut nonce)).map_err(|e|e.to_string())?;
     let mut admission = Admission {next_ticket:u64::from_ne_bytes(nonce)&((1u64<<52)-1),..Admission::default()};
     response(&mut out,0,OK,b"",None).map_err(|e|e.to_string())?;
+    let mut tree_plan:Option<tree::DeletePlan>=None;
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut line = Vec::new();
@@ -632,7 +634,7 @@ pub fn run(mount: &str) -> Result<(), String> {
             .ok_or("Missing request id")?;
         let uri = request["uri"].as_str().unwrap_or("");
         let op = request["op"].as_str().unwrap_or("");
-        enum Reply { Empty, Rows(Rows), Ticket(u64), Identity(String) }
+        enum Reply { Empty, Rows(Rows), Ticket(u64), Identity(String), Json(Value) }
         let result = (|| -> Result<Reply, (u32, String)> {
             let ids = location(uri)
                 .filter(|v| v[..2] == endpoint)
@@ -656,6 +658,7 @@ pub fn run(mount: &str) -> Result<(), String> {
                                 admission.storages.clear();
                                 admission.visited.clear();
                                 admission.tickets.clear();
+                                tree_plan=None;
                                 admission.invalidate_listing();
                             } else if admission.latest==Some((ids[2],Admission::parent(&ids))) {
                                 admission.invalidate_listing();
@@ -663,10 +666,54 @@ pub fn run(mount: &str) -> Result<(), String> {
                             return Err(error);
                         }
                     };
-                    admission.update(&ids, &rows)?;
+                    if let Err(e)=admission.update(&ids,&rows) {
+                        if ids.len()==2 {tree_plan=None;}
+                        return Err(e);
+                    }
+                    if ids.len()==2 {tree_plan=None;}
                     Ok(Reply::Rows(rows))
                 }
                 "pin" => Ok(Reply::Ticket(admission.pin(&ids)?)),
+                "plan-delete-tree" => {
+                    let receipt=admission.object(&ids,ticket).ok_or_else(||rejected("MTP folder not admitted in this session"))?;
+                    if admission.storages.binary_search(&receipt.storage).is_err(){
+                        return Err(rejected("MTP tree storage is no longer admitted"));
+                    }
+                    tree_plan=None;
+                    admission.next_ticket=admission.next_ticket.checked_add(1).ok_or_else(||rejected("MTP plan counter exhausted"))?;
+                    let plan=tree::plan_delete(&device,receipt,admission.next_ticket)?;
+                    let summary=plan.summary();
+                    tree_plan=Some(plan);
+                    Ok(Reply::Json(summary))
+                }
+                "cancel-tree-plan"|"delete-tree" => {
+                    let token=ticket.ok_or_else(||rejected("Missing MTP tree plan token"))?;
+                    if !tree_plan.as_ref().is_some_and(|p|p.matches(&ids,token)){
+                        return Err(rejected("MTP tree plan does not belong to this object/session"));
+                    }
+                    if op=="cancel-tree-plan" {
+                        tree_plan=None;
+                        return Ok(Reply::Empty);
+                    }
+                    if request["confirm"].as_bool()!=Some(true){
+                        return Err(rejected("Recursive MTP deletion requires explicit confirmation of the current plan"));
+                    }
+                    if admission.storages.binary_search(&ids[2]).is_err(){
+                        tree_plan=None;
+                        return Err(rejected("MTP tree storage is no longer admitted"));
+                    }
+                    let plan=tree_plan.take().expect("validated plan");
+                    plan.invalidate(&mut admission);
+                    let mut progress=Progress{id,out:&mut out,last:None,failed:false};
+                    Ok(Reply::Json(tree::delete_tree(&device,plan,wants_progress.then_some(&mut progress))?))
+                }
+                "put-tree" if admission.allowed_put(&ids) => {
+                    let mut progress=Progress{id,out:&mut out,last:None,failed:false};
+                    let mut attempted=false;
+                    let result=tree::upload_tree(&device,&ids,Path::new(path),wants_progress.then_some(&mut progress),&mut attempted);
+                    if attempted {admission.invalidate_listing();}
+                    Ok(Reply::Json(result?))
+                }
                 "unpin" => {
                     let token=ticket.ok_or_else(||rejected("Missing MTP ticket"))?;
                     admission.object(&ids,Some(token)).ok_or_else(||rejected("Unknown or stale MTP ticket"))?;
@@ -734,6 +781,7 @@ pub fn run(mount: &str) -> Result<(), String> {
             }
             Ok(Reply::Ticket(ticket)) => response(&mut out,id,OK,ticket.to_string().as_bytes(),None).map_err(|e|e.to_string())?,
             Ok(Reply::Identity(identity)) => response(&mut out,id,OK,identity.as_bytes(),None).map_err(|e|e.to_string())?,
+            Ok(Reply::Json(value)) => response(&mut out,id,OK,value.to_string().as_bytes(),None).map_err(|e|e.to_string())?,
             Ok(Reply::Empty) => response(&mut out,id,OK,b"",None).map_err(|e|e.to_string())?,
             Err((status, message)) => {
                 response(&mut out, id, status, message.as_bytes(), None)
