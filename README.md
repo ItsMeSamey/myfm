@@ -15,6 +15,11 @@ Requires a Rust toolchain, Qt 6 Widgets/Concurrent, `qmake6`, a C/C++ compiler, 
 
 `target/release/myfm-core` is the Rust worker used by the Qt executable.
 
+## Standalone disk usage (`ldu`)
+
+The same incremental, RAM-only Rust scanner powers MyFM's disk-usage tabs and the standalone terminal tool. Build it without Qt using `cargo build --locked --release -p ldu-tui --bin ldu`, or use the independent [Arch package recipe](packaging/aur/ldu/README.md). The current TUI package targets Linux.
+
+
 ## Tests
 
 Run the Python integration suites under `tests/` after building. Qt tests default to offscreen and also support a private Wayland compositor with `MYFM_TEST_PLATFORM=wayland`. Tests use isolated temporary directories; do not run destructive operations against your actual Trash or mounted storage.
