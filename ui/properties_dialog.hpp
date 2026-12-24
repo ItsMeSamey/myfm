@@ -17,7 +17,12 @@ class FilePropertiesDialog final : public QDialog {
     QHash<QString,QLabel*> fields;
     QLineEdit *octal=nullptr,*ownerId=nullptr;
     QComboBox *group=nullptr;
-    QPushButton *applyMode=nullptr,*applyGroup=nullptr,*applyOwner=nullptr;
+    QPushButton *applyMode=nullptr,*applyGroup=nullptr,*applyOwner=nullptr,*resetMode=nullptr;
+    QLabel *headerIcon=nullptr,*modeStatus=nullptr,*accessHelp=nullptr,*identifiersHeading=nullptr;
+    QToolButton *advancedButton=nullptr;
+    QWidget *advanced=nullptr,*accessSection=nullptr,*ownershipSection=nullptr;
+    std::array<QComboBox*,3> access{};
+    std::array<QLabel*,3> bitHeadings{};
     QLabel *problem=nullptr,*explanation=nullptr,*defaultAppName=nullptr;
     QPushButton*changeApp=nullptr;
     QWidget*defaultAppRow=nullptr;
@@ -37,18 +42,42 @@ class FilePropertiesDialog final : public QDialog {
         return ok?QLocale().formattedDataSize(qint64(qMin(n,qulonglong(std::numeric_limits<qint64>::max()))))+QStringLiteral(" (%1 bytes)").arg(QLocale().toString(n)):QStringLiteral("Unavailable");
     }
     unsigned currentMode(bool*ok=nullptr)const{return octal->text().toUInt(ok,8);}
+    bool virtualItem()const{return data["virtual"].toBool();}
+    bool folderItem()const{return data["kind"].toString()=="Folder";}
+    unsigned storedMode()const{return data["mode"].toString().toUInt(nullptr,8);}
+    static QString modeText(unsigned mode){return QString::number(mode,8).rightJustified(4,'0');}
+    static QLabel* heading(QString text,QWidget*parent){auto*l=new QLabel(std::move(text),parent);auto f=l->font();f.setWeight(QFont::DemiBold);l->setFont(f);return l;}
+    static QLabel* hint(QString text,QWidget*parent){auto*l=new QLabel(std::move(text),parent);l->setWordWrap(true);l->setTextFormat(Qt::PlainText);l->setForegroundRole(QPalette::PlaceholderText);return l;}
+    static void formStyle(QFormLayout*f){f->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);f->setRowWrapPolicy(QFormLayout::WrapLongRows);f->setLabelAlignment(Qt::AlignLeft|Qt::AlignTop);f->setHorizontalSpacing(12);f->setVerticalSpacing(5);}
+    static QWidget* scrollPage(QTabWidget*tabs,QString title){auto*scroll=new QScrollArea(tabs);scroll->setFrameShape(QFrame::NoFrame);scroll->setWidgetResizable(true);auto*page=new QWidget;scroll->setWidget(page);tabs->addTab(scroll,title);return page;}
+    static QString accessLabel(unsigned bits,bool folder){
+        const QStringList file{"No access","Execute only","Write only","Write and execute","Read only","Read and execute","Read and write","Read, write and execute"};
+        const QStringList dir{"No access","Traverse only","Write only (no traverse)","Write and traverse","List names only","List and traverse","List and write (no traverse)","List, write and traverse"};
+        return (folder?dir:file).value(bits);
+    }
+    void rebuildAccess(){
+        for(int r=0;r<3;++r){QSignalBlocker block(access[r]);access[r]->clear();for(unsigned mode=0;mode<8;++mode)access[r]->addItem(accessLabel(mode,folderItem()),int(mode));}
+        bitHeadings[0]->setText(folderItem()?"List":"Read");bitHeadings[1]->setText(folderItem()?"Write entries":"Write");bitHeadings[2]->setText(folderItem()?"Traverse":"Execute");
+        accessHelp->setText(folderItem()?QStringLiteral("List reads names; traverse allows entering/accessing known entries; changing entries requires write and traverse. These are the exact POSIX mode bits."):QStringLiteral("Read opens contents; write modifies contents; execute allows running executable files. Deleting a file depends on its parent directory permissions."));
+    }
     void syncEnabled(){
         for(auto*b:bits)b->setEnabled(editable&&!busy);
+        for(auto*c:access)c->setEnabled(editable&&!busy);
         octal->setEnabled(editable&&!busy);
         group->setEnabled(editable&&!busy);
         ownerId->setEnabled(data["owner_editable"].toBool()&&!busy);
         bool ok=false;auto mode=currentMode(&ok);
-        applyMode->setEnabled(editable&&!busy&&ok&&mode<=07777&&mode!=data["mode"].toString().toUInt(nullptr,8));
+        const bool changed=ok&&mode<=07777&&mode!=storedMode();
+        applyMode->setEnabled(editable&&!busy&&changed);resetMode->setEnabled(editable&&!busy&&(!ok||changed));
+        modeStatus->setText(virtualItem()?QStringLiteral("Mode unavailable"):!ok?QStringLiteral("Enter a valid octal mode"):QStringLiteral("%1 · %2").arg(modeText(mode),changed?QStringLiteral("Not applied"):QStringLiteral("Current permissions")));
         applyGroup->setEnabled(editable&&!busy&&!group->currentData().toString().isEmpty()&&group->currentData().toString()!=data["gid"].toString());
         bool ownerOk=false;auto uid=ownerId->text().toUInt(&ownerOk);
         applyOwner->setEnabled(data["owner_editable"].toBool()&&!busy&&ownerOk&&uid!=std::numeric_limits<unsigned>::max()&&ownerId->text()!=data["uid"].toString());
     }
-    void syncBits(unsigned mode){for(size_t i=0;i<bits.size();++i){QSignalBlocker b(bits[i]);bits[i]->setChecked(mode&masks[i]);}}
+    void syncBits(unsigned mode){
+        for(size_t i=0;i<bits.size();++i){QSignalBlocker b(bits[i]);bits[i]->setChecked(mode&masks[i]);}
+        for(int r=0;r<3;++r){QSignalBlocker b(access[r]);access[r]->setCurrentIndex(access[r]->findData(int((mode>>(6-3*r))&7)));}
+    }
     void setField(const QString&key,const QString&value){if(auto*label=fields.value(key);label&&label->text()!=value)label->setText(value);}
     void stopContents(){
         const auto id=std::exchange(summaryId,quint64(0));
@@ -102,10 +131,10 @@ public:
     std::function<void(QString,QString,QJsonObject)> change;
     std::function<void(QString)> changeDefault;
     bool acceptsUpdates()const{return !closed;}
-    bool regularFile()const{return data["kind"].toString()=="File";}
+    bool regularFile()const{return !virtualItem()&&data["kind"].toString()=="File";}
     void startContents(UsageSession*session){
         stopContents();summaryStarted=true;usage=session;
-        if(closed||data["kind"].toString()!="Folder")return;
+        if(closed||virtualItem()||data["kind"].toString()!="Folder")return;
         const auto path=data["scan_path"].toString(),dev=data["dev"].toString(),ino=data["ino"].toString();
         setField("size","Calculating…");setField("allocated","Calculating…");
         setField("contentsStatus","Calculating contents…");
@@ -136,78 +165,102 @@ public:
     FilePropertiesDialog(QString path,const QJsonObject&snapshot,QWidget*parent)
         :QDialog(parent),target(std::move(path)){
         setObjectName("filePropertiesDialog");setWindowTitle("Properties");setAttribute(Qt::WA_DeleteOnClose);
-        auto*outer=new QVBoxLayout(this);auto*tabs=new QTabWidget(this);tabs->setObjectName("propertiesTabs");outer->addWidget(tabs);
-        auto*general=new QWidget(tabs);auto*form=new QFormLayout(general);generalForm=form;form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        auto*outer=new QVBoxLayout(this);outer->setContentsMargins(12,10,12,10);outer->setSpacing(8);
+        auto*header=new QHBoxLayout;header->setSpacing(10);headerIcon=new QLabel(this);headerIcon->setFixedSize(48,48);headerIcon->setAlignment(Qt::AlignCenter);header->addWidget(headerIcon,0,Qt::AlignTop);
+        auto*name=new QLabel(this);name->setObjectName("property_name");name->setTextFormat(Qt::PlainText);name->setTextInteractionFlags(Qt::TextSelectableByMouse);name->setWordWrap(true);auto nameFont=name->font();nameFont.setWeight(QFont::DemiBold);if(nameFont.pointSizeF()>0)nameFont.setPointSizeF(nameFont.pointSizeF()*1.15);else if(nameFont.pixelSize()>0)nameFont.setPixelSize(qRound(nameFont.pixelSize()*1.15));name->setFont(nameFont);fields.insert("name",name);header->addWidget(name,1);outer->addLayout(header);
+        auto*tabs=new QTabWidget(this);tabs->setObjectName("propertiesTabs");tabs->setDocumentMode(true);outer->addWidget(tabs,1);
+        auto*general=scrollPage(tabs,"General");auto*form=new QFormLayout(general);generalForm=form;formStyle(form);
         auto field=[&](const QString&key,const QString&label){
             auto*v=new QLabel(general);v->setTextFormat(Qt::PlainText);v->setWordWrap(true);v->setTextInteractionFlags(Qt::TextSelectableByMouse|Qt::TextSelectableByKeyboard);
-            v->setObjectName("property_"+key);v->setMinimumWidth(150);fields.insert(key,v);form->addRow(label,v);
+            v->setObjectName("property_"+key);v->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);fields.insert(key,v);form->addRow(label,v);
         };
-        field("name","Name:");field("location","Location:");field("kind","Type:");field("size","Size:");field("allocated","Allocated size:");field("contentsStatus","Contents:");
+        form->addRow(heading("File details",general));field("location","Location:");field("kind","Type:");field("link","Link target:");
         defaultAppRow=new QWidget(general);auto*appLayout=new QHBoxLayout(defaultAppRow);appLayout->setContentsMargins(0,0,0,0);
         defaultAppName=new QLabel(defaultAppRow);defaultAppName->setObjectName("propertyDefaultApp");defaultAppName->setTextFormat(Qt::PlainText);defaultAppName->setWordWrap(true);defaultAppName->setTextInteractionFlags(Qt::TextSelectableByMouse);
         changeApp=new QPushButton("Change…",defaultAppRow);changeApp->setObjectName("changeDefaultApp");changeApp->setEnabled(false);changeApp->setToolTip("Change the default for all files of this type, not just this file.");
         appLayout->addWidget(defaultAppName,1);appLayout->addWidget(changeApp);form->addRow("Default application:",defaultAppRow);
         connect(changeApp,&QPushButton::clicked,this,[this]{if(changeDefault&&!associationType.isEmpty())changeDefault(associationType);});
         connect(this,&QDialog::finished,this,[this]{closed=true;stopContents();});
-        field("modified","Modified:");field("accessed","Accessed:");field("changed","Metadata changed:");field("created","Created:");field("links","Hard links:");field("identity","Device / inode:");field("link","Link target:");
-        tabs->addTab(general,"General");
-        auto*permissions=new QWidget(tabs);auto*perm=new QVBoxLayout(permissions);
-        explanation=new QLabel(permissions);explanation->setWordWrap(true);explanation->setTextFormat(Qt::PlainText);perm->addWidget(explanation);
-        auto*ownership=new QFormLayout;fieldOwner(ownership);perm->addLayout(ownership);
-        auto*matrix=new QGridLayout;matrix->addWidget(new QLabel("Read"),0,1);matrix->addWidget(new QLabel("Write"),0,2);matrix->addWidget(new QLabel("Execute / traverse"),0,3);
-        const QStringList rows{"Owner","Group","Others"};
-        for(int r=0;r<3;++r){matrix->addWidget(new QLabel(rows[r]),r+1,0);for(int c=0;c<3;++c){
-            auto*box=new QCheckBox(permissions);bits[r*3+c]=box;box->setObjectName(QString("permissionBit%1").arg(r*3+c));
-            box->setAccessibleName(rows[r]+" "+QStringList{"read","write","execute / traverse"}[c]);matrix->addWidget(box,r+1,c,Qt::AlignHCenter);
-        }}
-        perm->addLayout(matrix);
-        auto*special=new QHBoxLayout;
+        form->addRow(heading("Storage",general));field("size","Size:");field("allocated","On disk:");field("contentsStatus","Contents:");fields.value("allocated")->setToolTip("Filesystem-allocated blocks; sparse or compressed files can occupy less space than their apparent size.");
+        form->addRow(heading("Dates",general));field("modified","Modified:");field("accessed","Accessed:");field("changed","Metadata changed:");field("created","Created:");field("deleted","Deleted:");
+        identifiersHeading=heading("File identifiers",general);form->addRow(identifiersHeading);field("links","Hard links:");field("identity","Device / inode:");
+
+        auto*permissions=scrollPage(tabs,"Permissions");auto*perm=new QVBoxLayout(permissions);perm->setSpacing(8);
+        explanation=hint({},permissions);explanation->setObjectName("permissionScope");perm->addWidget(explanation);
+        accessSection=new QWidget(permissions);auto*accessLayout=new QVBoxLayout(accessSection);accessLayout->setContentsMargins(0,0,0,0);accessLayout->setSpacing(5);
+        accessLayout->addWidget(heading("Access",accessSection));accessHelp=hint({},accessSection);accessLayout->addWidget(accessHelp);
+        auto*presets=new QFormLayout;formStyle(presets);const QStringList rows{"Owner","Group","Others"};
+        for(int r=0;r<3;++r){access[r]=new QComboBox(accessSection);access[r]->setObjectName(QString("permissionAccess%1").arg(r));access[r]->setAccessibleName(rows[r]+" access");access[r]->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);access[r]->setMinimumContentsLength(10);presets->addRow(rows[r]+":",access[r]);}
+        accessLayout->addLayout(presets);
+        advancedButton=new QToolButton(accessSection);advancedButton->setObjectName("advancedPermissions");advancedButton->setText("Advanced permissions");advancedButton->setCheckable(true);advancedButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);advancedButton->setArrowType(Qt::RightArrow);advancedButton->setAutoRaise(true);accessLayout->addWidget(advancedButton,0,Qt::AlignLeft);
+        advanced=new QWidget(accessSection);auto*detail=new QVBoxLayout(advanced);detail->setContentsMargins(0,0,0,0);detail->setSpacing(6);
+        auto*matrix=new QGridLayout;for(int c=0;c<3;++c){bitHeadings[c]=new QLabel(advanced);bitHeadings[c]->setWordWrap(true);bitHeadings[c]->setAlignment(Qt::AlignCenter);matrix->addWidget(bitHeadings[c],0,c+1);matrix->setColumnStretch(c+1,1);}
+        for(int r=0;r<3;++r){matrix->addWidget(new QLabel(rows[r],advanced),r+1,0);for(int c=0;c<3;++c){
+            auto*box=new QCheckBox(advanced);bits[r*3+c]=box;box->setObjectName(QString("permissionBit%1").arg(r*3+c));
+            box->setAccessibleName(rows[r]+" "+QStringList{"read / list","write","execute / traverse"}[c]);matrix->addWidget(box,r+1,c+1,Qt::AlignHCenter);
+        }}detail->addLayout(matrix);
+        detail->addWidget(heading("Special permissions",advanced));
         const QStringList specials{"Set user ID","Set group ID","Sticky bit"};
-        for(int i=0;i<3;++i){auto*box=new QCheckBox(specials[i],permissions);bits[9+i]=box;box->setObjectName(QString("permissionBit%1").arg(9+i));special->addWidget(box);}
-        perm->addLayout(special);
-        auto*modeRow=new QHBoxLayout;modeRow->addWidget(new QLabel("Octal mode:"));octal=new QLineEdit(permissions);octal->setObjectName("permissionOctal");octal->setMaxLength(4);octal->setValidator(new QRegularExpressionValidator(QRegularExpression("[0-7]{1,4}"),octal));modeRow->addWidget(octal);applyMode=new QPushButton("Apply permissions",permissions);applyMode->setObjectName("applyPermissions");modeRow->addWidget(applyMode);perm->addLayout(modeRow);
-        for(auto*box:bits)connect(box,&QCheckBox::toggled,this,[this]{unsigned mode=0;for(size_t i=0;i<bits.size();++i)if(bits[i]->isChecked())mode|=masks[i];octal->setText(QString::number(mode,8).rightJustified(4,'0'));syncEnabled();});
+        const QStringList specialHelp{"Set executable process effective user ID; use only intentionally.","Inherit directory group, or set executable process effective group ID.","On a directory, restrict deletion/rename of other users’ entries."};
+        for(int i=0;i<3;++i){auto*box=new QCheckBox(specials[i],advanced);bits[9+i]=box;box->setObjectName(QString("permissionBit%1").arg(9+i));box->setToolTip(specialHelp[i]);detail->addWidget(box);}
+        auto*octalForm=new QFormLayout;formStyle(octalForm);octal=new QLineEdit(advanced);octal->setObjectName("permissionOctal");octal->setMaxLength(4);octal->setValidator(new QRegularExpressionValidator(QRegularExpression("[0-7]{1,4}"),octal));octal->setAccessibleName("Exact octal permission mode");octalForm->addRow("Octal mode:",octal);detail->addLayout(octalForm);accessLayout->addWidget(advanced);advanced->hide();
+        connect(advancedButton,&QToolButton::toggled,this,[this](bool open){advancedButton->setArrowType(open?Qt::DownArrow:Qt::RightArrow);advanced->setVisible(open);});
+        auto*modeRow=new QHBoxLayout;modeStatus=hint({},accessSection);modeStatus->setObjectName("permissionModeStatus");modeRow->addWidget(modeStatus,1);resetMode=new QPushButton("Reset",accessSection);resetMode->setObjectName("resetPermissions");modeRow->addWidget(resetMode);applyMode=new QPushButton("Apply permissions",accessSection);applyMode->setObjectName("applyPermissions");modeRow->addWidget(applyMode);accessLayout->addLayout(modeRow);perm->addWidget(accessSection);
+        ownershipSection=new QWidget(permissions);auto*ownLayout=new QVBoxLayout(ownershipSection);ownLayout->setContentsMargins(0,0,0,0);ownLayout->setSpacing(5);ownLayout->addWidget(heading("Ownership",ownershipSection));auto*ownership=new QFormLayout;formStyle(ownership);fieldOwner(ownership);ownLayout->addLayout(ownership);perm->addWidget(ownershipSection);
+        for(int r=0;r<3;++r)connect(access[r],&QComboBox::currentIndexChanged,this,[this,r](int index){if(index<0)return;bool ok=false;auto mode=currentMode(&ok);if(!ok)mode=storedMode();const auto shift=6-3*r;mode=(mode&~(7u<<shift))|(unsigned(access[r]->currentData().toInt())<<shift);octal->setText(modeText(mode));});
+        for(auto*box:bits)connect(box,&QCheckBox::toggled,this,[this]{unsigned mode=0;for(size_t i=0;i<bits.size();++i)if(bits[i]->isChecked())mode|=masks[i];octal->setText(modeText(mode));syncEnabled();});
         connect(octal,&QLineEdit::textChanged,this,[this]{bool ok=false;auto mode=currentMode(&ok);if(ok&&mode<=07777)syncBits(mode);syncEnabled();});
-        connect(applyMode,&QPushButton::clicked,this,[this]{perform("mode",octal->text());});
-        connect(applyGroup,&QPushButton::clicked,this,[this]{perform("group",group->currentData().toString());});
-        connect(applyOwner,&QPushButton::clicked,this,[this]{perform("owner",ownerId->text());});
+        connect(resetMode,&QPushButton::clicked,this,[this]{octal->setText(modeText(storedMode()));});
+        connect(applyMode,&QPushButton::clicked,this,[this]{if(applyMode->isEnabled())perform("mode",octal->text());});
+        connect(applyGroup,&QPushButton::clicked,this,[this]{if(applyGroup->isEnabled())perform("group",group->currentData().toString());});
+        connect(applyOwner,&QPushButton::clicked,this,[this]{if(applyOwner->isEnabled()&&QMessageBox::question(this,"Change owner",QStringLiteral("Change ownership of this item to UID %1? This can clear special permission bits. Subfolders are not affected.").arg(ownerId->text()),QMessageBox::Yes|QMessageBox::Cancel,QMessageBox::Cancel)==QMessageBox::Yes)perform("owner",ownerId->text());});
         connect(group,&QComboBox::currentIndexChanged,this,[this]{if(octal)syncEnabled();});
         connect(ownerId,&QLineEdit::textChanged,this,[this]{if(octal)syncEnabled();});
         problem=new QLabel(permissions);problem->setTextFormat(Qt::PlainText);problem->setWordWrap(true);problem->setObjectName("propertiesProblem");problem->setTextInteractionFlags(Qt::TextSelectableByMouse);perm->addWidget(problem);perm->addStretch(1);
-        tabs->addTab(permissions,"Permissions");
         auto*buttons=new QDialogButtonBox(QDialogButtonBox::Close,this);connect(buttons,&QDialogButtonBox::rejected,this,&QDialog::close);outer->addWidget(buttons);
         setSnapshot(snapshot);
     }
     void fieldOwner(QFormLayout*form){
         auto*ownerRow=new QWidget(this);auto*orow=new QHBoxLayout(ownerRow);orow->setContentsMargins(0,0,0,0);
-        auto*ownerName=new QLabel(ownerRow);ownerName->setTextFormat(Qt::PlainText);ownerName->setTextInteractionFlags(Qt::TextSelectableByMouse);fields.insert("owner",ownerName);orow->addWidget(ownerName,1);
+        auto*ownerName=new QLabel(ownerRow);ownerName->setTextFormat(Qt::PlainText);ownerName->setWordWrap(true);ownerName->setTextInteractionFlags(Qt::TextSelectableByMouse);fields.insert("owner",ownerName);orow->addWidget(ownerName,1);
         ownerId=new QLineEdit(ownerRow);ownerId->setObjectName("ownerId");ownerId->setMaxLength(10);ownerId->setMaximumWidth(104);ownerId->setValidator(new QRegularExpressionValidator(QRegularExpression("[0-9]{1,10}"),ownerId));orow->addWidget(ownerId);
         applyOwner=new QPushButton("Change owner",ownerRow);orow->addWidget(applyOwner);form->addRow("Owner:",ownerRow);
         auto*groupRow=new QWidget(this);auto*grow=new QHBoxLayout(groupRow);grow->setContentsMargins(0,0,0,0);
-        group=new QComboBox(groupRow);group->setObjectName("propertyGroup");grow->addWidget(group,1);applyGroup=new QPushButton("Change group",groupRow);grow->addWidget(applyGroup);form->addRow("Group:",groupRow);
+        group=new QComboBox(groupRow);group->setObjectName("propertyGroup");group->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);group->setMinimumContentsLength(8);grow->addWidget(group,1);applyGroup=new QPushButton("Change group",groupRow);grow->addWidget(applyGroup);form->addRow("Group:",groupRow);
     }
     void setBusy(bool state){busy=state;syncEnabled();}
     void fail(const QString&error){problem->setText(error.isEmpty()?QStringLiteral("Operation failed"):error);setBusy(false);}
     void setSnapshot(const QJsonObject&snapshot){
-        data=snapshot;editable=data["editable"].toBool();busy=false;setProperty("currentMode",data["mode"].toString());
-        QFileInfo fi(target);setField("name",fi.fileName().isEmpty()?target:fi.fileName());setField("location",fi.absolutePath());
-        auto kind=data["kind"].toString();if(kind=="File"){const auto type=QMimeDatabase().mimeTypeForFile(fi.fileName(),QMimeDatabase::MatchExtension);kind+=QStringLiteral(" — ")+type.comment();}setField("kind",kind);
+        data=snapshot;editable=!virtualItem()&&data["editable"].toBool();busy=false;rebuildAccess();setProperty("currentMode",data["mode"].toString());
+        QFileInfo fi(target);const auto shownName=virtualItem()?data["name"].toString():fi.fileName().isEmpty()?target:fi.fileName();
+        setField("name",shownName);setField("location",virtualItem()?data["location"].toString():fi.absolutePath());
+        auto mime=QMimeDatabase().mimeTypeForFile(shownName,QMimeDatabase::MatchExtension);auto icon=QIcon::fromTheme(folderItem()?QStringLiteral("folder"):mime.iconName());
+        if(icon.isNull())icon=style()->standardIcon(folderItem()?QStyle::SP_DirIcon:QStyle::SP_FileIcon);headerIcon->setPixmap(icon.pixmap(QSize(40,40),devicePixelRatioF()));
+        auto kind=data["kind"].toString();if(kind=="File"){const auto type=QMimeDatabase().mimeTypeForFile(shownName,QMimeDatabase::MatchExtension);if(!type.comment().isEmpty())kind+=QStringLiteral(" — ")+type.comment();}setField("kind",kind);
         const bool folder=data["kind"].toString()=="Folder";
         generalForm->setRowVisible(fields.value("contentsStatus"),folder);
         generalForm->setRowVisible(defaultAppRow,regularFile());
-        if(!folder){
+        generalForm->setRowVisible(fields.value("link"),data["kind"].toString()=="Symbolic link"&&!virtualItem());
+        generalForm->setRowVisible(fields.value("deleted"),!data["deletedDisplay"].toString().isEmpty());
+        generalForm->setRowVisible(identifiersHeading,!virtualItem());generalForm->setRowVisible(fields.value("identity"),!virtualItem());generalForm->setRowVisible(fields.value("links"),!virtualItem());
+        for(const auto*key:{"accessed","changed","created"})generalForm->setRowVisible(fields.value(QString::fromLatin1(key)),!virtualItem());
+        if(virtualItem()){
+            stopContents();summaryStarted=false;setField("size",sizeText(data["size"].toString()));setField("allocated","Unavailable");setField("contentsStatus","Not scanned (virtual folder)");
+        }else if(!folder){
             stopContents();summaryStarted=false;
             setField("size",sizeText(data["size"].toString()));setField("allocated",sizeText(data["allocated"].toString()));
         }else if(!summaryStarted){
             setField("size","Calculating…");setField("allocated","Calculating…");setField("contentsStatus","Calculating contents…");
         }
-        setField("modified",timestamp(data["modified"]));setField("accessed",timestamp(data["accessed"]));setField("changed",timestamp(data["changed"]));setField("created",timestamp(data["created"]));setField("links",data["links"].toString());setField("identity",data["dev"].toString()+" / "+data["ino"].toString());setField("link",data["link"].isNull()?QStringLiteral("Not a symbolic link"):data["link"].toString());setField("owner",data["owner"].toString());
-        const bool root=data["owner_editable"].toBool();applyOwner->setVisible(root);ownerId->setText(data["uid"].toString());ownerId->setReadOnly(!root);
+        setField("modified",virtualItem()?(data["modifiedDisplay"].toString().isEmpty()?QStringLiteral("Unavailable"):data["modifiedDisplay"].toString()):timestamp(data["modified"]));setField("deleted",data["deletedDisplay"].toString());setField("accessed",timestamp(data["accessed"]));setField("changed",timestamp(data["changed"]));setField("created",timestamp(data["created"]));setField("links",data["links"].toString());setField("identity",data["dev"].toString()+" / "+data["ino"].toString());setField("link",data["link"].isNull()?QStringLiteral("Not a symbolic link"):data["link"].toString());setField("owner",data["owner"].toString()+(data["uid"].toString().isEmpty()?QString():QStringLiteral(" (UID %1)").arg(data["uid"].toString())));
+        const bool root=data["owner_editable"].toBool();applyOwner->setVisible(root);ownerId->setVisible(root);ownerId->setText(data["uid"].toString());ownerId->setReadOnly(!root);
         {QSignalBlocker block(group);group->clear();for(auto v:data["groups"].toArray()){
             auto g=v.toObject();group->addItem(g["name"].toString()+QStringLiteral(" (%1)").arg(g["id"].toString()),g["id"].toString());
         }group->setCurrentIndex(group->findData(data["gid"].toString()));}
         {QSignalBlocker b(octal);octal->setText(data["mode"].toString());}syncBits(data["mode"].toString().toUInt(nullptr,8));
-        explanation->setText(editable?QStringLiteral("Changes apply only to this item, not recursively. Ownership changes may clear special mode bits according to Linux rules."):data["kind"].toString()=="Symbolic link"?QStringLiteral("Symbolic link permissions are shown without following or altering its target."):QStringLiteral("The current account cannot change these permissions; no automatic elevation is performed."));
+        accessSection->setVisible(!virtualItem());ownershipSection->setVisible(!virtualItem());
+        if(storedMode()&07000)advancedButton->setChecked(true);
+        explanation->setText(virtualItem()?data["readonlyReason"].toString():editable?QStringLiteral("Changes apply only to this item, never recursively. Ownership changes may clear special mode bits according to Linux rules."):data["kind"].toString()=="Symbolic link"?QStringLiteral("Link metadata is shown read-only without following or changing its target."):QStringLiteral("The current account cannot change these permissions; no automatic elevation is performed."));
         problem->clear();syncEnabled();
     }
 };

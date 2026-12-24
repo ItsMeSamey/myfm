@@ -1,5 +1,5 @@
 """Identity-bound metadata/permissions and native editable Properties; disposable only."""
-import json, os, pathlib, stat, subprocess, tempfile
+import json, os, pathlib, stat, subprocess, tempfile, zipfile
 root=pathlib.Path(__file__).resolve().parents[1]
 core=pathlib.Path(os.environ.get('MYFM_CORE',root/'target/release/myfm-core'))
 gui=pathlib.Path(os.environ.get('MYFM_GUI',root/'build/myfm'))
@@ -30,6 +30,7 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='properties-') as tmp:
     folder=p/'folder';folder.mkdir();folder.chmod(0o750)
     f=info(folder);assert f['kind']=='Folder' and f['mode']=='0750'
     f=change(folder,f,'mode','0700');assert f['mode']=='0700'
+    child=folder/"keep.txt";child.write_text("unchanged");child.chmod(0o600)
     # Rename the original and create a new inode at its former pathname.
     other=p/'old';file.rename(other);file.write_text('replacement');file.chmod(0o640)
     assert 'changed since' in change(file,j,'mode','0777',False)
@@ -39,6 +40,11 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='properties-') as tmp:
         XDG_CONFIG_HOME=str(p/'config'),XDG_STATE_HOME=str(p/'state'),XDG_DATA_HOME=str(p/'data'),
         XDG_CACHE_HOME=str(p/'cache'),MYFM_TEST_TRASH_HOME_ONLY='1')
     r=subprocess.run([gui,p,'--properties-ui-test'],env=env,capture_output=True,text=True,timeout=15)
-    assert r.returncode==0,(r.returncode,r.stderr)
+    assert r.returncode==0 and 'PROPERTIES_UI PASS' in r.stderr,(r.returncode,r.stderr)
     assert stat.S_IMODE(file.stat().st_mode)==0o740 and file.read_text()=='replacement'
+    assert stat.S_IMODE(folder.stat().st_mode)==0o1750 and stat.S_IMODE(child.stat().st_mode)==0o600
+    archive=p/'fixture.zip'
+    with zipfile.ZipFile(archive,'w') as z:z.writestr('member.txt','hello world')
+    r=subprocess.run([gui,str(archive)+'!/','--properties-virtual-ui-test'],env=env,capture_output=True,text=True,timeout=15)
+    assert r.returncode==0 and 'PROPERTIES_VIRTUAL PASS' in r.stderr,(r.returncode,r.stderr)
 print('Properties: exact metadata, mode 000 restore, stale/symlink refusal, folder permission and native Qt apply passed')
