@@ -31,7 +31,7 @@ for name in ("runtime","home","config","cache","state","data","tmp"):
 env=dict(os.environ,HOME=str(root/"home"),XDG_RUNTIME_DIR=str(runtime),
          XDG_CONFIG_HOME=str(root/"config"),XDG_CACHE_HOME=str(root/"cache"),
          XDG_STATE_HOME=str(root/"state"),XDG_DATA_HOME=str(root/"data"),
-         TMPDIR=str(root/"tmp"),QT_QPA_PLATFORM="wayland",
+         TMPDIR=str(root/"tmp"),QT_QPA_PLATFORM="wayland",QT_WAYLAND_DISABLE_WINDOWDECORATION="1",
          DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/nonexistent-session",
          DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={runtime}/nonexistent-system",
          LIBGL_ALWAYS_SOFTWARE="1",LP_NUM_THREADS="1",
@@ -112,7 +112,7 @@ try:
             r=readjson(ready);w=windows().get(window)
             if not r or not w:return None
             x,y,width,height=w["rect"]
-            if abs(width-r["width"])>8 or abs(height-r["height"])>40:return None
+            if (width,height)!=(r["width"],r["height"]):return None
             p=r.get(key)
             if not p:return None
             assert 0<=p[0]<width and 0<=p[1]<height,(r,w)
