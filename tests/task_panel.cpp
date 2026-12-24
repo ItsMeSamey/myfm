@@ -29,7 +29,7 @@ int main(int argc,char**argv){
  };
  auto*row=getRow(id);CHECK(row);
  auto*bar=row->findChild<QProgressBar*>("taskProgress");
- auto*pause=row->findChild<QPushButton*>("taskPause");auto*cancel=row->findChild<QPushButton*>("taskCancel");
+ auto*pause=row->findChild<QToolButton*>("taskPause");auto*cancel=row->findChild<QToolButton*>("taskCancel");
  auto*state=row->findChild<QLabel*>("taskState");
  CHECK(bar&&bar->isVisible()&&bar->value()==250&&pause&&pause->isEnabled()&&cancel&&state);
  pause->click();CHECK(tasks.rows().first().state==OperationTasks::State::Pausing);
@@ -50,7 +50,7 @@ int main(int argc,char**argv){
  CHECK(other&&button->accessibleName().contains("1")&&!getRow(other));
  button->menu()->popup(button->mapToGlobal(QPoint(0,button->height())));app.processEvents();
  auto*otherRow=getRow(other);CHECK(otherRow&&otherRow->findChild<QProgressBar*>("taskProgress")->maximum()==0);
- CHECK(!otherRow->findChild<QPushButton*>("taskPause")->isVisible()&&!otherRow->findChild<QPushButton*>("taskCancel")->isVisible());
+ CHECK(!otherRow->findChild<QToolButton*>("taskPause")->isVisible()&&!otherRow->findChild<QToolButton*>("taskCancel")->isVisible());
  auto*clear=button->menu()->findChild<QPushButton*>("clearFinishedTasks");CHECK(clear&&clear->isEnabled());clear->click();app.processEvents();
  CHECK(!getRow(id)&&getRow(other)==otherRow&&tasks.active());
  tasks.finish(other,false,"Not extracted");CHECK(notifications.size()==2&&notifications.last().contains("failed"));
@@ -69,7 +69,7 @@ int main(int argc,char**argv){
  app.processEvents();
  CHECK(button->menu()->isVisible()&&tasks.rows().size()==1&&tasks.rows().last().id==group&&notifications.size()==3);
  auto*groupRow=getRow(group);CHECK(groupRow);
- auto*groupCancel=groupRow->findChild<QPushButton*>("taskCancel");CHECK(groupCancel&&groupCancel->isVisible());
+ auto*groupCancel=groupRow->findChild<QToolButton*>("taskCancel");CHECK(groupCancel&&groupCancel->isVisible());
  groupCancel->click();CHECK(cancellations==1&&tasks.active()&&notifications.size()==3&&!groupCancel->isEnabled());
  tasks.progress(group,2,3,"items");tasks.activity(group,"Current selection completed");
  CHECK(notifications.size()==3&&tasks.rows().last().state==OperationTasks::State::Cancelling);

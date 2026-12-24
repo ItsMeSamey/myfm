@@ -64,7 +64,7 @@ private:
   QWidget *box=nullptr,*activity=nullptr;
   QLabel *icon=nullptr,*title=nullptr,*detail=nullptr,*state=nullptr,*summary=nullptr;
   QProgressBar *progress=nullptr;
-  QPushButton *pause=nullptr,*cancel=nullptr;
+  QToolButton *pause=nullptr,*cancel=nullptr;
   State lastState=State::Running;
   bool resume=false,initialized=false,wasPause=false,wasCancel=false;
  };
@@ -130,7 +130,7 @@ private:
   const int size=iconExtent();r.icon->setFixedSize(size,size);
   r.icon->setPixmap(icon_(name,fallback).pixmap(QSize(size,size),r.icon->devicePixelRatioF()));
  }
- void controlStyle(QPushButton*b,const QString&name,QStyle::StandardPixmap fallback,const QString&label){
+ void controlStyle(QToolButton*b,const QString&name,QStyle::StandardPixmap fallback,const QString&label){
   const int size=iconExtent();b->setIconSize(QSize(size,size));b->setFixedSize(size+8,size+6);
   b->setIcon(icon_(name,fallback));b->setAccessibleName(label);b->setToolTip(label);
  }
@@ -182,11 +182,11 @@ private:
   r.title=line("taskTitle");top->addWidget(r.title,1);
   r.state=new QLabel(r.box);r.state->setObjectName(QStringLiteral("taskState"));r.state->setTextFormat(Qt::PlainText);top->addWidget(r.state);
   r.summary=line("taskSummary");top->addWidget(r.summary,2);
-  r.pause=new QPushButton(r.box);r.pause->setObjectName(QStringLiteral("taskPause"));r.cancel=new QPushButton(r.box);r.cancel->setObjectName(QStringLiteral("taskCancel"));
-  for(auto*b:{r.pause,r.cancel}){b->setFlat(true);b->setAutoDefault(false);top->addWidget(b);}
+  r.pause=new QToolButton(r.box);r.pause->setObjectName(QStringLiteral("taskPause"));r.cancel=new QToolButton(r.box);r.cancel->setObjectName(QStringLiteral("taskCancel"));
+  for(auto*b:{r.pause,r.cancel}){b->setAutoRaise(true);b->setToolButtonStyle(Qt::ToolButtonIconOnly);top->addWidget(b);}
   pauseStyle(r);controlStyle(r.cancel,QStringLiteral("process-stop"),QStyle::SP_DialogCancelButton,tr("Cancel"));
-  connect(r.pause,&QPushButton::clicked,this,[this,id=t.id]{auto i=widgets_.constFind(id);if(i==widgets_.cend())return;const bool resume=i->resume;if(resume)tasks_->resume(id);else tasks_->pause(id);});
-  connect(r.cancel,&QPushButton::clicked,this,[this,id=t.id]{tasks_->cancel(id);});
+  connect(r.pause,&QToolButton::clicked,this,[this,id=t.id]{auto i=widgets_.constFind(id);if(i==widgets_.cend())return;const bool resume=i->resume;if(resume)tasks_->resume(id);else tasks_->pause(id);});
+  connect(r.cancel,&QToolButton::clicked,this,[this,id=t.id]{tasks_->cancel(id);});
   column->addLayout(top);
   r.activity=new QWidget(r.box);auto*activity=new QHBoxLayout(r.activity);activity->setContentsMargins(iconExtent()+5,0,0,0);activity->setSpacing(5);
   r.progress=new QProgressBar(r.activity);r.progress->setObjectName(QStringLiteral("taskProgress"));r.progress->setTextVisible(false);r.progress->setFixedHeight(qMax(5,button_->fontMetrics().height()/3));activity->addWidget(r.progress,1);
