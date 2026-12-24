@@ -2,6 +2,7 @@
 """Actual Ctrl+C / context Copy / Ctrl+V, private portal-capable Qt.
 No real device, desktop clipboard, portal or external application launch."""
 import json
+import shlex
 import os
 from pathlib import Path
 import subprocess
@@ -25,7 +26,13 @@ with tempfile.TemporaryDirectory(dir=ROOT/".tmp",prefix="mtp-clipboard-routing-"
         z.writestr("member.txt",b"member-data")
         z.writestr("second.txt",b"second-data")
     portal_audit=base/"portal.log";portal_audit.touch();ready=base/"portal.ready"
-    portal=subprocess.Popen([sys.executable,str(ROOT/"tests/fixtures/no_picker_portal.py"),str(portal_audit),str(ready)],env=os.environ)
+    # The minimal Arch fixture already has compiler/pkg-config and Gio headers
+    # (GIO is a MyFM build dependency). No Python GObject bindings needed.
+    portal_bin=base/"portal-fixture"
+    flags=shlex.split(subprocess.check_output(["pkg-config","--cflags","--libs","gio-2.0"],text=True))
+    subprocess.run([os.environ.get("CC","cc"),"-std=c11","-Wall","-Wextra","-Werror",
+                    str(ROOT/"tests/fixtures/no_picker_portal.c"),"-o",str(portal_bin),*flags],check=True)
+    portal=subprocess.Popen([str(portal_bin),str(portal_audit),str(ready)],env=os.environ)
     try:
         deadline=time.monotonic()+5
         while not ready.exists() and portal.poll() is None and time.monotonic()<deadline:time.sleep(.02)
@@ -38,7 +45,11 @@ with tempfile.TemporaryDirectory(dir=ROOT/".tmp",prefix="mtp-clipboard-routing-"
         control=subprocess.run(["gdbus","call","--session","--dest","org.freedesktop.portal.Desktop",
             "--object-path","/org/freedesktop/portal/desktop","--method","org.freedesktop.portal.FileChooser.OpenFile","","Synthetic audit control","{}"],capture_output=True,text=True,timeout=5)
         assert control.returncode and "Unexpected picker/open" in control.stderr,control.stderr
-        assert portal_audit.read_text()=="org.freedesktop.portal.FileChooser.OpenFile\n"
+        uri_control=subprocess.run(["gdbus","call","--session","--dest","org.freedesktop.portal.Desktop",
+            "--object-path","/org/freedesktop/portal/desktop","--method","org.freedesktop.portal.OpenURI.OpenURI",
+            "","file:///synthetic-audit-control","{}"],capture_output=True,text=True,timeout=5)
+        assert uri_control.returncode and "Unexpected picker/open" in uri_control.stderr,uri_control.stderr
+        assert portal_audit.read_text()=="org.freedesktop.portal.FileChooser.OpenFile\norg.freedesktop.portal.OpenURI.OpenURI\n"
         portal_audit.write_text("")
         env.update(DBUS_SESSION_BUS_ADDRESS=bus,QT_QPA_PLATFORMTHEME="xdgdesktopportal",QT_QPA_PLATFORM="offscreen")
         bin_dir=work/"blocked-bin";bin_dir.mkdir();launch_audit=work/"external.log"
