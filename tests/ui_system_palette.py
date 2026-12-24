@@ -40,9 +40,18 @@ with tempfile.TemporaryDirectory(prefix="system-palette-", dir=private_root) as 
                XDG_DATA_HOME=str(p / "data"), XDG_STATE_HOME=str(p / "state"),
                XDG_CACHE_HOME=str(p / "cache"), QT_QPA_PLATFORM="offscreen",
                MYFM_TEST_TRASH_HOME_ONLY="1", MYFM_PRIVATE_SYSTEM_PALETTE=str(p))
-    for k in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "QT_QPA_PLATFORMTHEME", "QT_STYLE_OVERRIDE"):
+    for k in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "QT_QPA_PLATFORMTHEME", "QT_STYLE_OVERRIDE", "MYWM_QT_THEME_DEFAULT"):
         env.pop(k, None)
     result = subprocess.run([gui, fixture, "--system-palette-test"], env=env,
                             capture_output=True, text=True, timeout=15)
     assert result.returncode == 0 and "SYSTEM_PALETTE PASS" in result.stderr, (result.returncode, result.stderr)
     print(result.stderr.strip())
+    # A compositor-managed portal preference is not a full palette provider.
+    # Do not contact any real session bus/portal from this synthetic test.
+    (config / "kdeglobals").write_text(scheme(True))
+    managed={**env,"QT_QPA_PLATFORMTHEME":"xdgdesktopportal","MYWM_QT_THEME_DEFAULT":"xdgdesktopportal",
+             "DBUS_SESSION_BUS_ADDRESS":f"unix:path={p / 'no-session-bus'}"}
+    result=subprocess.run([gui,fixture,"--system-palette-test"],env=managed,
+                          capture_output=True,text=True,timeout=15)
+    assert result.returncode==0 and "SYSTEM_PALETTE PASS" in result.stderr,(result.returncode,result.stderr)
+    print("MANAGED_PORTAL_PALETTE PASS")
