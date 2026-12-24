@@ -4098,8 +4098,8 @@ if(app.arguments().contains("--context-launch-test"))QTimer::singleShot(400,&w,[
  g->selectionModel()->setCurrentIndex(current,QItemSelectionModel::ClearAndSelect);
  g->selectionModel()->select(folder,QItemSelectionModel::Select);g->selectionModel()->select(other,QItemSelectionModel::Select);
  auto trigger=[&](const QModelIndex&i,const QString&name){
-  bool seen=false;g->scrollTo(i);QTimer::singleShot(0,&w,[&]{for(auto*widget:QApplication::topLevelWidgets())if(auto*m=qobject_cast<QMenu*>(widget);m&&m->isVisible()&&m->objectName()=="fileContextMenu"){for(auto*a:m->actions())if(a->text()==name){seen=a->isEnabled();if(seen)a->trigger();break;}m->close();break;}});
-  g->customContextMenuRequested(g->visualRect(i).center());return seen;
+  bool seen=false;g->scrollTo(i);QTimer menuTimer;menuTimer.setSingleShot(true);QObject::connect(&menuTimer,&QTimer::timeout,&w,[&]{for(auto*widget:QApplication::topLevelWidgets())if(auto*m=qobject_cast<QMenu*>(widget);m&&m->isVisible()&&m->objectName()=="fileContextMenu"){for(auto*a:m->actions())if(a->text()==name){seen=a->isEnabled();if(seen)a->trigger();break;}m->close();break;}});
+  menuTimer.start(0);g->customContextMenuRequested(g->visualRect(i).center());menuTimer.stop();return seen;
  };
  if(!trigger(folder,"Copy Location")||QApplication::clipboard()->text()!=target||g->currentIndex()!=current){app.exit(224);return;}
  if(!trigger(folder,"Open Terminal Here")){app.exit(225);return;}
