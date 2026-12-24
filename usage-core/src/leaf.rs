@@ -22,20 +22,30 @@ pub struct LeafRoot {
     pub notreg: bool,
 }
 
-/// Return `None` for an actual directory (the normal shared scanner case).
-/// A symlink, even one pointing to a directory, is a leaf. The inspected
-/// parent is anchored before observing the final component.
-pub fn inspect_leaf_root(path: &Path) -> io::Result<Option<LeafRoot>> {
+/// Snapshot the root's actual kind and identity before admitting work. A
+/// directory uses its canonical parent plus the original no-follow final
+/// component, so the caller can request identity-checked traversal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootInspection {
+    Directory { path: PathBuf, dev: u64, ino: u64 },
+    Leaf(LeafRoot),
+}
+
+pub fn inspect_root(path: &Path) -> io::Result<RootInspection> {
     let path = if path.is_absolute() {
         path.to_owned()
     } else {
         std::env::current_dir()?.join(path)
     };
     let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
-        // Root and terminal ".."/"." have directory semantics. Verify the
-        // actual directory rather than interpreting them as leaf names.
-        open_directory(&fs::canonicalize(&path)?)?;
-        return Ok(None);
+        // Root and terminal ".."/"." have directory semantics.
+        let canonical = fs::canonicalize(&path)?;
+        let meta = Meta::from(open_directory(&canonical)?.metadata()?);
+        return Ok(RootInspection::Directory {
+            path: canonical,
+            dev: meta.key.dev,
+            ino: meta.key.ino,
+        });
     };
     let canonical_parent = fs::canonicalize(parent)?;
     let anchored_parent = open_directory(&canonical_parent)?;
@@ -49,9 +59,13 @@ pub fn inspect_leaf_root(path: &Path) -> io::Result<Option<LeafRoot>> {
     #[cfg(not(target_os = "linux"))]
     let meta = super::portable::stat_child(&anchored_parent, name)?;
     if meta.dir {
-        return Ok(None);
+        return Ok(RootInspection::Directory {
+            path: canonical_parent.join(name),
+            dev: meta.key.dev,
+            ino: meta.key.ino,
+        });
     }
-    Ok(Some(LeafRoot {
+    Ok(RootInspection::Leaf(LeafRoot {
         name: name.to_owned(),
         path,
         dev: meta.key.dev,
@@ -61,6 +75,16 @@ pub fn inspect_leaf_root(path: &Path) -> io::Result<Option<LeafRoot>> {
         notreg: meta.notreg,
     }))
 }
+
+/// Compatibility helper for checking a previously captured leaf before
+/// export publication. A symlink, even to a directory, remains a leaf.
+pub fn inspect_leaf_root(path: &Path) -> io::Result<Option<LeafRoot>> {
+    match inspect_root(path)? {
+        RootInspection::Directory { .. } => Ok(None),
+        RootInspection::Leaf(leaf) => Ok(Some(leaf)),
+    }
+}
+
 impl LeafRoot {
     /// Original LDU's ncdu format wraps a non-directory root in its parent,
     /// whose own sizes are zero. The leaf's inode is accounted exactly once.
@@ -111,6 +135,12 @@ mod tests {
         let dir = fixture.0.join("directory");
         fs::create_dir(&dir).unwrap();
         assert!(inspect_leaf_root(&dir).unwrap().is_none());
+        let md = fs::symlink_metadata(&dir).unwrap();
+        let RootInspection::Directory { path, dev, ino } = inspect_root(&dir).unwrap() else {
+            panic!("directory misclassified")
+        };
+        assert_eq!(path, fs::canonicalize(&dir).unwrap());
+        assert_eq!((dev, ino), (md.dev(), md.ino()));
         let file = fixture
             .0
             .join(std::ffi::OsString::from_vec(b"raw-\xff".to_vec()));

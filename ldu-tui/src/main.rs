@@ -282,11 +282,17 @@ fn export_leaf(leaf: myfm_usage::LeafRoot, output: &Path) -> io::Result<bool> {
     Ok(true)
 }
 fn export(o: Options) -> io::Result<bool> {
-    if let Some(leaf) = myfm_usage::inspect_leaf_root(&o.path)? {
-        return export_leaf(leaf, o.output.as_ref().unwrap());
-    }
+    let (path, identity) = match myfm_usage::inspect_root(&o.path)? {
+        myfm_usage::RootInspection::Leaf(leaf) => {
+            return export_leaf(leaf, o.output.as_ref().unwrap());
+        }
+        myfm_usage::RootInspection::Directory { path, dev, ino } => (path, (dev, ino)),
+    };
     let session = session(o.threads)?;
-    send_initial(&session, scan_request(ROOT, 1, o.path, o.cross, false))?;
+    send_initial(
+        &session,
+        checked_scan_request(ROOT, 1, path, o.cross, false, identity),
+    )?;
     let signals = terminal::Signals::new()?;
     let mut signals = signals;
     let mut observed_root: Option<(PathBuf, (u64, u64))> = None;
@@ -1760,74 +1766,86 @@ fn interactive(o: Options) -> io::Result<()> {
     let mut terminal = terminal::Terminal::enter(o.mouse)?;
     let mut app = App::new(&o);
     app.paint(&mut terminal, 0)?; // First frame before any scan or file opening.
-    if let Some(leaf) = myfm_usage::inspect_leaf_root(&o.path)? {
-        app.view.begin(1, leaf.path.clone());
-        app.view.rows(vec![myfm_usage::Row {
-            node: 1,
-            dev: leaf.dev,
-            ino: leaf.ino,
-            name: leaf.name.clone(),
-            directory: false,
-            allocated: leaf.allocated,
-            apparent: leaf.apparent,
-            items: 1,
-            errors: 0,
-            done: true,
-            excluded: false,
-        }]);
-        app.view.set_status(Status::Complete, None, 0);
-        app.message("Single-file root (read only); q to quit");
-        app.paint(&mut terminal, 0)?;
-        let stdin = io::stdin();
-        loop {
-            let ready = terminal::wait([stdin.as_fd(), signals.fd()], None)?;
-            if !ready[1].is_empty() {
-                let s = signals.take()?;
-                if s.quit {
-                    break;
-                }
-                if s.suspend {
-                    terminal::suspend(&mut terminal)?;
-                }
-                if s.resize {
-                    terminal.resize()?;
-                }
-            }
-            if ready[0].intersects(rustix::event::PollFlags::HUP | rustix::event::PollFlags::ERR) {
-                break;
-            }
-            if !ready[0].is_empty() || !ready[1].is_empty() {
-                while event::poll(Duration::from_millis(1))? {
-                    match event::read()? {
-                        Input::Key(k) if k.kind != KeyEventKind::Release => match k.code {
-                            KeyCode::Char('q') => {
-                                app.quit = true;
-                                break;
-                            }
-                            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                                app.quit = true;
-                                break;
-                            }
-                            KeyCode::Char('z') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                                terminal::suspend(&mut terminal)?
-                            }
-                            KeyCode::Char('a') => app.view.toggle_size(),
-                            _ => {}
-                        },
-                        Input::Resize(_, _) => terminal.resize()?,
-                        _ => {}
+    let (path, identity) = match myfm_usage::inspect_root(&o.path)? {
+        myfm_usage::RootInspection::Directory { path, dev, ino } => (path, (dev, ino)),
+        myfm_usage::RootInspection::Leaf(leaf) => {
+            app.view.begin(1, leaf.path.clone());
+            app.view.rows(vec![myfm_usage::Row {
+                node: 1,
+                dev: leaf.dev,
+                ino: leaf.ino,
+                name: leaf.name.clone(),
+                directory: false,
+                allocated: leaf.allocated,
+                apparent: leaf.apparent,
+                items: 1,
+                errors: 0,
+                done: true,
+                excluded: false,
+            }]);
+            app.view.set_status(Status::Complete, None, 0);
+            app.message("Single-file root (read only); q to quit");
+            app.paint(&mut terminal, 0)?;
+            let stdin = io::stdin();
+            loop {
+                let ready = terminal::wait([stdin.as_fd(), signals.fd()], None)?;
+                if !ready[1].is_empty() {
+                    let s = signals.take()?;
+                    if s.quit {
+                        break;
+                    }
+                    if s.suspend {
+                        terminal::suspend(&mut terminal)?;
+                    }
+                    if s.resize {
+                        terminal.resize()?;
                     }
                 }
+                if ready[0]
+                    .intersects(rustix::event::PollFlags::HUP | rustix::event::PollFlags::ERR)
+                {
+                    break;
+                }
+                if !ready[0].is_empty() || !ready[1].is_empty() {
+                    while event::poll(Duration::from_millis(1))? {
+                        match event::read()? {
+                            Input::Key(k) if k.kind != KeyEventKind::Release => match k.code {
+                                KeyCode::Char('q') => {
+                                    app.quit = true;
+                                    break;
+                                }
+                                KeyCode::Char('c')
+                                    if k.modifiers.contains(KeyModifiers::CONTROL) =>
+                                {
+                                    app.quit = true;
+                                    break;
+                                }
+                                KeyCode::Char('z')
+                                    if k.modifiers.contains(KeyModifiers::CONTROL) =>
+                                {
+                                    terminal::suspend(&mut terminal)?
+                                }
+                                KeyCode::Char('a') => app.view.toggle_size(),
+                                _ => {}
+                            },
+                            Input::Resize(_, _) => terminal.resize()?,
+                            _ => {}
+                        }
+                    }
+                }
+                if app.quit {
+                    break;
+                }
+                app.paint(&mut terminal, 0)?;
             }
-            if app.quit {
-                break;
-            }
-            app.paint(&mut terminal, 0)?;
+            return terminal.restore();
         }
-        return terminal.restore();
-    }
+    };
     let session = session(o.threads)?;
-    send_initial(&session, scan_request(ROOT, 1, o.path, o.cross, false))?;
+    send_initial(
+        &session,
+        checked_scan_request(ROOT, 1, path, o.cross, false, identity),
+    )?;
     let mut ops: Option<FileOps> = None;
     let mut ops_attempted = false;
     let stdin = io::stdin();

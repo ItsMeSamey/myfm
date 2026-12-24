@@ -39,7 +39,7 @@ mod portable;
 use portable::{DirectoryCursor, Wake, create_wake, drain_wake, open_directory, signal_wake};
 
 mod leaf;
-pub use leaf::{LeafRoot, inspect_leaf_root};
+pub use leaf::{LeafRoot, RootInspection, inspect_leaf_root, inspect_root};
 
 type Id = u32;
 const NONE: Id = u32::MAX;
