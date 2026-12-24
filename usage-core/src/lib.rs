@@ -38,6 +38,9 @@ mod portable;
 #[cfg(not(target_os = "linux"))]
 use portable::{DirectoryCursor, Wake, create_wake, drain_wake, open_directory, signal_wake};
 
+mod leaf;
+pub use leaf::{LeafRoot, inspect_leaf_root};
+
 type Id = u32;
 const NONE: Id = u32::MAX;
 const MAX_CACHE: usize = 64 * 1024 * 1024;
