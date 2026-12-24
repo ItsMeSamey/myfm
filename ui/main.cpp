@@ -1926,19 +1926,19 @@ if(app.arguments().contains("--search-test"))QTimer::singleShot(600,&w,[&]{
   QTimer::singleShot(50,&w,[&,found]{app.exit(found?0:6);});
  });
 });
-if(app.arguments().contains("--open-with-test"))QTimer::singleShot(650,&w,[&]{
- const auto directory=app.arguments().value(1);w.openWithFixture({QDir(directory).filePath("space name.txt"),QDir(directory).filePath("日本 $(literal).txt")});
+if(app.arguments().contains("--open-with-test")||app.arguments().contains("--open-with-mixed-test"))QTimer::singleShot(650,&w,[&]{
+ const bool mixed=app.arguments().contains("--open-with-mixed-test");const auto directory=app.arguments().value(1);w.openWithFixture({QDir(directory).filePath("space name.txt"),QDir(directory).filePath(mixed?"日本 $(literal).png":"日本 $(literal).txt")});
  auto*d=w.findChild<QDialog*>("openWithDialog");if(!d){app.exit(191);return;}
  auto*list=d->findChild<QListWidget*>("openWithApps");auto*box=d->findChild<QDialogButtonBox*>();auto*query=d->findChild<QLineEdit*>();
  if(!list||!box||!query){app.exit(192);return;}
  auto*t=new QTimer(d);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();
- QObject::connect(t,&QTimer::timeout,d,[&,d,list,box,query,t,elapsed]{
+ QObject::connect(t,&QTimer::timeout,d,[&,d,list,box,query,t,elapsed,mixed]{
   if(!list->count()){if(elapsed->elapsed()>6000)app.exit(193);return;}
-  if(list->item(0)->data(Qt::UserRole+1).toString()!="myfm-test-default.desktop"){app.exit(194);return;}
-  bool alternative=false;
-  for(int i=0;i<list->count();++i){auto id=list->item(i)->data(Qt::UserRole+1).toString();if(id=="myfm-test-hidden.desktop"){app.exit(195);return;}if(id=="myfm-test-alternate.desktop")alternative=true;}
-  if(!alternative){app.exit(196);return;}
-  query->setText("Fixture Alternate");if(list->currentItem()->data(Qt::UserRole+1).toString()!="myfm-test-alternate.desktop"){app.exit(197);return;}
+  if(list->item(0)->data(Qt::UserRole+1).toString()!=(mixed?"myfm-test-alternate.desktop":"myfm-test-default.desktop")||list->item(0)->text().contains("(Default)")==mixed){app.exit(194);return;}
+  bool alternative=false,other=false,heading=false;
+  for(int i=0;i<list->count();++i){auto*item=list->item(i);auto id=item->data(Qt::UserRole+1).toString();if(id=="myfm-test-hidden.desktop"){app.exit(195);return;}if(id=="myfm-test-alternate.desktop")alternative=true;if(id=="myfm-test-other.desktop")other=true;if(item->text()=="Other applications"&&!(item->flags()&Qt::ItemIsSelectable))heading=true;}
+  if(!alternative||!other||!heading){app.exit(196);return;}
+  query->setText("Fixture Alternate");if(!list->currentItem()||list->currentItem()->data(Qt::UserRole+1).toString()!="myfm-test-alternate.desktop"){app.exit(197);return;}
   t->stop();QObject::connect(d,&QDialog::accepted,&w,[&]{app.exit(0);});box->button(QDialogButtonBox::Open)->click();
  });
  t->start(20);QTimer::singleShot(10000,&w,[&]{app.exit(198);});
