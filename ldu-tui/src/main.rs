@@ -2005,11 +2005,14 @@ fn interactive(o: Options) -> io::Result<()> {
         // events) once before enabling the button, and drain any backlog
         // while the confirmation remains disarmed. No permanent idle polling.
         if app.needs_confirmation_fence() && !parser_ready {
-            if event::poll(Duration::from_millis(1))? {
-                parser_ready = true;
-            } else {
+            if event::input_is_idle()? {
                 app.arm_confirmation();
+            } else if event::poll(Duration::from_millis(1))? {
+                parser_ready = true;
             }
+            // A partial escape sequence may need more input before it can
+            // become a public event. Stay disarmed and let the normal
+            // level-triggered wait wake on its continuation, not a busy loop.
         }
         let active_scan = (matches!(app.view.status, Status::Scanning)
             || app

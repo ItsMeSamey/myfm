@@ -14,5 +14,11 @@ strip = true
 
 [workspace]
 members = ["ui-model", "usage-core", "ldu-tui"]
+exclude = ["vendor/crossterm", "vendor/filedescriptor"]
 default-members = [".", "ui-model", "usage-core"]
 resolver = "3"
+
+[patch.crates-io]
+# Original LDU level-triggered input and strict input-idle confirmation fence.
+crossterm = { path = "vendor/crossterm" }
+filedescriptor = { path = "vendor/filedescriptor" }

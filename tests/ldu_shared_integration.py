@@ -346,7 +346,11 @@ def pty_gate(work):
         # buffered. None of those events may approve a not-yet-rendered
         # confirmation; do not send a fresh approval to this fixture.
         tail.clear()
-        os.write(master, b"\x1b[Hjd" + b"\r" * 128)
+        # More than the parser's 1024-byte read buffer checks that
+        # level-triggered input wakes do not strand a second read.
+        burst = b"\x1b[Hjd" + b"\r" * 2048
+        assert os.write(master, burst) == len(burst)
+        resize(29, 101)
         wait_for(b"[Enter] Yes")
         until = time.monotonic() + .3
         while time.monotonic() < until:
