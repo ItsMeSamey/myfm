@@ -1,7 +1,7 @@
 """Exercise real local file context actions and explicit GIO MIME default change.
 The entire desktop registry, config and launcher receipts are disposable.
 """
-import os, pathlib, subprocess, tempfile
+import configparser, os, pathlib, subprocess, tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
 gui = pathlib.Path(os.environ.get('MYFM_GUI',root/'build/myfm'))
 with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='default-open-') as tmp:
@@ -25,13 +25,19 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='default-open-') as tmp:
              XDG_STATE_HOME=str(p/'state'),XDG_CACHE_HOME=str(p/'cache'),MYFM_TEST_TRASH_HOME_ONLY='1',
              MYFM_DEFAULT_OPEN_RECORD=str(received))
     for key in ['DISPLAY','WAYLAND_DISPLAY','WAYLAND_SOCKET','QT_QPA_PLATFORMTHEME','XDG_CURRENT_DESKTOP']:env.pop(key,None)
+    def configured_default():
+        registry=configparser.ConfigParser(interpolation=None)
+        registry.read(mimeapps)
+        # GLib writes a single ID without a trailing semicolon; both forms
+        # are valid MIME Apps List syntax. Compare the preferred ID.
+        return registry["Default Applications"]["text/plain"].split(";",1)[0]
     r=subprocess.run([gui,files,'--default-open-test'],env=env,capture_output=True,text=True,timeout=15)
     assert r.returncode==0 and 'DEFAULT_OPEN PASS' in r.stderr,(r.returncode,r.stderr)
-    assert 'text/plain=myfm-test-alternate.desktop;' in mimeapps.read_text().split('[Added Associations]')[0]
+    assert configured_default()=='myfm-test-alternate.desktop'
     assert not received.exists(),'default association chooser unexpectedly launched an application'
     print(r.stderr.strip().splitlines()[-1])
     r=subprocess.run([gui,files,'--properties-default-test'],env=env,capture_output=True,text=True,timeout=15)
     assert r.returncode==0 and 'PROPERTIES_DEFAULT' in r.stderr and 'PASS' in r.stderr,(r.returncode,r.stderr)
-    assert 'text/plain=myfm-test-default.desktop;' in mimeapps.read_text().split('[Added Associations]')[0]
+    assert configured_default()=='myfm-test-default.desktop'
     assert not received.exists(),'Properties default association unexpectedly launched an application'
     print(r.stderr.strip().splitlines()[-1])

@@ -5,8 +5,13 @@ import subprocess
 import tempfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
-gui = pathlib.Path(os.environ.get("MYFM_GUI", root / "build/myfm"))
-with tempfile.TemporaryDirectory(prefix="system-palette-", dir=root / ".tmp") as tmp:
+gui = pathlib.Path(os.environ.get("MYFM_GUI", root / "build/myfm")).resolve()
+# Native fixture refuses paths outside the running binary’s private .tmp.
+# Package tests may copy the exact binary into an isolated project subroot.
+assert root in gui.parents, "palette fixture requires a project-local test binary"
+private_root=gui.parent.parent / ".tmp"
+private_root.mkdir(exist_ok=True)
+with tempfile.TemporaryDirectory(prefix="system-palette-", dir=private_root) as tmp:
     p = pathlib.Path(tmp)
     config = p / "config"
     config.mkdir()
