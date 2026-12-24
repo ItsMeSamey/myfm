@@ -92,7 +92,13 @@ try:
                 tree_plan=None
                 latest=None; frame(request,0,rows([("Storage",123456,1,3),("ReadOnly",123456,1|4|128,5)]))
             elif uri == writable:
-                latest=writable; frame(request,0,rows([("Owned",0,1,4)]))
+                listing=[("Owned",0,1,4)]
+                if nav_mode:
+                    listing.append(("Owned",0,1,9))
+                    # Retain a real pending parent listing long enough to
+                    # switch tabs while the navigation receipt is in flight.
+                    time.sleep(.25)
+                latest=writable; frame(request,0,rows(listing))
             elif uri == owned:
                 listing=[(name,len(data),flags,obj) for obj,(name,data,flags) in entries.items() if obj != 51]
                 if nav_mode and req.get("listing"):
