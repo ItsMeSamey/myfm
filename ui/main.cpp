@@ -1922,6 +1922,45 @@ if(app.arguments().contains("--chrome-scale-test"))QTimer::singleShot(800,&w,[&]
  if(!check(900,620,"larger-font")||side->iconSize().width()<=initialIcon||toolbar->iconSize().width()<=initialToolbar){app.exit(209);return;}
  fprintf(stderr,"CHROME_SCALE PASS actual symbolic icon geometry, DPR, toolbar, narrow/wide, live palette/font change\n");app.exit(0);
 });
+
+if(app.arguments().contains("--sidebar-resize-cadence-test"))QTimer::singleShot(1000,&w,[&]{
+ auto*split=w.findChild<QSplitter*>("placesSplitter");auto*g=w.findChild<QListView*>("fileGrid");
+ auto*side=w.findChild<QTreeWidget*>("placesSidebar");
+ if(!split||!g||!side||g->model()->rowCount()<10000){app.exit(245);return;}
+ auto*grip=split->handle(1);auto settle=[](int ms){QEventLoop loop;QTimer::singleShot(ms,&loop,&QEventLoop::quit);loop.exec();};
+ w.resize(1280,760);settle(800);
+ auto selected=g->model()->index(5,0);g->selectionModel()->setCurrentIndex(selected,QItemSelectionModel::ClearAndSelect);
+ const auto name=selected.data().toString();const auto beforeRows=g->model()->rowCount();
+ int resets=0;QObject observer;QObject::connect(g->model(),&QAbstractItemModel::modelReset,&observer,[&]{++resets;});
+ const auto pressAt=grip->rect().center(),pressGlobal=grip->mapToGlobal(pressAt);
+ QMouseEvent press(QEvent::MouseButtonPress,pressAt,pressGlobal,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(grip,&press);
+ QVector<qint64> handler,frames;
+ QElapsedTimer timer;
+ int lastDelta=0;
+ for(int step=1;step<=80;++step){
+   // Real native splitter events with repeat and reversals, including widths
+   // that retain the same fitted columns. Give normal layout/paint events a
+   // chance every 16ms rather than calling doItemsLayout directly.
+   const int delta=step<=40?step*6:(80-step)*6;lastDelta=delta;
+   const auto target=pressGlobal+QPoint(delta,0),local=grip->mapFromGlobal(target);
+   timer.start();QMouseEvent move(QEvent::MouseMove,local,target,Qt::NoButton,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(grip,&move);
+   handler.append(timer.nsecsElapsed());settle(16);frames.append(timer.nsecsElapsed());
+   if(!side->isVisible()||split->sizes().value(0)<PlacesSplitter::sideMinimum){app.exit(246);return;}
+ }
+ const auto target=pressGlobal+QPoint(lastDelta,0);QMouseEvent release(QEvent::MouseButtonRelease,grip->mapFromGlobal(target),target,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(grip,&release);
+ settle(1600);
+ const auto first=g->visualRect(g->model()->index(0,0));auto expected=GridDelegate::fittedCell(g);
+ int cols=qMax(1,GridDelegate::availableWidth(g)/GridDelegate::cellSize(g->iconSize().width()).width());
+ if(!first.isValid()||first.width()!=expected.width()||resets||g->model()->rowCount()!=beforeRows||
+    g->currentIndex().data().toString()!=name||!g->selectionModel()->isSelected(g->currentIndex())){app.exit(247);return;}
+ for(int i=0;i<qMin(beforeRows,cols*4);++i){
+   const auto rect=g->visualRect(g->model()->index(i,0)),column=g->visualRect(g->model()->index(i%cols,0)),row=g->visualRect(g->model()->index(i/cols*cols,0));
+   if(!rect.isValid()||rect.x()!=column.x()||rect.width()!=first.width()||rect.y()!=row.y()||rect.height()!=row.height()){app.exit(248);return;}
+ }
+ auto p95=[](QVector<qint64> v){std::sort(v.begin(),v.end());return double(v.at((v.size()-1)*95/100))/1000000.;};
+ fprintf(stderr,"SIDEBAR_RESIZE PASS rows=%d columns=%d exact=%d handler_p95_ms=%.3f frame_p95_ms=%.3f model_resets=%d\n",beforeRows,cols,first.width(),p95(handler),p95(frames),resets);
+ app.exit(0);
+});
 if(app.arguments().contains("--narrow-sidebar-test"))QTimer::singleShot(1000,&w,[&]{
  auto*split=w.findChild<QSplitter*>("placesSplitter");
  auto*g=w.findChild<QListView*>("fileGrid");
