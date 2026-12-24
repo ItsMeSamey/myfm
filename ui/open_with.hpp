@@ -24,14 +24,45 @@ struct Choices {
     QString error;
 };
 inline QString str(const char* s){return QString::fromUtf8(s?s:"");}
-inline bool externalChooser(GAppInfo* app) {
-    if(!app)return false;
-    const auto exe=QFileInfo(str(g_app_info_get_executable(app))).fileName();
-    // Desktop entries pointing back to a generic URI opener are not actual
-    // file applications; invoking one can recurse into an external chooser.
+inline bool genericOpener(const QString&program) {
+    const auto exe=QFileInfo(program).fileName();
     return exe=="xdg-open"||exe=="xdg-desktop-portal"||exe=="kde-open"||
         exe=="kde-open5"||exe=="kde-open6"||exe=="gnome-open"||exe=="exo-open"||
         exe=="mimeopen"||exe=="kioclient"||exe=="kioclient5"||exe=="kioclient6"||exe=="gio";
+}
+inline bool externalChooser(GAppInfo* app) {
+    if(!app)return false;
+    // GIO's get_executable() can return the raw first whitespace-delimited
+    // piece of Exec (including quotes), e.g. '"/path/space' for
+    // '"/path/space dir/xdg-open" %u'. Parse the actual metadata with GLib's
+    // quoting grammar; this is only tokenization, never shell evaluation.
+    const char* command=g_app_info_get_commandline(app);
+    if(!command||!*command)command=g_app_info_get_executable(app);
+    gint count=0;gchar**raw=nullptr;
+    if(!command||!g_shell_parse_argv(command,&count,&raw,nullptr)||count<1){
+        g_strfreev(raw);return true; // malformed/ambiguous launcher
+    }
+    const std::unique_ptr<gchar*,decltype(&g_strfreev)> parsed(raw,g_strfreev);
+    const auto argAt=[&](int index){return str(raw[index]);};
+    int i=0;
+    // Conventional env prefixes are desktop-entry launchers too. Resolve
+    // variable assignments and simple options, but refuse options that
+    // reinterpret command strings or obscure the executable (e.g. env -S).
+    if(QFileInfo(argAt(0)).fileName()=="env"){
+        ++i;
+        while(i<count){
+            const auto arg=argAt(i);
+            if(arg=="--"){++i;break;}
+            if(arg=="-i"||arg=="--ignore-environment"||arg.startsWith("--unset=")||arg.startsWith("--chdir=")){++i;continue;}
+            if(arg=="-u"||arg=="--unset"||arg=="-C"||arg=="--chdir"){i+=2;continue;}
+            if(arg.startsWith('-'))return true;
+            break;
+        }
+        while(i<count&&argAt(i).indexOf('=')>0)++i;
+    }
+    if(i>=count)return true;
+    const auto executable=argAt(i);
+    return executable.isEmpty()||executable.startsWith('%')||genericOpener(executable);
 }
 inline bool fileCapable(GAppInfo* app) {
     return app && !externalChooser(app) &&
