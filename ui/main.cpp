@@ -1997,7 +1997,7 @@ if(app.arguments().contains("--places-ui-test"))QTimer::singleShot(1800,&w,[&]{
    QAction*active=nullptr;for(auto*a:popup->actions())if(!a->isSeparator()&&a->isVisible()&&a->isEnabled()&&!a->menu()&&!active)active=a;
    if(active){popup->setActiveAction(nullptr);const auto row=popup->actionGeometry(active);const auto idle=popup->grab().toImage();const auto pixel=idle.isNull()?QColor():idle.pixelColor(row.topLeft());const auto palette=popup->palette();const bool tinted=pixel==menuSurface(qApp->palette(),QPalette::Active)||pixel==menuSurface(qApp->palette(),QPalette::Inactive);if(idle.isNull()||!tinted||idle.pixelColor(row.bottomRight())!=pixel)ok=false;
     popup->setActiveAction(active);const auto image=popup->grab().toImage();const auto color=popup->palette().color(QPalette::Highlight);
-    if(image.isNull()||row.left()!=0||row.right()!=popup->width()-1||popup->style()->pixelMetric(QStyle::PM_MenuPanelWidth,nullptr,popup)!=0)ok=false;
+    if(image.isNull()||row.left()!=1||row.right()!=popup->width()-2||popup->style()->pixelMetric(QStyle::PM_MenuPanelWidth,nullptr,popup)!=1)ok=false;
     else for(const auto pt:{row.topLeft(),row.topRight(),row.bottomLeft(),row.bottomRight(),QPoint(row.left(),row.center().y()),QPoint(row.right(),row.center().y())})if(image.pixelColor(pt)!=color)ok=false;
    }else ok=false;
    if(!shots.isEmpty())popup->grab().save(QDir(shots).filePath(shot));popup->close();
@@ -2466,13 +2466,13 @@ if(app.arguments().contains("--surface-palette-test"))QTimer::singleShot(900,&w,
  set(true);timer->setInterval(550);
  QObject::connect(timer,&QTimer::timeout,&w,[&,side,toolbar,grid,strip,timer,mode,set]{
   const auto p=app.palette();const auto group=toolbar->palette().currentColorGroup();const auto content=p.color(group,QPalette::Base),panel=placesSurface(p,group),nav=navigationSurface(p,group),menuColor=menuSurface(p,group);
-  if(content==panel||panel==nav||nav==menuColor||side->palette().color(QPalette::Window)!=panel||toolbar->palette().color(QPalette::Button)!=nav||strip->palette().color(QPalette::Window)!=nav||grid->palette().color(QPalette::Base)!=content){app.exit(232);return;}
+  if(content==panel||panel==nav||nav!=menuColor||side->palette().color(QPalette::Window)!=panel||toolbar->palette().color(QPalette::Button)!=nav||strip->palette().color(QPalette::Window)!=nav||grid->palette().color(QPalette::Base)!=content){app.exit(232);return;}
   auto pixel=[](QWidget*widget,QPoint pos){auto im=widget->grab().toImage();return im.pixelColor(qRound(pos.x()*im.devicePixelRatio()),qRound(pos.y()*im.devicePixelRatio()));};
   auto*sv=side->viewport();auto*gv=grid->viewport();
   const auto paintedSide=pixel(sv,{sv->width()-5,sv->height()-5}),paintedGrid=pixel(gv,{gv->width()/2,gv->height()-5}),paintedToolbar=pixel(toolbar,{1,1});
   if(paintedSide!=panel||paintedGrid!=content||paintedToolbar!=nav){fprintf(stderr,"SURFACE_PIXELS side=%s expected=%s grid=%s expected=%s nav=%s expected=%s\n",qPrintable(paintedSide.name()),qPrintable(panel.name()),qPrintable(paintedGrid.name()),qPrintable(content.name()),qPrintable(paintedToolbar.name()),qPrintable(nav.name()));app.exit(233);return;}
   QMenu menu(&w);auto*a=menu.addAction("Fixture action");menu.addAction("Second action");menu.ensurePolished();menu.resize(menu.sizeHint());menu.show();QCoreApplication::processEvents();menu.setActiveAction(nullptr);
-  auto row=menu.actionGeometry(a);auto idle=menu.grab().toImage();if(row.isEmpty()||idle.pixelColor(row.topLeft())!=menuSurface(p,menu.palette().currentColorGroup())){app.exit(234);return;}
+  auto row=menu.actionGeometry(a);auto idle=menu.grab().toImage();if(row.isEmpty()||row.left()!=1||row.right()!=menu.width()-2||idle.pixelColor(row.topLeft())!=menuSurface(p,menu.palette().currentColorGroup())||idle.pixelColor(0,0)!=surfaceMix(menuSurface(p,menu.palette().currentColorGroup()),p.color(menu.palette().currentColorGroup(),QPalette::WindowText),0.16)){app.exit(234);return;}
   menu.setActiveAction(a);auto selected=menu.grab().toImage();const auto highlight=menu.palette().color(QPalette::Highlight);
   for(auto pt:{row.topLeft(),row.topRight(),row.bottomLeft(),row.bottomRight()})if(selected.pixelColor(pt)!=highlight){app.exit(235);return;}
   fprintf(stderr,"SURFACE_PALETTE %s content=%s places=%s navigation=%s menu=%s sharp-highlight PASS\n",*mode?"light":"dark",qPrintable(content.name()),qPrintable(panel.name()),qPrintable(nav.name()),qPrintable(menuColor.name()));

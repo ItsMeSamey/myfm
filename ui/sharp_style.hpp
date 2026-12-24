@@ -25,11 +25,12 @@ static QColor navigationSurface(const QPalette&p,QPalette::ColorGroup group){
  return surfaceMix(side,p.color(group,QPalette::WindowText),0.075);
 }
 static QColor menuSurface(const QPalette&p,QPalette::ColorGroup group){
- return surfaceMix(navigationSurface(p,group),p.color(group,QPalette::WindowText),0.065);
+ return navigationSurface(p,group);
 }
 
-// Retain the platform style for dialogs and controls. Only menus get a
-// predictable square, borderless presentation; QMenu still handles actions,
+// Retain the platform style for dialogs and controls. Menus reuse the
+// navigation surface, with one quiet outline and borderless item highlights.
+// QMenu still handles actions,
 // keyboard navigation, shortcut display, placement and real submenus.
 class SharpMenuStyle final:public QProxyStyle{
  static constexpr int pad=7,iconSize=16,iconGap=4,arrowWidth=12,checkWidth=15;
@@ -42,10 +43,17 @@ class SharpMenuStyle final:public QProxyStyle{
  static QFont itemFont(const QStyleOptionMenuItem&m){auto f=m.font;if(f.pointSizeF()>0)f.setPointSizeF(f.pointSizeF()*fontScale);else if(f.pixelSize()>0)f.setPixelSize(qCeil(f.pixelSize()*fontScale));if(m.menuItemType==QStyleOptionMenuItem::DefaultItem)f.setBold(true);return f;}
  static int shortcutWidth(const QStyleOptionMenuItem&m,const QFontMetrics&fm){return qMax(qCeil(m.reservedShortcutWidth*fontScale),fm.horizontalAdvance(shortcut(m)));}
  static QColor background(const QPalette&p){return menuSurface(qApp->palette(),p.currentColorGroup());}
+ static void outline(QPainter*p,const QRect&r,const QPalette&palette){
+  if(r.isEmpty())return;
+  const auto bg=background(palette),ink=qApp->palette().color(palette.currentColorGroup(),QPalette::WindowText);
+  const auto color=surfaceMix(bg,ink,0.16);
+  p->fillRect(r.left(),r.top(),r.width(),1,color);p->fillRect(r.left(),r.bottom(),r.width(),1,color);
+  p->fillRect(r.left(),r.top(),1,r.height(),color);p->fillRect(r.right(),r.top(),1,r.height(),color);
+ }
 public:
  using QProxyStyle::QProxyStyle;
  int pixelMetric(PixelMetric metric,const QStyleOption*o=nullptr,const QWidget*w=nullptr)const override{
-  if(menu(o,w)){if(metric==PM_MenuPanelWidth||metric==PM_MenuHMargin||metric==PM_MenuVMargin)return 0;if(metric==PM_SmallIconSize)return iconSize;}
+  if(menu(o,w)){if(metric==PM_MenuPanelWidth)return 1;if(metric==PM_MenuHMargin||metric==PM_MenuVMargin)return 0;if(metric==PM_SmallIconSize)return iconSize;}
   return QProxyStyle::pixelMetric(metric,o,w);
  }
  int styleHint(StyleHint hint,const QStyleOption*o=nullptr,const QWidget*w=nullptr,QStyleHintReturn*ret=nullptr)const override{
@@ -64,7 +72,7 @@ public:
   return QProxyStyle::sizeFromContents(type,o,s,w);
  }
  void drawPrimitive(PrimitiveElement element,const QStyleOption*o,QPainter*p,const QWidget*w=nullptr)const override{
-  if(o&&menu(o,w)){if(element==PE_PanelMenu){p->fillRect(o->rect,background(o->palette));return;}if(element==PE_FrameMenu)return;}
+  if(o&&menu(o,w)){if(element==PE_PanelMenu){p->fillRect(o->rect,background(o->palette));outline(p,o->rect,o->palette);return;}if(element==PE_FrameMenu){outline(p,o->rect,o->palette);return;}}
   QProxyStyle::drawPrimitive(element,o,p,w);
  }
  void drawControl(ControlElement element,const QStyleOption*o,QPainter*p,const QWidget*w=nullptr)const override{

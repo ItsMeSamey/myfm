@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
-core = root / 'target/release/myfm-core'
+core = pathlib.Path(os.environ.get('MYFM_CORE', root / 'target/release/myfm-core'))
 with tempfile.TemporaryDirectory(dir=root / '.tmp', prefix='fileops-') as d:
     p = pathlib.Path(d).resolve()
     src, dst = p / 'source', p / 'destination'
