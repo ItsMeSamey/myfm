@@ -7,6 +7,7 @@ The MyFM test hook reports widget coordinates only; all drag events are native
 pointer/button/key events in the private compositor.
 """
 import json
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -40,6 +41,9 @@ env=dict(os.environ,HOME=str(root/"home"),XDG_RUNTIME_DIR=str(runtime),
 for key in ("DISPLAY","WAYLAND_DISPLAY","WAYLAND_SOCKET","QT_QPA_PLATFORMTHEME","QT_STYLE_OVERRIDE","XAUTHORITY"):
     env.pop(key,None)
 raw_mode=os.environ.get("MYFM_TEST_RAW_URI_PEER")=="1"
+trace_in_move=os.environ.get("MYFM_TEST_TRACE_IN_MOVE")=="1"
+if trace_in_move:
+    assert not raw_mode and os.environ.get("MYFM_TEST_EXTERNAL_CASES")=="in-move"
 portal=None
 if not raw_mode:
     portal=PrivateDocumentPortal(root,env,os.environ["MYFM_TEST_PARENT_PID_NS"],os.environ["MYFM_TEST_PARENT_MNT_NS"])
@@ -100,6 +104,10 @@ try:
         return m.group(1) if m and (runtime/f"mywm-{m.group(1)}.ctl").is_socket() else None
     display=wait(ctl_ready,"nested compositor")
     clientenv=dict(env,WAYLAND_DISPLAY=display)
+    if trace_in_move:
+        # Activate protocol trace only for the two synthetic clients, never
+        # Weston, MyWM, portal processes, or any actual desktop connection.
+        clientenv["WAYLAND_DEBUG"]="client"
     ctl=runtime/f"mywm-{display}.ctl"
     def ipc(action,**args):
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
@@ -246,3 +254,21 @@ finally:
     for p in reversed(processes):stop(p)
     for log in logs:log.close()
     if portal:portal.close()
+    if trace_in_move:
+        # Print the wire negotiation and exact-byte outcome even when the
+        # unchanged positive Copy assertion failed; full client logs remain
+        # in this fixture's private tree for later inspection.
+        for label in ("in-move-external","in-move-fm"):
+            path=root/f"{label}.log"
+            print(f"TRACE {label}",flush=True)
+            if path.is_file():
+                for line in path.read_text(errors="replace").splitlines():
+                    if re.search(r"wl_data_(source|offer|device)@\d+\.",line) or re.search(r"wl_keyboard@\d+\.modifiers\(",line):
+                        print(line,flush=True)
+        name="external % 日本語.txt"
+        for label in ("source","destination"):
+            path=root/f"in-move-{label}"/name
+            contents=path.read_bytes() if path.is_file() else None
+            print("TRACE_BYTES",label, None if contents is None else
+                  {"size":len(contents),"sha256":hashlib.sha256(contents).hexdigest(),
+                   "exact":contents==b"in-move synthetic exact bytes\n"},flush=True)
