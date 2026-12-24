@@ -707,6 +707,16 @@ pub fn run(mount: &str) -> Result<(), String> {
                     let mut progress=Progress{id,out:&mut out,last:None,failed:false};
                     Ok(Reply::Json(tree::delete_tree(&device,plan,wants_progress.then_some(&mut progress))?))
                 }
+                "get-tree" => {
+                    let receipt=admission.object(&ids,ticket).filter(|r|r.folder)
+                        .ok_or_else(||rejected("MTP folder not admitted in this session"))?;
+                    if admission.storages.binary_search(&receipt.storage).is_err(){
+                        return Err(rejected("MTP tree storage is no longer admitted"));
+                    }
+                    let mut progress=Progress{id,out:&mut out,last:None,failed:false};
+                    Ok(Reply::Json(tree::download_tree(&device,receipt,Path::new(path),
+                        Path::new(request["stage"].as_str().unwrap_or("")),wants_progress.then_some(&mut progress))?))
+                }
                 "put-tree" if admission.allowed_put(&ids) => {
                     let mut progress=Progress{id,out:&mut out,last:None,failed:false};
                     let mut attempted=false;
