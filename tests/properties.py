@@ -18,6 +18,11 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='properties-') as tmp:
     assert i['ino']==str(file.stat().st_ino) and i['dev']==str(file.stat().st_dev)
     assert i['ctime_ns']==str(file.stat().st_ctime_ns) and i['links']==str(file.stat().st_nlink)
     assert all(k in i for k in ('owner','group','groups','modified','accessed','changed','created','allocated','links'))
+    # A pre-upgrade GUI supplies only five identity fields. The new core
+    # must reject its incomplete receipt before changing anything.
+    old=subprocess.run([core,'properties-change',file,*[i[k] for k in ('dev','ino','mode','uid','gid')],'mode','0777'],capture_output=True,text=True)
+    assert old.returncode!=0 and stat.S_IMODE(file.stat().st_mode)==0o640,old.stderr
+
     assert any(g['id']==i['gid'] for g in i['groups'])
     j=change(file,i,'mode','0000');assert j['mode']=='0000'
     j=change(file,j,'mode','0640');assert j['mode']=='0640' and file.read_text()=='unchanged'

@@ -1,9 +1,9 @@
 import json,os,pathlib,subprocess,tempfile
 root=pathlib.Path(__file__).resolve().parents[1]
-core=root/'target/release/myfm-core'
+core=pathlib.Path(os.environ.get('MYFM_CORE',root/'target/release/myfm-core'))
 with tempfile.TemporaryDirectory(dir=root/'.tmp') as d:
  p=pathlib.Path(d).resolve();f=p/'example.txt';f.write_text('original')
- env=dict(os.environ,XDG_DATA_HOME=str(p/'data'))
+ env=dict(os.environ,XDG_DATA_HOME=str(p/'data'),MYFM_TEST_TRASH_HOME_ONLY='1')
  def run(*a):return subprocess.run([core,*map(str,a)],env=env,text=True,capture_output=True)
  r=run('batch-progress','trash','',f)
  assert r.returncode==0,(r.stdout,r.stderr)
