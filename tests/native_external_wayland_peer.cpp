@@ -1,0 +1,115 @@
+// Separate real Qt Wayland client: no MyFM internal MIME or direct drop APIs.
+#include <QApplication>
+#include <QDrag>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QMimeData>
+#include <QMouseEvent>
+#include <QSaveFile>
+#include <QTimer>
+#include <QUrl>
+#include <QWidget>
+#include <utility>
+
+class Peer final : public QWidget {
+    QString root, ready, result, source, destination;
+    Qt::DropAction wanted;
+    bool sending, dragging=false;
+    QPoint down;
+    bool within(const QString &p) const {
+        const auto canonical=QFileInfo(p).canonicalFilePath();
+        return !canonical.isEmpty() && canonical.startsWith(root+"/");
+    }
+    static bool publish(const QString &path,const QJsonObject &record) {
+        QSaveFile out(path);
+        return out.open(QIODevice::WriteOnly)
+            && out.write(QJsonDocument(record).toJson(QJsonDocument::Compact))>=0 && out.commit();
+    }
+    bool admissible(const QDropEvent *e) const {
+        if(sending || !e->possibleActions().testFlag(wanted)
+            || !e->mimeData()->hasFormat("text/uri-list"))return false;
+        const auto urls=e->mimeData()->urls();
+        return urls.size()==1 && urls.front().isLocalFile() && within(urls.front().toLocalFile())
+            && QFileInfo(urls.front().toLocalFile()).isFile()
+            && !QFileInfo(urls.front().toLocalFile()).isSymLink();
+    }
+    void receive(QDropEvent *event) {
+        if(!admissible(event)){event->ignore();return;}
+        event->setDropAction(wanted);
+        event->accept();
+    }
+protected:
+    void resizeEvent(QResizeEvent *) override {
+        publish(ready,{{"width",width()},{"height",height()},
+                      {"point",QJsonArray{width()/2,height()/2}}});
+    }
+    void mousePressEvent(QMouseEvent *e) override {
+        if(sending && e->button()==Qt::LeftButton)down=e->position().toPoint();
+    }
+    void mouseMoveEvent(QMouseEvent *e) override {
+        if(!sending||dragging||!e->buttons().testFlag(Qt::LeftButton)
+           ||(e->position().toPoint()-down).manhattanLength()<QApplication::startDragDistance())return;
+        dragging=true;
+        auto *drag=new QDrag(this);
+        auto *mime=new QMimeData;
+        mime->setUrls({QUrl::fromLocalFile(source)});
+        drag->setMimeData(mime);
+        const auto action=drag->exec(Qt::CopyAction|Qt::MoveAction,wanted);
+        publish(result,{{"action",int(action)}});
+        drag->deleteLater();
+        dragging=false;
+    }
+    void dragEnterEvent(QDragEnterEvent *e) override {receive(e);}
+    void dragMoveEvent(QDragMoveEvent *e) override {receive(e);}
+    void dropEvent(QDropEvent *e) override {
+        if(!admissible(e)){e->ignore();return;}
+        const auto path=e->mimeData()->urls().front().toLocalFile();
+        const auto dst=QDir(destination).filePath(QFileInfo(path).fileName());
+        if(!within(destination)||QFileInfo::exists(dst)){e->ignore();return;}
+        // File-manager drops perform the selected transfer in the target.
+        // The source must not delete a second time after MoveAction.
+        const bool ok=wanted==Qt::MoveAction?QFile::rename(path,dst):QFile::copy(path,dst);
+        if(!ok){e->ignore();return;}
+        // Move invalidates the original path, so explicitly accept after
+        // the successful rename rather than revalidate the now-gone URI.
+        e->setDropAction(wanted);e->accept();
+        publish(result,{{"action",int(e->dropAction())},{"source",path},{"destination",dst},
+                        {"uri-list",QString::fromUtf8(e->mimeData()->data("text/uri-list"))}});
+    }
+public:
+    Peer(QString r,QString rd,QString res,QString value,QString title,
+         bool send,Qt::DropAction action)
+        :root(std::move(r)),ready(std::move(rd)),result(std::move(res)),
+         source(send?value:QString{}),destination(send?QString{}:value),
+         wanted(action),sending(send) {
+        setWindowTitle(title);
+        setAcceptDrops(!sending);
+        resize(400,400);
+    }
+};
+int main(int argc,char **argv) {
+    QApplication app(argc,argv);
+    const auto args=app.arguments();
+    if(args.size()!=8||qEnvironmentVariable("MYFM_PRIVATE_DRAG_TEST")!="1"
+       ||app.platformName()!="wayland")return 2;
+    const auto root=QFileInfo(args[1]).canonicalFilePath();
+    if(root.isEmpty()||root!=qEnvironmentVariable("MYFM_PRIVATE_DND_ROOT"))return 3;
+    for(auto i:{2,3})if(QFileInfo(args[i]).absolutePath()!=root)return 4;
+    const auto value=QFileInfo(args[4]).canonicalFilePath();
+    if(!value.startsWith(root+"/"))return 5;
+    const bool sender=args[6]=="send";
+    if(!sender&&args[6]!="receive")return 6;
+    if(args[7]!="copy"&&args[7]!="move")return 7;
+    if(sender!=QFileInfo(value).isFile())return 8;
+    Peer peer(root,args[2],args[3],value,args[5],sender,args[7]=="move"?Qt::MoveAction:Qt::CopyAction);
+    peer.show();
+    QTimer::singleShot(45000,&app,[&]{app.exit(9);});
+    return app.exec();
+}
