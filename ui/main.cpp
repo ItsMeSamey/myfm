@@ -3034,7 +3034,7 @@ static int propertiesDraftFixture(QApplication&app){
  auto*acl=d.findChild<QLabel*>("permissionAccessHelp");if(changes!=4||mode->text()!="0750"||!problem->text().contains("Unedited special mode bits")||!acl||!acl->text().contains("ACL mask"))return 70;
  fprintf(stderr,"PROPERTIES_DRAFTS PASS latest actual mode, independent drafts/reset, hard links, explicit Enter and captured owner confirmation\n");return 0;
 }
-int main(int argc,char**argv){if(argc==2&&QByteArray(argv[1])=="--version"){puts("myfm 0.1.0");return 0;}QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);QApplication app(argc,argv);app.setStyle(new SharpMenuStyle(QStyleFactory::create(app.style()->objectName())));if(app.arguments().contains("--local-launch-test"))return localLaunchFixture(app.arguments().value(2));if(app.arguments().contains("--menu-geometry-test"))return menuGeometryFixture(app);if(app.arguments().contains("--properties-drafts-test"))return propertiesDraftFixture(app);if(app.arguments().contains("--grid-gesture-test"))return gridGestureFixture(app);if(app.arguments().contains("--secondary-dialog-test"))return secondaryDialogFixture(app.arguments().value(2));QImageReader::setAllocationLimit(64);app.setApplicationName("myfm");if(app.arguments().contains("--drag-receiver-test"))return dragReceiverFixture(app);if(app.arguments().contains("--model-pref-race-test"))return modelPreferenceRaceFixture(app);if(app.arguments().contains("--model-mime-test"))return modelMimeFixture(app);const auto launchArgs=app.arguments();bool testLaunch=false;for(const auto&arg:launchArgs)if(arg.endsWith("-test")||arg=="--self-test")testLaunch=true;if(!testLaunch&&launchArgs.value(1)=="--usage"&&UsageIpc::forward(launchArgs.value(2)))return 0;const auto nativeIconTheme=QIcon::themeName();QImage nativeIconProbe;
+int main(int argc,char**argv){if(argc==2&&QByteArray(argv[1])=="--version"){puts("myfm 0.1.0");return 0;}QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);QApplication app(argc,argv);app.setStyle(new SharpMenuStyle(QStyleFactory::create(app.style()->objectName())));if(app.arguments().contains("--local-launch-test"))return localLaunchFixture(app.arguments().value(2));if(app.arguments().contains("--local-launch-ui-test")&&!localLaunchFixtureRoot(app.arguments().value(1)))return 209;if(app.arguments().contains("--menu-geometry-test"))return menuGeometryFixture(app);if(app.arguments().contains("--properties-drafts-test"))return propertiesDraftFixture(app);if(app.arguments().contains("--grid-gesture-test"))return gridGestureFixture(app);if(app.arguments().contains("--secondary-dialog-test"))return secondaryDialogFixture(app.arguments().value(2));QImageReader::setAllocationLimit(64);app.setApplicationName("myfm");if(app.arguments().contains("--drag-receiver-test"))return dragReceiverFixture(app);if(app.arguments().contains("--model-pref-race-test"))return modelPreferenceRaceFixture(app);if(app.arguments().contains("--model-mime-test"))return modelMimeFixture(app);const auto launchArgs=app.arguments();bool testLaunch=false;for(const auto&arg:launchArgs)if(arg.endsWith("-test")||arg=="--self-test")testLaunch=true;if(!testLaunch&&launchArgs.value(1)=="--usage"&&UsageIpc::forward(launchArgs.value(2)))return 0;const auto nativeIconTheme=QIcon::themeName();QImage nativeIconProbe;
 if(app.arguments().contains("--icon-theme-test")&&qEnvironmentVariable("MYFM_PRIVATE_ICON_TEST")=="1")
  nativeIconProbe=compactIcon("go-home").pixmap(20,20).toImage();
 applySystemTheme();app.setStyleSheet("QDialog,QMainWindow{background:palette(window);color:palette(window-text);} QPushButton{background:palette(button);color:palette(button-text);border:1px solid palette(mid);border-radius:0;padding:3px 8px;} QPushButton:hover{background:palette(midlight);} QPushButton:disabled{color:palette(placeholder-text);} QPlainTextEdit,QTextEdit,QListWidget{background:palette(base);color:palette(text);border:1px solid palette(mid);border-radius:0;} QProgressBar{border:1px solid palette(mid);border-radius:0;text-align:center;} QProgressBar::chunk{background:palette(highlight);border-radius:0;}  QTabBar::tab{background:transparent;border:0;border-bottom:2px solid transparent;padding:3px 8px;margin-right:2px;border-radius:0;} QTabBar::tab:selected{border-bottom-color:palette(highlight);} QTabBar::tab:hover:!selected{background:palette(alternate-base);} QTabBar::tab:disabled{color:palette(placeholder-text);} QToolBar{spacing:2px;padding:2px;border:0;border-bottom:1px solid palette(mid);} QWidget#breadcrumbs{background:palette(base);border-radius:0;} QWidget#breadcrumbs QToolButton{padding:2px 6px;border:0;background:transparent;} QWidget#breadcrumbs QToolButton:hover{background:transparent;} QToolButton{padding:2px 4px;border-radius:0;} QToolButton:hover{background:palette(midlight);} QLineEdit{padding:3px;border:1px solid palette(mid);border-radius:0;} QTreeView,QListView{border:0;outline:0;} QListView::item{border-radius:0;padding:0;} QListView::indicator{border:0;} QTreeView::item{padding:1px 2px;} QTreeView#trashList::item{padding:1px 2px;margin:0;border:0;} QTreeWidget#placesSidebar{padding:0;border:0;} QTreeWidget#placesSidebar::item{padding:0;margin:0;border:0;} QTreeWidget#placesSidebar::branch{background:transparent;image:none;border:0;} QHeaderView::section{padding:3px;border:0;border-bottom:1px solid palette(mid);background:palette(window);} QSplitter::handle{background:palette(window);} QSplitter::handle:horizontal{width:6px;} QSplitter::handle:hover{background:palette(midlight);} QScrollArea{border:0;} QStatusBar{border-top:1px solid palette(midlight);}");refreshTooltipPalette();QStringList filenameFixtures;
@@ -4209,6 +4209,52 @@ if(app.arguments().contains("--default-open-test")){
   }
  });timer->start();
 }
+if(app.arguments().contains("--local-launch-ui-test"))QTimer::singleShot(400,&w,[&]{
+ const auto root=QDir(app.arguments().value(1)).canonicalPath();
+ if(!localLaunchFixtureRoot(root)){app.exit(230);return;}
+ auto*g=w.findChild<QListView*>("fileGrid");if(!g){app.exit(231);return;}
+ const auto receipt=qEnvironmentVariable("MYFM_LAUNCH_RECORD");
+ const QString script="odd $; 'name",scriptPath=QDir(root).filePath(script);
+ auto record=[&]{QFile f(receipt);return f.open(QIODevice::ReadOnly)?QJsonDocument::fromJson(f.readAll()).array():QJsonArray{};};
+ auto until=[&](auto pred){QElapsedTimer elapsed;elapsed.start();while(!pred()&&elapsed.elapsed()<5000){QEventLoop loop;QTimer::singleShot(15,&loop,&QEventLoop::quit);loop.exec();}return pred();};
+ auto find=[&](QString name){auto rows=g->model()->match(g->model()->index(0,0),Qt::DisplayRole,name,1,Qt::MatchExactly);return rows.isEmpty()?QModelIndex():rows.first();};
+ auto select=[&](const QString&name){const auto i=find(name);if(i.isValid()){g->selectionModel()->setCurrentIndex(i,QItemSelectionModel::ClearAndSelect);g->scrollTo(i);}return i;};
+ auto click=[&](QWidget*widget,QPoint point){
+  const auto global=widget->mapToGlobal(point);
+  QMouseEvent move(QEvent::MouseMove,point,global,Qt::NoButton,Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(widget,&move);
+  QMouseEvent press(QEvent::MouseButtonPress,point,global,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(widget,&press);
+  QMouseEvent release(QEvent::MouseButtonRelease,point,global,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(widget,&release);
+ };
+ auto trigger=[&](QString file,QString action,bool expected){
+  const auto i=select(file);if(!i.isValid())return false;
+  bool settled=false;QElapsedTimer elapsed;elapsed.start();QTimer timer;
+  QObject::connect(&timer,&QTimer::timeout,&w,[&]{
+   auto*m=w.findChild<QMenu*>("fileContextMenu");if(!m||!m->isVisible())return;
+   QAction*target=nullptr;for(auto*a:m->actions())if(a->text()==action&&a->isVisible()&&a->isEnabled()){target=a;break;}
+   if(expected&&target){settled=true;timer.stop();click(m,m->actionGeometry(target).center());if(m->isVisible())m->close();return;}
+   if(!expected&&elapsed.elapsed()>100&&m->findChildren<QFutureWatcherBase*>().isEmpty()){settled=!target;timer.stop();m->close();return;}
+   if(elapsed.elapsed()>4000){timer.stop();m->close();}
+  });
+  timer.start(15);g->customContextMenuRequested(g->visualRect(i).center());timer.stop();return settled;
+ };
+ auto prompt=[&](QString title,QString button,bool checkDefault){
+  QMessageBox* box=nullptr;if(!until([&]{for(auto*d:w.findChildren<QMessageBox*>())if(d->isVisible()&&d->windowTitle()==title){box=d;return true;}return false;}))return false;
+  if(checkDefault&&(!box->defaultButton()||box->defaultButton()->text()!="Open as Text"))return false;
+  for(auto*b:box->buttons())if(b->text()==button){click(b,b->rect().center());return true;}return false;
+ };
+ auto dbl=[&](QString file){const auto i=select(file);if(!i.isValid())return false;const auto pt=g->visualRect(i).center();click(g->viewport(),pt);const auto global=g->viewport()->mapToGlobal(pt);QMouseEvent event(QEvent::MouseButtonDblClick,pt,global,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(g->viewport(),&event);QMouseEvent release(QEvent::MouseButtonRelease,pt,global,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(g->viewport(),&release);return true;};
+ if(!until([&]{return find(script).isValid()&&find("nonexec.sh").isValid()&&find("local.desktop").isValid();})){app.exit(232);return;}
+ const auto originalMode=QFileInfo(QDir(root).filePath("nonexec.sh")).permissions();
+ if(!trigger(script,"Run",true)||!until([&]{return record()==QJsonArray{root,scriptPath};})){fprintf(stderr,"LOCAL_UI Run receipt missing\n");app.exit(233);return;}QFile::remove(receipt);
+ if(!trigger(script,"Run in Terminal",true)||!until([&]{return record()==QJsonArray{root,"--cwd",root,"--shell",scriptPath};})){fprintf(stderr,"LOCAL_UI terminal receipt missing\n");app.exit(234);return;}QFile::remove(receipt);
+ for(const auto&name:QStringList{"nonexec.sh","not-a-program","untrusted.desktop","shared.desktop"})if(!trigger(name,"Run",false)||QFileInfo::exists(receipt)){app.exit(235);return;}
+ if(!dbl(script)||!prompt("Executable script","Cancel",true)||QFileInfo::exists(receipt)){app.exit(236);return;}
+ if(!dbl(script)||!prompt("Executable script","Run",true)||!until([&]{return record()==QJsonArray{root,scriptPath};})){app.exit(237);return;}QFile::remove(receipt);
+ if(!dbl(script)||!prompt("Executable script","Open as Text",true)||!until([&]{return record()==QJsonArray{root,"text",scriptPath};})){app.exit(238);return;}QFile::remove(receipt);
+ if(!dbl("nonexec.sh")||!until([&]{return record()==QJsonArray{root,"text",QDir(root).filePath("nonexec.sh")};})||QFileInfo(QDir(root).filePath("nonexec.sh")).permissions()!=originalMode){app.exit(239);return;}QFile::remove(receipt);
+ if(!trigger("local.desktop","Run",true)||!prompt("Launch application?","Run",true)||!until([&]{return record()==QJsonArray{root,"desktop"};})){app.exit(240);return;}QFile::remove(receipt);
+ fprintf(stderr,"LOCAL_LAUNCH_UI PASS native menu clicks, exact terminal argv/cwd, double-click prompt, text fallback, desktop trust, no chmod\n");app.exit(0);
+});
 if(app.arguments().contains("--context-launch-test"))QTimer::singleShot(400,&w,[&]{
  const auto directory=QDir(app.arguments().value(1)).canonicalPath();
  const auto fixture=QDir(qEnvironmentVariable("MYFM_CONTEXT_LAUNCH_ROOT")).canonicalPath();

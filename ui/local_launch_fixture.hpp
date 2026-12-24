@@ -1,8 +1,25 @@
 #pragma once
 // Isolated synthetic fixture only, never uses a user executable or desktop.
+inline bool localLaunchFixtureRoot(const QString& root) {
+    const auto requested=qEnvironmentVariable("MYFM_PRIVATE_LOCAL_LAUNCH_ROOT");if(root.isEmpty()||requested.isEmpty())return false;
+    const auto actual=QDir(root).canonicalPath(),declared=QDir(requested).canonicalPath();
+    const QFileInfo info(actual);
+    if(actual.isEmpty()||actual!=declared||!info.fileName().startsWith("local-launch-")||
+       info.ownerId()!=::geteuid()||(info.permissions()&(QFileDevice::ReadGroup|QFileDevice::WriteGroup|QFileDevice::ExeGroup|QFileDevice::ReadOther|QFileDevice::WriteOther|QFileDevice::ExeOther)))return false;
+    const auto record=qEnvironmentVariable("MYFM_LAUNCH_RECORD");
+    if(record!=QDir(actual).filePath("records/receipt.json")||
+       QFileInfo(QFileInfo(record).absolutePath()).canonicalFilePath()!=QDir(actual).filePath("records"))return false;
+    if(LocalLaunch::terminalProgram()!=QDir(actual).filePath("bin/myterm"))return false;
+    for(const auto& name:QStringList{"odd $; 'name","nonexec.sh","native binary","not-a-program","local.desktop","untrusted.desktop","shared.desktop","desktop-recorder","bin/myterm"}){
+        const auto path=QDir(actual).filePath(name);const QFileInfo file(path);
+        if(!file.isFile()||file.isSymLink()||file.canonicalFilePath()!=path||file.ownerId()!=::geteuid())return false;
+    }
+    return true;
+}
 inline int localLaunchFixture(const QString& root) {
+    if(!localLaunchFixtureRoot(root))return 209;
     const auto p=[&](const QString& name){return QDir(root).filePath(name);};
-    const auto record=p("receipt.json");
+    const auto record=qEnvironmentVariable("MYFM_LAUNCH_RECORD");
     auto waitRecord=[&](){
         QDeadlineTimer until(4000);
         while(!until.hasExpired()){
