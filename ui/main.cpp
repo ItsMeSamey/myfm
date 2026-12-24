@@ -11,6 +11,8 @@
 #include "chrome_metrics.hpp"
 #include "system_palette.hpp"
 #include "open_with.hpp"
+#include "local_launch.hpp"
+#include "local_launch_fixture.hpp"
 #include "properties_dialog.hpp"
 #include "file_drag.hpp"
 #include "selection_band.hpp"
@@ -1660,7 +1662,7 @@ class Window:public QMainWindow{
   requestTrashPreview(root,{},root.label,item.data(TrashSymlinkRole).toBool());
  }
  void activate(QModelIndex i){if(!stableRows()||!i.isValid())return;if(path==trashPath){previewTrash(i);return;}if(trashBrowsePath(path)){if(!model.safe(i.row()))return;const auto name=model.file(i.row()),child=trashBrowseChild(path,name);if(model.dir(i.row())&&!model.symlink(i.row()))navigate(child);else if(auto target=trashTarget(child))requestTrashPreview(target->root,target->relative,name,model.symlink(i.row()));return;}if(path.startsWith("mtp:/")){if(!mtpListed()||!model.safe(i.row())||!model.object(i.row()))return;if(model.dir(i.row())){navigate(namedMtpChild(i.row()));}else if(model.safe(i.row())){const auto bytes=model.fileSize(i.row());QStorageInfo storage(archiveFiles?archiveFiles->path():QDir::tempPath());if(bytes>8ull*1024*1024*1024||storage.isValid()&&storage.bytesAvailable()>=0&&bytes>quint64(storage.bytesAvailable())){showOperationError("File is too large for a private preview; use Copy to download it");return;}auto dest=temporaryArchiveFile(model.file(i.row()));if(dest.isEmpty())return;auto origin=path;auto uri=path.split('/').mid(0,4).join('/')+"/"+QString::number(model.object(i.row()));job({"mtp-get",uri,dest},[this,dest,origin](auto){if(archiveFile(dest)){archiveOrigins.insert(dest,origin);if(path==origin)navigate(archiveRoot(dest));else showOperationError("Archive downloaded; reopen it from the device to browse");}else openLocalFiles({dest},false);});}return;}
- if(archivePath(path)){if(!model.safe(i.row()))return;const auto name=model.file(i.row());const auto child=archiveChild(path,name);if(model.dir(i.row()))navigate(child);else if(archiveFile(name))navigate(child+"!/");else {auto dest=temporaryArchiveFile(name);if(!dest.isEmpty())job({"archive-member",child,dest},[this,dest](auto){openLocalFiles({dest},false);});}return;}if(!model.safe(i.row())){status->setText("Filename cannot be represented safely");return;}auto p=QDir(path).filePath(model.file(i.row()));if(model.dir(i.row()))navigate(p);else if(archiveFile(p))browseArchive(p);else openLocalFiles({p});}
+ if(archivePath(path)){if(!model.safe(i.row()))return;const auto name=model.file(i.row());const auto child=archiveChild(path,name);if(model.dir(i.row()))navigate(child);else if(archiveFile(name))navigate(child+"!/");else {auto dest=temporaryArchiveFile(name);if(!dest.isEmpty())job({"archive-member",child,dest},[this,dest](auto){openLocalFiles({dest},false);});}return;}if(!model.safe(i.row())){status->setText("Filename cannot be represented safely");return;}auto p=QDir(path).filePath(model.file(i.row()));if(model.dir(i.row()))navigate(p);else if(archiveFile(p))browseArchive(p);else activateLocalFile(p);}
  void bulkRename(QString previewProgram={}){
   auto paths=selection();if(paths.size()<2)return;
   if(previewProgram.isEmpty())previewProgram=core;
@@ -1732,23 +1734,60 @@ class Window:public QMainWindow{
   });
  }
 
- void openLocalFiles(QStringList targets,bool allowChooser=true){
+ void launchLocalFile(LocalLaunch::File file,bool terminal=false){
+  if(shuttingDown||!file.runnable())return;
+  // Inspection and startup can involve a slow mounted filesystem. Keep the
+  // explicit revalidation and actual process launch off the UI thread.
+  auto*worker=new QFutureWatcher<QString>(this);
+  connect(worker,&QFutureWatcherBase::finished,this,[this,worker]{auto error=worker->result();worker->deleteLater();if(!error.isEmpty())showOperationError(error);});
+  worker->setFuture(QtConcurrent::run([file=std::move(file),terminal]{return LocalLaunch::launch(file,terminal);}));
+ }
+ void askRunLocalFile(const LocalLaunch::File& file){
+  auto*d=new QMessageBox(QMessageBox::Question,file.kind==LocalLaunch::Kind::Desktop?"Launch application?":"Executable script",QStringLiteral("Open as text or run this file?"),QMessageBox::NoButton,this);
+  d->setAttribute(Qt::WA_DeleteOnClose);d->setTextFormat(Qt::PlainText);
+  d->setInformativeText(QFileInfo(file.path).fileName());
+  auto*edit=d->addButton("Open as Text",QMessageBox::AcceptRole);
+  auto*run=d->addButton("Run",QMessageBox::ActionRole);
+  auto*terminal=file.kind!=LocalLaunch::Kind::Desktop&&!LocalLaunch::terminalProgram().isEmpty()?d->addButton("Run in Terminal",QMessageBox::ActionRole):nullptr;
+  auto*cancel=d->addButton(QMessageBox::Cancel);d->setDefaultButton(edit);d->setEscapeButton(cancel);
+  connect(d,&QMessageBox::finished,this,[this,d,file,edit,run,terminal]{auto*button=d->clickedButton();if(button==edit)openLocalFiles({file.path},true,true);else if(button==run||(terminal&&button==terminal))launchLocalFile(file,button==terminal);});
+  d->QDialog::open();
+ }
+ void activateLocalFile(QString file){
+  if(shuttingDown)return;
+  auto*worker=new QFutureWatcher<LocalLaunch::File>(this);
+  connect(worker,&QFutureWatcherBase::finished,this,[this,worker]{
+   const auto file=worker->result();worker->deleteLater();if(shuttingDown)return;
+   if(file.runnable()){
+    if(file.kind==LocalLaunch::Kind::Binary)launchLocalFile(file);
+    else askRunLocalFile(file);
+   }else openLocalFiles({file.path},true,file.kind==LocalLaunch::Kind::Script||file.kind==LocalLaunch::Kind::Desktop);
+  });
+  worker->setFuture(QtConcurrent::run([file=std::move(file)]{return LocalLaunch::inspect(file);}));
+ }
+ void openLocalFiles(QStringList targets,bool allowChooser=true,bool textOnly=false){
   targets.removeDuplicates();if(targets.isEmpty()||shuttingDown)return;
   auto*worker=new QFutureWatcher<DesktopApps::OpenResult>(this);
-  connect(worker,&QFutureWatcherBase::finished,this,[this,worker,allowChooser]{
+  connect(worker,&QFutureWatcherBase::finished,this,[this,worker,allowChooser,textOnly]{
    const auto result=worker->result();worker->deleteLater();if(shuttingDown)return;
    if(!result.error.isEmpty())showOperationError(result.error);
    if(!result.missing.isEmpty()){
-    if(allowChooser)openWith(result.missing);
+    if(allowChooser)openWith(result.missing,{}, {},textOnly);
     else showOperationError("No default application for this preview; copy the file locally and choose Open With.");
    }
   });
   // Keep the private extracted/downloaded preview alive while asynchronous
   // default resolution and launch are in progress, even if Window closes.
   auto lease=allowChooser?std::shared_ptr<QTemporaryDir>{}:archiveFiles;
-  worker->setFuture(QtConcurrent::run([targets=std::move(targets),lease=std::move(lease)]{return DesktopApps::openDefaults(targets);}));
+  worker->setFuture(QtConcurrent::run([targets=std::move(targets),lease=std::move(lease),textOnly,allowChooser]{
+   // Never activate a private extracted/downloaded desktop entry or script;
+   // show text safely even when the device/archiver preserved execute bits.
+   bool asText=textOnly;
+   if(!allowChooser&&targets.size()==1){auto f=LocalLaunch::inspect(targets.first(),false);if(f.kind==LocalLaunch::Kind::Binary)return DesktopApps::OpenResult{{},QStringLiteral("Executable preview disabled; copy the file locally before running it.")};asText|=f.kind==LocalLaunch::Kind::Desktop||f.kind==LocalLaunch::Kind::Script||targets.first().endsWith(".desktop",Qt::CaseInsensitive);}
+   return DesktopApps::openDefaults(targets,asText);
+  }));
  }
- void openWith(QStringList targets,QString associationType={},std::function<void()> changed={}){
+ void openWith(QStringList targets,QString associationType={},std::function<void()> changed={},bool textOnly=false){
 
   targets.removeDuplicates();if(targets.isEmpty()||(!associationType.isEmpty()&&targets.size()!=1))return;
   const bool settingDefault=!associationType.isEmpty();
@@ -1798,8 +1837,8 @@ class Window:public QMainWindow{
   };
   connect(buttons,&QDialogButtonBox::accepted,d,launch);connect(buttons,&QDialogButtonBox::rejected,d,&QDialog::reject);
   connect(apps,&QListWidget::itemDoubleClicked,d,[=]{if(!settingDefault)launch();});
-  load->setFuture(QtConcurrent::run([targets,associationType]{
-   if(associationType.isEmpty())return DesktopApps::discover(targets);
+  load->setFuture(QtConcurrent::run([targets,associationType,textOnly]{
+   if(associationType.isEmpty())return textOnly?DesktopApps::discoverTypes({"text/plain"}):DesktopApps::discover(targets);
    if(DesktopApps::fileType(targets.first())!=associationType)return DesktopApps::Choices{{},QStringLiteral("File type changed; reopen Properties.")};
    return DesktopApps::discoverTypes({associationType});
   }));
@@ -1870,7 +1909,7 @@ class Window:public QMainWindow{
    if(e==QProcess::FailedToStart)label->setText("Could not start search");
   });
   connect(p,&QProcess::finished,d,[=](int,QProcess::ExitStatus){label->setText("Search stopped");});
-  auto openResult=[this](QListWidgetItem*i,bool newTab){if(!i)return;if(i->data(Qt::UserRole).toBool()){if(newTab)addTab(i->text());else navigate(i->text());}else if(newTab)addTab(QFileInfo(i->text()).absolutePath());else openLocalFiles({i->text()});};
+  auto openResult=[this](QListWidgetItem*i,bool newTab){if(!i)return;if(i->data(Qt::UserRole).toBool()){if(newTab)addTab(i->text());else navigate(i->text());}else if(newTab)addTab(QFileInfo(i->text()).absolutePath());else activateLocalFile(i->text());};
   connect(results,&QListWidget::itemDoubleClicked,d,[openResult](QListWidgetItem*i){openResult(i,false);});
   auto*down=new QShortcut(QKeySequence(Qt::Key_Down),q);down->setContext(Qt::WidgetShortcut);connect(down,&QShortcut::activated,d,[results]{if(results->count()){results->setCurrentRow(qMax(0,results->currentRow()));results->setFocus();}});
   for(bool tab:{false,true}){auto*enter=new QShortcut(QKeySequence(tab?QStringLiteral("Ctrl+Return"):QStringLiteral("Return")),results);enter->setContext(Qt::WidgetShortcut);connect(enter,&QShortcut::activated,d,[results,openResult,tab]{openResult(results->currentItem(),tab);});}
@@ -2064,14 +2103,24 @@ public:
    (model.dir(chosen.row())?selectedFolders:selectedFiles)<<file;
   }
   if(selectedFiles.isEmpty()&&selectedFolders.isEmpty()&&complete)selectedFiles<<target;
-  add(&menu,"Open","document-open","",[this,selectedFiles,selectedFolders,complete]{
+  const auto clicked=target;
+  const bool single=complete&&selectedFolders.isEmpty()&&selectedFiles.size()==1&&selectedFiles.first()==clicked;
+  const auto executable=single?LocalLaunch::inspect(clicked):LocalLaunch::File{};
+  add(&menu,"Open","document-open","",[this,selectedFiles,selectedFolders,complete,single,executable]{
    if(!complete){showOperationError("One or more selected filenames cannot be represented safely");return;}
-   // Existing model classification avoids filesystem work on the GUI
-   // thread. Local file launch still validates paths asynchronously;
-   // folders are opened through ordinary tab navigation, not GIO.
-   if(!selectedFiles.isEmpty())openLocalFiles(selectedFiles);
+   // Single-item Run behavior must not silently turn mixed Open into
+   // execution. Preserve all selected folders as ordinary tabs and group
+   // selected files through the asynchronous desktop association launcher.
+   if(single&&(executable.kind==LocalLaunch::Kind::Script||executable.kind==LocalLaunch::Kind::Desktop))
+    openLocalFiles(selectedFiles,true,true);
+   else if(single&&executable.runnable())launchLocalFile(executable);
+   else if(!selectedFiles.isEmpty())openLocalFiles(selectedFiles);
    for(const auto&dir:selectedFolders)addTab(dir);
-  });const auto clicked=model.safe(index.row())?QDir(path).filePath(model.file(index.row())):QString();if(!clicked.isEmpty()&&archiveFile(clicked)){add(&menu,"Browse Archive","package-x-generic","",[this,clicked]{browseArchive(clicked);});add(&menu,"Extract Archive","package-x-generic","",[this,clicked]{extractArchive(archiveRoot(clicked));});const auto expected=trashActionIdentity(clicked);add(&menu,"Extract and Trash","user-trash","",[this,clicked,expected]{extractArchive(archiveRoot(clicked),true,false,expected);})->setEnabled(!expected.isEmpty());}}if(folder){add(&menu,"Open in New Tab","tab-new","",[this,target]{addTab(target);});if(local)add(&menu,"Open in New Window","window-new","",[this,target]{openWindow(target);});}menu.addSeparator();}
+  });
+  if(executable.runnable()){
+   add(&menu,"Run","system-run","",[this,executable]{if(executable.kind==LocalLaunch::Kind::Desktop)askRunLocalFile(executable);else launchLocalFile(executable);});
+   if(executable.kind!=LocalLaunch::Kind::Desktop&&!LocalLaunch::terminalProgram().isEmpty())add(&menu,"Run in Terminal","utilities-terminal","",[this,executable]{launchLocalFile(executable,true);});
+  }if(!clicked.isEmpty()&&archiveFile(clicked)){add(&menu,"Browse Archive","package-x-generic","",[this,clicked]{browseArchive(clicked);});add(&menu,"Extract Archive","package-x-generic","",[this,clicked]{extractArchive(archiveRoot(clicked));});const auto expected=trashActionIdentity(clicked);add(&menu,"Extract and Trash","user-trash","",[this,clicked,expected]{extractArchive(archiveRoot(clicked),true,false,expected);})->setEnabled(!expected.isEmpty());}}if(folder){add(&menu,"Open in New Tab","tab-new","",[this,target]{addTab(target);});if(local)add(&menu,"Open in New Window","window-new","",[this,target]{openWindow(target);});}menu.addSeparator();}
  if(local&&!item){auto*create=menu.addMenu(menuIcon("list-add",QStyle::SP_FileDialogNewFolder),"Create New");add(create,"Folder","folder-new","Ctrl+Shift+N",[this]{operation("mkdir");});add(create,"Text File","document-new","",[this]{const auto parent=path;const auto requestGeneration=generation,tab=activeTabIdentity();bool ok=false;auto n=askFileName(this,"New file","File name",QStringLiteral("New File.txt"),QStringLiteral("Create"),&ok);if(!ok)return;if(n.isEmpty()||n.contains('/')||n=="."||n==".."||n.contains(QChar(0))){showOperationError("Invalid filename");return;}if(!stableRows()||path!=parent||generation!=requestGeneration||activeTabIdentity()!=tab)return;job({"new-file",QDir(parent).filePath(n)},[this](auto){refresh();});});}
  if(item){if(local)add(&menu,"Cut","edit-cut","Ctrl+X",[this]{operation("cut");});add(&menu,"Copy","edit-copy","Ctrl+C",[this]{operation("copy");});}if(compatiblePaste(path,QApplication::clipboard()->mimeData()))add(&menu,"Paste","edit-paste","Ctrl+V",[this]{operation("paste");});if(local&&item)add(&menu,"Rename","edit-rename","F2",[this]{operation("rename");});
  if(!item){menu.addSeparator();auto*sort=menu.addMenu(menuIcon("view-sort-ascending"),"Sort By");const QStringList sortIcons{"sort-name","view-statistics","view-calendar-day"};for(auto pair:QList<QPair<QString,int>>{{"Name",0},{"Size",1},{"Modified",2}})add(sort,pair.first,sortIcons.at(pair.second),"",[this,pair]{model.sort(pair.second,Qt::AscendingOrder);});}
@@ -2932,7 +2981,7 @@ static int propertiesDraftFixture(QApplication&app){
  auto*acl=d.findChild<QLabel*>("permissionAccessHelp");if(changes!=4||mode->text()!="0750"||!problem->text().contains("Unedited special mode bits")||!acl||!acl->text().contains("ACL mask"))return 70;
  fprintf(stderr,"PROPERTIES_DRAFTS PASS latest actual mode, independent drafts/reset, hard links, explicit Enter and captured owner confirmation\n");return 0;
 }
-int main(int argc,char**argv){if(argc==2&&QByteArray(argv[1])=="--version"){puts("myfm 0.1.0");return 0;}QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);QApplication app(argc,argv);app.setStyle(new SharpMenuStyle(QStyleFactory::create(app.style()->objectName())));if(app.arguments().contains("--menu-geometry-test"))return menuGeometryFixture(app);if(app.arguments().contains("--properties-drafts-test"))return propertiesDraftFixture(app);if(app.arguments().contains("--grid-gesture-test"))return gridGestureFixture(app);if(app.arguments().contains("--secondary-dialog-test"))return secondaryDialogFixture(app.arguments().value(2));QImageReader::setAllocationLimit(64);app.setApplicationName("myfm");if(app.arguments().contains("--drag-receiver-test"))return dragReceiverFixture(app);if(app.arguments().contains("--model-pref-race-test"))return modelPreferenceRaceFixture(app);if(app.arguments().contains("--model-mime-test"))return modelMimeFixture(app);const auto launchArgs=app.arguments();bool testLaunch=false;for(const auto&arg:launchArgs)if(arg.endsWith("-test")||arg=="--self-test")testLaunch=true;if(!testLaunch&&launchArgs.value(1)=="--usage"&&UsageIpc::forward(launchArgs.value(2)))return 0;const auto nativeIconTheme=QIcon::themeName();QImage nativeIconProbe;
+int main(int argc,char**argv){if(argc==2&&QByteArray(argv[1])=="--version"){puts("myfm 0.1.0");return 0;}QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);QApplication app(argc,argv);app.setStyle(new SharpMenuStyle(QStyleFactory::create(app.style()->objectName())));if(app.arguments().contains("--local-launch-test"))return localLaunchFixture(app.arguments().value(2));if(app.arguments().contains("--menu-geometry-test"))return menuGeometryFixture(app);if(app.arguments().contains("--properties-drafts-test"))return propertiesDraftFixture(app);if(app.arguments().contains("--grid-gesture-test"))return gridGestureFixture(app);if(app.arguments().contains("--secondary-dialog-test"))return secondaryDialogFixture(app.arguments().value(2));QImageReader::setAllocationLimit(64);app.setApplicationName("myfm");if(app.arguments().contains("--drag-receiver-test"))return dragReceiverFixture(app);if(app.arguments().contains("--model-pref-race-test"))return modelPreferenceRaceFixture(app);if(app.arguments().contains("--model-mime-test"))return modelMimeFixture(app);const auto launchArgs=app.arguments();bool testLaunch=false;for(const auto&arg:launchArgs)if(arg.endsWith("-test")||arg=="--self-test")testLaunch=true;if(!testLaunch&&launchArgs.value(1)=="--usage"&&UsageIpc::forward(launchArgs.value(2)))return 0;const auto nativeIconTheme=QIcon::themeName();QImage nativeIconProbe;
 if(app.arguments().contains("--icon-theme-test")&&qEnvironmentVariable("MYFM_PRIVATE_ICON_TEST")=="1")
  nativeIconProbe=compactIcon("go-home").pixmap(20,20).toImage();
 applySystemTheme();app.setStyleSheet("QDialog,QMainWindow{background:palette(window);color:palette(window-text);} QPushButton{background:palette(button);color:palette(button-text);border:1px solid palette(mid);border-radius:0;padding:3px 8px;} QPushButton:hover{background:palette(midlight);} QPushButton:disabled{color:palette(placeholder-text);} QPlainTextEdit,QTextEdit,QListWidget{background:palette(base);color:palette(text);border:1px solid palette(mid);border-radius:0;} QProgressBar{border:1px solid palette(mid);border-radius:0;text-align:center;} QProgressBar::chunk{background:palette(highlight);border-radius:0;}  QTabBar::tab{background:transparent;border:0;border-bottom:2px solid transparent;padding:3px 8px;margin-right:2px;border-radius:0;} QTabBar::tab:selected{border-bottom-color:palette(highlight);} QTabBar::tab:hover:!selected{background:palette(alternate-base);} QTabBar::tab:disabled{color:palette(placeholder-text);} QToolBar{spacing:2px;padding:2px;border:0;border-bottom:1px solid palette(mid);} QWidget#breadcrumbs{background:palette(base);border-radius:0;} QWidget#breadcrumbs QToolButton{padding:2px 6px;border:0;background:transparent;} QWidget#breadcrumbs QToolButton:hover{background:transparent;} QToolButton{padding:2px 4px;border-radius:0;} QToolButton:hover{background:palette(midlight);} QLineEdit{padding:3px;border:1px solid palette(mid);border-radius:0;} QTreeView,QListView{border:0;outline:0;} QListView::item{border-radius:0;padding:0;} QListView::indicator{border:0;} QTreeView::item{padding:1px 2px;} QTreeView#trashList::item{padding:1px 2px;margin:0;border:0;} QTreeWidget#placesSidebar{padding:0;border:0;} QTreeWidget#placesSidebar::item{padding:0;margin:0;border:0;} QTreeWidget#placesSidebar::branch{background:transparent;image:none;border:0;} QHeaderView::section{padding:3px;border:0;border-bottom:1px solid palette(mid);background:palette(window);} QSplitter::handle{background:palette(window);} QSplitter::handle:horizontal{width:6px;} QSplitter::handle:hover{background:palette(midlight);} QScrollArea{border:0;} QStatusBar{border-top:1px solid palette(midlight);}");refreshTooltipPalette();QStringList filenameFixtures;

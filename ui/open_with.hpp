@@ -188,15 +188,16 @@ inline QString launch(const App& app,const QStringList& paths){
     return message;
 }
 struct OpenResult {QStringList missing;QString error;};
-inline OpenResult openDefaults(const QStringList&paths){
+inline OpenResult openDefaults(const QStringList&paths,bool textOnly=false){
     struct Group {App app;QStringList paths;};
     OpenResult result;
     QHash<QString,App> defaults;
     QList<Group> groups;
     QHash<QString,int> groupIndex;
     for(const auto&path:paths){
-        const auto type=fileType(path);
-        if(type.isEmpty())return {{},QStringLiteral("Opening requires existing local files.")};
+        const auto actual=fileType(path);
+        if(actual.isEmpty())return {{},QStringLiteral("Opening requires existing local files.")};
+        const auto type=textOnly?QStringLiteral("text/plain"):actual;
         auto it=defaults.find(type);
         if(it==defaults.end()){
             auto app=adopt(g_app_info_get_default_for_type(type.toUtf8().constData(),false));
