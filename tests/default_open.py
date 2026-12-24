@@ -30,3 +30,8 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='default-open-') as tmp:
     assert 'text/plain=myfm-test-alternate.desktop;' in mimeapps.read_text().split('[Added Associations]')[0]
     assert not received.exists(),'default association chooser unexpectedly launched an application'
     print(r.stderr.strip().splitlines()[-1])
+    r=subprocess.run([gui,files,'--properties-default-test'],env=env,capture_output=True,text=True,timeout=15)
+    assert r.returncode==0 and 'PROPERTIES_DEFAULT' in r.stderr and 'PASS' in r.stderr,(r.returncode,r.stderr)
+    assert 'text/plain=myfm-test-default.desktop;' in mimeapps.read_text().split('[Added Associations]')[0]
+    assert not received.exists(),'Properties default association unexpectedly launched an application'
+    print(r.stderr.strip().splitlines()[-1])
