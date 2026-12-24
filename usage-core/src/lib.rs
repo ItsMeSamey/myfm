@@ -2870,7 +2870,10 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
-            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.tmp");
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .join(".tmp");
             fs::create_dir_all(&dir).unwrap();
             let nonce = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
