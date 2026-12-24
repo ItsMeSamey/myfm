@@ -1,5 +1,5 @@
 """Identity-bound metadata/permissions and native editable Properties; disposable only."""
-import json, os, pathlib, stat, subprocess, tempfile, zipfile
+import json, os, pathlib, shutil, stat, subprocess, tempfile, zipfile
 from urllib.parse import quote
 root=pathlib.Path(__file__).resolve().parents[1]
 core=pathlib.Path(os.environ.get('MYFM_CORE',root/'target/release/myfm-core'))
@@ -23,6 +23,16 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='properties-') as tmp:
     assert 'changed since' in change(file,i|{'ino':'0'},'mode','0777',False)
     assert stat.S_IMODE(file.stat().st_mode)==0o640
     assert 'octal' in change(file,j,'mode','8888',False).lower()
+    if shutil.which('setfacl') and shutil.which('getfacl'):
+        aclfile=p/'acl-fixture';aclfile.write_text('acl')
+        named_uid=65534 if os.geteuid()!=65534 else 65533
+        acl=subprocess.run(['setfacl','-m',f'u:{named_uid}:rw',aclfile],capture_output=True,text=True)
+        if acl.returncode==0:
+            meta=info(aclfile);j_acl=change(aclfile,meta,'mode','0600')
+            assert j_acl['mode']=='0600'
+            acl_text=subprocess.check_output(['getfacl','-cpn',aclfile],text=True)
+            assert f'user:{named_uid}:rw-' in acl_text and 'mask::---' in acl_text,acl_text
+        else: print('ACL fixture unavailable on scratch filesystem:',acl.stderr.strip())
     link=p/'link';link.symlink_to(file.name);l=info(link)
     assert l['kind']=='Symbolic link' and l['link']==file.name and not l['editable']
     change(link,l,'mode','0777',False)

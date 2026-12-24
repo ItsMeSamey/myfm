@@ -59,7 +59,7 @@ class FilePropertiesDialog final : public QDialog {
     void rebuildAccess(){
         for(int r=0;r<3;++r){QSignalBlocker block(access[r]);access[r]->clear();for(unsigned mode=0;mode<8;++mode)access[r]->addItem(accessLabel(mode,folderItem()),int(mode));}
         bitHeadings[0]->setText(folderItem()?"List":"Read");bitHeadings[1]->setText(folderItem()?"Write entries":"Write");bitHeadings[2]->setText(folderItem()?"Traverse":"Execute");
-        accessHelp->setText(folderItem()?QStringLiteral("List reads names; traverse allows entering/accessing known entries; changing entries requires write and traverse. These are the exact POSIX mode bits."):QStringLiteral("Read opens contents; write modifies contents; execute allows running executable files. Deleting a file depends on its parent directory permissions."));
+        accessHelp->setObjectName("permissionAccessHelp");accessHelp->setText((folderItem()?QStringLiteral("List reads names; traverse allows entering/accessing known entries; changing entries requires write and traverse. These are POSIX mode bits, not necessarily effective access."):QStringLiteral("Read opens contents; write modifies contents; execute allows running executable files. Deleting depends on parent directory permissions. These are POSIX mode bits, not necessarily effective access."))+QStringLiteral(" With an extended ACL, Group / ACL mask limits effective access for named users and groups; changing it can affect them too."));
     }
     void syncEnabled(){
         const bool available=!closed&&!busy&&!confirmingOwner;
@@ -214,7 +214,7 @@ public:
         explanation=hint({},permissions);explanation->setObjectName("permissionScope");perm->addWidget(explanation);
         accessSection=new QWidget(permissions);auto*accessLayout=new QVBoxLayout(accessSection);accessLayout->setContentsMargins(0,0,0,0);accessLayout->setSpacing(5);
         accessLayout->addWidget(heading("Access",accessSection));accessHelp=hint({},accessSection);accessLayout->addWidget(accessHelp);
-        auto*presets=new QFormLayout;formStyle(presets);const QStringList rows{"Owner","Group","Others"};
+        auto*presets=new QFormLayout;formStyle(presets);const QStringList rows{"Owner","Group / ACL mask","Others"};
         for(int r=0;r<3;++r){access[r]=new QComboBox(accessSection);access[r]->setObjectName(QString("permissionAccess%1").arg(r));access[r]->setAccessibleName(rows[r]+" access");access[r]->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);access[r]->setMinimumContentsLength(10);presets->addRow(rows[r]+":",access[r]);}
         accessLayout->addLayout(presets);
         advancedButton=new QToolButton(accessSection);advancedButton->setObjectName("advancedPermissions");advancedButton->setText("Advanced permissions");advancedButton->setCheckable(true);advancedButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);advancedButton->setArrowType(Qt::RightArrow);advancedButton->setAutoRaise(true);accessLayout->addWidget(advancedButton,0,Qt::AlignLeft);
@@ -297,7 +297,14 @@ public:
         // arrives. If the draft is no longer permissible, state that clearly.
         if(keepGroup){const int index=group->findData(draftGroup);if(editable&&index>=0)group->setCurrentIndex(index);else notices<<"Unapplied group is no longer available; current group shown.";}
         if(keepOwner){if(root)ownerId->setText(draftOwner);else notices<<"Unapplied owner is no longer editable; current owner shown.";}
-        const auto actualMode=data["mode"].toString();const auto modeDraft=keepMode&&editable?draftMode:actualMode;
+        const auto actualMode=data["mode"].toString();auto modeDraft=keepMode&&editable?draftMode:actualMode;
+        if(keepMode&&editable&&(completedField=="owner"||completedField=="group")){
+            bool valid=false;const unsigned requested=draftMode.toUInt(&valid,8),old=oldMode.toUInt(nullptr,8),actual=storedMode();
+            // Preserve explicitly edited special bits, but do not silently
+            // put back bits cleared by chown that the draft never changed.
+            if(valid&&requested<=07777){const unsigned untouchedSpecial=07000u&~(requested^old);const unsigned rebased=(requested&~untouchedSpecial)|(actual&untouchedSpecial);
+                if(rebased!=requested){modeDraft=modeText(rebased);notices<<"Unedited special mode bits were refreshed after the ownership change.";}}
+        }
         if(keepMode&&!editable)notices<<"Unapplied permissions are no longer editable; current mode shown.";
         {QSignalBlocker b(octal);octal->setText(modeDraft);}bool draftOk=false;const auto bitsMode=modeDraft.toUInt(&draftOk,8);syncBits(draftOk&&bitsMode<=07777?bitsMode:storedMode());
         if(completedField=="mode"&&requestedValue.toUInt(nullptr,8)!=storedMode())notices<<QStringLiteral("Requested mode %1; filesystem applied %2.").arg(modeText(requestedValue.toUInt(nullptr,8)),actualMode);
