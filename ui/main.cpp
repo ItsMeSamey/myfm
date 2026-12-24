@@ -400,12 +400,14 @@ private:
  LayoutKey targetLayout(QListView*v,bool coarse)const{
   const int count=v->model()?v->model()->rowCount():0,icon=v->iconSize().height(),iconWidth=v->iconSize().width();
   const int available=availableWidth(v),base=cellSize(iconWidth).width(),cols=qMax(1,available/base);
-  int width=count>cols?qMax(base,available/cols):base;
-  // Large directories still reflow during the drag, but sub-cell pixel
-  // changes must not restart Qt's entire batched IconMode geometry. Round
-  // down (never overflow the viewport), preserve columns and equal widths.
-  // Release restores the exact distribution; small lists remain exact live.
-  if(coarse&&count>=4096&&count>cols){const int quantum=count>=50000?8:4;width=base+(width-base)/quantum*quantum;}
+  // QListView::doItemsLayout restarts its entire batched IconMode geometry,
+  // even for a width-only change that preserves the normal column count.
+  // Keep the normal base cell width through a large-directory opaque drag:
+  // every retained column still fits, the wrapping width stays cacheable,
+  // and only an actual column boundary needs a full layout. Release restores
+  // exact remainder distribution; small directories remain exact live.
+  const bool stableDragWidth=coarse&&count>=4096;
+  const int width=count>cols&&!stableDragWidth?qMax(base,available/cols):base;
   return {width,cols,count,icon,iconWidth,v->font()};
  }
  void applyLayout(QListView*v,const LayoutKey&key)const{
@@ -426,9 +428,10 @@ private:
  void ensureLayout(QListView*v)const{
   const int count=v->model()?v->model()->rowCount():0,icon=v->iconSize().height(),iconWidth=v->iconSize().width(),viewportWidth=v->viewport()->width();
   const bool sameModel=layoutLineSpacing!=0&&layoutFont==v->font()&&layoutWidth>0&&layoutIcon==icon&&layoutIconWidth==iconWidth&&layoutCount==count;
-  // During a live drag paint/thumbnail queries must see the admitted grid
-  // geometry, not invalidate its row heights on every intervening pixel.
-  if(sameModel&&(interactiveResize||(layoutViewportWidth==viewportWidth&&layoutScrollbarVisible==v->verticalScrollBar()->isVisible())))return;
+  // During live or queued resize, painting/thumbnail/sizeHint queries
+  // must see the admitted grid geometry, not replace row heights before
+  // the matching native layout submission.
+  if(sameModel&&(interactiveResize||geometryPending||(layoutViewportWidth==viewportWidth&&layoutScrollbarVisible==v->verticalScrollBar()->isVisible())))return;
   applyLayout(v,targetLayout(v,interactiveResize));
  }
 public:
@@ -440,7 +443,11 @@ public:
  void setGeometryPending(){geometryPending=true;}
  bool admitLayout(QListView*v,bool force){
   const auto key=targetLayout(v,interactiveResize);geometryPending=false;
-  if(!force&&submittedLayout&&*submittedLayout==key&&layoutWidth==key.width&&layoutColumns==key.columns&&layoutCount==key.count&&layoutIcon==key.icon&&layoutIconWidth==key.iconWidth&&layoutFont==key.font)return false;
+  if(!force&&submittedLayout&&*submittedLayout==key&&layoutWidth==key.width&&layoutColumns==key.columns&&layoutCount==key.count&&layoutIcon==key.icon&&layoutIconWidth==key.iconWidth&&layoutFont==key.font){
+   // Geometry really stayed the same; record the latest cheap viewport
+   // metadata so an ensuing paint does not unnecessarily reapply this key.
+   layoutViewportWidth=v->viewport()->width();layoutScrollbarVisible=v->verticalScrollBar()->isVisible();return false;
+  }
   applyLayout(v,key);submittedLayout=key;if(collectResizeStats)++submissions;return true;
  }
  void invalidateLayout(){layoutWidth=layoutViewportWidth=-1;layoutCount=-1;rowLines.clear();QVector<quint16>().swap(labelAdvances);for(auto&cache:wraps){cache.width=-1;QVector<quint8>().swap(cache.lines);}paintedLabels.clear();layoutLineSpacing=0;submittedLayout.reset();}
@@ -587,6 +594,97 @@ public:
  p->restore();}
 
 };
+// In-memory exact-model layout fixture. No directory enumeration, file
+// creation, thumbnails, device polling or worker processes are involved.
+static int largeGridLayoutFixture(QApplication&app,int count){
+ if((count!=10000&&count!=100000)||qEnvironmentVariable("MYFM_PRIVATE_GRID_LAYOUT")!="1"||app.platformName()!="offscreen")return 1;
+ QByteArray packet,names;
+ packet.reserve(4+count*32);names.reserve(count*72);
+ auto put=[&](auto value){auto little=qToLittleEndian(value);packet.append(reinterpret_cast<const char*>(&little),sizeof(little));};
+ put(quint32(count));
+ for(int i=0;i<count;++i){
+  QByteArray name=QByteArray::number(i).rightJustified(6,'0')+"-";
+  if(i%17==0)name+=QByteArray(200,'W');
+  else if(i%4==1)name+="moderately long filename with varied word boundaries";
+  else name+="short";
+  name+=".txt";
+  put(quint64(i));put(qint64(0));put(quint32(names.size()));put(quint32(name.size()));put(quint32(0));put(quint32(0));names+=name;
+ }
+ packet+=names;names.clear();names.squeeze();
+ Model model;model.setBase(QStringLiteral("archive:/synthetic!/"));
+ bool complete=false,loaded=false;
+ model.load(std::move(packet),[&](bool ok){loaded=ok;complete=true;});
+ QElapsedTimer elapsed;elapsed.start();
+ while(!complete&&elapsed.elapsed()<15000){app.processEvents(QEventLoop::AllEvents,10);QThread::msleep(1);}
+ if(!loaded||model.rowCount()!=count)return 2;
+
+ QListView view;view.setViewMode(QListView::IconMode);view.setMovement(QListView::Static);
+ view.setFlow(QListView::LeftToRight);view.setWrapping(true);view.setResizeMode(QListView::Fixed);
+ view.setLayoutMode(QListView::Batched);view.setBatchSize(256);view.setUniformItemSizes(false);
+ view.setSpacing(0);view.setGridSize(QSize());view.setIconSize({64,64});
+ view.setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+ auto*delegate=new GridDelegate(&view);view.setItemDelegate(delegate);view.setModel(&model);
+ view.resize(950,600);view.show();app.processEvents(QEventLoop::AllEvents,10);
+ const int base=GridDelegate::cellSize(view.iconSize().width()).width();
+ auto widthFor=[&](int available){
+  view.resize(view.width()+available-GridDelegate::availableWidth(&view),view.height());
+  app.processEvents(QEventLoop::AllEvents,10);
+  return GridDelegate::availableWidth(&view)==available;
+ };
+ auto hint=[&](int row){return delegate->sizeHint(QStyleOptionViewItem(),model.index(row,0));};
+ auto exactWidth=[&]{return GridDelegate::fittedCell(&view).width();};
+ auto apply=[&](bool force=false){const bool changed=delegate->admitLayout(&view,force);if(changed)view.doItemsLayout();return changed;};
+ auto consistentRows=[&](int columns,int width){
+  for(int row=0;row<columns*4;++row){
+   const auto size=hint(row),first=hint(row/columns*columns);
+   if(size.width()!=width||size.height()!=first.height())return false;
+  }
+  // Also test the final incomplete row's shared height without scanning
+  // or creating any file data for the other hundred thousand entries.
+  const int last=(count-1)/columns*columns;
+  for(int row=last;row<count;++row){const auto size=hint(row);if(size.width()!=width||size.height()!=hint(last).height())return false;}
+  return true;
+ };
+ constexpr int firstColumns=6,secondColumns=7;
+ if(!widthFor(firstColumns*base+36)||!apply(true)||hint(0).width()!=exactWidth())return 3;
+ delegate->beginResizeStats();delegate->setInteractiveResize(true);delegate->setGeometryPending();
+ if(!widthFor(firstColumns*base+39)||!apply()||hint(0).width()!=base||!consistentRows(firstColumns,base))return 4;
+ int admissions=1;
+ // All of these widths preserve the normal column count. The old
+ // quantized-width implementation submits entire geometry repeatedly.
+ for(int remainder=3;remainder<=base-3;remainder+=3){
+  delegate->setGeometryPending();
+  if(!widthFor(firstColumns*base+remainder)||hint(0).width()!=base||apply())return 5;
+ }
+ delegate->setGeometryPending();
+ if(!widthFor(secondColumns*base+28)||!apply()||!consistentRows(secondColumns,base))return 6;
+ ++admissions;
+ for(int remainder=base-4;remainder>=4;remainder-=4){
+  delegate->setGeometryPending();
+  if(!widthFor(secondColumns*base+remainder)||hint(0).width()!=base||apply())return 7;
+ }
+ // Release must keep the old row geometry until the one exact native
+ // layout, then fill the remainder in every row including the last.
+ delegate->setInteractiveResize(false);delegate->setGeometryPending();
+ if(!widthFor(secondColumns*base+49)||hint(0).width()!=base)return 8;
+ if(!apply()||exactWidth()<=base||!consistentRows(secondColumns,exactWidth()))return 9;
+ ++admissions;
+ const int admittedWidth=hint(0).width();
+ // A non-splitter resize also queues an exact future layout. Before that
+ // admission, sizeHint must not substitute new geometry behind its back.
+ delegate->setGeometryPending();
+ if(!widthFor(secondColumns*base+84)||hint(0).width()!=admittedWidth)return 10;
+ if(!apply()||hint(0).width()!=exactWidth()||hint(0).width()==admittedWidth)return 11;
+ ++admissions;
+ elapsed.restart();
+ while((!view.visualRect(model.index(0,0)).isValid()||view.visualRect(model.index(0,0)).width()!=exactWidth())&&elapsed.elapsed()<12000)
+  app.processEvents(QEventLoop::AllEvents,10);
+ const auto first=view.visualRect(model.index(0,0)),next=view.visualRect(model.index(secondColumns,0));
+ if(!first.isValid()||!next.isValid()||first.width()!=exactWidth()||next.x()!=first.x()||next.y()<=first.y()||admissions!=4)return 12;
+ delegate->printResizeStats();
+ fprintf(stderr,"LARGE_GRID_LAYOUT PASS count=%d admissions=%d exact_width=%d\n",count,admissions,exactWidth());
+ return 0;
+}
 // Keep native QSplitter drag behavior. Only the small grip is custom
 // painting; no full-height hover highlight or extra layout widget.
 // Pure horizontal split admission: a drag is meaningful only when both
@@ -3123,7 +3221,7 @@ static int propertiesDraftFixture(QApplication&app){
  auto*acl=d.findChild<QLabel*>("permissionAccessHelp");if(changes!=4||mode->text()!="0750"||!problem->text().contains("Unedited special mode bits")||!acl||!acl->text().contains("ACL mask"))return 70;
  fprintf(stderr,"PROPERTIES_DRAFTS PASS latest actual mode, independent drafts/reset, hard links, explicit Enter and captured owner confirmation\n");return 0;
 }
-int main(int argc,char**argv){if(argc==2&&QByteArray(argv[1])=="--version"){puts("myfm 0.1.0");return 0;}QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);QApplication app(argc,argv);app.setStyle(new SharpMenuStyle(QStyleFactory::create(app.style()->objectName())));if(app.arguments().contains("--local-launch-test"))return localLaunchFixture(app.arguments().value(2));if(app.arguments().contains("--local-launch-ui-test")&&!localLaunchFixtureRoot(app.arguments().value(1)))return 209;if(app.arguments().contains("--menu-geometry-test"))return menuGeometryFixture(app);if(app.arguments().contains("--properties-drafts-test"))return propertiesDraftFixture(app);if(app.arguments().contains("--grid-gesture-test"))return gridGestureFixture(app);if(app.arguments().contains("--secondary-dialog-test"))return secondaryDialogFixture(app.arguments().value(2));QImageReader::setAllocationLimit(64);app.setApplicationName("myfm");if(app.arguments().contains("--drag-receiver-test"))return dragReceiverFixture(app);if(app.arguments().contains("--model-pref-race-test"))return modelPreferenceRaceFixture(app);if(app.arguments().contains("--model-mime-test"))return modelMimeFixture(app);const auto launchArgs=app.arguments();bool testLaunch=false;for(const auto&arg:launchArgs)if(arg.endsWith("-test")||arg=="--self-test")testLaunch=true;if(!testLaunch&&launchArgs.value(1)=="--usage"&&UsageIpc::forward(launchArgs.value(2)))return 0;const auto nativeIconTheme=QIcon::themeName();QImage nativeIconProbe;
+int main(int argc,char**argv){if(argc==2&&QByteArray(argv[1])=="--version"){puts("myfm 0.1.0");return 0;}QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);QApplication app(argc,argv);app.setStyle(new SharpMenuStyle(QStyleFactory::create(app.style()->objectName())));if(app.arguments().contains("--local-launch-test"))return localLaunchFixture(app.arguments().value(2));if(app.arguments().contains("--local-launch-ui-test")&&!localLaunchFixtureRoot(app.arguments().value(1)))return 209;if(app.arguments().contains("--menu-geometry-test"))return menuGeometryFixture(app);if(app.arguments().contains("--properties-drafts-test"))return propertiesDraftFixture(app);if(app.arguments().contains("--grid-gesture-test"))return gridGestureFixture(app);if(app.arguments().contains("--large-grid-layout-test"))return largeGridLayoutFixture(app,app.arguments().last().toInt());if(app.arguments().contains("--secondary-dialog-test"))return secondaryDialogFixture(app.arguments().value(2));QImageReader::setAllocationLimit(64);app.setApplicationName("myfm");if(app.arguments().contains("--drag-receiver-test"))return dragReceiverFixture(app);if(app.arguments().contains("--model-pref-race-test"))return modelPreferenceRaceFixture(app);if(app.arguments().contains("--model-mime-test"))return modelMimeFixture(app);const auto launchArgs=app.arguments();bool testLaunch=false;for(const auto&arg:launchArgs)if(arg.endsWith("-test")||arg=="--self-test")testLaunch=true;if(!testLaunch&&launchArgs.value(1)=="--usage"&&UsageIpc::forward(launchArgs.value(2)))return 0;const auto nativeIconTheme=QIcon::themeName();QImage nativeIconProbe;
 if(app.arguments().contains("--icon-theme-test")&&qEnvironmentVariable("MYFM_PRIVATE_ICON_TEST")=="1")
  nativeIconProbe=compactIcon("go-home").pixmap(20,20).toImage();
 applySystemTheme();app.setStyleSheet("QDialog,QMainWindow{background:palette(window);color:palette(window-text);} QPushButton{background:palette(button);color:palette(button-text);border:1px solid palette(mid);border-radius:0;padding:3px 8px;} QPushButton:hover{background:palette(midlight);} QPushButton:disabled{color:palette(placeholder-text);} QPlainTextEdit,QTextEdit,QListWidget{background:palette(base);color:palette(text);border:1px solid palette(mid);border-radius:0;} QProgressBar{border:1px solid palette(mid);border-radius:0;text-align:center;} QProgressBar::chunk{background:palette(highlight);border-radius:0;}  QTabBar::tab{background:transparent;border:0;border-bottom:2px solid transparent;padding:3px 8px;margin-right:2px;border-radius:0;} QTabBar::tab:selected{border-bottom-color:palette(highlight);} QTabBar::tab:hover:!selected{background:palette(alternate-base);} QTabBar::tab:disabled{color:palette(placeholder-text);} QToolBar{spacing:2px;padding:2px;border:0;border-bottom:1px solid palette(mid);} QWidget#breadcrumbs{background:palette(base);border-radius:0;} QWidget#breadcrumbs QToolButton{padding:2px 6px;border:0;background:transparent;} QWidget#breadcrumbs QToolButton:hover{background:transparent;} QToolButton{padding:2px 4px;border-radius:0;} QToolButton:hover{background:palette(midlight);} QLineEdit{padding:3px;border:1px solid palette(mid);border-radius:0;} QTreeView,QListView{border:0;outline:0;} QListView::item{border-radius:0;padding:0;} QListView::indicator{border:0;} QTreeView::item{padding:1px 2px;} QTreeView#trashList::item{padding:1px 2px;margin:0;border:0;} QTreeWidget#placesSidebar{padding:0;border:0;} QTreeWidget#placesSidebar::item{padding:0;margin:0;border:0;} QTreeWidget#placesSidebar::branch{background:transparent;image:none;border:0;} QHeaderView::section{padding:3px;border:0;border-bottom:1px solid palette(mid);background:palette(window);} QSplitter::handle{background:palette(window);} QSplitter::handle:horizontal{width:6px;} QSplitter::handle:hover{background:palette(midlight);} QScrollArea{border:0;} QStatusBar{border-top:1px solid palette(midlight);}");refreshTooltipPalette();QStringList filenameFixtures;
