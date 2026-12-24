@@ -33,7 +33,7 @@ class Peer final : public QWidget {
             && out.write(QJsonDocument(record).toJson(QJsonDocument::Compact))>=0 && out.commit();
     }
     bool admissible(const QDropEvent *e) const {
-        if(sending || !e->possibleActions().testFlag(Qt::CopyAction)
+        if(sending || moveOnly || !e->possibleActions().testFlag(Qt::CopyAction)
             || !e->mimeData()->hasFormat("text/uri-list"))return false;
         const auto urls=e->mimeData()->urls();
         return urls.size()==1 && urls.front().isLocalFile() && within(urls.front().toLocalFile())
@@ -66,7 +66,17 @@ protected:
         drag->deleteLater();
         dragging=false;
     }
-    void dragEnterEvent(QDragEnterEvent *e) override {receive(e);}
+    void dragEnterEvent(QDragEnterEvent *e) override {
+        if(moveOnly) {
+            // A strict Move-only external target must see a Copy-only offer
+            // and reject it. Report the actual native enter, never a fake
+            // timeout that could also mean the source drag didn't start.
+            publish(result,{{"action",int(Qt::IgnoreAction)},{"offered",int(e->possibleActions())},
+                            {"has-uris",e->mimeData()->hasFormat("text/uri-list")}});
+            e->ignore();return;
+        }
+        receive(e);
+    }
     void dragMoveEvent(QDragMoveEvent *e) override {receive(e);}
     void dropEvent(QDropEvent *e) override {
         if(!admissible(e)){e->ignore();return;}
@@ -105,7 +115,6 @@ int main(int argc,char **argv) {
     const bool sender=args[6]=="send";
     if(!sender&&args[6]!="receive")return 6;
     if(args[7]!="copy"&&args[7]!="move"&&args[7]!="move-only")return 7;
-    if(args[7]=="move-only"&&!sender)return 7;
     if(sender!=QFileInfo(value).isFile())return 8;
     Peer peer(root,args[2],args[3],value,args[5],sender,args[7]=="copy"?Qt::CopyAction:Qt::MoveAction,args[7]=="move-only");
     peer.show();

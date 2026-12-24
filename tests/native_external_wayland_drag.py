@@ -140,7 +140,7 @@ try:
         finally:
             button(False);key(mod,False)
     for outgoing in (True,False):
-        for action in (("copy","move") if outgoing else ("copy","move","move-only")):
+        for action in ("copy","move","move-only"):
             tag=("out-" if outgoing else "in-")+action
             src=root/f"{tag}-source";dst=root/f"{tag}-destination"
             src.mkdir();dst.mkdir()
@@ -162,7 +162,9 @@ try:
             # boundary. Shift must not misreport success as Move, which
             # could cause an unrelated source app to delete its only copy.
             assert r["action"]==(0 if action=="move-only" else 1),(tag,r)
-            if outgoing:
+            if outgoing and action=="move-only":
+                assert r["has-uris"] and r["offered"]==1,(tag,r)
+            elif outgoing:
                 assert Path(r["source"])==origin and Path(r["destination"])==expected,(tag,r)
                 uri=r["uri-list"].strip()
                 assert Path(urllib.parse.unquote(urllib.parse.urlsplit(uri).path))==origin,(tag,r)
