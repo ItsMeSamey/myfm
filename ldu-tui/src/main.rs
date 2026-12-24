@@ -232,6 +232,24 @@ fn scan_request(
         force,
     }
 }
+fn checked_scan_request(
+    view: u64,
+    request: u64,
+    path: PathBuf,
+    cross_mounts: bool,
+    force: bool,
+    identity: (u64, u64),
+) -> Request {
+    Request::SubscribeChecked {
+        view,
+        request,
+        path,
+        cross_mounts,
+        force,
+        dev: identity.0,
+        ino: identity.1,
+    }
+}
 fn send_initial(session: &Session, request: Request) -> io::Result<()> {
     session
         .try_send(request)
@@ -409,6 +427,8 @@ struct Press {
 struct App {
     root: PathBuf,
     root_identity: Option<(u64, u64)>,
+    view_expected: Option<(u64, u64)>,
+    known_dirs: HashMap<PathBuf, (u64, u64)>,
     view: View,
     view_id: u64,
     root_request: u64,
@@ -449,6 +469,8 @@ impl App {
         Self {
             root: o.path.clone(),
             root_identity: None,
+            view_expected: None,
+            known_dirs: HashMap::new(),
             view,
             view_id: ROOT,
             root_request: 1,
@@ -500,8 +522,8 @@ impl App {
         self.redraw(true);
     }
     fn queue_scan(&mut self, r: Request) {
-        if let Request::Subscribe { view, .. } = &r {
-            self.pending.retain(|old|!matches!(old,Request::Subscribe{view:v,..}|Request::Unsubscribe{view:v,..}|Request::Pause{view:v,..}|Request::Resume{view:v,..}|Request::Stop{view:v,..} if v==view));
+        if let Request::Subscribe { view, .. } | Request::SubscribeChecked { view, .. } = &r {
+            self.pending.retain(|old|!matches!(old,Request::Subscribe{view:v,..}|Request::SubscribeChecked{view:v,..}|Request::Unsubscribe{view:v,..}|Request::Pause{view:v,..}|Request::Resume{view:v,..}|Request::Stop{view:v,..} if v==view));
         }
         if self.pending.len() < 128 {
             self.pending.push_back(r);
@@ -567,8 +589,20 @@ impl App {
     fn visible_height(size: (u16, u16)) -> usize {
         size.1.saturating_sub(2) as usize
     }
+    fn remember_dir(&mut self, path: PathBuf, identity: (u64, u64)) {
+        if self.known_dirs.len() >= 512 && !self.known_dirs.contains_key(&path) {
+            self.known_dirs
+                .retain(|p, _| self.view.path.starts_with(p) || p == &self.root);
+        }
+        self.known_dirs.insert(path, identity);
+    }
     fn subscribe(&mut self, path: PathBuf, force: bool) {
         if !path.starts_with(&self.root) {
+            return;
+        }
+        let expected = self.known_dirs.get(&path).copied();
+        if expected.is_none() && path != self.root {
+            self.message("Directory identity is unavailable; select it again from its parent");
             return;
         }
         if self.bookmarks.len() == 64 && !self.bookmarks.contains_key(&self.view.path) {
@@ -589,8 +623,13 @@ impl App {
             self.root_request = request;
         }
         self.view_id = new_view;
+        self.view_expected = expected;
         self.view.navigate(path.clone(), request, desired);
-        if let Some(old) = self.preview_request.take() {
+        if let Some(old) = self
+            .preview_request
+            .take()
+            .filter(|_| self.preview.is_some())
+        {
             self.queue_scan(Request::Unsubscribe {
                 view: PREVIEW,
                 request: old,
@@ -599,7 +638,12 @@ impl App {
         self.preview = None;
         self.preview_text.clear();
         self.pending_preview = None;
-        self.queue_scan(scan_request(new_view, request, path, self.cross, force));
+        self.queue_scan(match expected {
+            Some(identity) => {
+                checked_scan_request(new_view, request, path, self.cross, force, identity)
+            }
+            None => scan_request(new_view, request, path, self.cross, force),
+        });
         if self.paused {
             self.queue_scan(Request::Pause {
                 view: new_view,
@@ -632,7 +676,14 @@ impl App {
         }
         if let Some(e) = self.view.selected() {
             if e.directory && !e.excluded {
-                self.subscribe(self.view.path.join(e.name.as_ref()), false);
+                let path = self.view.path.join(e.name.as_ref());
+                let identity = (e.dev, e.ino);
+                if identity.1 == 0 {
+                    self.message("Directory identity unavailable");
+                    return;
+                }
+                self.remember_dir(path.clone(), identity);
+                self.subscribe(path, false);
             }
         }
     }
@@ -665,7 +716,12 @@ impl App {
             && self.view.selected().is_some_and(|e| {
                 self.preview_target
                     .as_ref()
-                    .is_some_and(|(id, dev, ino, _)| *id == e.id && *dev == e.dev && *ino == e.ino)
+                    .is_some_and(|(id, dev, ino, path)| {
+                        *id == e.id
+                            && *dev == e.dev
+                            && *ino == e.ino
+                            && path.file_name() == Some(e.name.as_ref())
+                    })
             })
         {
             if let Some(preview) = self.preview.as_mut() {
@@ -704,7 +760,11 @@ impl App {
         self.preview_target = signature;
         self.pending_preview = None;
         self.preview_text.clear();
-        if let Some(request) = self.preview_request.take() {
+        if let Some(request) = self
+            .preview_request
+            .take()
+            .filter(|_| self.preview.is_some())
+        {
             self.queue_scan(Request::Unsubscribe {
                 view: PREVIEW,
                 request,
@@ -720,7 +780,14 @@ impl App {
         if directory {
             let path = self.root.join(&target.path);
             self.preview = Some(View::new(path.clone(), request, self.view.apparent));
-            self.queue_scan(scan_request(PREVIEW, request, path, self.cross, false));
+            self.queue_scan(checked_scan_request(
+                PREVIEW,
+                request,
+                path,
+                self.cross,
+                false,
+                (target.dev, target.ino),
+            ));
             if self.paused {
                 self.queue_scan(Request::Pause {
                     view: PREVIEW,
@@ -763,7 +830,11 @@ impl App {
                 }
                 if view == self.view_id
                     && request == self.view.request
-                    && (!path.starts_with(&self.root) || (view != ROOT && path != self.view.path))
+                    && (!path.starts_with(&self.root)
+                        || (view != ROOT && path != self.view.path)
+                        || self
+                            .view_expected
+                            .is_some_and(|identity| root_identity != Some(identity)))
                 {
                     self.queue_scan(Request::Unsubscribe { view, request });
                     self.view.set_status(
@@ -791,6 +862,9 @@ impl App {
                     }
                 }
                 if view == self.view_id && request == self.view.request {
+                    if let Some(identity) = root_identity {
+                        self.remember_dir(path.clone(), identity);
+                    }
                     self.view.begin(epoch, path);
                     self.redraw(true);
                 } else if view == PREVIEW
@@ -1288,7 +1362,7 @@ impl App {
             }
             KeyCode::Char('d') | KeyCode::Delete => self.start_capture(ops),
             KeyCode::Char('D') => {
-                if self.view.visual {
+                if self.view.visual && !self.closing {
                     self.start_capture(ops);
                 } else {
                     self.modal = Some(Modal::Queue);
@@ -1302,7 +1376,7 @@ impl App {
         false
     }
     fn mouse(&mut self, m: MouseEvent, size: (u16, u16), ops: Option<&FileOps>) {
-        if !self.mouse {
+        if !self.mouse || self.closing && self.modal.is_none() {
             return;
         }
         let height = Self::visible_height(size);

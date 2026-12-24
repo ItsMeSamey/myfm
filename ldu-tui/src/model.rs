@@ -321,6 +321,12 @@ impl View {
             self.status,
             Status::Complete | Status::Error | Status::Stopped
         ) {
+            if self.cursor == Cursor::Parent && self.desired.as_ref().is_some_and(|b| !b.parent) {
+                self.cursor = self
+                    .sorted
+                    .first()
+                    .map_or(Cursor::Parent, |k| Cursor::Node(k.id));
+            }
             self.desired = None;
         }
     }
