@@ -34,9 +34,16 @@ ARGS.add_argument("--myfm-package", required=True, type=Path)
 ARGS.add_argument("--ldu-package", required=True, type=Path)
 ARGS.add_argument("--inside", type=Path, help=argparse.SUPPRESS)
 ARGS.add_argument("--cross-fixture", action="store_true", help=argparse.SUPPRESS)
+ARGS.add_argument("--skip-pty", action="store_true", help="Reuse an already-qualified identical standalone binary")
+ARGS.add_argument("--verified-ldu-sha256", help="Exact binary hash recorded by the prior standalone PTY gate")
 args = ARGS.parse_args()
 for field in ("core", "ldu", "myfm_package", "ldu_package"):
     setattr(args, field, getattr(args, field).resolve())
+if args.skip_pty:
+    assert args.verified_ldu_sha256, "--skip-pty requires the independently verified exact ELF hash"
+    with args.ldu.open("rb") as f:
+        actual = hashlib.file_digest(f, "sha256").hexdigest()
+    assert actual == args.verified_ldu_sha256, "PTY certification does not cover this binary"
 
 def run(*cmd, timeout=20, **kw):
     return subprocess.run(cmd, capture_output=True, timeout=timeout, **kw)
@@ -396,7 +403,10 @@ def inside(work):
         os.environ.pop(name, None)
     scan_gate(work / "scan", args.cross_fixture)
     permission_gate(work)
-    pty_gate(work)
+    if args.skip_pty:
+        print("LDU_PTY_REUSED_EXACT_VERIFIED_HASH", args.verified_ldu_sha256, flush=True)
+    else:
+        pty_gate(work)
 
 def main():
     if args.inside:
@@ -413,6 +423,8 @@ def main():
         command = [sys.executable, str(Path(__file__).resolve()), "--inside", str(work),
                    "--core", str(args.core), "--ldu", str(args.ldu),
                    "--myfm-package", str(args.myfm_package), "--ldu-package", str(args.ldu_package)]
+        if args.skip_pty:
+            command.extend(["--skip-pty", "--verified-ldu-sha256", args.verified_ldu_sha256])
         if bwrap:
             prefix = [bwrap, "--ro-bind", "/", "/", "--bind", str(work), str(work),
                       "--dev", "/dev", "--tmpfs", "/dev/shm", "--tmpfs", "/tmp",
