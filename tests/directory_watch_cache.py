@@ -26,6 +26,13 @@ if len(sys.argv)==3 and sys.argv[1]=="scan" and pathlib.Path(sys.argv[2]).parent
  name=pathlib.Path(sys.argv[2]).name
  if name in {{"large","slow","last"}}:
   with (root/(name+".count")).open("ab") as counter:counter.write(b"1\\n")
+  if name=="slow" and (root/"slow"/"failure.txt").exists() and not (root/"failure.captured").exists():
+   (root/"failure.captured").touch()
+   deadline=time.monotonic()+6
+   while not (root/"failure.release").exists():
+    if time.monotonic()>deadline:sys.exit(2)
+    time.sleep(.02)
+   sys.stderr.write("Synthetic failed refresh\\n");sys.exit(1)
   data=subprocess.check_output([real,*sys.argv[1:]])
   if name=="large":data+=b"\\0"*(8*1024*1024)
   if name=="slow" and not (root/"slow.captured").exists():
@@ -52,6 +59,6 @@ os.execv(real,[real,*sys.argv[1:]])
            "--tmpfs", "/dev/shm", "--tmpfs", "/tmp", "--tmpfs", "/run/user", "--proc", "/proc",
            "--unshare-pid", "--unshare-ipc", "--unshare-net", "--die-with-parent",
            str(root / "build/myfm"), str(root / "large"), str(root), "--directory-watch-cache-test"]
-    result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=18)
+    result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=22)
     assert result.returncode == 0 and "DIRECTORY_WATCH_CACHE PASS" in result.stderr, (result.returncode, result.stderr)
     print(result.stderr, end="")
