@@ -2680,9 +2680,19 @@ fn create_wake() -> io::Result<Wake> {
 
 impl Session {
     pub fn new() -> io::Result<Self> {
+        Self::with_threads(worker_count())
+    }
+    /// Explicit CLI worker-count override. All views still share this one
+    /// bounded pool; no separate executor is created for a rescan or child.
+    pub fn with_threads(workers: usize) -> io::Result<Self> {
+        if !(1..=128).contains(&workers) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "usage worker count must be between 1 and 128",
+            ));
+        }
         let wake = Arc::new(create_wake()?);
         let stop = Arc::new(AtomicBool::new(false));
-        let workers = worker_count();
         let (commands, requests, jobs) = scheduler_channels(workers)?;
         let (events, rx) = mpsc::sync_channel(32);
         let mut sink = NativeSink {
