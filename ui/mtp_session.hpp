@@ -22,7 +22,7 @@ public:
  quint64 groupedTask=0; // Window owns the complete user-operation lifecycle.
  static QString endpoint(const QString&uri){if(!uri.startsWith("mtp:/"))return {};const auto p=uri.split('/');if(p.size()<3)return {};bool busOk=false,devOk=false;const auto bus=p[1].toUInt(&busOk),dev=p[2].toUInt(&devOk);return busOk&&devOk&&bus&&dev?QStringLiteral("mtp:/%1/%2").arg(bus).arg(dev):QString();}
  explicit MtpSession(QString binary,QWidget*parent):QObject(parent),core(std::move(binary)),window(parent){
-  idle.setSingleShot(true);idle.setInterval(30000);connect(&idle,&QTimer::timeout,this,[this]{if(!wanted&&!clipboardHeld&&!active&&!queued&&unpins.isEmpty())closeGracefully();});
+  idle.setSingleShot(true);idle.setInterval(30000);connect(&idle,&QTimer::timeout,this,[this]{if(!wanted&&!clipboardHeld&&!dragHeld&&!active&&!queued&&unpins.isEmpty())closeGracefully();});
   connect(&watch,&QFileSystemWatcher::fileChanged,this,[this](const QString&p){if(!QFileInfo::exists(p))abort(QStringLiteral("MTP device disconnected"));});
  }
  ~MtpSession()override{
@@ -45,6 +45,9 @@ public:
   }
  }
  void retainClipboard(const QString&token){clipboardHeld=!token.isEmpty()&&token==this->token();if(clipboardHeld)idle.stop();else armIdle();}
+ // A native drag can remain active across tab/Places hover navigation.
+ // Keep its exact worker/session independent of any clipboard ownership.
+ void retainDrag(const QString&token){dragHeld=!token.isEmpty()&&token==this->token();if(dragHeld)idle.stop();else{dispatch();armIdle();}}
  void releaseTickets(const QString&token,const QJsonArray&rows){
   if(retired||token.isEmpty()||token!=this->token())return;
   for(const auto&value:rows){auto row=value.toObject();const auto uri=row["uri"].toString(),ticket=row["ticket"].toString();
@@ -52,7 +55,7 @@ public:
   dispatch();
  }
  void leave(){wanted=false;armIdle();}
- void retire(){retired=true;idle.stop();unpins.clear();clipboardHeld=false;watch.blockSignals(true);if(queued)discard(*queued);queued.reset();if(active){hideProgress(*active);if(process)process->terminate();}else if(process)process->closeWriteChannel();}
+ void retire(){retired=true;idle.stop();unpins.clear();clipboardHeld=false;dragHeld=false;watch.blockSignals(true);if(queued)discard(*queued);queued.reset();if(active){hideProgress(*active);if(process)process->terminate();}else if(process)process->closeWriteChannel();}
  void request(QString op,QString uri,QString path,Done done,Failed failed,QString ticket={},bool confirm=false,bool cancellable=false,Done listingBatch={},quint64 listingOwner=0){
   if(retired)return;const auto mount=endpoint(uri);if(mount.isEmpty()){if(failed)failed("Invalid MTP endpoint");return;}
   const bool transfer=op!="scan";if(transfer&&((active&&active->op!="unpin")||queued)){if(failed)failed("An MTP operation is already in progress");return;}
@@ -73,7 +76,7 @@ public:
    r.task=operationTasks->begin(title,r.uri);
   }
   queued.emplace(std::move(r));
-  if(process&&currentMount!=mount){if(!active)closeGracefully();return;}
+  if(process&&currentMount!=mount){if(!active&&!dragHeld)closeGracefully();return;}
   if(!process)start(mount);else dispatch();
  }
 private:
@@ -93,16 +96,16 @@ private:
   ~TreeStage(){if(root>=0)::close(root);}
  };
  struct Request{quint64 id;QString op,uri,path,stage,ticket;std::unique_ptr<QTemporaryDir> stageDir;std::unique_ptr<TreeStage> treeStage;Done done;Failed failed;QPointer<QProgressDialog> progress;bool cancelled,confirm,cancellable;Done listingBatch;quint64 listingOwner=0;quint64 task=0;bool grouped=false;};
- QString core,currentMount,sessionToken,latestListingUri;quint64 latestListing=0;QWidget*window;QProcess*process=nullptr;QFileSystemWatcher watch;QTimer idle;QByteArray buffer,diagnostics;quint64 serial=0;bool ready=false,closing=false,broken=false,lostNotified=false,wanted=false,retired=false,clipboardHeld=false;
+ QString core,currentMount,sessionToken,latestListingUri;quint64 latestListing=0;QWidget*window;QProcess*process=nullptr;QFileSystemWatcher watch;QTimer idle;QByteArray buffer,diagnostics;quint64 serial=0;bool ready=false,closing=false,broken=false,lostNotified=false,wanted=false,retired=false,clipboardHeld=false,dragHeld=false;
  std::optional<Request> active,queued;QList<QPair<QString,QString>> unpins;
  static constexpr quint32 maxFrame=64u*1024u*1024u;
  void hideProgress(Request&r){if(r.progress){r.progress->hide();r.progress->deleteLater();r.progress.clear();}}
  void discard(Request&r){hideProgress(r);r.stageDir.reset();if(r.treeStage){r.treeStage->cleanup(core);r.treeStage.reset();}}
  void fail(Request&r,const QString&message){discard(r);if(!retired&&operationTasks&&r.task&&!r.grouped)operationTasks->finish(r.task,false,message);if(!retired&&r.failed)r.failed(r.cancelled?QStringLiteral("MTP operation canceled; refresh before trying again. ")+message:message);}
- void armIdle(){if(!wanted&&!clipboardHeld&&!active&&!queued&&unpins.isEmpty()&&process&&!closing)idle.start();}
+ void armIdle(){if(!wanted&&!clipboardHeld&&!dragHeld&&!active&&!queued&&unpins.isEmpty()&&process&&!closing)idle.start();}
  void clearWatch(){const auto files=watch.files();if(!files.isEmpty())watch.removePaths(files);}
  void start(const QString&mount){
-  if(retired)return;latestListing=0;latestListingUri.clear();currentMount=mount;sessionToken=QUuid::createUuid().toString(QUuid::WithoutBraces);clipboardHeld=false;unpins.clear();ready=false;closing=false;broken=false;lostNotified=false;buffer.clear();diagnostics.clear();auto*p=new QProcess(this);process=p;
+  if(retired)return;latestListing=0;latestListingUri.clear();currentMount=mount;sessionToken=QUuid::createUuid().toString(QUuid::WithoutBraces);clipboardHeld=false;dragHeld=false;unpins.clear();ready=false;closing=false;broken=false;lostNotified=false;buffer.clear();diagnostics.clear();auto*p=new QProcess(this);process=p;
   connect(p,&QProcess::readyReadStandardOutput,this,[this,p]{if(p==process){buffer+=p->readAllStandardOutput();receive();}});
   connect(p,&QProcess::readyReadStandardError,this,[this,p]{if(p==process){diagnostics+=p->readAllStandardError();if(diagnostics.size()>8192)diagnostics=diagnostics.right(8192);}});
   connect(p,&QProcess::finished,this,[this,p](int,QProcess::ExitStatus){if(p!=process){p->deleteLater();return;}auto why=QString::fromUtf8(diagnostics+p->readAllStandardError()).trimmed();finish(p,why.isEmpty()?QStringLiteral("MTP device session ended"):why);});
@@ -113,7 +116,7 @@ private:
  void closeGracefully(){if(!process||closing)return;closing=true;ready=false;idle.stop();process->closeWriteChannel();auto p=QPointer<QProcess>(process);QTimer::singleShot(2000,this,[this,p]{if(p&&p==process&&closing&&p->state()!=QProcess::NotRunning)p->terminate();});QTimer::singleShot(4000,this,[this,p]{if(p&&p==process&&closing&&p->state()!=QProcess::NotRunning)p->kill();});}
  void abort(const QString&reason){if(!process)return;diagnostics=reason.toUtf8();closing=true;broken=true;ready=false;process->terminate();auto p=QPointer<QProcess>(process);QTimer::singleShot(2000,this,[this,p]{if(p&&p==process&&p->state()!=QProcess::NotRunning)p->kill();});}
  void finish(QProcess*p,const QString&why){
-  latestListing=0;latestListingUri.clear();const auto old=currentMount;const bool intentional=closing&&!broken&&!active;process=nullptr;currentMount.clear();sessionToken.clear();clipboardHeld=false;unpins.clear();ready=false;closing=false;buffer.clear();diagnostics.clear();clearWatch();p->disconnect(this);p->deleteLater();idle.stop();
+  latestListing=0;latestListingUri.clear();const auto old=currentMount;const bool intentional=closing&&!broken&&!active;process=nullptr;currentMount.clear();sessionToken.clear();clipboardHeld=false;dragHeld=false;unpins.clear();ready=false;closing=false;buffer.clear();diagnostics.clear();clearWatch();p->disconnect(this);p->deleteLater();idle.stop();
   if(active){auto r=std::move(*active);active.reset();fail(r,why);}
   if(queued&&endpoint(queued->uri)==old&&!intentional){auto r=std::move(*queued);queued.reset();fail(r,why);}
   if(!retired){if(!intentional&&!lostNotified&&sessionLost)sessionLost(old);if(queued)start(endpoint(queued->uri));else if(sessionClosed)sessionClosed();}
@@ -124,7 +127,7 @@ private:
    const auto item=unpins.takeFirst();queued.emplace(Request{++serial,"unpin",item.first,{},{},item.second,{},{},{},{},{},false,false,false});
   }
   if(!queued)return;
-  if(endpoint(queued->uri)!=currentMount){closeGracefully();return;}
+  if(endpoint(queued->uri)!=currentMount){if(!dragHeld)closeGracefully();return;}
   active.emplace(std::move(*queued));queued.reset();auto&r=*active;
   if(r.op=="scan"||r.op=="put"||r.op=="put-tree"||r.op=="mkdir"||r.op=="rename"||r.op=="delete"||r.op=="delete-tree"){latestListing=0;latestListingUri.clear();}
   if(r.grouped&&operationTasks){

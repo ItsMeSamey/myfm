@@ -1929,6 +1929,47 @@ class Window:public QMainWindow{
   m->setData(trashClipboardMime,QJsonDocument(rows).toJson(QJsonDocument::Compact));m->setData("application/x-kde-cutselection",moving?"1":"0");
   clipboardPaths.clear();copied.clear();cut=moving;QApplication::clipboard()->setMimeData(m);
  }
+ // Native Trash drag is a copy, not a restore or a cut. Private descriptors
+ // remain the authoritative same-application transfer; real local URLs are
+ // offered to external readers only when every selected path is still safe.
+ static QString trashDragIdentity(const struct stat&st){return QString("%1:%2:%3:%4:%5:%6").arg(qulonglong(st.st_dev)).arg(qulonglong(st.st_ino)).arg(qlonglong(st.st_ctim.tv_sec)).arg(qlonglong(st.st_ctim.tv_nsec)).arg(qulonglong(st.st_size)).arg(qulonglong(st.st_mode));}
+ static QList<QUrl> trashDragUrls(const QJsonArray&rows){
+  QList<QUrl> urls;
+  for(const auto&value:rows){
+   const auto row=value.toObject();const auto stored=row["stored"].toString(),relative=row["relative"].toString();
+   if(!stored.startsWith('/')||stored.contains(QChar(0))||relative.startsWith('/')||relative.contains(QChar(0)))return {};
+   for(const auto&part:relative.split('/',Qt::SkipEmptyParts))if(part==".."||part==".")return {};
+   struct stat root{},leaf{};const auto path=relative.isEmpty()?stored:QDir(stored).filePath(relative);
+   if(::lstat(QFile::encodeName(stored).constData(),&root)!=0||trashDragIdentity(root)!=row["root"].toString()||S_ISLNK(root.st_mode)||(!relative.isEmpty()&&!S_ISDIR(root.st_mode)))return {};
+   if(::lstat(QFile::encodeName(path).constData(),&leaf)!=0||trashDragIdentity(leaf)!=row["leaf"].toString()||(!S_ISREG(leaf.st_mode)&&!S_ISDIR(leaf.st_mode)))return {};
+   urls<<QUrl::fromLocalFile(path);
+  }
+  return urls;
+ }
+ void startTrashDrag(){
+  if(!stableRows()||!view||(path!=trashPath&&!trashBrowsePath(path)))return;
+  const QPointer<Window> owner(this);const QPointer<FileGrid> gridSource(view==grid?grid:nullptr);
+  const QPointer<SelectionBandTree> listSource(view==list?static_cast<SelectionBandTree*>(list):nullptr);
+  if(!gridSource&&!listSource)return;
+  const auto gesture=gridSource?gridSource->dragGesture():listSource->dragGesture();
+  if(!(gridSource?gridSource->heldDrag(gesture):listSource->heldDrag(gesture)))return;
+  const auto tab=activeTabIdentity(),requestGeneration=generation;const auto origin=path;
+  QStringList args{"trash-transfer-describe"};QSet<int> seen;
+  for(const auto&i:view->selectionModel()->selectedIndexes()){
+   if(i.column()!=0||seen.contains(i.row()))continue;seen.insert(i.row());
+   if(path==trashPath){auto item=trashModel.index(i.row(),0);auto stored=item.data(TrashPathRole).toString(),identity=item.data(TrashIdentityRole).toString();if(stored.isEmpty()||identity.isEmpty()){showOperationError("Invalid Trash selection");return;}args<<stored<<identity<<QString();}
+   else{if(!model.safe(i.row())){showOperationError("Invalid Trash filename");return;}auto target=trashTarget(trashBrowseChild(path,model.file(i.row())));if(!target){showOperationError("Trash item no longer exists or changed");return;}args<<target->root.stored<<target->root.identity<<target->relative;}
+   if(seen.size()>64){showOperationError("Select at most 64 Trash items per drag");return;}
+  }
+  if(args.size()==1)return;const auto count=seen.size();
+  job(args,[owner,gridSource,listSource,gesture,tab,requestGeneration,origin,count](QByteArray bytes){
+   if(!owner||!owner->stableRows()||owner->generation!=requestGeneration||owner->path!=origin||owner->activeTabIdentity()!=tab)return;
+   if(!(gridSource&&owner->view==gridSource.data()&&gridSource->heldDrag(gesture))&&!(listSource&&owner->view==listSource.data()&&listSource->heldDrag(gesture)))return;
+   const auto rows=QJsonDocument::fromJson(bytes).array();if(rows.size()!=count){owner->showOperationError("Cannot prepare Trash drag");return;}
+   const auto urls=trashDragUrls(rows);const auto payload=QJsonDocument(rows).toJson(QJsonDocument::Compact);
+   if(gridSource)gridSource->exportVirtualItems(trashClipboardMime,payload,urls);else if(listSource)listSource->exportVirtualItems(trashClipboardMime,payload,urls);
+  });
+ }
  void copyTrashSelection(bool moving){
   if(!stableRows()||!view)return;QStringList args{"trash-transfer-describe"};
   auto indexes=view->selectionModel()->selectedIndexes();if(indexes.isEmpty()&&view->currentIndex().isValid())indexes<<view->currentIndex();

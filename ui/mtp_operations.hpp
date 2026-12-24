@@ -329,8 +329,19 @@
  }
  void startMtpDrag(){
   if(!mtpListed())return;const auto rows=mtpSelectionRows(true,false);if(rows.isEmpty()){showOperationError("Select device files or folders to copy");return;}
-  pinMtpRows(rows,[this](QString token,QJsonArray rows){
-   endMtpWork();if(!grid||!grid->heldDrag()||mtp->token()!=token){releaseMtpRows(token,rows);return;}
-   ownedMtpDrag=mtpPayload(token,rows,false);grid->exportVirtualItems(mtpClipboardMime,ownedMtpDrag);ownedMtpDrag.clear();releaseMtpRows(token,rows);
+  if(!grid)return;const auto gesture=grid->dragGesture(),tab=activeTabIdentity(),requestGeneration=generation;const auto origin=path;
+  const QPointer<Window> owner(this);const QPointer<FileGrid> source(grid);
+  pinMtpRows(rows,[owner,source,gesture,tab,requestGeneration,origin](QString token,QJsonArray rows){
+   if(!owner)return;owner->endMtpWork();
+   if(!source||!owner->mtp||!source->heldDrag(gesture)||owner->mtp->token()!=token||owner->generation!=requestGeneration||owner->path!=origin||owner->activeTabIdentity()!=tab||owner->view!=source.data()){
+    owner->releaseMtpRows(token,rows);return;
+   }
+   const QPointer<MtpSession> worker(owner->mtp);
+   owner->ownedMtpDrag=mtpPayload(token,rows,false);worker->retainDrag(token);
+   source->exportVirtualItems(mtpClipboardMime,owner->ownedMtpDrag);
+   // QDrag::exec runs a nested event loop. The originating window, tab
+   // or device can disappear meanwhile; never dereference deleted owners.
+   if(owner){owner->ownedMtpDrag.clear();owner->releaseMtpRows(token,rows);}
+   if(worker)worker->retainDrag({});
   });
  }
