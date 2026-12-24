@@ -63,7 +63,7 @@ fn mtp(op: &str, uri: &str, dest: &str) -> Result<(), String> {
     let ids:Vec<u32>=if op=="detect"{Vec::new()}else{
         let tail=uri.strip_prefix("mtp:/").ok_or("Invalid MTP location")?;
         let ids=tail.split('/').map(|s|s.parse::<u32>().map_err(|_|"Invalid MTP object id")).collect::<Result<Vec<_>,_>>()?;
-        let minimum=match op{"list"=>2,"get"=>4,"put"=>3,_=>return Err("Invalid MTP operation".into())};
+        let minimum=match op{"list"=>2,"get"=>4,_=>return Err("Invalid MTP operation".into())};
         if ids.len()<minimum||ids.len()>128||ids[0]==0||ids[1]==0||ids.get(2)==Some(&0){return Err("Invalid MTP location".into())}ids
     };
     let get = |i: usize, default: u32| ids.get(i).copied().unwrap_or(default);
@@ -567,7 +567,7 @@ fn main() -> ExitCode {
             "mtp-detect" => mtp("detect", "", ""),
             "mtp-session" => mtp_session::run(arg(2)?),
             "mtp-get" => mtp("get", arg(2)?, arg(3)?),
-            "mtp-put" => mtp("put", arg(2)?, arg(3)?),
+            "mtp-put" | "mtp-mkdir" | "mtp-rename" | "mtp-delete" => Err("MTP writes require an admitted mtp-session; reopen the device in MyFM".into()),
             "devices" => devices(),
             "usage" => usage::scan(Path::new(arg(2)?)).map_err(ioerr),
             "usage-session" => usage_shared::session().map_err(ioerr),

@@ -16,6 +16,7 @@ use std::{
     },
     path::{Path, PathBuf},
     ptr::NonNull,
+    time::{Duration, Instant},
 };
 const ROOT: u32 = u32::MAX;
 const MAX_ROWS: usize = 1_000_000;
@@ -25,6 +26,16 @@ const MAX_COMMAND: usize = 128 * 1024;
 const OK: u32 = 0;
 const ERROR: u32 = 1;
 const LOST: u32 = 2;
+const PROGRESS: u32 = 3;
+const MAX_TICKETS: usize = 1024;
+const MAX_NAME: usize = 1024;
+#[repr(C)]
+struct ExpectedObject {
+    name: *const c_char,
+    size: u64,
+    mtime: i64,
+    folder: u32,
+}
 unsafe extern "C" {
     fn mtp_session_install_cancel();
     fn mtp_session_cancelled() -> i32;
@@ -38,6 +49,10 @@ unsafe extern "C" {
         fd: i32,
         name: *const c_char,
         size: u64,
+        expected_parent: u32,
+        expected: *const ExpectedObject,
+        progress: Option<extern "C" fn(*mut c_void, u64, u64) -> i32>,
+        progress_ctx: *mut c_void,
         emit: extern "C" fn(*mut c_void, *const c_char, u64, i64, u32, u32) -> i32,
         ctx: *mut c_void,
     ) -> i32;
@@ -90,8 +105,37 @@ extern "C" fn emit(
     rows.names.extend_from_slice(bytes);
     0
 }
+struct Progress<'a> {
+    id: u64,
+    out: &'a mut dyn Write,
+    last: Option<Instant>,
+    failed: bool,
+}
+extern "C" fn progress_emit(ctx: *mut c_void, sent: u64, total: u64) -> i32 {
+    let p = unsafe { &mut *ctx.cast::<Progress<'_>>() };
+    if p.failed { return 1; }
+    let now = Instant::now();
+    if p.last.is_some_and(|last| now.duration_since(last) < Duration::from_millis(100)) {
+        return i32::from(p.failed);
+    }
+    p.last = Some(now);
+    let mut frame = [0u8; 32];
+    frame[..8].copy_from_slice(&p.id.to_le_bytes());
+    frame[8..12].copy_from_slice(&PROGRESS.to_le_bytes());
+    frame[12..16].copy_from_slice(&16u32.to_le_bytes());
+    frame[16..24].copy_from_slice(&sent.to_le_bytes());
+    frame[24..].copy_from_slice(&total.to_le_bytes());
+    p.failed = p.out.write_all(&frame).and_then(|_| p.out.flush()).is_err();
+    i32::from(p.failed)
+}
 impl Device {
     fn request(
+        &self, storage: u32, parent: u32, op: u32, fd: i32,
+        name: Option<&CStr>, size: u64,
+    ) -> Result<Rows, (u32, String)> {
+        self.request_checked(storage, parent, op, fd, name, size, ROOT, None, None)
+    }
+    fn request_checked(
         &self,
         storage: u32,
         parent: u32,
@@ -99,8 +143,18 @@ impl Device {
         fd: i32,
         name: Option<&CStr>,
         size: u64,
+        expected_parent: u32,
+        expected: Option<&Receipt>,
+        mut progress: Option<&mut Progress<'_>>,
     ) -> Result<Rows, (u32, String)> {
         let mut rows = Rows::default();
+        let expected_name=expected.map(|r|CString::new(r.name.as_slice()))
+            .transpose().map_err(|_|rejected("Invalid MTP receipt filename"))?;
+        let native_expected=expected.zip(expected_name.as_ref()).map(|(r,n)|ExpectedObject{
+            name:n.as_ptr(),size:r.size,mtime:r.mtime,folder:u32::from(r.folder),
+        });
+        let progress_ctx = progress.as_deref_mut()
+            .map_or(std::ptr::null_mut(), |p| (p as *mut Progress<'_>).cast());
         let r = unsafe {
             mtp_session_request(
                 self.0.as_ptr(),
@@ -110,11 +164,15 @@ impl Device {
                 fd,
                 name.map_or(std::ptr::null(), CStr::as_ptr),
                 size,
+                expected_parent,
+                native_expected.as_ref().map_or(std::ptr::null(),|r|r as *const _),
+                progress.as_ref().map(|_| progress_emit as extern "C" fn(*mut c_void, u64, u64) -> i32),
+                progress_ctx,
                 emit,
                 (&mut rows as *mut Rows).cast(),
             )
         };
-        if r == -2 {
+        if r == -2 || progress.is_some_and(|p| p.failed) {
             return Err((
                 LOST,
                 "MTP device session lost or cancelled; reopen device from its root".into(),
@@ -125,6 +183,12 @@ impl Device {
                 ERROR,
                 "MTP directory exceeds bounded listing capacity".into(),
             ));
+        }
+        if r == -4 {
+            return Err(rejected("MTP storage is read-only for this operation"));
+        }
+        if r == -3 {
+            return Err(rejected("MTP folder is not empty; recursive deletion is not supported"));
         }
         if r != 0 {
             return Err((
@@ -152,6 +216,55 @@ fn invalid_sorted_ids(ids: &[u32]) -> bool {
     ids.first()==Some(&0) || ids.last()==Some(&ROOT)
         || ids.windows(2).any(|pair| pair[0]==pair[1])
 }
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Receipt {
+    storage: u32,
+    parent: u32,
+    id: u32,
+    size: u64,
+    mtime: i64,
+    folder: bool,
+    name: Vec<u8>,
+}
+impl Rows {
+    fn name(&self, e: &Entry) -> &[u8] {
+        &self.names[e.offset as usize..e.offset as usize + e.len as usize]
+    }
+    fn receipt(&self, storage: u32, parent: u32, id: u32) -> Option<Receipt> {
+        let e = self.entries.iter().find(|e| e.reserved == id)?;
+        let name = self.name(e);
+        if name.len() > MAX_NAME { return None; }
+        Some(Receipt {storage, parent, id, size:e.size, mtime:e.mtime,
+            folder:e.flags & 1 != 0, name:name.to_vec()})
+    }
+    fn verify_mutation_listing(&self) -> Result<(), (u32,String)> {
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(self.entries.len()).map_err(|_| rejected("MTP listing too large to verify safely"))?;
+        ids.extend(self.entries.iter().map(|e|e.reserved));
+        ids.sort_unstable();
+        if invalid_sorted_ids(&ids) { return Err(rejected("MTP listing contains ambiguous object IDs")); }
+        Ok(())
+    }
+    fn check_name(&self, name: &str, except: Option<u32>) -> Result<(), (u32,String)> {
+        for e in &self.entries {
+            if except == Some(e.reserved) {continue;}
+            let old = std::str::from_utf8(self.name(e))
+                .map_err(|_| rejected("MTP folder has invalid filename encoding; cannot safely check collision"))?;
+            if old.eq_ignore_ascii_case(name) || old.chars().flat_map(char::to_lowercase)
+                .eq(name.chars().flat_map(char::to_lowercase)) {
+                return Err(rejected("A file or folder with that name already exists on the device"));
+            }
+        }
+        Ok(())
+    }
+}
+fn basename(name:&str) -> Result<CString,(u32,String)> {
+    if name.is_empty() || name.len()>MAX_NAME || name=="." || name==".."
+        || name.chars().any(|c| c=='/' || c=='\\' || c.is_control()) {
+        return Err(rejected("Invalid MTP file or folder name"));
+    }
+    CString::new(name).map_err(|_| rejected("Invalid MTP file or folder name"))
+}
 #[derive(Default)]
 struct Admission {
     storages: Vec<u32>,
@@ -159,6 +272,9 @@ struct Admission {
     latest: Option<(u32, u32)>,
     folders: Vec<u32>,
     files: Vec<(u32, u64)>,
+    latest_rows: Option<Rows>,
+    tickets: HashMap<u64, Receipt>,
+    next_ticket: u64,
 }
 impl Admission {
     fn allowed_dir(&self, ids: &[u32]) -> bool {
@@ -194,9 +310,7 @@ impl Admission {
         }
     }
     fn update(&mut self, ids: &[u32], rows: &Rows) -> Result<(), (u32, String)> {
-        self.latest = None;
-        self.folders.clear();
-        self.files.clear();
+        self.invalidate_listing();
         if ids.len() == 2 {
             self.storages.clear();
             self.storages
@@ -205,10 +319,12 @@ impl Admission {
             if invalid_sorted_ids(&self.storages) {
                 self.storages.clear();
                 self.visited.clear();
+                self.tickets.clear();
                 return Err(rejected("MTP directory returned invalid or duplicate object handles"));
             }
             self.visited
                 .retain(|&(storage, _), _| self.storages.binary_search(&storage).is_ok());
+            self.tickets.retain(|_,r|self.storages.binary_search(&r.storage).is_ok());
             return Ok(());
         }
         let storage = ids[2];
@@ -273,6 +389,39 @@ impl Admission {
     fn allowed_put(&self, ids: &[u32]) -> bool {
         ids.len() >= 3 && self.allowed_dir(ids) && self.latest == Some((ids[2], Self::parent(ids)))
     }
+    fn invalidate_listing(&mut self) {
+        self.latest = None;
+        self.latest_rows = None;
+        self.folders.clear();
+        self.files.clear();
+    }
+    fn object(&self, ids: &[u32], ticket: Option<u64>) -> Option<Receipt> {
+        if ids.len()!=4 { return None; }
+        if let Some(ticket)=ticket {
+            let r=self.tickets.get(&ticket)?;
+            return (r.storage==ids[2] && r.id==ids[3]).then(||r.clone());
+        }
+        let (storage,parent)=self.latest?;
+        if storage!=ids[2] {return None;}
+        self.latest_rows.as_ref()?.receipt(storage,parent,ids[3])
+    }
+    fn pin(&mut self, ids:&[u32]) -> Result<u64,(u32,String)> {
+        let receipt=self.object(ids,None)
+            .ok_or_else(||rejected("Only objects in the current MTP folder can be pinned"))?;
+        if self.tickets.len()>=MAX_TICKETS {
+            return Err(rejected("MTP clipboard ticket limit reached; release old tickets or reopen the device"));
+        }
+        self.next_ticket=self.next_ticket.checked_add(1).ok_or_else(||rejected("MTP ticket counter exhausted"))?;
+        let ticket=self.next_ticket;
+        self.tickets.insert(ticket,receipt);
+        Ok(ticket)
+    }
+    fn forget_object(&mut self, receipt:&Receipt) {
+        self.tickets.retain(|_,r|r.storage!=receipt.storage||r.id!=receipt.id);
+        if receipt.folder {
+            self.visited.remove(&(receipt.storage,receipt.id));
+        }
+    }
 }
 struct Stage(PathBuf);
 impl Drop for Stage {
@@ -283,7 +432,7 @@ impl Drop for Stage {
 fn rejected(s: impl Into<String>) -> (u32, String) {
     (ERROR, s.into())
 }
-fn download(device: &Device, ids: &[u32], expected: u64, dest: &Path, stage: &Path) -> Result<(), (u32, String)> {
+fn download(device: &Device, ids: &[u32], expected: u64, dest: &Path, stage: &Path, receipt:Option<&Receipt>, progress: Option<&mut Progress<'_>>) -> Result<Option<String>, (u32, String)> {
     // Stage is a caller-tracked unique sibling so a killed worker cannot leave
     // a partial user-visible file. Neither local existing file is overwritten.
     let private = stage
@@ -314,7 +463,7 @@ fn download(device: &Device, ids: &[u32], expected: u64, dest: &Path, stage: &Pa
         .open(stage)
         .map_err(|e| rejected(e.to_string()))?;
     let stage = Stage(stage.to_path_buf());
-    device.request(ids[2], ids[3], 1, file.as_raw_fd(), None, 0)?;
+    device.request_checked(ids[2],ids[3],1,file.as_raw_fd(),None,0,receipt.map_or(ROOT,|r|r.parent),receipt,progress)?;
     let actual = file.metadata().map_err(|e| rejected(e.to_string()))?.len();
     // libmtp permits partially populated metadata (zero), and PTP's 32-bit
     // maximum is also the large-object size placeholder. Preserve those
@@ -326,16 +475,44 @@ fn download(device: &Device, ids: &[u32], expected: u64, dest: &Path, stage: &Pa
             "MTP download size changed or is incomplete (expected {expected}, received {actual} bytes); refresh the device folder"
         )));
     }
-    drop(file);
-    super::archive::publish(&stage.0, dest).map_err(rejected)
+    let known_size=expected!=0 && expected!=u32::MAX as u64 && expected!=u64::MAX;
+    // A ticket get can be used by a cut operation. Only issue a deletion
+    // receipt after a known-size file is durably published, and only for
+    // the exact opened inode. Unknown metadata remains copy-only.
+    let durable=receipt.is_some() && known_size;
+    if durable {file.sync_all().map_err(|e|rejected(e.to_string()))?;}
+    super::archive::publish(&stage.0, dest).map_err(rejected)?;
+    if !durable {return Ok(None);}
+    let parent=dest.parent().ok_or_else(||rejected("Missing destination parent"))?;
+    File::open(parent).and_then(|d|d.sync_all()).map_err(|e|rejected(e.to_string()))?;
+    let original=file.metadata().map_err(|e|rejected(e.to_string()))?;
+    let current=fs::symlink_metadata(dest).map_err(|e|rejected(e.to_string()))?;
+    let identity=|m:&fs::Metadata|(m.dev(),m.ino(),m.ctime(),m.ctime_nsec(),m.size(),m.mode());
+    if !current.is_file()||identity(&original)!=identity(&current)||current.size()!=expected {
+        return Err(rejected("Published download changed; do not remove the MTP source"));
+    }
+    let (dev,ino,ctime,nsec,size,mode)=identity(&current);
+    Ok(Some(format!("{dev}:{ino}:{ctime}:{nsec}:{size}:{mode}")))
 }
-fn upload(device: &Device, ids: &[u32], path: &Path) -> Result<(), (u32, String)> {
-    let name = CString::new(
-        path.file_name()
-            .ok_or_else(|| rejected("Invalid upload path"))?
-            .as_bytes(),
-    )
-    .map_err(|_| rejected("Invalid upload name"))?;
+fn fresh_listing(device:&Device, storage:u32, parent:u32)->Result<Rows,(u32,String)> {
+    let rows=device.request(storage,parent,0,-1,None,0)?;
+    rows.verify_mutation_listing()?;
+    Ok(rows)
+}
+fn validate_receipt(device:&Device, receipt:&Receipt)->Result<Rows,(u32,String)> {
+    let rows=fresh_listing(device,receipt.storage,receipt.parent)?;
+    if rows.receipt(receipt.storage,receipt.parent,receipt.id).as_ref()!=Some(receipt) {
+        return Err(rejected("MTP object changed or disappeared; refresh the source folder"));
+    }
+    Ok(rows)
+}
+fn folder_parent(ids:&[u32])->u32 {
+    if ids.len()>4 { ids[ids.len()-2] } else { ROOT }
+}
+fn upload(device: &Device, ids: &[u32], path: &Path, progress:Option<&mut Progress<'_>>, attempted:&mut bool) -> Result<(), (u32, String)> {
+    if !path.is_absolute(){return Err(rejected("Upload source must be an absolute local path"));}
+    let name_str=path.file_name().and_then(|n|n.to_str()).ok_or_else(||rejected("Invalid upload path"))?;
+    let name=basename(name_str)?;
     // Inspect and pin a regular inode before opening for I/O. O_NONBLOCK
     // alone does not make a device-node open safe; retain no-symlink policy.
     let pinned = OpenOptions::new()
@@ -350,14 +527,25 @@ fn upload(device: &Device, ids: &[u32], path: &Path) -> Result<(), (u32, String)
     let file = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
         .map_err(|e| rejected(e.to_string()))?;
     drop(pinned);
-    device.request(
-        ids[2],
-        Admission::parent(ids),
-        2,
-        file.as_raw_fd(),
-        Some(&name),
-        metadata.len(),
-    )?;
+    let parent=Admission::parent(ids);
+    fresh_listing(device,ids[2],parent)?.check_name(name_str,None)?;
+    *attempted=true;
+    let created=device.request_checked(ids[2],parent,2,file.as_raw_fd(),Some(&name),metadata.len(),folder_parent(ids),None,progress)?;
+    let new_id=created.entries.first().filter(|_|created.entries.len()==1)
+        .map(|e|e.reserved).ok_or_else(||rejected("Device did not report the new upload's object ID; refresh before retrying"))?;
+    // A successful upload must create exactly one matching object with the
+    // returned handle and advertised byte length. Never delete an uncertain
+    // or partial object.
+    let returned=fresh_listing(device,ids[2],parent)?;
+    let mut found=returned.entries.iter().filter(|e| returned.name(e)==name_str.as_bytes());
+    if !found.next().is_some_and(|e|e.reserved==new_id && e.flags&1==0 && e.size==metadata.len()) || found.next().is_some() {
+        return Err(rejected("Upload may have completed, but the device did not confirm its exact size; refresh before retrying"));
+    }
+    let after=file.metadata().map_err(|e|rejected(e.to_string()))?;
+    if (after.len(),after.mtime(),after.mtime_nsec(),after.ctime(),after.ctime_nsec())
+       !=(metadata.len(),metadata.mtime(),metadata.mtime_nsec(),metadata.ctime(),metadata.ctime_nsec()){
+        return Err(rejected("Local file changed during upload; device copy may be incomplete, refresh before retrying"));
+    }
     Ok(())
 }
 fn response(
@@ -414,8 +602,13 @@ pub fn run(mount: &str) -> Result<(), String> {
         return Ok(());
     };
     let device = Device(device);
-    response(&mut out, 0, OK, b"", None).map_err(|e| e.to_string())?;
-    let mut admission = Admission::default();
+    // Do not let a numeric ticket from a previous USB worker accidentally
+    // match one in a newly opened session. Keep integers exactly representable
+    // in Qt JSON while still using a fresh random 52-bit starting point.
+    let mut nonce=[0u8;8];
+    File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut nonce)).map_err(|e|e.to_string())?;
+    let mut admission = Admission {next_ticket:u64::from_ne_bytes(nonce)&((1u64<<52)-1),..Admission::default()};
+    response(&mut out,0,OK,b"",None).map_err(|e|e.to_string())?;
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut line = Vec::new();
@@ -439,53 +632,95 @@ pub fn run(mount: &str) -> Result<(), String> {
             .ok_or("Missing request id")?;
         let uri = request["uri"].as_str().unwrap_or("");
         let op = request["op"].as_str().unwrap_or("");
-        let result = (|| -> Result<Option<Rows>, (u32, String)> {
+        enum Reply { Empty, Rows(Rows), Ticket(u64), Identity(String) }
+        let result = (|| -> Result<Reply, (u32, String)> {
             let ids = location(uri)
                 .filter(|v| v[..2] == endpoint)
                 .ok_or_else(|| rejected("MTP request belongs to a different or invalid session"))?;
+            let ticket=match request.get("ticket") {
+                None|Some(Value::Null)=>None,
+                Some(value)=>Some(value.as_u64().or_else(||value.as_str()?.parse().ok())
+                    .filter(|&i|i!=0).ok_or_else(||rejected("Invalid MTP ticket"))?),
+            };
+            let path=request["path"].as_str().unwrap_or("");
+            let wants_progress=request["progress"].as_bool()==Some(true);
             match op {
                 "scan" if admission.allowed_dir(&ids) => {
                     let rows = match device.request(
                         *ids.get(2).unwrap_or(&0),
-                        Admission::parent(&ids),
-                        0,
-                        -1,
-                        None,
-                        0,
+                        Admission::parent(&ids), 0, -1, None, 0,
                     ) {
                         Ok(rows) => rows,
                         Err(error) => {
-                            // Failed refresh of the very listing from which
-                            // transfers are admitted makes those receipts stale.
-                            if ids.len()==2 || admission.latest==Some((ids[2],Admission::parent(&ids))) {
-                                admission.latest=None;
-                                admission.folders.clear();
-                                admission.files.clear();
+                            if ids.len()==2 {
+                                admission.storages.clear();
+                                admission.visited.clear();
+                                admission.tickets.clear();
+                                admission.invalidate_listing();
+                            } else if admission.latest==Some((ids[2],Admission::parent(&ids))) {
+                                admission.invalidate_listing();
                             }
                             return Err(error);
                         }
                     };
                     admission.update(&ids, &rows)?;
-                    Ok(Some(rows))
+                    Ok(Reply::Rows(rows))
+                }
+                "pin" => Ok(Reply::Ticket(admission.pin(&ids)?)),
+                "unpin" => {
+                    let token=ticket.ok_or_else(||rejected("Missing MTP ticket"))?;
+                    admission.object(&ids,Some(token)).ok_or_else(||rejected("Unknown or stale MTP ticket"))?;
+                    admission.tickets.remove(&token);
+                    Ok(Reply::Empty)
                 }
                 "get" => {
-                    let expected=admission.admitted_size(&ids).ok_or_else(|| rejected("MTP file not admitted in this session; open its folder again"))?;
-                    download(
-                        &device,
-                        &ids,
-                        expected,
-                        Path::new(request["path"].as_str().unwrap_or("")),
-                        Path::new(request["stage"].as_str().unwrap_or("")),
-                    )?;
-                    Ok(None)
+                    let receipt=if ticket.is_some() {
+                        let receipt=admission.object(&ids,ticket).filter(|r|!r.folder)
+                            .ok_or_else(||rejected("Unknown or stale MTP file ticket"))?;
+                        validate_receipt(&device,&receipt)?;
+                        Some(receipt)
+                    } else {None};
+                    let expected=match receipt.as_ref() {
+                        Some(r)=>r.size,
+                        None=>admission.admitted_size(&ids).ok_or_else(||rejected("MTP file not admitted in this session; open its folder again"))?,
+                    };
+                    let mut progress=Progress{id,out:&mut out,last:None,failed:false};
+                    let identity=download(&device,&ids,expected,Path::new(path),
+                        Path::new(request["stage"].as_str().unwrap_or("")),receipt.as_ref(),
+                        wants_progress.then_some(&mut progress))?;
+                    Ok(identity.map_or(Reply::Empty,Reply::Identity))
                 }
                 "put" if admission.allowed_put(&ids) => {
-                    upload(
-                        &device,
-                        &ids,
-                        Path::new(request["path"].as_str().unwrap_or("")),
-                    )?;
-                    Ok(None)
+                    let mut progress=Progress{id,out:&mut out,last:None,failed:false};
+                    let mut attempted=false;
+                    let result=upload(&device,&ids,Path::new(path),wants_progress.then_some(&mut progress),&mut attempted);
+                    if attempted {admission.invalidate_listing();}
+                    result?;
+                    Ok(Reply::Empty)
+                }
+                "mkdir" if admission.allowed_put(&ids) => {
+                    let name=basename(path)?;
+                    let parent=Admission::parent(&ids);
+                    fresh_listing(&device,ids[2],parent)?.check_name(path,None)?;
+                    admission.invalidate_listing();
+                    device.request_checked(ids[2],parent,3,-1,Some(&name),0,folder_parent(&ids),None,None)?;
+                    Ok(Reply::Empty)
+                }
+                "rename"|"delete" => {
+                    let receipt=admission.object(&ids,ticket).ok_or_else(||rejected("MTP object not admitted in this session; open its folder again"))?;
+                    let listing=validate_receipt(&device,&receipt)?;
+                    let name=if op=="rename" {
+                        let name=basename(path)?;
+                        listing.check_name(path,Some(receipt.id))?;
+                        if receipt.name==path.as_bytes() {return Ok(Reply::Empty);}
+                        Some(name)
+                    }else {None};
+                    // Invalidate source leases before the write: even a
+                    // failed result may leave an ambiguous device state.
+                    admission.forget_object(&receipt);
+                    admission.invalidate_listing();
+                    device.request_checked(receipt.storage,receipt.id,if op=="rename"{4}else{5},-1,name.as_deref(),0,receipt.parent,Some(&receipt),None)?;
+                    Ok(Reply::Empty)
                 }
                 _ => Err(rejected(
                     "MTP object not admitted in this session; open its device/folder again",
@@ -493,17 +728,19 @@ pub fn run(mount: &str) -> Result<(), String> {
             }
         })();
         match result {
-            Ok(rows) => response(&mut out, id, OK, b"", rows.as_ref()),
+            Ok(Reply::Rows(rows)) => {
+                response(&mut out,id,OK,b"",Some(&rows)).map_err(|e|e.to_string())?;
+                if admission.latest.is_some(){admission.latest_rows=Some(rows);}
+            }
+            Ok(Reply::Ticket(ticket)) => response(&mut out,id,OK,ticket.to_string().as_bytes(),None).map_err(|e|e.to_string())?,
+            Ok(Reply::Identity(identity)) => response(&mut out,id,OK,identity.as_bytes(),None).map_err(|e|e.to_string())?,
+            Ok(Reply::Empty) => response(&mut out,id,OK,b"",None).map_err(|e|e.to_string())?,
             Err((status, message)) => {
                 response(&mut out, id, status, message.as_bytes(), None)
                     .map_err(|e| e.to_string())?;
-                if status == LOST {
-                    break;
-                }
-                continue;
+                if status == LOST {break;}
             }
         }
-        .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
