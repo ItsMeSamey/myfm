@@ -18,8 +18,10 @@ use std::{
 
 const EOF: i32 = 1;
 const WARN: i32 = -20;
-// libarchive public ARCHIVE_FORMAT_RAW value.
+// libarchive public format and filter values.
 const FORMAT_RAW: i32 = 0x90000;
+const FORMAT_EMPTY: i32 = 0x60000;
+const FILTER_NONE: i32 = 0;
 const BLOCK: usize = 64 * 1024;
 const MAX_DEPTH: usize = 8;
 const MAX_NESTED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -62,6 +64,8 @@ unsafe extern "C" {
     fn archive_read_free(a: *mut c_void) -> i32;
     fn archive_read_next_header(a: *mut c_void, e: *mut *mut c_void) -> i32;
     fn archive_format(a: *mut c_void) -> i32;
+    fn archive_filter_count(a: *mut c_void) -> i32;
+    fn archive_filter_code(a: *mut c_void, index: i32) -> i32;
     fn archive_read_data(a: *mut c_void, b: *mut c_void, len: usize) -> isize;
     fn archive_error_string(a: *mut c_void) -> *const c_char;
     fn archive_entry_pathname(e: *mut c_void) -> *const c_char;
@@ -306,17 +310,35 @@ impl Reader {
         }
         Ok(r)
     }
+    fn validate_raw_format(&self) -> Result<(), String> {
+        // Only raw-enabled readers need this check, once format bidding is
+        // complete. Do not add a per-entry FFI call to normal listings.
+        if self.raw.is_none() || self.seen != 0 { return Ok(()); }
+        // RAW is a catch-all bidder, not proof that the input is a
+        // compressed file. Require an actual libarchive filter for raw
+        // streams, including an empty stream selected by its filename.
+        let format = unsafe { archive_format(self.a) };
+        if format == FORMAT_RAW || format == FORMAT_EMPTY {
+            let filters = unsafe { archive_filter_count(self.a) };
+            if !(0..filters).any(|index| unsafe { archive_filter_code(self.a, index) } > FILTER_NONE) {
+                return Err("Archive has no recognized compression filter".into());
+            }
+        }
+        Ok(())
+    }
     fn next(&mut self) -> Result<Option<Header>, String> {
         loop {
             check_cancel()?;
             let mut e = ptr::null_mut();
             let status = unsafe { archive_read_next_header(self.a, &mut e) };
             if status == EOF {
+                self.validate_raw_format()?;
                 return Ok(None);
             }
             if status != 0 || e.is_null() {
                 return Err(self.error("Cannot read archive entry"));
             }
+            self.validate_raw_format()?;
             self.seen += 1;
             if self.seen > MAX_MEMBERS {
                 return Err("Archive entry limit reached".into());
@@ -445,15 +467,25 @@ pub fn locate(root: &str, tail: &str) -> Result<(), String> {
     let mut remaining = if tail.is_empty() { String::new() } else {
         safe_name(tail).ok_or("Invalid archive path")?
     };
+    if remaining.is_empty() {
+        let mut r = reader(&loc)?;
+        while r.next()?.is_some() {}
+        r.finish()?;
+    }
     while !remaining.is_empty() {
         let mut r = reader(&loc)?;
         let mut regular = None::<String>;
         let mut directory = false;
+        let mut explicit_directory = false;
         while let Some(h) = r.next()? {
             if h.regular && (h.path == remaining || below(&remaining, &h.path)) {
                 if regular.is_some() { return Err("Conflicting archive path".into()); }
                 regular = Some(h.path);
-            } else if (h.dir && h.path == remaining) || below(&h.path, &remaining) {
+            } else if h.dir && h.path == remaining {
+                if explicit_directory { return Err("Duplicate archive directory".into()); }
+                explicit_directory = true;
+                directory = true;
+            } else if below(&h.path, &remaining) {
                 directory = true;
             }
         }

@@ -66,6 +66,32 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='archive-') as tmp:
  assert not (d/'fifo-member').exists() and not (d/'fifo-extract').exists()
  regular_link=d/'regular-link.zip';regular_link.symlink_to(safe)
  assert scan(uri(regular_link))==scan(uri(safe))
+ # A raw bidder accepts any bytes; a compression suffix alone is not
+ # evidence of a recognized compressed stream. Reject fake local and
+ # nested archives before listing, preview or edited-location resolution.
+ for suffix in ('.gz','.xz','.bz2','.zst'):
+  fake=d/('fake'+suffix);fake.write_bytes(b'ordinary uncompressed text')
+  for args in (('scan',uri(fake)),('archive-locate',uri(fake),''),('archive-member',uri(fake,'fake'),d/('fake-out'+suffix))):
+   assert command(*args,check=False).returncode!=0,args
+  assert not (d/('fake-out'+suffix)).exists()
+ empty_fake=d/'empty-fake.gz';empty_fake.write_bytes(b'')
+ assert command('scan',uri(empty_fake),check=False).returncode!=0
+ fake_nested=d/'raw-bids.zip'
+ with zipfile.ZipFile(fake_nested,'w') as z:
+  z.writestr('fake.gz','ordinary uncompressed text')
+  z.writestr('real.gz',gzip.compress(b'legitimate nested stream'))
+ for locator in ('fake.gz','fake.gz/fake'):
+  assert command('archive-locate',uri(fake_nested),locator,check=False).returncode!=0
+ assert command('scan',uri(fake_nested,'fake.gz')+'!/',check=False).returncode!=0
+ real_nested=uri(fake_nested,'real.gz')+'!/'
+ assert command('archive-locate',uri(fake_nested),'real.gz').stdout.decode()==real_nested
+ assert set(scan(real_nested))=={'real'}
+ out=d/'real-nested';command('archive-member',real_nested+enc('real'),out);assert out.read_bytes()==b'legitimate nested stream'
+ # Duplicate explicit directories are invalid at an edited destination,
+ # not only when a subsequent scan attempts to show that directory.
+ dup_dir=d/'duplicate-directory.zip'
+ with zipfile.ZipFile(dup_dir,'w') as z:z.writestr('folder/','');z.writestr('folder/','')
+ assert command('archive-locate',uri(dup_dir),'folder',check=False).returncode!=0
  # A plain compressed stream's synthesized name must be a safe ordinary
  # child, and actual tar metadata must not depend on filename extension.
  for name in ('.gz','..gz','...gz'):
