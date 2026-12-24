@@ -265,9 +265,9 @@ try:
             fmkey="source" if outgoing else "target"
             specs=((fmid,fmready,(fmkey,"transit") if recover else (fmkey,)),
                    (extid,peerready,("point",)))
-            rects,points=settled_geometry(specs)
-            a,b=points[fmid,fmkey],points[extid,"point"]
-            transit=points[fmid,"transit"] if recover else None
+            rects,mapped_points=settled_geometry(specs)
+            a,b=mapped_points[fmid,fmkey],mapped_points[extid,"point"]
+            transit=mapped_points[fmid,"transit"] if recover else None
             print(f"NATIVE_GEOMETRY {tag} {rects} source={a if outgoing else b} target={b if outgoing else a} transit={transit}",flush=True)
             drag(a if outgoing else b,b if outgoing else a,action,transit,rects,specs,source_id,target_id)
             r=wait(lambda:readjson(result),f"{tag} external actual drop/drag-exec")
