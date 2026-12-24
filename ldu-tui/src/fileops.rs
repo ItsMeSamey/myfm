@@ -15,7 +15,7 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -170,6 +170,9 @@ pub enum Job {
 }
 #[derive(Debug)]
 pub enum Event {
+    RootReady {
+        result: Result<(u64, u64), String>,
+    },
     Preview {
         request: u64,
         result: Result<Preview, String>,
@@ -188,10 +191,25 @@ struct Shared {
     stop: AtomicBool,
     active: Mutex<Option<Arc<DeleteControl>>>,
     wake: File,
-    anchor: Arc<Anchor>,
+    root: PathBuf,
+    anchor: OnceLock<Result<Arc<Anchor>, String>>,
     events: mpsc::SyncSender<Event>,
 }
 impl Shared {
+    fn anchor(&self) -> Result<&Arc<Anchor>, String> {
+        match self.anchor.get_or_init(|| {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&self.root)
+                .map_err(|e| e.to_string())?;
+            let identity = Identity::of(&file.metadata().map_err(|e| e.to_string())?);
+            Ok(Arc::new(Anchor { file, identity }))
+        }) {
+            Ok(anchor) => Ok(anchor),
+            Err(error) => Err(error.clone()),
+        }
+    }
     fn publish(&self, event: Event) -> bool {
         if self.stop.load(Ordering::Acquire) || self.events.send(event).is_err() {
             return false;
@@ -210,14 +228,10 @@ pub struct FileOps {
 }
 impl FileOps {
     /// Must be initialized with the same root selected for the usage session.
-    /// This one non-recursive open happens before work is scheduled; worker
-    /// threads subsequently use this inode, never an ambient pathname root.
+    /// Worker initialization opens the root exactly once, never blocking the
+    /// TUI on a slow filesystem. RootReady publishes observed identity before
+    /// the UI may enable actions; compare it against usage Session Begin.
     pub fn new(root: PathBuf) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(root)?;
-        let identity = Identity::of(&file.metadata()?);
         let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
@@ -230,19 +244,20 @@ impl FileOps {
             stop: AtomicBool::new(false),
             active: Mutex::new(None),
             wake,
-            anchor: Arc::new(Anchor { file, identity }),
+            root,
+            anchor: OnceLock::new(),
             events: event_tx,
         });
         // Separate preview from confirmed actions: a blocked regular file
         // read (e.g. a network filesystem) cannot strand deletion admission.
-        for (name, rx) in [
-            ("ldu-preview", preview_rx),
-            ("ldu-file-actions", actions_rx),
+        for (name, rx, announce_root) in [
+            ("ldu-preview", preview_rx, false),
+            ("ldu-file-actions", actions_rx, true),
         ] {
             let state = Arc::clone(&shared);
             thread::Builder::new()
                 .name(name.into())
-                .spawn(move || worker(state, rx))?;
+                .spawn(move || worker(state, rx, announce_root))?;
         }
         Ok(Self {
             preview,
@@ -251,11 +266,9 @@ impl FileOps {
             shared,
         })
     }
-    pub fn root_identity(&self) -> (u64, u64) {
-        (
-            self.shared.anchor.identity.dev,
-            self.shared.anchor.identity.ino,
-        )
+    pub fn root_identity(&self) -> Option<(u64, u64)> {
+        let anchor = self.shared.anchor.get()?.as_ref().ok()?;
+        Some((anchor.identity.dev, anchor.identity.ino))
     }
     pub fn try_send(&self, job: Job) -> Result<(), mpsc::TrySendError<Job>> {
         match job {
@@ -303,7 +316,20 @@ impl Drop for FileOps {
         // workers trying to publish. Do not join a blocked filesystem syscall.
     }
 }
-fn worker(shared: Arc<Shared>, rx: mpsc::Receiver<Job>) {
+fn worker(shared: Arc<Shared>, rx: mpsc::Receiver<Job>, announce_root: bool) {
+    let anchor = shared.anchor().cloned();
+    if announce_root {
+        let result = anchor
+            .as_ref()
+            .map(|a| (a.identity.dev, a.identity.ino))
+            .map_err(Clone::clone);
+        if !shared.publish(Event::RootReady { result }) {
+            return;
+        }
+    }
+    let Ok(anchor) = anchor else {
+        return;
+    };
     while let Ok(job) = rx.recv() {
         if shared.stop.load(Ordering::Acquire) {
             break;
@@ -311,18 +337,18 @@ fn worker(shared: Arc<Shared>, rx: mpsc::Receiver<Job>) {
         let event = match job {
             Job::Preview { request, target } => Event::Preview {
                 request,
-                result: preview(&shared.anchor, &target, &shared.stop),
+                result: preview(&anchor, &target, &shared.stop),
             },
             Job::Capture { request, targets } => Event::Captured {
                 request,
-                result: capture_all(&shared.anchor, targets, &shared.stop),
+                result: capture_all(&anchor, targets, &shared.stop),
             },
             Job::Delete { confirmed, control } => {
                 *shared.active.lock().unwrap_or_else(|p| p.into_inner()) =
                     Some(Arc::clone(&control));
                 let node = confirmed.node;
                 let path = confirmed.path.clone();
-                let result = delete(&shared.anchor, confirmed, &control, &shared.stop);
+                let result = delete(&anchor, confirmed, &control, &shared.stop);
                 *shared.active.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 Event::Deleted { node, path, result }
             }
@@ -781,13 +807,13 @@ mod tests {
         }
     }
     fn capture(ops: &FileOps, target: Target) -> Confirmed {
-        capture_all(&ops.shared.anchor, vec![target], &ops.shared.stop)
+        capture_all(ops.shared.anchor().unwrap(), vec![target], &ops.shared.stop)
             .unwrap()
             .pop()
             .unwrap()
     }
     fn remove(ops: &FileOps, c: Confirmed, control: &DeleteControl) -> Result<(), DeleteFailure> {
-        delete(&ops.shared.anchor, c, control, &ops.shared.stop)
+        delete(ops.shared.anchor().unwrap(), c, control, &ops.shared.stop)
     }
     #[test]
     fn confirmation_rejects_stale_row_and_replacement_after_capture() {
@@ -798,7 +824,7 @@ mod tests {
         let confirmed = capture(&ops, f.target(1, "a"));
         fs::rename(f.root.join("a"), f.root.join("original")).unwrap();
         fs::write(f.root.join("a"), "replacement").unwrap();
-        assert!(capture_all(&ops.shared.anchor, vec![stale], &ops.shared.stop).is_err());
+        assert!(capture_all(ops.shared.anchor().unwrap(), vec![stale], &ops.shared.stop).is_err());
         let result = remove(&ops, confirmed, &DeleteControl::default()).unwrap_err();
         assert_eq!(result.removed, 0);
         assert_eq!(fs::read_to_string(f.root.join("a")).unwrap(), "replacement");
@@ -832,7 +858,7 @@ mod tests {
         let ops = f.ops();
         assert!(
             capture_all(
-                &ops.shared.anchor,
+                ops.shared.anchor().unwrap(),
                 vec![f.target(1, "link/keep")],
                 &ops.shared.stop
             )
@@ -840,7 +866,7 @@ mod tests {
         );
         let target = f.target(2, "link");
         assert_eq!(
-            preview(&ops.shared.anchor, &target, &ops.shared.stop)
+            preview(ops.shared.anchor().unwrap(), &target, &ops.shared.stop)
                 .unwrap()
                 .kind,
             PreviewKind::Symlink
@@ -855,7 +881,7 @@ mod tests {
             dev: 0,
             ino: 0,
         };
-        assert!(capture_all(&ops.shared.anchor, vec![root], &ops.shared.stop).is_err());
+        assert!(capture_all(ops.shared.anchor().unwrap(), vec![root], &ops.shared.stop).is_err());
     }
     #[test]
     fn cancellation_and_cross_root_confirmation_do_not_delete() {
@@ -885,7 +911,7 @@ mod tests {
         let ops = f.ops();
         assert!(
             capture_all(
-                &ops.shared.anchor,
+                ops.shared.anchor().unwrap(),
                 vec![f.target(1, "dir"), f.target(2, "dir/a")],
                 &ops.shared.stop
             )
@@ -893,7 +919,7 @@ mod tests {
         );
         assert!(
             capture_all(
-                &ops.shared.anchor,
+                ops.shared.anchor().unwrap(),
                 vec![f.target(1, "dir"), f.target(3, "dir")],
                 &ops.shared.stop
             )
@@ -903,7 +929,7 @@ mod tests {
         wrong.ino = wrong.ino.wrapping_add(1);
         assert!(
             capture_all(
-                &ops.shared.anchor,
+                ops.shared.anchor().unwrap(),
                 vec![f.target(1, "dir"), wrong],
                 &ops.shared.stop
             )
@@ -919,15 +945,24 @@ mod tests {
         bytes.extend_from_slice("érest".as_bytes());
         fs::write(f.root.join("a"), bytes).unwrap();
         let ops = f.ops();
-        let preview = preview(&ops.shared.anchor, &f.target(1, "a"), &ops.shared.stop).unwrap();
+        let preview = preview(
+            ops.shared.anchor().unwrap(),
+            &f.target(1, "a"),
+            &ops.shared.stop,
+        )
+        .unwrap();
         assert_eq!(preview.kind, PreviewKind::Text);
         assert!(!preview.text.contains('\x1b'));
         assert!(preview.text.starts_with("\\u{1b}["));
         assert!(preview.text.contains("Preview truncated"));
         assert!(!preview.text.contains("rest"));
         fs::write(f.root.join("bin"), [0, 1, 2, 3]).unwrap();
-        let bin =
-            super::preview(&ops.shared.anchor, &f.target(2, "bin"), &ops.shared.stop).unwrap();
+        let bin = super::preview(
+            ops.shared.anchor().unwrap(),
+            &f.target(2, "bin"),
+            &ops.shared.stop,
+        )
+        .unwrap();
         assert_eq!(bin.kind, PreviewKind::Binary);
     }
     #[test]
@@ -935,6 +970,26 @@ mod tests {
         let info=b"1 0 0:1 / /mnt/a\\040b/child rw - ext4 none rw\n2 0 0:1 / /mnt/other rw - ext4 none rw\n";
         assert!(contains_mount(Path::new("/mnt/a b"), info));
         assert!(!contains_mount(Path::new("/mnt/a"), info));
+    }
+    #[test]
+    fn missing_root_reports_async_failure_without_enabling_actions() {
+        let fixture = Fixture::new();
+        let ops = FileOps::new(fixture.path.join("missing-root")).unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            match ops.try_recv() {
+                Ok(Event::RootReady { result }) => {
+                    assert!(result.is_err());
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) if Instant::now() < until => {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                other => panic!("unexpected root reply: {other:?}"),
+            }
+        }
+        assert!(ops.root_identity().is_none());
+        ops.drain_wake().unwrap();
     }
     #[test]
     fn bounded_worker_preview_publishes_request_and_wakeup() {
@@ -949,6 +1004,9 @@ mod tests {
         let until = Instant::now() + Duration::from_secs(3);
         loop {
             match ops.try_recv() {
+                Ok(Event::RootReady { result }) => {
+                    assert_eq!(result.unwrap(), ops.root_identity().unwrap());
+                }
                 Ok(Event::Preview { request, result }) => {
                     assert_eq!(request, 42);
                     assert_eq!(result.unwrap().text, "hello");
