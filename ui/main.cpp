@@ -997,16 +997,27 @@ class Window:public QMainWindow{
    chrome.setColor(group,QPalette::Mid,surfaceMix(nav,ink,.16));
    places.setColor(group,QPalette::Window,panel);places.setColor(group,QPalette::Base,panel);
    places.setColor(group,QPalette::Text,native.color(group,QPalette::WindowText));
+   places.setColor(group,QPalette::WindowText,native.color(group,QPalette::WindowText));
   }
   auto apply=[&](QWidget*w,const QPalette&local,QString selector,QPalette::ColorRole surface){
    if(!w)return;
-   if(w->palette()!=local.resolve(native))w->setPalette(local);
+   const auto resolved=local.resolve(native);
+   if(w!=side&&w->palette()!=resolved)w->setPalette(local);
    // QApplication's QSS palette() brushes are resolved before an individual
    // widget receives its role overrides. Publish only this live derived
    // background locally so the viewport and chrome actually paint those roles.
    // Compare first: ordinary focus/paint/layout never repolishes unchanged CSS.
    const auto color=local.color(w->palette().currentColorGroup(),surface);
    auto sheet=selector+"{background-color:"+color.name(QColor::HexRgb)+";}";
+   if(w==side){
+    // The stylesheet polish also caches foreground brushes. Refresh the
+    // concrete system-derived sidebar ink along with its surface so old
+    // dark/light text cannot survive a full application repolish.
+    const auto group=w->palette().currentColorGroup();
+    const auto ink=local.color(group,QPalette::Text).name(QColor::HexRgb);
+    const auto disabled=local.color(QPalette::Disabled,QPalette::Text).name(QColor::HexRgb);
+    sheet+=selector+"{color:"+ink+";}"+selector+":disabled{color:"+disabled+";}";
+   }
    if(w==navigationToolbar||w==tabStrip){
     const auto group=w->palette().currentColorGroup();const auto ink=native.color(group,QPalette::WindowText);
     const auto hover=surfaceMix(color,ink,.09).name(QColor::HexRgb),pressed=surfaceMix(color,ink,.17).name(QColor::HexRgb);
@@ -1017,12 +1028,16 @@ class Window:public QMainWindow{
     if(w==tabStrip)sheet+=selector+" QTabBar::tab:hover:!selected{background:"+hover+";}";
    }
    if(w->styleSheet()!=sheet)w->setStyleSheet(sheet);
+   // A stylesheet repolish restores its saved pre-polish palette. Publish
+   // the newly resolved roles afterwards, including inactive/disabled ink.
+   if(w==side&&w->palette()!=resolved)w->setPalette(resolved);
   };
   apply(navigationToolbar,chrome,"QToolBar#navigationToolbar",QPalette::Button);
   apply(tabStrip,chrome,"QWidget#tabStrip",QPalette::Window);
   apply(side,places,"QTreeWidget#placesSidebar",QPalette::Window);
   if(side){
-   if(side->viewport()->palette()!=places.resolve(native))side->viewport()->setPalette(places);
+   const auto resolved=places.resolve(native);
+   if(side->viewport()->palette()!=resolved)side->viewport()->setPalette(resolved);
    side->viewport()->setAutoFillBackground(true);
   }
  }
@@ -2625,11 +2640,11 @@ if(app.arguments().contains("--system-palette-test"))QTimer::singleShot(400,&w,[
   const auto p=qApp->palette();const auto window=dark?QColor(29,32,35):QColor(228,231,233),base=dark?QColor(18,20,22):QColor(246,248,250),ink=dark?QColor(243,241,239):QColor(26,29,31);
   const QString expected=dark?"breeze-dark":"breeze";bool icon=true;
   if(QFileInfo("/usr/share/icons/"+expected+"/index.theme").isFile())icon=QIcon::themeName()==expected;
-  const bool ok=p.color(QPalette::Window)==window&&p.color(QPalette::WindowText)==ink&&p.color(QPalette::Base)==base&&grid->palette().color(QPalette::Base)==base&&side->palette().color(QPalette::Text)==ink&&icon;
-  if(!ok)fprintf(stderr,"SYSTEM_PALETTE mismatch dark=%d window=%s/%s text=%s/%s base=%s/%s grid=%s sidebar=%s icon=%s/%s expectedIconAvailable=%d\n",
+  const bool ok=p.color(QPalette::Window)==window&&p.color(QPalette::WindowText)==ink&&p.color(QPalette::Base)==base&&grid->palette().color(QPalette::Base)==base&&side->palette().color(QPalette::Text)==ink&&side->viewport()->palette().color(QPalette::Text)==ink&&icon;
+  if(!ok)fprintf(stderr,"SYSTEM_PALETTE mismatch dark=%d window=%s/%s text=%s/%s base=%s/%s grid=%s sidebar=%s viewport=%s icon=%s/%s expectedIconAvailable=%d\n",
    int(dark),qPrintable(p.color(QPalette::Window).name()),qPrintable(window.name()),qPrintable(p.color(QPalette::WindowText).name()),qPrintable(ink.name()),
    qPrintable(p.color(QPalette::Base).name()),qPrintable(base.name()),qPrintable(grid->palette().color(QPalette::Base).name()),qPrintable(side->palette().color(QPalette::Text).name()),
-   qPrintable(QIcon::themeName()),qPrintable(expected),int(QFileInfo("/usr/share/icons/"+expected+"/index.theme").isFile()));
+   qPrintable(side->viewport()->palette().color(QPalette::Text).name()),qPrintable(QIcon::themeName()),qPrintable(expected),int(QFileInfo("/usr/share/icons/"+expected+"/index.theme").isFile()));
   return ok;
  };
  const auto replace=[&](const char*name){
