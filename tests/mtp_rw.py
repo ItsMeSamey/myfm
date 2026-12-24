@@ -235,6 +235,33 @@ def normal(work, library):
     print("MTP_RW_SESSION_ADMISSION_CASEFOLD_NO_OVERWRITE_MKDIR_RENAME_DELETE_READONLY_READBACK", flush=True)
 
 
+def root_parent_contract(work, library):
+    # Real libmtp 1.1.23 root contracts differ: Create_Folder takes
+    # UINT32_MAX; Send_File_From_File_Descriptor takes zero. The native
+    # fixture now rejects either API receiving the other's representation.
+    local = work / "root-payload.bin"
+    payload = b"synthetic root upload"
+    local.write_bytes(payload)
+    with Worker(work, library) as w:
+        w.call("scan", ENDPOINT)
+        before = decode_rows(w.call("scan", STORAGE))
+        w.call("mkdir", STORAGE, path="Fixture root folder")
+        rows = decode_rows(w.call("scan", STORAGE))
+        assert rows["Fixture root folder"][1] & 1
+        assert all(rows[name] == row for name, row in before.items())
+        assert "mkdir-attempt 7 4294967295 Fixture root folder" in w.audit()
+        w.call("put", STORAGE, path=str(local))
+        rows = decode_rows(w.call("scan", STORAGE))
+        assert rows[local.name][0] == len(payload) and not rows[local.name][1] & 1
+        assert "put-attempt 7 0 root-payload.bin" in w.audit()
+        uri = object_uri(rows[local.name][2])
+        ticket = w.pin(rows[local.name][2])
+        dst = w.home / "root-readback.bin"
+        w.call("get", uri, ticket=ticket, path=str(dst), stage=str(w.stage("root")))
+        assert dst.read_bytes() == payload == local.read_bytes()
+    print("MTP_RW_ROOT_MKDIR_UINT32_MAX_UPLOAD_ZERO", flush=True)
+
+
 def stale(work, library):
     for change in ("replace43", "move43"):
         with Worker(work, library) as w:
@@ -262,13 +289,17 @@ def transfers(work, library):
         assert len(progress) <= 8, progress
         rows = w.owned(); assert rows[local.name][0] == len(payload)
         assert local.read_bytes() == payload
-    for mode in ("short-put", "late-collision-put"):
+    for mode in ("short-put", "late-collision-put", "metadata-after-put"):
         with Worker(work, library, mode) as w:
             w.visit(); w.call("put", OWNED, path=str(local), status=1)
             log = w.audit()
             assert sum(x.startswith("put-attempt") for x in log) == 1, log
             if mode == "late-collision-put":
                 assert "delete-attempt 100" not in log, "independent late collision was deleted"
+            if mode == "metadata-after-put":
+                assert "put-metadata-failed" in log and "put-committed 100" in log
+                assert not any(x.startswith("delete-attempt") for x in log), log
+                assert w.owned()[local.name][0] == len(payload)
             assert local.read_bytes() == payload
     with Worker(work, library, "disconnect-put") as w:
         w.visit(); w.call("put", OWNED, path=str(local), status=2)
@@ -296,6 +327,7 @@ def main():
         library = work / "device.so"
         subprocess.run(["cc", "-shared", "-fPIC", str(ROOT / "tests/fixtures/mtp_rw_mock.c"), "-o", str(library)], check=True)
         normal(work, library)
+        root_parent_contract(work, library)
         stale(work, library)
         transfers(work, library)
 

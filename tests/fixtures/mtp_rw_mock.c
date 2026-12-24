@@ -108,7 +108,9 @@ static int valid_parent(uint32_t storage,uint32_t parent){
 }
 int LIBMTP_Send_File_From_File_Descriptor(LIBMTP_mtpdevice_t*d,int fd,LIBMTP_file_t*f,LIBMTP_progressfunc_t cb,void const*ctx){
     (void)d;external_change();audit("put-attempt %u %u %s",f->storage_id,f->parent_id,f->filename);
-    if(!valid_parent(f->storage_id,f->parent_id)||f->filesize>DATA_CAP)return fail(LIBMTP_ERROR_GENERAL);
+    /* The descriptor-upload API uses zero for root; reject the folder API
+     * sentinel here rather than normalizing away an ABI mismatch. */
+    if(f->parent_id==ROOT||!valid_parent(f->storage_id,f->parent_id)||f->filesize>DATA_CAP)return fail(LIBMTP_ERROR_GENERAL);
     if(mode("disconnect-put")){audit("put-disconnect");return fail(LIBMTP_ERROR_USB_LAYER);}
     if(mode("cancel-put")){
         for(int i=0;i<250;i++){if(cb&&cb((uint64_t)i,250,ctx)){audit("put-cancelled");return fail(LIBMTP_ERROR_CANCELLED);}usleep(10000);}
@@ -122,7 +124,9 @@ int LIBMTP_Send_File_From_File_Descriptor(LIBMTP_mtpdevice_t*d,int fd,LIBMTP_fil
     if(mode("short-put")){if(n)n--;}
     if(mode("late-collision-put"))add(next_id++,f->storage_id,f->parent_id,f->filename,0,"independent",11);
     struct object*x=add(next_id++,f->storage_id,f->parent_id,f->filename,0,buffer,n);f->item_id=x->id;
-    audit("put-committed %u",x->id);return 0;
+    audit("put-committed %u",x->id);
+    if(mode("metadata-after-put")){audit("put-metadata-failed");return fail(LIBMTP_ERROR_GENERAL);}
+    return 0;
 }
 int LIBMTP_Get_File_To_File_Descriptor(LIBMTP_mtpdevice_t*d,uint32_t id,int fd,LIBMTP_progressfunc_t cb,void const*ctx){
     (void)d;external_change();audit("get-attempt %u",id);struct object*x=find(id);if(!x||x->folder)return fail(LIBMTP_ERROR_GENERAL);
@@ -130,7 +134,9 @@ int LIBMTP_Get_File_To_File_Descriptor(LIBMTP_mtpdevice_t*d,uint32_t id,int fd,L
 }
 uint32_t LIBMTP_Create_Folder(LIBMTP_mtpdevice_t*d,char*name,uint32_t parent,uint32_t storage){
     (void)d;external_change();audit("mkdir-attempt %u %u %s",storage,parent,name);
-    if(!valid_parent(storage,parent)){fail(LIBMTP_ERROR_GENERAL);return 0;}
+    /* LIBMTP_Create_Folder requires 0xffffffff for root, unlike
+     * descriptor upload. Redmi rejects zero with Invalid Object Handle. */
+    if(parent==0||!valid_parent(storage,parent)){fail(LIBMTP_ERROR_GENERAL);return 0;}
     struct object*x=add(next_id++,storage,parent,name,1,NULL,0);audit("mkdir-committed %u",x->id);return x->id;
 }
 static int rename_object(uint32_t id,const char*name){external_change();audit("rename-attempt %u %s",id,name);struct object*x=find(id);if(!x||x->storage!=7||strlen(name)>=sizeof(x->name))return fail(LIBMTP_ERROR_GENERAL);strcpy(x->name,name);x->mtime++;audit("rename-committed %u",id);return 0;}
