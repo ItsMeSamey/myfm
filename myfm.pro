@@ -28,3 +28,5 @@ HEADERS += ui/open_with.hpp
 HEADERS += ui/properties_dialog.hpp
 
 HEADERS += ui/file_drag.hpp
+
+HEADERS += ui/mtp_operations.hpp ui/menu_geometry_fixture.hpp
