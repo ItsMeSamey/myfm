@@ -2,14 +2,30 @@
 #include <QtWidgets>
 #include <QtMath>
 
-// A subtle tint derived from the current palette, not a fixed theme color.
-// Using the foreground direction distinguishes chrome even when Window and
-// Button are identical in the chosen theme. Active/disabled roles stay native.
-static QColor chromeSurface(const QPalette&p,QPalette::ColorGroup group,qreal strength){
- const auto base=p.color(group,QPalette::Window),ink=p.color(group,QPalette::WindowText);
+// KDE/Qt distinguish View (Base), Window and Button surfaces. Keep those
+// native roles when they are visibly distinct; some platform palettes map
+// all three to one color. In that case derive modest separation from the
+// same palette's foreground, in either light or dark mode.
+static QColor surfaceMix(QColor base,QColor ink,qreal strength){
  return QColor(qRound(base.red()+(ink.red()-base.red())*strength),
   qRound(base.green()+(ink.green()-base.green())*strength),
   qRound(base.blue()+(ink.blue()-base.blue())*strength),base.alpha());
+}
+static int surfaceDistance(QColor a,QColor b){
+ return qMax(qAbs(a.red()-b.red()),qMax(qAbs(a.green()-b.green()),qAbs(a.blue()-b.blue())));
+}
+static QColor placesSurface(const QPalette&p,QPalette::ColorGroup group){
+ const auto view=p.color(group,QPalette::Base),window=p.color(group,QPalette::Window);
+ if(surfaceDistance(view,window)>=10)return window;
+ return surfaceMix(view,p.color(group,QPalette::WindowText),0.075);
+}
+static QColor navigationSurface(const QPalette&p,QPalette::ColorGroup group){
+ const auto view=p.color(group,QPalette::Base),side=placesSurface(p,group),button=p.color(group,QPalette::Button);
+ if(surfaceDistance(button,side)>=8&&surfaceDistance(button,view)>=8)return button;
+ return surfaceMix(side,p.color(group,QPalette::WindowText),0.075);
+}
+static QColor menuSurface(const QPalette&p,QPalette::ColorGroup group){
+ return surfaceMix(navigationSurface(p,group),p.color(group,QPalette::WindowText),0.065);
 }
 
 // Retain the platform style for dialogs and controls. Only menus get a
@@ -25,7 +41,7 @@ class SharpMenuStyle final:public QProxyStyle{
  static constexpr qreal fontScale=1.08;
  static QFont itemFont(const QStyleOptionMenuItem&m){auto f=m.font;if(f.pointSizeF()>0)f.setPointSizeF(f.pointSizeF()*fontScale);else if(f.pixelSize()>0)f.setPixelSize(qCeil(f.pixelSize()*fontScale));if(m.menuItemType==QStyleOptionMenuItem::DefaultItem)f.setBold(true);return f;}
  static int shortcutWidth(const QStyleOptionMenuItem&m,const QFontMetrics&fm){return qMax(qCeil(m.reservedShortcutWidth*fontScale),fm.horizontalAdvance(shortcut(m)));}
- static QColor background(const QPalette&p){return chromeSurface(p,p.currentColorGroup(),0.065);}
+ static QColor background(const QPalette&p){return menuSurface(qApp->palette(),p.currentColorGroup());}
 public:
  using QProxyStyle::QProxyStyle;
  int pixelMetric(PixelMetric metric,const QStyleOption*o=nullptr,const QWidget*w=nullptr)const override{
