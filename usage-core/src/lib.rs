@@ -300,7 +300,7 @@ impl Arena {
         } else {
             Key {
                 dev: self.directory(n.parent).key.dev,
-                ino: 0,
+                ino: u64::from(n.aux),
             }
         }
     }
@@ -442,7 +442,13 @@ impl Arena {
         false
     }
     fn allocate(&mut self, parent: Id, name: &[u8], meta: Meta) -> io::Result<Id> {
-        let extra_key = !meta.dir && (meta.link || self.directory(parent).key.dev != meta.key.dev);
+        // Ordinary same-device inodes fit directly in the existing aux field.
+        // Large inode numbers, cross-device entries and hardlinks use the
+        // existing sparse full-key table: no extra bytes per ordinary node.
+        let extra_key = !meta.dir
+            && (meta.link
+                || meta.key.ino > u32::MAX as u64
+                || self.directory(parent).key.dev != meta.key.dev);
         self.room(name, meta.dir, extra_key)?;
         let cycle = meta.dir && self.cycle(parent, meta.key);
         let mut flags = SEEN
@@ -493,6 +499,8 @@ impl Arena {
                 self.keys.push(meta.key);
                 i
             };
+        } else {
+            n.aux = meta.key.ino as u32;
         }
         let id = if let Some(i) = self.free.pop() {
             self.nodes[i as usize] = n;
@@ -633,7 +641,7 @@ impl Arena {
         n.dir() == meta.dir
             && n.link() == meta.link
             && self.key(id).dev == meta.key.dev
-            && (!(meta.dir || meta.link) || self.key(id).ino == meta.key.ino)
+            && self.key(id).ino == meta.key.ino
     }
     fn update_meta(&mut self, id: Id, meta: Meta) {
         let n = self.node(id);
@@ -2653,6 +2661,121 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .to_owned()
+        }
+    }
+
+    #[test]
+    fn typed_session_keeps_raw_names_identity_and_shared_view_totals() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let child = root.join("child");
+        fs::create_dir(&child).unwrap();
+        let raw = OsString::from_vec(b"raw-\xff".to_vec());
+        let file = child.join(&raw);
+        fs::write(&file, b"sample").unwrap();
+        fs::hard_link(&file, root.join("hardlink")).unwrap();
+        std::os::unix::fs::symlink(&file, child.join("symlink")).unwrap();
+        fs::write(child.join("ordinary"), b"ordinary").unwrap();
+        let session = Session::new().unwrap();
+        for (view, request, path) in [(1, 11, root.clone()), (2, 22, child.clone())] {
+            session
+                .try_send(Request::Subscribe {
+                    view,
+                    request,
+                    path,
+                    cross_mounts: false,
+                    force: false,
+                })
+                .unwrap();
+        }
+        let mut fd = libc::pollfd {
+            fd: session.wake_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 5000) }, 1);
+        session.drain_wake().unwrap();
+        let mut rows = HashMap::<u64, HashMap<OsString, Row>>::new();
+        let mut done = HashSet::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while done.len() != 2 {
+            assert!(Instant::now() < deadline);
+            match session.recv_timeout(Duration::from_secs(1)).unwrap() {
+                Event::Rows {
+                    view, rows: batch, ..
+                } => {
+                    for row in batch {
+                        rows.entry(view).or_default().insert(row.name.clone(), row);
+                    }
+                }
+                Event::State {
+                    view,
+                    status: Status::Complete,
+                    ..
+                } => {
+                    done.insert(view);
+                }
+                Event::State {
+                    status: Status::Error,
+                    message,
+                    ..
+                } => panic!("typed scan failed: {message:?}"),
+                _ => {}
+            }
+        }
+        let observed = &rows[&2][&raw];
+        let metadata = fs::symlink_metadata(&file).unwrap();
+        assert_eq!(
+            (observed.dev, observed.ino),
+            (metadata.dev(), metadata.ino())
+        );
+        let ordinary = &rows[&2][OsStr::new("ordinary")];
+        let metadata = fs::symlink_metadata(child.join("ordinary")).unwrap();
+        assert_eq!(
+            (ordinary.dev, ordinary.ino),
+            (metadata.dev(), metadata.ino())
+        );
+        let expected = fs::symlink_metadata(&child).unwrap().blocks() * 512
+            + [&file, &child.join("ordinary"), &child.join("symlink")]
+                .iter()
+                .map(|p| fs::symlink_metadata(p).unwrap().blocks() * 512)
+                .sum::<u64>();
+        assert_eq!(
+            rows[&1].values().map(|x| x.allocated).sum::<u64>(),
+            expected
+        );
+        // A stale pause cannot cancel the current navigation epoch.
+        session
+            .try_send(Request::Pause {
+                view: 2,
+                request: 21,
+            })
+            .unwrap();
+        session
+            .try_send(Request::Subscribe {
+                view: 2,
+                request: 23,
+                path: child,
+                cross_mounts: false,
+                force: false,
+            })
+            .unwrap();
+        loop {
+            assert!(Instant::now() < deadline);
+            match session.recv_timeout(Duration::from_secs(1)).unwrap() {
+                Event::State {
+                    view: 2,
+                    request: 23,
+                    status: Status::Complete,
+                    ..
+                } => break,
+                Event::State {
+                    view: 2,
+                    status: Status::Paused,
+                    ..
+                } => panic!("stale pause canceled view"),
+                _ => {}
+            }
         }
     }
 
