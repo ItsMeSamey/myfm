@@ -644,27 +644,34 @@ fn staging(dest: &Path) -> Result<Stage, String> {
     ))))
 }
 pub fn member(uri: &str, dest: &Path) -> Result<(), String> {
+    member_limited(uri, dest, MAX_MEMBER_BYTES).map(|_| ())
+}
+fn member_limited(uri: &str, dest: &Path, budget: u64) -> Result<u64, String> {
     let dest = resolved_dest(dest)?;
     let dest = dest.as_path();
     let loc = parse(uri)?;
     let mut r = reader(&loc)?;
     let h = r.find(&loc.member)?;
     let stage = staging(dest)?;
-    let limit = MAX_MEMBER_BYTES.min(available(&stage.0));
+    let limit = MAX_MEMBER_BYTES.min(budget).min(available(&stage.0));
     if h.size > limit {
-        return Err("Archive member exceeds available space or 8 GiB preview limit".into());
+        return Err("Archive member exceeds available space or export size limit".into());
     }
     let file = stage.0.join("member");
     let mut out = create_file(&file).map_err(|e| e.to_string())?;
-    r.copy(&mut out, &mut vec![0; BLOCK], limit)?;
+    let bytes = r.copy(&mut out, &mut vec![0; BLOCK], limit)?;
     out.flush().map_err(|e| e.to_string())?;
     drop(out);
     r.unique_remaining(&loc.member)?;
     r.finish()?;
     check_cancel()?;
-    publish(&file, dest)
+    publish(&file, dest)?;
+    Ok(bytes)
 }
 pub fn extract(uri: &str, dest: &Path) -> Result<(), String> {
+    extract_limited(uri, dest, MAX_EXTRACT_BYTES, usize::MAX).map(|_| ())
+}
+fn extract_limited(uri: &str, dest: &Path, budget: u64, node_budget: usize) -> Result<(u64, usize), String> {
     let dest = resolved_dest(dest)?;
     let dest = dest.as_path();
     let loc = parse(uri)?;
@@ -682,7 +689,10 @@ pub fn extract(uri: &str, dest: &Path) -> Result<(), String> {
     };
     let mut explicit_dir = false;
     let mut found = prefix.is_empty();
-    let mut remaining = MAX_EXTRACT_BYTES.min(available(&stage.0));
+    let initial = MAX_EXTRACT_BYTES.min(budget).min(available(&stage.0));
+    let mut remaining = initial;
+    let mut nodes = 1usize;
+    if nodes > node_budget { return Err("Archive export entry limit reached".into()); }
     let mut scratch = vec![0; BLOCK];
     let mut dirs = HashSet::new();
     while let Some(h) = r.next()? {
@@ -702,6 +712,11 @@ pub fn extract(uri: &str, dest: &Path) -> Result<(), String> {
             continue;
         }
         found = true;
+        // Count all components conservatively, including implicit directories.
+        // A tiny compressed entry can otherwise create an unbounded tree.
+        if node_budget != usize::MAX {
+            nodes = nodes.checked_add(rest.split('/').count()).filter(|n| *n <= node_budget).ok_or("Archive export entry limit reached")?;
+        }
         let path = root.join(rest);
         if h.dir {
             if !dirs.insert(path.clone()) {
@@ -724,7 +739,23 @@ pub fn extract(uri: &str, dest: &Path) -> Result<(), String> {
         return Err("Archive directory not found".into());
     }
     check_cancel()?;
-    publish(&root, dest)
+    publish(&root, dest)?;
+    Ok((initial - remaining, nodes))
+}
+
+// A drag only promises a local, read-only copy. Bound the entire group at the
+// caller and enforce both byte and entry budgets for every publication here.
+pub fn export(uri: &str, dest: &Path, kind: &str, bytes: u64, nodes: usize) -> Result<(), String> {
+    let bytes = bytes.min(512 * 1024 * 1024);
+    let nodes = nodes.min(10_000);
+    if nodes == 0 { return Err("Archive export entry limit reached".into()); }
+    let (written, count) = match kind {
+        "file" => (member_limited(uri, dest, bytes)?, 1),
+        "directory" => extract_limited(uri, dest, bytes, nodes)?,
+        _ => return Err("Invalid archive export kind".into()),
+    };
+    println!("{written} {count}");
+    Ok(())
 }
 
 #[cfg(test)]

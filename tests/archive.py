@@ -125,6 +125,20 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='archive-') as tmp:
  with tarfile.open(tar,'w:xz') as f:
   info=tarfile.TarInfo('payload.zip');info.size=len(inner.getvalue());f.addfile(info,io.BytesIO(inner.getvalue()))
  assert 'payload.zip' in scan(uri(tar));assert 'deep' in scan(uri(tar,'payload.zip')+'!/')
+ # Drag export uses aggregate caller budgets and never publishes incomplete members.
+ dragroot=d/'drag';dragroot.mkdir()
+ f=dragroot/'nested.txt'
+ assert command('archive-export',nested+enc('deep/nested.txt'),f,'file',12,1).stdout.strip()==b'12 1'
+ assert f.read_bytes()==b'nested hello'
+ assert command('archive-export',nested+enc('deep/nested.txt'),dragroot/'too-small','file',11,1,check=False).returncode!=0
+ assert not (dragroot/'too-small').exists()
+ folder=dragroot/'deep'
+ assert command('archive-export',nested+enc('deep'),folder,'directory',12,2).stdout.strip()==b'12 2'
+ assert (folder/'nested.txt').read_bytes()==b'nested hello'
+ assert command('archive-export',nested+enc('deep'),dragroot/'nodes','directory',12,1,check=False).returncode!=0
+ assert not (dragroot/'nodes').exists()
+ assert command('archive-export',nested+enc('deep'),dragroot/'bytes','directory',11,10,check=False).returncode!=0
+ assert not (dragroot/'bytes').exists()
  # Compression output format and no-overwrite publication.
  src=d/'src';src.mkdir();(src/'file.txt').write_text('abc')
  for suffix in ('.zip','.tar.gz','.tar.xz','.tar','.tar.zst','.tar.bz2','.xz'):
