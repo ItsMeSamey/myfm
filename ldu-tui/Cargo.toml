@@ -1,0 +1,23 @@
+[package]
+name = "ldu-tui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Live disk usage terminal frontend using the shared MyFM usage engine"
+
+[[bin]]
+name = "ldu"
+path = "src/main.rs"
+
+[dependencies]
+myfm-usage = { path = "../usage-core" }
+libc = "0.2"
+crossterm = { version = "=0.29.0", default-features = false, features = ["events", "bracketed-paste"] }
+rustix = { version = "1.1", features = ["event", "process", "termios"] }
+signal-hook = { version = "0.3.18", default-features = false }
+unicode-width = "0.2.2"
+unicode-segmentation = "1.14"
+tempfile = "3.27"
+
+[target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
+rustix = { version = "1.1", features = ["fs", "net"] }
