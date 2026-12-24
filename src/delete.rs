@@ -38,13 +38,20 @@ fn contains_mount(path: &Path, mountinfo: &[u8]) -> bool {
         .filter(|p| !p.is_empty())
         .any(|p| mount_path(p).starts_with(path))
 }
+fn with_hint(path: &Path, message: String) -> String {
+    if let Some(reason) = crate::access::deletion_hint(path) {
+        format!("{message}\n{reason}")
+    } else {
+        message
+    }
+}
 pub fn remove(path: &Path) -> Result<(), String> {
     if !path.is_absolute() || path.file_name().is_none() {
         return Err("Refusing to permanently delete an invalid path or filesystem root".into());
     }
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_dir() {
-        return fs::remove_file(path).map_err(|e| e.to_string());
+        return fs::remove_file(path).map_err(|e| with_hint(path, e.to_string()));
     }
     let canonical = path.canonicalize().map_err(|e| e.to_string())?;
     if canonical.parent().is_none() {
@@ -79,7 +86,10 @@ pub fn remove(path: &Path) -> Result<(), String> {
     if output.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+        Err(with_hint(
+            path,
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
     }
 }
 #[cfg(test)]

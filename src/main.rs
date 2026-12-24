@@ -1,4 +1,5 @@
 mod access;
+mod properties;
 mod archive;
 mod rename;
 mod search;
@@ -586,6 +587,8 @@ fn main() -> ExitCode {
             "bulk-rename-preview" | "bulk-rename" => {
                 rename::run(&a[3..], arg(2)?, arg(1)? == "bulk-rename-preview")
             }
+            "properties" => properties::inspect(Path::new(arg(2)?)),
+            "properties-change" => properties::change(Path::new(arg(2)?),[arg(3)?,arg(4)?,arg(5)?,arg(6)?,arg(7)?],arg(8)?,arg(9)?),
             "privileged-probe" => access::privileged_probe(Path::new(arg(2)?)),
             "privileged-unlink" => access::privileged_unlink(Path::new(arg(2)?),[arg(3)?,arg(4)?,arg(5)?,arg(6)?]),
             "trash-state"=>{trash::state();Ok(())},
@@ -673,14 +676,7 @@ fn main() -> ExitCode {
                     Err("Extraction incomplete; partial files retained".into())
                 }
             }
-            "chmod" => {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = u32::from_str_radix(arg(3)?, 8).map_err(|e| e.to_string())?;
-                if mode > 0o777 {
-                    return Err("Invalid permissions".into());
-                }
-                fs::set_permissions(arg(2)?, fs::Permissions::from_mode(mode)).map_err(ioerr)
-            }
+            "chmod" => properties::chmod(Path::new(arg(2)?),arg(3)?),
             "new-file" => fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)

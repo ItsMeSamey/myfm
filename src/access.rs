@@ -161,6 +161,48 @@ impl ParentAccess {
         )
     }
 }
+/// A human-readable reason after a failed operation. Never replaces the
+/// actual kernel/tool error and never predicts permissions from file mode.
+pub fn deletion_hint(path: &Path) -> Option<&'static str> {
+    let parent = ParentAccess::new(path.parent()?);
+    let meta = fs::symlink_metadata(path).ok()?;
+    let entry_name = std::ffi::CString::new(path.file_name()?.as_bytes()).ok()?;
+    let a = parent
+        .fd
+        .as_ref()
+        .and_then(|f| {
+            statx(
+                f.as_raw_fd(),
+                &entry_name,
+                libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
+            )
+        })
+        .map(|s| attrs(&s))
+        .unwrap_or(0);
+    let flags = decide(
+        parent.flags,
+        parent.euid,
+        parent.uid,
+        parent.sticky,
+        meta.uid(),
+        a,
+    );
+    if flags & READ_ONLY != 0 {
+        Some("The filesystem is mounted read-only.")
+    } else if flags & IMMUTABLE != 0 {
+        Some("The entry or its parent is immutable or append-only.")
+    } else if flags & STICKY != 0 {
+        Some(
+            "The parent is a sticky directory: only its owner, the entry owner, or an authorized administrator may remove this entry.",
+        )
+    } else if flags & PARENT_ACCESS != 0 {
+        Some(
+            "The current account lacks write or search access on the parent directory (mode or ACL).",
+        )
+    } else {
+        None
+    }
+}
 impl EntryMeta {
     pub fn dir(&self) -> bool {
         self.mode & libc::S_IFMT == libc::S_IFDIR
@@ -185,6 +227,14 @@ fn decide(mut flags: u32, euid: u32, parent_uid: u32, sticky: bool, uid: u32, at
 mod tests {
     use super::*;
     #[test]
+    fn protected_administrator_entries_distinguish_sticky_ownership() {
+        assert!(protected_entry(0, 0o755, 1000));
+        assert!(protected_entry(0, 0o1777, 0));
+        assert!(!protected_entry(0, 0o1777, 1000));
+        assert!(!protected_entry(0, 0o777, 0));
+        assert!(!protected_entry(1000, 0o755, 0));
+    }
+    #[test]
     fn unlink_uses_parent_and_sticky_not_target_mode() {
         assert_eq!(decide(0, 1000, 0, false, 0, 0), 0);
         assert_eq!(decide(0, 1000, 0, true, 1001, 0), DENIED | STICKY);
@@ -203,10 +253,12 @@ mod tests {
     }
 }
 
-// Deliberately limited elevated unlink: no recursive deletion, symlinked
-// ancestors, user-writable parent, shell, or path-only authorization.
-// With a root-owned non-writable parent, an unprivileged process cannot swap
-// the final directory entry between the checked lstat and unlinkat.
+// Deliberately limited elevated removal: no recursive deletion, symlinked
+// ancestors, shell, or path-only authorization. A root-owned non-writable
+// parent protects its entries. A root-owned sticky parent (e.g. /tmp) also
+// protects an entry owned by root from unprivileged rename/unlink. It does
+// NOT protect another user's own entry from that user; reject that case.
+// Empty directories use atomic unlinkat(AT_REMOVEDIR), never recursive rm.
 #[repr(C)]
 struct OpenHow {
     flags: u64,
@@ -220,7 +272,11 @@ struct Identity {
     dev: u64,
     ino: u64,
 }
-fn protected_leaf(path: &Path) -> Result<(fs::File, std::ffi::CString, Identity), String> {
+fn protected_entry(parent_uid: u32, parent_mode: u32, entry_uid: u32) -> bool {
+    parent_uid == 0
+        && (parent_mode & 0o022 == 0 || (parent_mode & libc::S_ISVTX != 0 && entry_uid == 0))
+}
+fn protected_leaf(path: &Path) -> Result<(fs::File, std::ffi::CString, Identity, bool), String> {
     use std::os::fd::FromRawFd;
     if !path.is_absolute()
         || path
@@ -253,9 +309,6 @@ fn protected_leaf(path: &Path) -> Result<(fs::File, std::ffi::CString, Identity)
     }
     let directory = unsafe { fs::File::from_raw_fd(raw as i32) };
     let p = directory.metadata().map_err(|e| e.to_string())?;
-    if p.uid() != 0 || p.mode() & 0o022 != 0 {
-        return Err("Administrator deletion is limited to root-owned parents without group/other write access".into());
-    }
     let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
     if unsafe {
         libc::fstatat(
@@ -269,8 +322,17 @@ fn protected_leaf(path: &Path) -> Result<(fs::File, std::ffi::CString, Identity)
         return Err(io::Error::last_os_error().to_string());
     }
     let st = unsafe { st.assume_init() };
-    if !matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFLNK) {
-        return Err("Administrator deletion supports only individual regular files or symbolic links, not directories or devices".into());
+    if !protected_entry(p.uid(), p.mode(), st.st_uid) {
+        if p.uid() == 0 && p.mode() & libc::S_ISVTX != 0 {
+            return Err("This sticky directory protects entries by ownership. The selected entry belongs to another user and can be replaced by that owner; safe administrator deletion is not available for it".into());
+        }
+        return Err("Administrator removal requires a root-owned parent that prevents unprivileged replacement of the selected entry".into());
+    }
+    if !matches!(
+        st.st_mode & libc::S_IFMT,
+        libc::S_IFREG | libc::S_IFLNK | libc::S_IFDIR
+    ) {
+        return Err("Administrator removal supports individual files, symbolic links and empty folders, not devices or special entries".into());
     }
     Ok((
         directory,
@@ -281,14 +343,15 @@ fn protected_leaf(path: &Path) -> Result<(fs::File, std::ffi::CString, Identity)
             dev: st.st_dev as u64,
             ino: st.st_ino as u64,
         },
+        st.st_mode & libc::S_IFMT == libc::S_IFDIR,
     ))
 }
 pub fn privileged_probe(path: &Path) -> Result<(), String> {
-    let (_, _, id) = protected_leaf(path)?;
+    let (_, _, id, directory) = protected_leaf(path)?;
     // Decimal strings preserve 64-bit inode/device identities across Qt JSON.
     println!(
         "{}",
-        serde_json::json!({"parent_dev":id.parent_dev.to_string(),"parent_ino":id.parent_ino.to_string(),"dev":id.dev.to_string(),"ino":id.ino.to_string()})
+        serde_json::json!({"parent_dev":id.parent_dev.to_string(),"parent_ino":id.parent_ino.to_string(),"dev":id.dev.to_string(),"ino":id.ino.to_string(),"directory":directory})
     );
     Ok(())
 }
@@ -311,12 +374,17 @@ pub fn privileged_unlink(path: &Path, expected: [&str; 4]) -> Result<(), String>
         dev: parse(expected[2])?,
         ino: parse(expected[3])?,
     };
-    let (parent, name, actual) = protected_leaf(path)?;
+    let (parent, name, actual, directory) = protected_leaf(path)?;
     if wanted != actual {
         return Err("File or parent changed since authorization; nothing deleted".into());
     }
-    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-        return Err(io::Error::last_os_error().to_string());
+    let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
+    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } != 0 {
+        let err = io::Error::last_os_error();
+        if directory && matches!(err.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) {
+            return Err("Folder is not empty; elevated recursive deletion is not supported and nothing was removed".into());
+        }
+        return Err(format!("Cannot remove the selected entry: {err}"));
     }
     Ok(())
 }

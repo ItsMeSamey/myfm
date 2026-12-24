@@ -16,6 +16,12 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='delete-access-') as d:
  before=scan(p)
  assert not before[b'read-only.txt']&4, 'target write mode does not control unlink'
  assert before[b'link']&2 and not before[b'link']&4
+ # Ordinary owned directories in a sticky parent are not administrator-only.
+ owned=p/'owned-folder';owned.mkdir()
+ p.chmod(0o1777)
+ try:
+  assert not scan(p)[b'owned-folder']&4
+ finally:p.chmod(0o755)
  try:
   p.chmod(0o555)
   if os.geteuid()!=0:
