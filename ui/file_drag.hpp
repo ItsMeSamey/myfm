@@ -199,6 +199,13 @@ public:
             if(error==QProcess::FailedToStart)finish(worker.errorString());
         });
     }
+    ~ArchiveDragJob() override {
+        // QProcess destruction may synchronously finish a still-running
+        // child. Its captured callbacks are members destroyed before the
+        // worker, so disconnect while every member is still alive. The
+        // worker destructor still retires the process before lease cleanup.
+        worker.disconnect(this);
+    }
     void start(){runNext();}
     void cancel(){
         if(done)return;

@@ -456,6 +456,11 @@ fn verify_leaf(path: &Path, expected: &str) -> Result<(), String> {
         Ok(())
     } else { Err("Trash item no longer exists or changed".into()) }
 }
+// Rename advances ctime on the detached root. Everything else that
+// describes its content and permissions must still match the copied source.
+fn detached_stamp(m: &fs::Metadata) -> (u64,u64,u64,u64,u32,u32,u32,i64,i64) {
+    (m.dev(),m.ino(),m.size(),m.nlink(),m.mode(),m.uid(),m.gid(),m.mtime(),m.mtime_nsec())
+}
 fn tree_receipt(path: &Path, device: u64) -> Result<u64, String> {
     use std::hash::{Hash, Hasher};
     // For cross-device cuts a directory is copied before deleting it.
@@ -470,7 +475,8 @@ fn tree_receipt(path: &Path, device: u64) -> Result<u64, String> {
             return Err("Trash folder contains an unsupported special file".into());
         }
         p.strip_prefix(path).unwrap_or(&p).hash(&mut h);
-        browse_identity(&m).hash(&mut h);
+        if p==path { detached_stamp(&m).hash(&mut h); }
+        else { browse_identity(&m).hash(&mut h); }
         m.mtime().hash(&mut h);
         m.mtime_nsec().hash(&mut h);
         if m.is_dir() {
@@ -551,7 +557,12 @@ fn transfer_item(listed: &HashMap<String,Value>, row: &Value, dest: &Path, movin
     let payload = removed.payload();
     rename_noreplace(&source, &payload)
         .map_err(|e| format!("Copied to {}, original retained: {e}",src.name))?;
-    if !fs::symlink_metadata(&payload).is_ok_and(|m|same_object(&browse_identity(&m),expected)) {
+    // A descendant may have changed after we validated the copy but before
+    // detaching the source, without changing the source directory's inode.
+    // Check the detached object before consuming metadata or deleting it.
+    let retained = fs::symlink_metadata(&payload).is_ok_and(|m|detached_stamp(&m)==detached_stamp(&src.metadata))
+        && receipt.is_none_or(|r|tree_receipt(&payload,src.metadata.dev()).is_ok_and(|actual|actual==r));
+    if !retained {
         if rename_noreplace(&payload,&source).is_err(){removed.preserve=true;}
         return Err("Destination copy completed; changed source retained for recovery".into());
     }
@@ -619,4 +630,38 @@ pub fn transfer_paste(mode: &str, destination: &str, descriptors: &[String]) -> 
         let _ = io::stdout().flush();
     }
     if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
+}
+
+#[cfg(test)]
+mod transfer_receipt_tests {
+    use super::*;
+    #[test]
+    fn detach_preserves_receipt_but_changed_descendant_does_not() {
+        let work=std::env::current_dir().unwrap().join(".tmp");
+        fs::create_dir_all(&work).unwrap();
+        let stage=TransferStage::new(&work).unwrap();
+        let source=stage.path.join("source");
+        let detached=stage.path.join("detached");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("child"),b"before").unwrap();
+        let dev=fs::symlink_metadata(&source).unwrap().dev();
+        let initial=tree_receipt(&source,dev).unwrap();
+        let source_stamp=detached_stamp(&fs::symlink_metadata(&source).unwrap());
+        rename_noreplace(&source,&detached).unwrap();
+        assert_eq!(tree_receipt(&detached,dev).unwrap(),initial);
+        assert_eq!(detached_stamp(&fs::symlink_metadata(&detached).unwrap()),source_stamp);
+        fs::write(detached.join("child"),b"changed after copying").unwrap();
+        assert_ne!(tree_receipt(&detached,dev).unwrap(),initial);
+        // The directory's own stable metadata can remain unchanged even
+        // though its nested data differs. The post-detach receipt matters.
+        assert_eq!(detached_stamp(&fs::symlink_metadata(&detached).unwrap()),source_stamp);
+        let file=stage.path.join("file");
+        let renamed=stage.path.join("renamed");
+        fs::write(&file,b"original").unwrap();
+        let before=detached_stamp(&fs::symlink_metadata(&file).unwrap());
+        rename_noreplace(&file,&renamed).unwrap();
+        assert_eq!(detached_stamp(&fs::symlink_metadata(&renamed).unwrap()),before);
+        fs::write(&renamed,b"changed length").unwrap();
+        assert_ne!(detached_stamp(&fs::symlink_metadata(&renamed).unwrap()),before);
+    }
 }
