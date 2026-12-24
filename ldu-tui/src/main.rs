@@ -217,21 +217,6 @@ fn args() -> io::Result<Option<Options>> {
     o.path = std::path::absolute(o.path)?;
     Ok(Some(o))
 }
-fn scan_request(
-    view: u64,
-    request: u64,
-    path: PathBuf,
-    cross_mounts: bool,
-    force: bool,
-) -> Request {
-    Request::Subscribe {
-        view,
-        request,
-        path,
-        cross_mounts,
-        force,
-    }
-}
 fn checked_scan_request(
     view: u64,
     request: u64,
@@ -612,11 +597,15 @@ impl App {
         if !path.starts_with(&self.root) {
             return;
         }
-        let expected = self.known_dirs.get(&path).copied();
-        if expected.is_none() && path != self.root {
-            self.message("Directory identity is unavailable; select it again from its parent");
+        let Some(expected) = self
+            .known_dirs
+            .get(&path)
+            .copied()
+            .or_else(|| (path == self.root).then_some(self.root_identity).flatten())
+        else {
+            self.message("Directory identity is unavailable; select it again from its parent or reopen the root");
             return;
-        }
+        };
         if self.bookmarks.len() == 64 && !self.bookmarks.contains_key(&self.view.path) {
             self.bookmarks.clear();
         }
@@ -635,7 +624,7 @@ impl App {
             self.root_request = request;
         }
         self.view_id = new_view;
-        self.view_expected = expected;
+        self.view_expected = Some(expected);
         self.view.navigate(path.clone(), request, desired);
         if let Some(old) = self
             .preview_request
@@ -650,12 +639,9 @@ impl App {
         self.preview = None;
         self.preview_text.clear();
         self.pending_preview = None;
-        self.queue_scan(match expected {
-            Some(identity) => {
-                checked_scan_request(new_view, request, path, self.cross, force, identity)
-            }
-            None => scan_request(new_view, request, path, self.cross, force),
-        });
+        self.queue_scan(checked_scan_request(
+            new_view, request, path, self.cross, force, expected,
+        ));
         if self.paused {
             self.queue_scan(Request::Pause {
                 view: new_view,
