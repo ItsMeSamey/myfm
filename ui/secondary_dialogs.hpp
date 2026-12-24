@@ -17,6 +17,8 @@ class DestinationDialog final:public QFileDialog{
     struct Format{QString filter,suffix;QStringList aliases;};
     QList<Format> formats;
     QLabel*notice=nullptr;
+    QPointer<QLineEdit> nameEditor;
+    QString nameBeforeFilter;
     int previous=-1;
     int formatIndex(const QString&filter)const{for(int i=0;i<formats.size();++i)if(formats[i].filter==filter)return i;return -1;}
     QString matchingSuffix(const QString&name,int i)const{
@@ -32,12 +34,23 @@ class DestinationDialog final:public QFileDialog{
     void explain(QString message){notice->setText(std::move(message));notice->setVisible(!notice->text().isEmpty());}
     void formatChanged(const QString&filter){
         const int next=formatIndex(filter);if(next<0)return;
-        const auto selected=selectedFiles().value(0);const auto old=matchingSuffix(selected,previous);
-        setDefaultSuffix(formats[next].suffix);
-        if(!old.isEmpty()&&matchesFormat(selected,previous)&&previous!=next){
-            selectFile(selected.chopped(old.size())+QStringLiteral(".")+formats[next].suffix);
+        // Qt's widget QFileDialog rewrites the last extension before emitting
+        // filterSelected (for *.tar.xz it uses only "xz"). Use the raw filename
+        // retained while the preceding filter was selected; otherwise a
+        // round trip through tar.xz would produce e.g. archive.tar.zip.
+        const auto original=nameEditor?nameBeforeFilter:selectedFiles().value(0);
+        auto desired=original;const auto old=matchingSuffix(original,previous);
+        if(previous!=next&&!old.isEmpty()&&matchesFormat(original,previous))
+            desired=original.chopped(old.size())+QStringLiteral(".")+formats[next].suffix;
+        const bool changed=previous!=next;previous=next;setDefaultSuffix(formats[next].suffix);
+        if(changed){
+            // Restore the intended name if Qt replaced a compound suffix or
+            // rewrote an unrecognized extension. Explicit mismatches still
+            // fail validation; do not auto-approve a different destination.
+            if(nameEditor){if(nameEditor->text()!=desired)nameEditor->setText(desired);nameBeforeFilter=nameEditor->text();}
+            else if(!old.isEmpty()&&desired!=original)selectFile(desired);
         }
-        previous=next;explain({});
+        explain({});
     }
 public:
     // archive=false preserves the exact extracted member's filename, without
@@ -65,7 +78,13 @@ public:
         else if(layout())layout()->addWidget(notice);
         connect(this,&QFileDialog::filterSelected,this,[this](const QString&s){formatChanged(s);});
         connect(this,&QFileDialog::directoryEntered,this,[this]{explain({});});
-        if(auto*edit=findChild<QLineEdit*>("fileNameEdit"))connect(edit,&QLineEdit::textChanged,this,[this]{explain({});});
+        nameEditor=findChild<QLineEdit*>("fileNameEdit");
+        if(nameEditor){nameBeforeFilter=nameEditor->text();connect(nameEditor.data(),&QLineEdit::textChanged,this,[this](const QString&name){
+            // The native combo index has changed by the time Qt rewrites
+            // the text, so that intermediate text is not a user filename.
+            if(formats.isEmpty()||formatIndex(selectedNameFilter())==previous)nameBeforeFilter=name;
+            explain({});
+        });}
     }
     void accept()override{
         const auto dest=selectedFiles().value(0);if(dest.isEmpty())return;
@@ -116,7 +135,11 @@ inline int secondaryDialogFixture(const QString&fixture){
     auto*notice=output.findChild<QLabel*>("destinationValidation");if(!notice)return 3;
     output.selectFile(local("owned.zip"));output.accept();if(output.result()==QDialog::Accepted||!notice->text().contains("already exists"))return 4;
     const auto tar=output.nameFilters().value(1);output.selectFile(local("archive.zip"));output.selectNameFilter(tar);output.filterSelected(tar);
-    if(!output.selectedFiles().value(0).endsWith("archive.tar.xz"))return 5;
+    if(output.selectedFiles().value(0)!=local("archive.tar.xz")){fprintf(stderr,"archive filter ZIP→Tar+XZ actual: %s\n",qPrintable(output.selectedFiles().value(0)));return 5;}
+    const auto zip=output.nameFilters().first();output.selectNameFilter(zip);output.filterSelected(zip);
+    if(output.selectedFiles().value(0)!=local("archive.zip")){fprintf(stderr,"archive filter Tar+XZ→ZIP actual: %s\n",qPrintable(output.selectedFiles().value(0)));return 5;}
+    output.selectNameFilter(tar);output.filterSelected(tar);
+    if(output.selectedFiles().value(0)!=local("archive.tar.xz")){fprintf(stderr,"archive filter second ZIP→Tar+XZ actual: %s\n",qPrintable(output.selectedFiles().value(0)));return 5;}
     output.selectFile(local("wrong.zip"));output.accept();if(output.result()==QDialog::Accepted||!notice->text().contains("selected archive format"))return 6;
     output.selectFile(local("valid.tar.xz"));output.accept();if(output.result()!=QDialog::Accepted||output.selectedFiles().value(0)!=local("valid.tar.xz")||QFileInfo::exists(local("valid.tar.xz")))return 7;
     DestinationDialog single(&parent,"Create archive",local("archive.zip"),true,true);if(single.nameFilters().size()!=7)return 8;
