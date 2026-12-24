@@ -137,6 +137,21 @@ fn pinned_link_target(file: &File, size_hint: u64) -> Option<String> {
         capacity = capacity.saturating_mul(2).min(MAX_TARGET);
     }
 }
+// Use the same pinned inode metadata as the other mutation preconditions.
+// High-resolution ctime catches ordinary reuse and changes to ACLs, mode,
+// ownership or hardlink topology even when the visible mode is unchanged.
+fn ctime_ns(m: &Metadata) -> i128 {
+    i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec())
+}
+fn birth_ns(m: &Metadata) -> Option<String> {
+    m.created().ok().map(|time| {
+        let nanos = match time.duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => duration.as_nanos() as i128,
+            Err(error) => -(error.duration().as_nanos() as i128),
+        };
+        nanos.to_string()
+    })
+}
 fn snapshot(m: &Metadata, file: &File) -> Value {
     let can_edit = editable(m);
     let root = unsafe { libc::geteuid() } == 0;
@@ -168,7 +183,7 @@ fn snapshot(m: &Metadata, file: &File) -> Value {
         "uid":m.uid().to_string(),"gid":m.gid().to_string(),
         "owner":user_name(m.uid()),"group":group_name(m.gid()),"groups":available,
         "mode":format!("{:04o}",m.mode()&0o7777),"dev":m.dev().to_string(),"ino":m.ino().to_string(),
-        "links":m.nlink().to_string(),"modified":m.mtime().to_string(),
+        "links":m.nlink().to_string(),"ctime_ns":ctime_ns(m).to_string(),"birth_ns":birth_ns(m),"modified":m.mtime().to_string(),
         "accessed":m.atime().to_string(),"changed":m.ctime().to_string(),
         "created":m.created().ok().and_then(|d|d.duration_since(std::time::UNIX_EPOCH).ok()).map(|d|d.as_secs().to_string()),
         "link":link,"editable":can_edit,"owner_editable":can_edit&&root
@@ -206,7 +221,7 @@ fn set_mode(f: &File, value: u32) -> Result<(), String> {
     }
     Ok(())
 }
-pub fn change(path: &Path, expected: [&str; 5], field: &str, value: &str) -> Result<(), String> {
+pub fn change(path: &Path, expected: [&str; 8], field: &str, value: &str) -> Result<(), String> {
     let f = open(path)?;
     let m = metadata(&f)?;
     if m.dev() != number(expected[0])?
@@ -214,6 +229,12 @@ pub fn change(path: &Path, expected: [&str; 5], field: &str, value: &str) -> Res
         || (m.mode() & 0o7777) != mode(expected[2])?
         || u64::from(m.uid()) != number(expected[3])?
         || u64::from(m.gid()) != number(expected[4])?
+        || ctime_ns(&m) != expected[5].parse::<i128>().map_err(|_| "Invalid file change time")?
+        || m.nlink() != number(expected[6])?
+        // A birth timestamp strengthens identity where the filesystem
+        // exposes one. Missing birth time is honestly represented as an
+        // empty string, not fabricated or required on unsupported filesystems.
+        || (!expected[7].is_empty() && birth_ns(&m).as_deref() != Some(expected[7]))
     {
         return Err(
             "File or permissions changed since the dialog opened; reopen Properties".into(),

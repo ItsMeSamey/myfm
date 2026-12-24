@@ -589,7 +589,7 @@ fn main() -> ExitCode {
                 rename::run(&a[3..], arg(2)?, arg(1)? == "bulk-rename-preview")
             }
             "properties" => properties::inspect(Path::new(arg(2)?)),
-            "properties-change" => properties::change(Path::new(arg(2)?),[arg(3)?,arg(4)?,arg(5)?,arg(6)?,arg(7)?],arg(8)?,arg(9)?),
+            "properties-change" => properties::change(Path::new(arg(2)?),[arg(3)?,arg(4)?,arg(5)?,arg(6)?,arg(7)?,arg(8)?,arg(9)?,arg(10)?],arg(11)?,arg(12)?),
             "privileged-probe" => access::privileged_probe(Path::new(arg(2)?)),
             "privileged-unlink" => access::privileged_unlink(Path::new(arg(2)?),[arg(3)?,arg(4)?,arg(5)?,arg(6)?]),
             "trash-state"=>{trash::state();Ok(())},

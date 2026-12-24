@@ -1135,7 +1135,7 @@ class Window:public QMainWindow{
    };
    d->change=[this,target,guard](QString field,QString value,QJsonObject expected){
     if(!guard||shuttingDown)return;
-    QStringList args{"properties-change",target};for(auto key:{"dev","ino","mode","uid","gid"})args<<expected[key].toString();args<<field<<value;
+    QStringList args{"properties-change",target};for(auto key:{"dev","ino","mode","uid","gid","ctime_ns","links","birth_ns"})args<<expected[key].toString();args<<field<<value;
     auto*p=new QProcess(this);
     connect(p,&QProcess::finished,this,[this,target,guard,p](int code,QProcess::ExitStatus exit){
      auto out=p->readAllStandardOutput();auto error=QString::fromUtf8(p->readAllStandardError()).trimmed();p->deleteLater();

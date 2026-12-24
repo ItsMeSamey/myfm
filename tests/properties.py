@@ -1,5 +1,5 @@
 """Identity-bound metadata/permissions and native editable Properties; disposable only."""
-import json, os, pathlib, shutil, stat, subprocess, tempfile, zipfile
+import json, os, pathlib, shutil, stat, subprocess, tempfile, time, zipfile
 from urllib.parse import quote
 root=pathlib.Path(__file__).resolve().parents[1]
 core=pathlib.Path(os.environ.get('MYFM_CORE',root/'target/release/myfm-core'))
@@ -7,7 +7,7 @@ gui=pathlib.Path(os.environ.get('MYFM_GUI',root/'build/myfm'))
 (root/'.tmp').mkdir(exist_ok=True)
 def info(p):return json.loads(subprocess.check_output([core,'properties',p]))
 def change(p,i,field,value,success=True):
-    r=subprocess.run([core,'properties-change',p,*[i[k] for k in ('dev','ino','mode','uid','gid')],field,value],capture_output=True,text=True)
+    r=subprocess.run([core,'properties-change',p,*[i[k] if i[k] is not None else '' for k in ('dev','ino','mode','uid','gid','ctime_ns','links','birth_ns')],field,value],capture_output=True,text=True)
     assert (r.returncode==0)==success,(field,value,r.returncode,r.stderr)
     return json.loads(r.stdout) if success else r.stderr
 with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='properties-') as tmp:
@@ -16,6 +16,7 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='properties-') as tmp:
     assert i['mode']=='0640' and i['kind']=='File' and i['editable'] and i['size']=='9'
     assert i['uid']==str(os.geteuid()) and i['gid']==str(file.stat().st_gid)
     assert i['ino']==str(file.stat().st_ino) and i['dev']==str(file.stat().st_dev)
+    assert i['ctime_ns']==str(file.stat().st_ctime_ns) and i['links']==str(file.stat().st_nlink)
     assert all(k in i for k in ('owner','group','groups','modified','accessed','changed','created','allocated','links'))
     assert any(g['id']==i['gid'] for g in i['groups'])
     j=change(file,i,'mode','0000');assert j['mode']=='0000'
@@ -23,6 +24,26 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='properties-') as tmp:
     assert 'changed since' in change(file,i|{'ino':'0'},'mode','0777',False)
     assert stat.S_IMODE(file.stat().st_mode)==0o640
     assert 'octal' in change(file,j,'mode','8888',False).lower()
+    # A new hardlink expands the mutation scope beyond the reviewed warning;
+    # the originally selected inode and mode still match, but Apply must stop.
+    alias=p/'new-hardlink';os.link(file,alias)
+    assert 'changed since' in change(file,j,'mode','0777',False)
+    assert stat.S_IMODE(alias.stat().st_mode)==0o640
+    # Also reject a stale high-resolution ctime when all other visible
+    # identity/ownership/mode/link-count fields are unchanged. Coarse clocks
+    # may need a tick; wait only until this private fixture actually differs.
+    alias.unlink();j=info(file);deadline=time.monotonic()+2.5
+    while True:
+        os.utime(file,ns=(file.stat().st_atime_ns,1))
+        current=info(file)
+        if current['ctime_ns']!=j['ctime_ns']:break
+        assert time.monotonic()<deadline,'fixture filesystem ctime did not advance'
+        time.sleep(.02)
+    assert all(current[k]==j[k] for k in ('dev','ino','mode','uid','gid','links','birth_ns'))
+    assert 'changed since' in change(file,j,'mode','0777',False)
+    assert stat.S_IMODE(file.stat().st_mode)==0o640
+    j=change(file,current,'mode','0600');assert j['mode']=='0600'
+    j=change(file,j,'mode','0640');assert j['mode']=='0640'
     if shutil.which('setfacl') and shutil.which('getfacl'):
         aclfile=p/'acl-fixture';aclfile.write_text('acl')
         named_uid=65534 if os.geteuid()!=65534 else 65533
