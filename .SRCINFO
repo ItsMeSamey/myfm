@@ -1,7 +1,7 @@
 pkgbase = itsmesamey.myfm
 	pkgdesc = Lightweight Linux file manager with Rust filesystem backend and Qt interface
 	pkgver = 0.1.0
-	pkgrel = 30
+	pkgrel = 31
 	url = https://github.com/ItsMeSamey/myfm
 	arch = x86_64
 	license = MIT
