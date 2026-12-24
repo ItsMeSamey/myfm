@@ -189,13 +189,7 @@ fn change_entry(op: &str, entry: &Value) -> Result<(), String> {
             return Err(io::Error::last_os_error().to_string());
         }
     } else {
-        let m = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
-        if m.is_dir() {
-            fs::remove_dir_all(src)
-        } else {
-            fs::remove_file(src)
-        }
-        .map_err(|e| e.to_string())?;
+        crate::delete::remove(src)?;
     }
     fs::remove_file(info).map_err(|e| e.to_string())
 }
@@ -435,7 +429,7 @@ fn rename_noreplace(source: &Path, target: &Path) -> io::Result<()> {
         Ok(())
     } else { Err(io::Error::last_os_error()) }
 }
-struct TransferStage { path: PathBuf, preserve: bool }
+struct TransferStage { path: PathBuf, preserve: bool, identity: (u64,u64) }
 impl TransferStage {
     fn new(dir: &Path) -> Result<Self, String> {
         let mut bytes = std::ffi::CString::new(dir.join(".myfm-trash-transfer-XXXXXX").as_os_str().as_bytes())
@@ -444,12 +438,20 @@ impl TransferStage {
             return Err(io::Error::last_os_error().to_string());
         }
         bytes.pop();
-        Ok(Self { path: PathBuf::from(std::ffi::OsString::from_vec(bytes)), preserve: false })
+        let path=PathBuf::from(std::ffi::OsString::from_vec(bytes));
+        let m=fs::symlink_metadata(&path).map_err(|e|e.to_string())?;
+        Ok(Self { path, preserve: false, identity:(m.dev(),m.ino()) })
     }
     fn payload(&self) -> PathBuf { self.path.join("payload") }
+    fn cleanup(&self)->Result<(),String>{
+        let m=fs::symlink_metadata(&self.path).map_err(|e|e.to_string())?;
+        if !m.is_dir() || (m.dev(),m.ino())!=self.identity {return Err("Transfer staging directory changed".into());}
+        let expected=browse_identity(&m);
+        crate::delete::remove_checked(&self.path,Some(&expected))
+    }
 }
 impl Drop for TransferStage {
-    fn drop(&mut self) { if !self.preserve { let _ = fs::remove_dir_all(&self.path); } }
+    fn drop(&mut self) { if !self.preserve { let _ = self.cleanup(); } }
 }
 fn verify_leaf(path: &Path, expected: &str) -> Result<(), String> {
     if fs::symlink_metadata(path).is_ok_and(|m| browse_identity(&m) == expected) {
@@ -466,28 +468,36 @@ fn tree_receipt(path: &Path, device: u64) -> Result<u64, String> {
     // For cross-device cuts a directory is copied before deleting it.
     // Detect changes anywhere in that tree between the two passes, with
     // bounded traversal memory and without following symlinks or mounts.
-    let mut h=std::hash::DefaultHasher::new();
-    let mut pending=vec![path.to_path_buf()];
-    while let Some(p)=pending.pop(){
-        let m = fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
-        if m.dev() != device { return Err("Trash folder crosses a filesystem boundary".into()); }
+    fn visit(handle: &fs::File, relative: &Path, device: u64, h: &mut impl Hasher, depth:usize) -> Result<(), String> {
+        if depth>512{return Err("Trash folder nesting exceeds safe traversal depth".into());}
+        let m=handle.metadata().map_err(|e|e.to_string())?;
+        if m.dev()!=device { return Err("Trash folder crosses a filesystem boundary".into()); }
         if !m.is_dir() && !m.is_file() && !m.file_type().is_symlink() {
             return Err("Trash folder contains an unsupported special file".into());
         }
-        p.strip_prefix(path).unwrap_or(&p).hash(&mut h);
-        if p==path { detached_stamp(&m).hash(&mut h); }
-        else { browse_identity(&m).hash(&mut h); }
-        m.mtime().hash(&mut h);
-        m.mtime_nsec().hash(&mut h);
+        relative.hash(h);
+        if relative.as_os_str().is_empty() {detached_stamp(&m).hash(h);}
+        else {browse_identity(&m).hash(h);}
+        m.mtime().hash(h);m.mtime_nsec().hash(h);
         if m.is_dir() {
-            let mut names = fs::read_dir(&p).map_err(|e| e.to_string())?
-                .map(|e| e.map(|x| x.file_name())).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+            let mut names=fs::read_dir(crate::delete::held_path(handle)).map_err(|e|e.to_string())?
+                .map(|e|e.map(|x|x.file_name())).collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
             names.sort_unstable();
-            pending.extend(names.into_iter().rev().map(|n|p.join(n)));
+            for name in names {
+                let child=crate::delete::open_child(handle,&name)?;
+                visit(&child,&relative.join(&name),device,h,depth+1)?;
+            }
         }
+        Ok(())
     }
+    crate::delete::guard_mounts(path)?;
+    let parent=fs::File::open(path.parent().ok_or("Invalid Trash parent")?).map_err(|e|e.to_string())?;
+    let root=crate::delete::open_child(&parent,path.file_name().ok_or("Invalid Trash root")?)?;
+    let mut h=std::hash::DefaultHasher::new();
+    visit(&root,Path::new(""),device,&mut h,0)?;
     Ok(h.finish())
 }
+
 fn remove_info(src: &TransferSource, expected: &str) -> Result<(), String> {
     if src.relative.is_empty() {
         // Recheck the metadata object type; do not traverse a replaced link.
@@ -513,6 +523,7 @@ fn transfer_item(listed: &HashMap<String,Value>, row: &Value, dest: &Path, movin
     let source = held_path(&src.parent).join(&src.leaf);
     if fs::symlink_metadata(&target).is_ok() {return Err(format!("Destination exists: {}",src.name));}
     verify_leaf(&source, expected)?;
+    if src.metadata.is_dir() { crate::delete::guard_mounts(&source)?; }
     if moving && src.metadata.dev() == fs::metadata(dest).map_err(|e| e.to_string())?.dev() {
         // Same-filesystem move is an atomic, non-overwriting rename. Only the
         // root move consumes its .trashinfo; moving descendants keeps it.
@@ -562,16 +573,21 @@ fn transfer_item(listed: &HashMap<String,Value>, row: &Value, dest: &Path, movin
     // Check the detached object before consuming metadata or deleting it.
     let retained = fs::symlink_metadata(&payload).is_ok_and(|m|detached_stamp(&m)==detached_stamp(&src.metadata))
         && receipt.is_none_or(|r|tree_receipt(&payload,src.metadata.dev()).is_ok_and(|actual|actual==r));
+    let recovery = (if relative.is_empty(){PathBuf::from(stored)}else{Path::new(stored).join(relative)}).parent().unwrap_or(Path::new(stored)).join(removed.path.file_name().unwrap()).join("payload");
     if !retained {
-        if rename_noreplace(&payload,&source).is_err(){removed.preserve=true;}
-        return Err("Destination copy completed; changed source retained for recovery".into());
+        removed.preserve=true;
+        if rename_noreplace(&payload,&source).is_ok() {
+            removed.preserve=false;
+            return Err("Destination copy completed; changed source restored to Trash".into());
+        }
+        return Err(format!("Destination copy completed; changed source retained for recovery at {}",recovery.display()));
     }
     if let Err(e) = remove_info(&src, expected_info) {
         removed.preserve = true;
         let recovery = (if relative.is_empty(){PathBuf::from(stored)}else{Path::new(stored).join(relative)}).parent().unwrap_or(Path::new(stored)).join(removed.path.file_name().unwrap()).join("payload");
         return Ok((target, Some(format!("Item moved, but Trash metadata cleanup failed: {e}. Source backup retained at {}", recovery.display()))));
     }
-    if let Err(e) = fs::remove_dir_all(&removed.path) {
+    if let Err(e) = removed.cleanup() {
         removed.preserve = true;
         let recovery = (if relative.is_empty(){PathBuf::from(stored)}else{Path::new(stored).join(relative)}).parent().unwrap_or(Path::new(stored)).join(removed.path.file_name().unwrap()).join("payload");
         return Ok((target, Some(format!("Item moved, but source cleanup failed: {e}. Remaining backup at {}", recovery.display()))));

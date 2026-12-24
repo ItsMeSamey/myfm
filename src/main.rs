@@ -461,6 +461,11 @@ fn transfer_progress(src: &Path,dst:&Path,moving:bool,interval:std::time::Durati
 }
 fn batch(op: &str, dest: &str, paths: &[String]) -> Result<(), String> {batch_impl(op,dest,paths,false)}
 fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool)->Result<(),String>{
+    let delete_ids: Option<Vec<String>>=if op=="delete" && !dest.is_empty() {
+        let ids:Vec<String>=serde_json::from_str(dest).map_err(|_|"Invalid deletion identities")?;
+        if ids.len()!=paths.len() || ids.iter().any(String::is_empty) {return Err("Invalid deletion identities".into());}
+        Some(ids)
+    } else {None};
     let trackers:Vec<Option<ProgressTracker>>=if bytes&&(op=="copy"||op=="move"){
         let target_dev=fs::metadata(dest).ok().map(|m|m.dev());
         paths.iter().map(|p|{
@@ -511,7 +516,7 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool)->Result<(),String>{
                 } else { run("gio", &["trash", "--", p]).map(|_| ()) }
             }
             "restore" | "trash-delete" => trash::change(op, p),
-            "delete" => delete::remove(Path::new(p)),
+            "delete" => delete::remove_checked(Path::new(p),delete_ids.as_ref().map(|ids|ids[i].as_str())),
             _ => Err("Unknown operation".into()),
         };
         let success=result.is_ok();
