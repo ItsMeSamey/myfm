@@ -25,6 +25,23 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='archive-') as tmp:
  nested=uri(outer,'dir/inner.zip')+'!/'
  assert scan(nested)=={'deep':(True,0)}
  assert scan(nested+enc('deep'))=={'nested.txt':(False,12)}
+ # Resolve slash-edited paths by the actual member kind, not extension.
+ assert command('archive-locate',uri(outer),'dir/inner.zip/deep').stdout.decode()==nested+enc('deep')
+ assert command('archive-locate',uri(outer),'dir/inner.zip').stdout.decode()==nested
+ assert command('archive-locate',uri(outer),'empty').stdout.decode()==uri(outer,'empty')
+ assert command('archive-locate',uri(outer),'readme.txt/unknown',check=False).returncode!=0
+ assert command('archive-locate',uri(outer),'../escape',check=False).returncode!=0
+ path_types=d/'path types % !.zip'
+ typed_inner=io.BytesIO()
+ with zipfile.ZipFile(typed_inner,'w') as z:z.writestr('space % ! 日本語/nested.txt','ok')
+ with zipfile.ZipFile(path_types,'w') as z:
+  z.writestr('folder.zip/sub/file.txt','directory, not an archive')
+  z.writestr('folder.zip/inner ! %.zip',typed_inner.getvalue())
+ typed=uri(path_types,'folder.zip/inner ! %.zip')+'!/'+enc('space % ! 日本語')
+ assert command('archive-locate',uri(path_types),'folder.zip/sub').stdout.decode()==uri(path_types,'folder.zip/sub')
+ assert command('archive-locate',uri(path_types),'folder.zip/inner ! %.zip/space % ! 日本語').stdout.decode()==typed
+ assert scan(typed)=={'nested.txt':(False,2)}
+
  out=d/'member.txt';command('archive-member',nested+enc('deep/nested.txt'),out);assert out.read_text()=='nested hello'
  assert command('archive-member',nested+enc('deep/nested.txt'),out,check=False).returncode!=0 and out.read_text()=='nested hello'
  assert command('archive-extract',uri(outer),d/'unsafe',check=False).returncode!=0 and not (d/'unsafe').exists() and not (d/'escape').exists()

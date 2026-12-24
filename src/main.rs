@@ -573,6 +573,7 @@ fn main() -> ExitCode {
                     scan(Path::new(p)).map_err(ioerr)
                 }
             }
+            "archive-locate" => {archive::cancellation();archive::locate(arg(2)?,arg(3)?)},
             "archive-member" => {archive::cancellation();archive::member(arg(2)?,Path::new(arg(3)?))},
             "archive-extract" => {archive::cancellation();archive::extract(arg(2)?,Path::new(arg(3)?))},
             "mtp-detect" => mtp("detect", "", ""),

@@ -436,6 +436,55 @@ fn reader(l: &Location) -> Result<Reader, String> {
     Ok(r)
 }
 
+/// Resolve an edited slash path by actual archive member types. A regular
+/// prefix enters a nested archive, never a directory merely named *.zip.
+/// No files are extracted; the final scan validates the resolved directory.
+pub fn locate(root: &str, tail: &str) -> Result<(), String> {
+    let mut loc = parse(root)?;
+    if !loc.member.is_empty() { return Err("Expected an archive root".into()); }
+    let mut remaining = if tail.is_empty() { String::new() } else {
+        safe_name(tail).ok_or("Invalid archive path")?
+    };
+    while !remaining.is_empty() {
+        let mut r = reader(&loc)?;
+        let mut regular = None::<String>;
+        let mut directory = false;
+        while let Some(h) = r.next()? {
+            if h.regular && (h.path == remaining || below(&remaining, &h.path)) {
+                if regular.is_some() { return Err("Conflicting archive path".into()); }
+                regular = Some(h.path);
+            } else if (h.dir && h.path == remaining) || below(&h.path, &remaining) {
+                directory = true;
+            }
+        }
+        r.finish()?;
+        if let Some(member) = regular {
+            if directory || loc.nested.len() >= MAX_DEPTH { return Err("Conflicting or overly nested archive path".into()); }
+            remaining = remaining[member.len()..].trim_start_matches('/').to_owned();
+            loc.nested.push(member);
+            // Validate the nested archive even if the edit ends at its root.
+            if remaining.is_empty() { let mut r = reader(&loc)?; while r.next()?.is_some() {} r.finish()?; }
+        } else if directory {
+            loc.member = remaining;
+            break;
+        } else { return Err("Archive directory not found".into()); }
+    }
+    let encode = |s: &str| -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-'|b'.'|b'_'|b'~') { out.push(b as char); }
+            else { write!(out, "%{b:02X}").unwrap(); }
+        }
+        out
+    };
+    let mut uri = format!("archive:/{}!/", encode(loc.outer.to_str().ok_or("Invalid archive source")?));
+    for member in loc.nested { uri.push_str(&encode(&member)); uri.push_str("!/"); }
+    uri.push_str(&encode(&loc.member));
+    print!("{uri}");
+    Ok(())
+}
+
 pub fn scan(uri: &str) -> Result<(), String> {
     let loc = parse(uri)?;
     let mut r = reader(&loc)?;
