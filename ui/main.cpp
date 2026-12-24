@@ -651,13 +651,16 @@ static int largeGridLayoutFixture(QApplication&app,int count){
  // to the same identities. The final leg checks the incomplete last row.
  auto visibleRow=[&](int columns,int width,int index){
   const int start=index/columns*columns,end=qMin(count,start+columns);
-  const auto firstIndex=model.index(start,0);
+  const auto firstIndex=model.index(start,0),lastIndex=model.index(end-1,0);
+  auto laidOut=[&]{return view.visualRect(firstIndex).isValid()&&view.visualRect(lastIndex).isValid();};
   elapsed.restart();
-  while(!view.visualRect(firstIndex).isValid()&&elapsed.elapsed()<20000)
-   app.processEvents(QEventLoop::AllEvents,10);
-  if(!view.visualRect(firstIndex).isValid())return false;
+  while(!laidOut()&&elapsed.elapsed()<20000){app.processEvents(QEventLoop::AllEvents,10);QThread::msleep(1);}
+  if(!laidOut())return false;
   view.scrollTo(firstIndex,QAbstractItemView::PositionAtCenter);
-  app.processEvents(QEventLoop::AllEvents,10);
+  elapsed.restart();
+  while(!view.viewport()->rect().contains(view.visualRect(firstIndex).center())&&elapsed.elapsed()<2000){
+   app.processEvents(QEventLoop::AllEvents,10);QThread::msleep(1);
+  }
   const auto first=view.visualRect(firstIndex);const auto bounds=view.viewport()->rect();
   if(!first.isValid()||!bounds.contains(first.center()))return false;
   for(int row=start;row<end;++row){
