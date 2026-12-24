@@ -301,7 +301,7 @@ private:
   if(!known||(known==65535&&width>=65534)){
    name=v->model()->index(row,0).data().toString();
    const int advance=layoutMetrics.horizontalAdvance(name);
-   if(row<labelAdvances.size())labelAdvances[row]=quint16(qBound<qint64>(1,qint64(advance)+1,65535));
+   if(row<labelAdvances.size())labelAdvances[row]=quint16(qBound<qint64>(qint64(1),qint64(advance)+1,qint64(65535)));
    if(advance<=width)return 1;
   }
   if(name.isNull())name=v->model()->index(row,0).data().toString();
