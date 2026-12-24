@@ -981,6 +981,7 @@ class Window:public QMainWindow{
    if(items.size()>64){showOperationError("Select at most 64 archive items per drag");return;}
   }
   if(items.isEmpty())return;
+  const auto archivePayload=QJsonDocument(archiveSelectionPayload()).toJson(QJsonDocument::Compact);
   auto lease=DragLeases::instance()->begin(core);
   if(!lease){showOperationError("Archive drag storage is busy or full; use Extract for large transfers");return;}
   auto owner=QPointer<Window>(this);auto source=QPointer<FileGrid>(grid);
@@ -988,7 +989,7 @@ class Window:public QMainWindow{
   status->setText("Preparing archive items… keep holding to drag");
   archiveDrag=new ArchiveDragJob(core,std::move(items),std::move(lease),
    [owner,source,original,tab]{return owner&&source&&owner->stableRows()&&owner->path==original&&owner->activeTab==tab&&owner->view==source.data()&&source->isVisible()&&owner->visualExposed&&source->heldDrag();},
-   [owner,source](const QList<QUrl>&urls){if(!owner||!source)return Qt::IgnoreAction;owner->archiveDrag.clear();owner->status->setText("Archive items ready to copy");return source->exportUrls(urls,true);},
+   [owner,source,archivePayload](const QList<QUrl>&urls){if(!owner||!source)return Qt::IgnoreAction;owner->archiveDrag.clear();owner->status->setText("Archive items ready to copy");return source->exportUrls(urls,true,archivePayload);},
    [owner](QString error){if(owner){owner->archiveDrag.clear();owner->showOperationError(error);}});
   archiveDrag->start();
  }

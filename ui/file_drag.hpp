@@ -22,12 +22,14 @@ public:
     static constexpr auto archiveMarker="application/x-myfm-archive-copy";
     explicit FileGrid(QWidget *parent=nullptr):QListView(parent){}
     bool heldDrag() const { return consumed && (QApplication::mouseButtons() & Qt::LeftButton); }
-    Qt::DropAction exportUrls(const QList<QUrl>&urls,bool archive) {
+    Qt::DropAction exportUrls(const QList<QUrl>&urls,bool archive,const QByteArray&archiveItems={}) {
         if(urls.isEmpty()||!heldDrag()) return Qt::IgnoreAction;
         auto*drag=new QDrag(this);
         auto*mime=new QMimeData;
         mime->setUrls(urls);
         mime->setData(archive?archiveMarker:localMarker,"1");
+        if(archive&&!archiveItems.isEmpty())
+            mime->setData("application/x-myfm-archive-items+json",archiveItems);
         drag->setMimeData(mime);
         // No deletion based on an external application's reported action.
         // Internal explicit Shift-drop can move an original local file.
