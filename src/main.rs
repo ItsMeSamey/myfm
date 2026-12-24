@@ -550,7 +550,7 @@ fn main() -> ExitCode {
             "scan" => {
                 let p = arg(2)?;
                 if p.starts_with("archive:/") {
-                    archive::cancellation();archive::scan(p)
+                    archive::cancellation();archive::scan(p,a.get(3).map(String::as_str))
                 } else if p.starts_with("mtp:/") {
                     mtp("list", p, "")
                 } else {
@@ -561,7 +561,7 @@ fn main() -> ExitCode {
             "archive-transfer-paste" => {archive::cancellation();archive::transfer_paste(Path::new(arg(2)?),&a[3..])},
             "archive-member" => {archive::cancellation();archive::member(arg(2)?,Path::new(arg(3)?))},
             "archive-extract" => {archive::cancellation();archive::extract(arg(2)?,Path::new(arg(3)?))},
-            "archive-extract-here" => {archive::cancellation();let mode=arg(4)?;if mode!="keep"&&mode!="trash"{return Err("Invalid extraction mode".into());}archive::extract_here(arg(2)?,Path::new(arg(3)?),mode=="trash")},
+            "archive-extract-here" => {archive::cancellation();let mode=arg(4)?;if mode!="keep"&&mode!="trash"{return Err("Invalid extraction mode".into());}archive::extract_here(arg(2)?,Path::new(arg(3)?),mode=="trash",a.get(5).map(String::as_str))},
             "archive-export" => {archive::cancellation();archive::export(arg(2)?,Path::new(arg(3)?),arg(4)?,arg(5)?.parse().map_err(|_| "Invalid archive export byte budget")?,arg(6)?.parse().map_err(|_| "Invalid archive export entry budget")?)},
             "mtp-detect" => mtp("detect", "", ""),
             "mtp-session" => mtp_session::run(arg(2)?),

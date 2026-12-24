@@ -539,9 +539,21 @@ pub fn locate(root: &str, tail: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn scan(uri: &str) -> Result<(), String> {
-    let loc = parse(uri)?;
-    let mut r = reader(&loc)?;
+pub fn scan(uri: &str, expected:Option<&str>) -> Result<(), String> {
+    let loc=parse(uri)?;
+    let verify=|reader:Option<&Reader>|->Result<(),String>{
+        if let Some(expected)=expected{
+            if !fs::metadata(&loc.outer).is_ok_and(|m|m.is_file()&&transfer_identity(&m)==expected) ||
+                reader.is_some_and(|r|!reader_source(r).is_ok_and(|m|m.is_file()&&transfer_identity(&m)==expected)){
+                return Err("Archive changed while listing; reopen it".into());
+            }
+        }
+        Ok(())
+    };
+    verify(None)?;
+    let mut r=reader(&loc)?;
+    verify(Some(&r))?;
+    let pinned=if expected.is_some(){Some(reader_file(&r)?.try_clone().map_err(|e|e.to_string())?)}else{None};
     let prefix = if loc.member.is_empty() {
         String::new()
     } else {
@@ -594,6 +606,7 @@ pub fn scan(uri: &str) -> Result<(), String> {
         }
     }
     r.finish()?;
+    if let (Some(expected),Some(pinned))=(expected,pinned.as_ref()){check_transfer_source(&loc,expected,pinned)?;}
     if !exists {
         return Err("Archive directory not found".into());
     }
@@ -650,12 +663,109 @@ pub(crate) fn publish(from: &Path, to: &Path) -> Result<(), String> {
         Err(err.to_string())
     }
 }
-struct Stage(PathBuf, File);
+struct Stage(PathBuf, File, File, std::cell::Cell<bool>);
+fn fd_path(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}",file.as_raw_fd()))
+}
+fn same_inode(a: &fs::Metadata,b: &fs::Metadata) -> bool {
+    (a.dev(),a.ino(),a.mode()&libc::S_IFMT)==(b.dev(),b.ino(),b.mode()&libc::S_IFMT)
+}
+fn open_directory(path: &Path) -> Result<File,String> {
+    OpenOptions::new().read(true).custom_flags(libc::O_PATH|libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC).open(path).map_err(|e|e.to_string())
+}
+fn dir_child(parent:&File,name:&std::ffi::OsStr,create:bool) -> Result<File,String> {
+    if create {
+        let name_c=CString::new(name.as_bytes()).map_err(|_|"Invalid directory")?;
+        if unsafe{libc::mkdirat(parent.as_raw_fd(),name_c.as_ptr(),0o700)}!=0 {
+            let error=io::Error::last_os_error();
+            if error.kind()!=io::ErrorKind::AlreadyExists{return Err(error.to_string());}
+        }
+    }
+    let child=crate::delete::open_child(parent,name)?;
+    if !child.metadata().map_err(|e|e.to_string())?.is_dir(){return Err("Unsafe staging directory".into());}
+    Ok(child)
+}
+fn new_dir(parent:&File,name:&std::ffi::OsStr)->Result<File,String>{
+    let name_c=CString::new(name.as_bytes()).map_err(|_|"Invalid directory")?;
+    if unsafe{libc::mkdirat(parent.as_raw_fd(),name_c.as_ptr(),0o700)}!=0{return Err(io::Error::last_os_error().to_string());}
+    dir_child(parent,name,false)
+}
+fn directory_chain(base:&File,relative:&Path) -> Result<File,String> {
+    let mut dir=base.try_clone().map_err(|e|e.to_string())?;
+    for part in relative.components(){
+        let std::path::Component::Normal(name)=part else{return Err("Invalid staging member".into());};
+        dir=dir_child(&dir,name,true)?;
+    }
+    Ok(dir)
+}
+fn member_file(base:&File,relative:&Path) -> Result<File,String> {
+    let name=relative.file_name().ok_or("Invalid staging member")?;
+    let parent=directory_chain(base,relative.parent().unwrap_or(Path::new("")))?;
+    create_file(&fd_path(&parent).join(name)).map_err(|e|e.to_string())
+}
+fn rename_at(from:&File,name:&std::ffi::OsStr,to:&File,new:&std::ffi::OsStr) -> Result<(),String> {
+    let a=CString::new(name.as_bytes()).map_err(|_|"Invalid staging member")?;
+    let b=CString::new(new.as_bytes()).map_err(|_|"Invalid destination member")?;
+    if unsafe{libc::renameat2(from.as_raw_fd(),a.as_ptr(),to.as_raw_fd(),b.as_ptr(),libc::RENAME_NOREPLACE)}==0{Ok(())}
+    else {Err(io::Error::last_os_error().to_string())}
+}
+fn moved_signature(m:&fs::Metadata)->(u64,u64,u32,u64,i64,i64){
+    (m.dev(),m.ino(),m.mode(),m.size(),m.mtime(),m.mtime_nsec())
+}
+struct Published { path:PathBuf, handle:File, parent:File, stamp:(u64,u64,u32,u64,i64,i64) }
+impl Published {
+    fn verify(&self)->Result<(),String>{
+        let parent=self.path.parent().ok_or("Invalid destination")?;
+        let current=fs::symlink_metadata(parent).map_err(|e|e.to_string())?;
+        if !same_inode(&current,&self.parent.metadata().map_err(|e|e.to_string())?){return Err("Destination directory changed; source retained".into());}
+        let actual=crate::delete::open_child(&self.parent,self.path.file_name().ok_or("Invalid destination")?)?;
+        let expected=self.handle.metadata().map_err(|e|e.to_string())?;
+        if moved_signature(&actual.metadata().map_err(|e|e.to_string())?)!=self.stamp||moved_signature(&expected)!=self.stamp{return Err("Published archive entry changed; source retained".into());}
+        Ok(())
+    }
+}
+impl Stage {
+    fn verify(&self)->Result<(),String>{
+        let parent=self.0.parent().ok_or("Invalid stage")?;
+        let current=fs::symlink_metadata(parent).map_err(|e|e.to_string())?;
+        if !same_inode(&current,&self.2.metadata().map_err(|e|e.to_string())?){return Err("Destination directory changed".into());}
+        let stage=crate::delete::open_child(&self.2,self.0.file_name().ok_or("Invalid stage")?)?;
+        if !same_inode(&stage.metadata().map_err(|e|e.to_string())?,&self.1.metadata().map_err(|e|e.to_string())?){return Err("Staging directory changed".into());}
+        Ok(())
+    }
+    fn publish_entry(&self,source:&File,name:&std::ffi::OsStr,expected:File,to:&Path)->Result<Published,String>{
+        self.verify()?;
+        if to.parent()!=self.0.parent(){return Err("Destination outside pinned directory".into());}
+        let new=to.file_name().ok_or("Invalid destination")?;
+        let current=crate::delete::open_child(source,name)?;
+        let meta=expected.metadata().map_err(|e|e.to_string())?;
+        if moved_signature(&current.metadata().map_err(|e|e.to_string())?)!=moved_signature(&meta){self.3.set(true);return Err("Staged archive entry changed; staging retained".into());}
+        let parent=self.2.try_clone().map_err(|e|e.to_string())?;
+        rename_at(source,name,&self.2,new)?;
+        let receipt=Published{path:to.to_path_buf(),handle:expected,parent,stamp:moved_signature(&meta)};
+        if let Err(error)=receipt.verify(){
+            self.3.set(true);
+            // A substitution between check and rename is detectable, not
+            // atomically preventable. Restore a still-present moved entry
+            // into its original slot only with NOREPLACE; otherwise retain
+            // the data at the reported destination, never trash the source.
+            if let Ok(moved)=crate::delete::open_child(&self.2,new){
+                if let Ok(m)=moved.metadata(){
+                    if !same_inode(&m,&meta){let _=rename_at(&self.2,new,source,name);}
+                }
+            }
+            return Err(error);
+        }
+        Ok(receipt)
+    }
+}
+
 impl Drop for Stage {
     fn drop(&mut self) {
         // Never recursively remove a replacement directory or mount reached
         // through the original staging pathname. Keep data if the identity
         // or mount boundary has changed since we created the scratch root.
+        if self.3.get(){return;}
         let Ok(original)=self.1.metadata() else {return;};
         let Ok(current)=fs::symlink_metadata(&self.0) else {return;};
         if !current.is_dir()||(original.dev(),original.ino())!=(current.dev(),current.ino()){return;}
@@ -696,19 +806,21 @@ fn staging(dest: &Path) -> Result<Stage, String> {
 }
 fn staging_in(parent: &Path) -> Result<Stage, String> {
     let parent = parent.canonicalize().map_err(|e| e.to_string())?;
-    let mut pattern = CString::new(parent.join(".myfm-extract-XXXXXX").as_os_str().as_bytes())
-        .map_err(|_| "Invalid destination")?
-        .into_bytes_with_nul();
-    if unsafe { libc::mkdtemp(pattern.as_mut_ptr().cast()) }.is_null() {
-        return Err(io::Error::last_os_error().to_string());
-    }
+    let parent_handle=open_directory(&parent)?;
+    let mut pattern=CString::new(fd_path(&parent_handle).join(".myfm-extract-XXXXXX").as_os_str().as_bytes())
+        .map_err(|_|"Invalid destination")?.into_bytes_with_nul();
+    if unsafe{libc::mkdtemp(pattern.as_mut_ptr().cast())}.is_null(){return Err(io::Error::last_os_error().to_string());}
     use std::os::unix::ffi::OsStringExt;
-    let path=PathBuf::from(std::ffi::OsString::from_vec(pattern[..pattern.len()-1].to_vec()));
-    let handle=OpenOptions::new().read(true)
-        .custom_flags(libc::O_PATH|libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC)
-        .open(&path).map_err(|e|e.to_string())?;
-    Ok(Stage(path,handle))
+    let temp=PathBuf::from(std::ffi::OsString::from_vec(pattern[..pattern.len()-1].to_vec()));
+    let name=temp.file_name().ok_or("Invalid stage")?;
+    let handle=crate::delete::open_child(&parent_handle,name)?;
+    let meta=handle.metadata().map_err(|e|e.to_string())?;
+    if !meta.is_dir()||meta.uid()!=unsafe{libc::geteuid()}||meta.mode()&0o077!=0{return Err("Unsafe staging directory".into());}
+    let stage=Stage(parent.join(name),handle,parent_handle,std::cell::Cell::new(false));
+    stage.verify()?;
+    Ok(stage)
 }
+
 pub fn member(uri: &str, dest: &Path) -> Result<(), String> {
     member_limited(uri, dest, MAX_MEMBER_BYTES).map(|_| ())
 }
@@ -719,26 +831,24 @@ fn member_limited(uri: &str, dest: &Path, budget: u64) -> Result<u64, String> {
     let mut r = reader(&loc)?;
     let h = r.find(&loc.member)?;
     let stage = staging(dest)?;
-    let limit = MAX_MEMBER_BYTES.min(budget).min(available(&stage.0));
+    let limit = MAX_MEMBER_BYTES.min(budget).min(available(&fd_path(&stage.1)));
     if h.size > limit {
         return Err("Archive member exceeds available space or export size limit".into());
     }
-    let file = stage.0.join("member");
-    let mut out = create_file(&file).map_err(|e| e.to_string())?;
+    let mut out = member_file(&stage.1,Path::new("member"))?;
     let bytes = r.copy(&mut out, &mut vec![0; BLOCK], limit)?;
     out.flush().map_err(|e| e.to_string())?;
-    drop(out);
     r.unique_remaining(&loc.member)?;
     r.finish()?;
     check_cancel()?;
-    publish(&file, dest)?;
+    stage.publish_entry(&stage.1,std::ffi::OsStr::new("member"),out,dest)?;
     Ok(bytes)
 }
 pub fn extract(uri: &str, dest: &Path) -> Result<(), String> {
     extract_limited(uri, dest, MAX_EXTRACT_BYTES, usize::MAX).map(|_| ())
 }
 fn extract_limited(uri: &str, dest: &Path, budget: u64, node_budget: usize) -> Result<(u64, usize), String> {
-    extract_impl(uri, dest, budget, node_budget, false, false).map(|(bytes, nodes, _)| (bytes,nodes))
+    extract_impl(uri, dest, budget, node_budget, false, false,None).map(|(bytes, nodes, _)| (bytes,nodes))
 }
 
 fn archive_stem(name: &str) -> String {
@@ -753,19 +863,24 @@ fn archive_stem(name: &str) -> String {
 fn file_signature(meta: &fs::Metadata) -> (u64,u64,i64,i64,u64,u32) {
     (meta.dev(),meta.ino(),meta.ctime(),meta.ctime_nsec(),meta.size(),meta.mode())
 }
+fn reader_file(reader:&Reader)->Result<&File,String>{
+    if let Some(file)=&reader._file{return Ok(file);}
+    if let Some(nested)=&reader._source{return reader_file(&nested.parent);}
+    Err("Missing archive source".into())
+}
 fn reader_source(reader: &Reader) -> Result<fs::Metadata,String> {
     if let Some(file) = &reader._file {return file.metadata().map_err(|e| e.to_string());}
     if let Some(nested) = &reader._source {return reader_source(&nested.parent);}
     Err("Missing archive source".into())
 }
 
-pub fn extract_here(uri: &str, dest: &Path, trash: bool) -> Result<(),String> {
-    let (_,_,published) = extract_impl(uri,dest,MAX_EXTRACT_BYTES,usize::MAX,true,trash)?;
+pub fn extract_here(uri: &str, dest: &Path, trash: bool,expected:Option<&str>) -> Result<(),String> {
+    let (_,_,published) = extract_impl(uri,dest,MAX_EXTRACT_BYTES,usize::MAX,true,trash,expected)?;
     println!("{}", published.display());
     Ok(())
 }
 
-fn extract_impl(uri: &str, dest: &Path, budget: u64, node_budget: usize, smart: bool, trash: bool) -> Result<(u64, usize, PathBuf), String> {
+fn extract_impl(uri: &str, dest: &Path, budget: u64, node_budget: usize, smart: bool, trash: bool,expected:Option<&str>) -> Result<(u64, usize, PathBuf), String> {
     let dest = if smart {dest.canonicalize().map_err(|e|e.to_string())?} else {resolved_dest(dest)?};
     let loc = parse(uri)?;
     // A destructive action is only meaningful for a real local archive,
@@ -775,7 +890,9 @@ fn extract_impl(uri: &str, dest: &Path, budget: u64, node_budget: usize, smart: 
             !fs::symlink_metadata(&loc.outer).map_err(|e|e.to_string())?.is_file() {
             return Err("Extract and Trash requires a regular local archive".into());
         }
-        Some(crate::undo::identity(&loc.outer)?)
+        let identity=crate::undo::identity(&loc.outer)?;
+        if expected.is_some_and(|value|value!=identity){return Err("Archive changed since action was offered".into());}
+        Some(identity)
     } else {None};
     let mut r = reader(&loc)?;
     let source_signature = if smart {Some(file_signature(&reader_source(&r)?))} else {None};
@@ -789,11 +906,8 @@ fn extract_impl(uri: &str, dest: &Path, budget: u64, node_budget: usize, smart: 
         }
     }
     let stage = if smart {staging_in(&dest)?} else {staging(&dest)?};
-    let root = stage.0.join("contents");
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&root)
-        .map_err(|e| e.to_string())?;
+    let root=new_dir(&stage.1,std::ffi::OsStr::new("contents"))?;
+    let root_path=fd_path(&root);
     let prefix = if loc.member.is_empty() {
         String::new()
     } else {
@@ -801,12 +915,14 @@ fn extract_impl(uri: &str, dest: &Path, budget: u64, node_budget: usize, smart: 
     };
     let mut explicit_dir = false;
     let mut found = prefix.is_empty();
-    let initial = MAX_EXTRACT_BYTES.min(budget).min(available(&stage.0));
+    let initial = MAX_EXTRACT_BYTES.min(budget).min(available(&fd_path(&stage.1)));
     let mut remaining = initial;
     let mut nodes = 1usize;
     if nodes > node_budget { return Err("Archive export entry limit reached".into()); }
     let mut scratch = vec![0; BLOCK];
     let mut dirs = HashSet::new();
+    let mut first_top:Option<(std::ffi::OsString,File)>=None;
+    let mut multiple_top=false;
     while let Some(h) = r.next()? {
         if h.regular && (h.path == loc.member || below(&loc.member, &h.path)) {
             return Err("Archive file/directory path conflict".into());
@@ -829,19 +945,19 @@ fn extract_impl(uri: &str, dest: &Path, budget: u64, node_budget: usize, smart: 
         if node_budget != usize::MAX {
             nodes = nodes.checked_add(rest.split('/').count()).filter(|n| *n <= node_budget).ok_or("Archive export entry limit reached")?;
         }
-        let path = root.join(rest);
+        let path=Path::new(rest);
         if h.dir {
-            if !dirs.insert(path.clone()) {
-                return Err("Duplicate archive directory".into());
-            }
-            fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+            if !dirs.insert(path.to_path_buf()){return Err("Duplicate archive directory".into());}
+            directory_chain(&root,path)?;
         } else if h.regular {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let mut out = create_file(&path).map_err(|e| e.to_string())?;
+            let mut out=member_file(&root,path)?;
             remaining -= r.copy(&mut out, &mut scratch, remaining)?;
             out.flush().map_err(|e|e.to_string())?;
+        }
+        if !multiple_top {
+            let name=path.components().next().and_then(|part|match part{std::path::Component::Normal(n)=>Some(n),_=>None}).ok_or("Invalid staged member")?;
+            if let Some((first,_))=&first_top {if first!=name{multiple_top=true;}}
+            else{first_top=Some((name.to_os_string(),crate::delete::open_child(&root,name)?));}
         }
     }
     if r.skipped != 0 {
@@ -857,43 +973,47 @@ fn extract_impl(uri: &str, dest: &Path, budget: u64, node_budget: usize, smart: 
             return Err("Archive changed during extraction".into());
         }
     }
-    let (from,to) = if smart {
-        if !loc.member.is_empty() {
-            (&root, dest.join(loc.member.rsplit('/').next().unwrap()))
-        } else {
-            let mut entries = fs::read_dir(&root).map_err(|e|e.to_string())?;
-            let first = entries.next().transpose().map_err(|e|e.to_string())?
-                .ok_or("Archive is empty; no files extracted")?;
-            if entries.next().transpose().map_err(|e|e.to_string())?.is_none() {
-                let single = first.path();
-                let to = dest.join(first.file_name());
-                publish(&single,&to).map_err(|e| format!("Cannot extract to {}: {e}",to.display()))?;
-                return finish_extraction(initial-remaining,nodes,to,&loc,trash_identity.as_deref());
+    let to=if smart {
+        if !loc.member.is_empty(){dest.join(loc.member.rsplit('/').next().unwrap())}
+        else {
+            let mut entries=fs::read_dir(&root_path).map_err(|e|e.to_string())?;
+            let first=entries.next().transpose().map_err(|e|e.to_string())?.ok_or("Archive is empty; no files extracted")?;
+            if entries.next().transpose().map_err(|e|e.to_string())?.is_none(){
+                let name=first.file_name();
+                let Some((expected,child))=first_top else{return Err("Missing staged archive member".into());};
+                if multiple_top||name!=expected{stage.3.set(true);return Err("Staged archive member set changed".into());}
+                let to=dest.join(&name);
+                // Verify the enclosing contents inode was not substituted.
+                let current=crate::delete::open_child(&stage.1,std::ffi::OsStr::new("contents"))?;
+                if !same_inode(&current.metadata().map_err(|e|e.to_string())?,&root.metadata().map_err(|e|e.to_string())?){return Err("Staged archive contents changed".into());}
+                let published=stage.publish_entry(&root,&name,child,&to)?;
+                return finish_extraction(initial-remaining,nodes,published,&loc,trash_identity.as_deref());
             }
-            let name = loc.nested.last().map(|s|s.rsplit('/').next().unwrap())
+            let name=loc.nested.last().map(|s|s.rsplit('/').next().unwrap())
                 .or_else(||loc.outer.file_name().and_then(|s|s.to_str())).unwrap_or("Archive");
-            (&root,dest.join(archive_stem(name)))
+            dest.join(archive_stem(name))
         }
-    } else {(&root,dest)};
-    publish(from,&to).map_err(|e|format!("Cannot extract to {}: {e}",to.display()))?;
-    finish_extraction(initial-remaining,nodes,to,&loc,trash_identity.as_deref())
+    }else{dest};
+    let published=stage.publish_entry(&stage.1,std::ffi::OsStr::new("contents"),root,&to)?;
+    finish_extraction(initial-remaining,nodes,published,&loc,trash_identity.as_deref())
 }
 
-fn finish_extraction(bytes:u64,nodes:usize,published:PathBuf,loc:&Location,trash_identity:Option<&str>) -> Result<(u64,usize,PathBuf),String> {
+fn finish_extraction(bytes:u64,nodes:usize,published:Published,loc:&Location,trash_identity:Option<&str>) -> Result<(u64,usize,PathBuf),String> {
+    published.verify()?;
     if let Some(expected) = trash_identity {
         // Do not remove a new or modified archive or trash after cancellation.
         // Destination is already committed; report partial success if trash fails.
         if CANCELLED.load(Ordering::Relaxed) ||
             !crate::undo::identity(&loc.outer).is_ok_and(|id|id==expected) {
-            return Err(format!("Extracted to {}, but archive changed or extraction was cancelled; source not trashed",published.display()));
+            return Err(format!("Extracted to {}, but archive changed or extraction was cancelled; source not trashed",published.path.display()));
         }
         let path=loc.outer.to_str().ok_or("Invalid archive source")?;
-        crate::trash::move_record_checked(path,Some(expected)).map_err(|e|format!("Extracted to {}, but could not trash source: {e}",published.display()))?;
+        crate::trash::move_record_checked(path,Some(expected)).map_err(|e|format!("Extracted to {}, but could not trash source: {e}",published.path.display()))?;
         if crate::undo::identity(&loc.outer).is_ok_and(|id|id==expected) {
-            return Err(format!("Extracted to {}, but source remains",published.display()));
+            return Err(format!("Extracted to {}, but source remains",published.path.display()));
         }
     }
-    Ok((bytes,nodes,published))
+    Ok((bytes,nodes,published.path))
 }
 
 /// Copy sibling virtual archive entries in one streaming pass. Only final
@@ -902,7 +1022,7 @@ pub fn transfer_paste(dest: &Path, rows: &[String]) -> Result<(), String> {
     use serde_json::{Value, json};
     let dest = dest.canonicalize().map_err(|e| e.to_string())?;
     if !dest.is_dir() || rows.is_empty() { return Err("Choose a local destination folder".into()); }
-    struct Item { dir: bool, seen: bool }
+    struct Item { dir: bool, seen: bool, handle:Option<File> }
     let mut items: BTreeMap<String, Item> = BTreeMap::new();
     let mut source: Option<(Location, String)> = None;
     let mut errors = Vec::new();
@@ -927,7 +1047,7 @@ pub fn transfer_paste(dest: &Path, rows: &[String]) -> Result<(), String> {
         if items.contains_key(&name) { return Err("Duplicate archive clipboard entry".into()); }
         if dest.join(&name).symlink_metadata().is_ok() {
             errors.push(format!("{name}: Destination exists"));
-        } else { items.insert(name, Item {dir, seen:false}); }
+        } else { items.insert(name, Item {dir, seen:false, handle:None}); }
     }
     if items.is_empty() { return Err(errors.join("\n")); }
     let (loc, identity) = source.ok_or("Missing archive selection")?;
@@ -945,7 +1065,7 @@ pub fn transfer_paste(dest: &Path, rows: &[String]) -> Result<(), String> {
     let mut explicit_dirs = HashSet::new();
     let mut parent_seen = false;
     let mut scratch = vec![0; BLOCK];
-    let mut remaining = MAX_EXTRACT_BYTES.min(available(&stage.0));
+    let mut remaining = MAX_EXTRACT_BYTES.min(available(&fd_path(&stage.1)));
     let mut nodes = 0usize;
     while let Some(h) = reader.next()? {
         if h.regular && (h.path == loc.member || below(&loc.member, &h.path)) {
@@ -964,25 +1084,24 @@ pub fn transfer_paste(dest: &Path, rows: &[String]) -> Result<(), String> {
                 return Err(format!("{name}: duplicate archive member or file/directory conflict"));
             }
             item.seen = true;
-            let file = create_file(&stage.0.join(name)).map_err(|e| e.to_string())?;
-            remaining -= reader.copy(file, &mut scratch, remaining.min(MAX_MEMBER_BYTES))?;
+            let mut file=member_file(&stage.1,Path::new(name))?;
+            remaining -= reader.copy(&mut file,&mut scratch,remaining.min(MAX_MEMBER_BYTES))?;
+            item.handle=Some(file);
         } else {
-            let root = stage.0.join(name);
             if subpath.is_empty() && !h.dir { return Err(format!("{name}: archive directory changed type")); }
             if !item.seen {
-                fs::DirBuilder::new().mode(0o700).create(&root).map_err(|e| e.to_string())?;
-                item.seen = true;
+                item.handle=Some(new_dir(&stage.1,std::ffi::OsStr::new(name))?);
+                item.seen=true;
             }
+            let root=item.handle.as_ref().ok_or("Missing staged archive directory")?;
             nodes = nodes.checked_add(rest.split('/').count()).filter(|n| *n <= MAX_MEMBERS)
                 .ok_or("Archive clipboard entry limit reached")?;
-            let target = if subpath.is_empty() { root } else { root.join(subpath) };
             if h.dir {
                 if !explicit_dirs.insert(h.path) { return Err("Duplicate archive directory".into()); }
-                fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+                directory_chain(root,Path::new(subpath))?;
             } else {
-                if let Some(parent) = target.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-                let file = create_file(&target).map_err(|e| e.to_string())?;
-                let bytes = reader.copy(file, &mut scratch, remaining)?;
+                let file=member_file(root,Path::new(subpath))?;
+                let bytes=reader.copy(file,&mut scratch,remaining)?;
                 remaining -= bytes;
             }
         }
@@ -997,7 +1116,7 @@ pub fn transfer_paste(dest: &Path, rows: &[String]) -> Result<(), String> {
         check_cancel()?;
         let target = dest.join(&name);
         if !item.seen { errors.push(format!("{name}: Archive member not found")); }
-        else if let Err(e) = publish(&stage.0.join(&name), &target) { errors.push(format!("{name}: {e}")); }
+        else if let Err(e)=stage.publish_entry(&stage.1,std::ffi::OsStr::new(&name),item.handle.ok_or("Missing staged archive item")?,&target){errors.push(format!("{name}: {e}"));}
         else {
             println!("changed {}", json!({"path":target,"recursive":true}));
             if !item.dir {
@@ -1047,6 +1166,39 @@ mod tests {
         crate::delete::remove(&moved).unwrap();
     }
 
+    #[test]
+    fn pinned_stage_rejects_replacement_and_symlink_descent() {
+        fs::create_dir_all(".tmp").unwrap();
+        let outer=staging_in(Path::new(".tmp")).unwrap();
+        let base=fd_path(&outer.1);
+        let dest=base.join("destination");
+        fs::create_dir(&dest).unwrap();
+        let stage=staging_in(&dest).unwrap();
+        let mut file=member_file(&stage.1,Path::new("data")).unwrap();
+        file.write_all(b"genuine").unwrap();
+        let moved=dest.join("moved-stage");
+        fs::rename(&stage.0,&moved).unwrap();
+        fs::create_dir(&stage.0).unwrap();
+        fs::write(stage.0.join("data"),b"decoy").unwrap();
+        member_file(&stage.1,Path::new("later")).unwrap().write_all(b"pinned").unwrap();
+        assert!(stage.publish_entry(&stage.1,std::ffi::OsStr::new("data"),file,&stage.0.parent().unwrap().join("published")).is_err());
+        assert!(!dest.join("published").exists());
+        assert_eq!(fs::read(stage.0.join("data")).unwrap(),b"decoy");
+        assert_eq!(fs::read(moved.join("later")).unwrap(),b"pinned");
+        drop(stage);
+        let next=staging_in(&dest).unwrap();
+        std::os::unix::fs::symlink(&dest,fd_path(&next.1).join("escape")).unwrap();
+        assert!(member_file(&next.1,Path::new("escape/unwanted")).is_err());
+        assert!(!dest.join("unwanted").exists());
+        let mut member=member_file(&next.1,Path::new("expected")).unwrap();member.write_all(b"genuine").unwrap();
+        let path=next.0.parent().unwrap().join("published");
+        let receipt=next.publish_entry(&next.1,std::ffi::OsStr::new("expected"),member,&path).unwrap();
+        fs::rename(&path,dest.join("published-original")).unwrap();
+        fs::write(&path,b"replacement").unwrap();
+        assert!(receipt.verify().is_err());
+        assert_eq!(fs::read(&path).unwrap(),b"replacement");
+        assert_eq!(fs::read(dest.join("published-original")).unwrap(),b"genuine");
+    }
     #[test]
     fn budget_counts_skipped_headers() {
         // Two minimal USTAR regular headers. Start one below the bound;
