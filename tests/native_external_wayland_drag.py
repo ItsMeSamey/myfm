@@ -241,7 +241,7 @@ try:
             fmready=points/f"{tag}-fm.json";peerready=root/f"{tag}-peer.json";result=root/f"{tag}-result.json"
             recover=tag=="in-move" and not raw_mode
             caseenv=dict(clientenv)
-            if recover:
+            if recover or (raw_mode and action=="mixed"):
                 # Capture both actual wire clients even in a full matrix,
                 # but no trace for unrelated cases or helper processes.
                 caseenv["WAYLAND_DEBUG"]="client"
@@ -309,6 +309,15 @@ try:
             elif not (raw_mode and outgoing):
                 wait(lambda:expected.is_file() and expected.read_bytes()==body,f"{tag} transferred exact bytes",20)
             assert origin.is_file() and origin.read_bytes()==body,(tag,origin)
+            if raw_mode and action=="mixed":
+                # Prove the receiver saw the actual offered raw URI bytes:
+                # otherwise an unrelated canceled drag could look like a
+                # successful atomic rejection of malformed/mixed input.
+                source=(root/f"{tag}-external.log").read_text(errors="replace")
+                target=(root/f"{tag}-fm.log").read_text(errors="replace")
+                assert re.search(r'wl_data_source[#@]\d+\.send\("text/uri-list",',source),source
+                assert re.search(r'wl_data_offer[#@]\d+\.receive\("text/uri-list",',target),target
+                print("NATIVE_WAYLAND_RAW_MIXED actual URI read, entire mixed offer rejected",flush=True)
             if recover:
                 # Prove recovery on the same native offer/serial: the
                 # invalid Places header rejects, then the valid file pane
