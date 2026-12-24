@@ -101,7 +101,7 @@ fn editable(m: &Metadata) -> bool {
         uid == 0 || uid == m.uid()
     }
 }
-fn snapshot(path: &Path, m: &Metadata) -> Value {
+fn snapshot(path: &Path, m: &Metadata, file: &File) -> Value {
     let can_edit = editable(m);
     let root = unsafe { libc::geteuid() } == 0;
     let group_ids = if can_edit {
@@ -120,8 +120,16 @@ fn snapshot(path: &Path, m: &Metadata) -> Value {
     } else {
         None
     };
+    // Resolve only the already-opened directory descriptor. The final
+    // symlink was never followed; an ancestor alias can still identify
+    // a genuine directory. The shared scanner rechecks dev/ino on this
+    // canonical path before reading anything.
+    let scan_path = if m.is_dir() {
+        fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .ok().and_then(|path| path.into_os_string().into_string().ok())
+    } else { None };
     json!({
-        "kind":kind(m), "size":m.size().to_string(),
+        "kind":kind(m), "size":m.size().to_string(),"scan_path":scan_path,
         "allocated":m.blocks().saturating_mul(512).to_string(),
         "uid":m.uid().to_string(),"gid":m.gid().to_string(),
         "owner":user_name(m.uid()),"group":group_name(m.gid()),"groups":available,
@@ -134,7 +142,7 @@ fn snapshot(path: &Path, m: &Metadata) -> Value {
 }
 pub fn inspect(path: &Path) -> Result<(), String> {
     let f = open(path)?;
-    println!("{}", snapshot(path, &metadata(&f)?));
+    println!("{}", snapshot(path, &metadata(&f)?, &f));
     Ok(())
 }
 fn number(v: &str) -> Result<u64, String> {
@@ -221,7 +229,7 @@ pub fn change(path: &Path, expected: [&str; 5], field: &str, value: &str) -> Res
             "The selected inode was updated, but the path changed; reopen Properties".into(),
         );
     }
-    println!("{}", snapshot(path, &updated));
+    println!("{}", snapshot(path, &updated, &f));
     Ok(())
 }
 pub fn chmod(path: &Path, value: &str) -> Result<(), String> {

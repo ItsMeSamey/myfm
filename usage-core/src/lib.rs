@@ -842,6 +842,9 @@ struct Subscription {
     root: Option<u64>,
     expected: Option<Key>,
     cross: bool,
+    // Properties needs only scalar totals, not immediate child projections.
+    // This uses exactly the same arena, demand and enumeration cursors.
+    summary_only: bool,
     // Refresh intent survives paused/stopped resolution until an active view
     // actually requests its selected filesystem scope.
     force_pending: bool,
@@ -1575,6 +1578,28 @@ impl Engine {
                         &json!({"type":"state","id":view,"epoch":0,"request":request,"status":"error","message":"too many usage views"}),
                     );
                 }
+                let summary_only = v["summary_only"].as_bool().unwrap_or(false);
+                // The JSON-only summary request is bound to the exact
+                // directory identity observed by Properties. Never silently
+                // downgrade a malformed identity to an ordinary traversal.
+                let expected = if summary_only {
+                    let key = v["expected_dev"].as_str().and_then(|dev| {
+                        Some(Key {
+                            dev: dev.parse().ok()?,
+                            ino: v["expected_ino"].as_str()?.parse().ok()?,
+                        })
+                    });
+                    let Some(key) = key else {
+                        out.begin(view, 0, request, &path, None)?;
+                        return write_json(out,&json!({
+                            "type":"state","id":view,"epoch":0,"request":request,
+                            "status":"error","message":"invalid properties directory identity"
+                        }));
+                    };
+                    Some(key)
+                } else {
+                    expected
+                };
                 self.epochs = self.epochs.wrapping_add(1).max(1);
                 let epoch = self.epochs;
                 let cross = v["cross_mounts"].as_bool().unwrap_or(false);
@@ -1589,6 +1614,7 @@ impl Engine {
                         root: None,
                         expected,
                         cross,
+                        summary_only,
                         force_pending: force,
                         mode: Mode::Active,
                         revision: 0,
@@ -1840,6 +1866,15 @@ impl Engine {
         }
         match result.and_then(|(path, parts)| self.ensure(parts).map(|id| (path, id))) {
             Ok((path, id)) => {
+                // A newly opened Properties dialog wants current contents,
+                // not an arbitrarily old completed cache. If an active scan
+                // already covers this directory, join it without resetting
+                // completed portions of the current traversal.
+                let covered_scan = self.subs[&view].summary_only
+                    && self.subs.iter().any(|(&other, sub)| {
+                        other != view && sub.mode == Mode::Active && sub.status == "scanning"
+                            && self.root(sub).is_some_and(|root| self.arena.contains(root,id,sub.cross))
+                    });
                 let s = self.subs.get_mut(&view).unwrap();
                 s.path = path;
                 s.root = Some(self.arena.token(id));
@@ -1848,7 +1883,7 @@ impl Engine {
                 self.arena.touch(id);
                 if active {
                     let force = std::mem::take(&mut s.force_pending);
-                    if force {
+                    if force && !covered_scan {
                         self.force(id, cross, false);
                     }
                     self.seed(id, cross);
@@ -2003,11 +2038,12 @@ impl Engine {
         let roots: HashSet<_> = self
             .subs
             .values()
-            .filter(|s| s.mode == Mode::Active)
+            .filter(|s| s.mode == Mode::Active && !s.summary_only)
             .filter_map(|s| self.root(s))
             .collect();
         let changes = self.arena.take_changes(&roots);
         let ids: Vec<_> = self.subs.keys().copied().collect();
+        let mut summary_totals = HashMap::<(Id, bool), Totals>::new();
         for view in ids {
             let s = &self.subs[&view];
             if s.mode != Mode::Active {
@@ -2037,7 +2073,40 @@ impl Engine {
             let reset = s.reset;
             if reset {
                 out.begin(view, epoch, s.request, &s.path, Some(self.arena.key(root)))?;
-            } else {
+            }
+            if s.summary_only {
+                // Exclude the selected folder entry itself, exactly as the
+                // sum of the ordinary UsageRows children. Reuse this scalar
+                // projection across duplicate dialogs during one publish.
+                let totals = *summary_totals.entry((root,cross)).or_insert_with(|| {
+                    let pair = self.arena.totals(root);
+                    let mut total = if cross { pair.1 } else { pair.0 };
+                    total.replace(self.arena.node(root).own(),Totals::default());
+                    if total.links != 0 {
+                        self.arena.hardlinks(root,cross,&mut HashSet::new(),&mut total);
+                    }
+                    total
+                });
+                let status = if totals.pending != 0 { "scanning" }
+                    else if totals.errors != 0 { "error" } else { "complete" };
+                let message = self.fatal.get(&self.arena.token(root)).map(String::as_str)
+                    .or_else(|| (status == "error")
+                        .then_some("Scan incomplete: unreadable, changed, or cache-limited entries"));
+                // Use decimal strings for byte counts: exact u64 values
+                // are not representable by every JSON frontend's numbers.
+                write_json(out,&json!({
+                    "type":"summary","version":PROTOCOL,"id":view,"request":s.request,
+                    "epoch":epoch,"status":status,"message":message,
+                    "allocated":totals.allocated.to_string(),"apparent":totals.apparent.to_string(),
+                    "items":totals.items,"errors":totals.errors
+                }))?;
+                let s = self.subs.get_mut(&view).unwrap();
+                s.reset = false;
+                s.revision = rev;
+                s.status = status;
+                continue;
+            }
+            if !reset {
                 for &(parent, node) in &self.removals {
                     if parent == self.arena.token(root) {
                         write_json(
@@ -3021,6 +3090,71 @@ mod tests {
     }
 
     #[test]
+    fn properties_summary_shares_scan_deduplicates_and_unsubscribes() {
+        let f = Fixture::new();
+        let root = fs::canonicalize(&f.0).unwrap();
+        let nested = root.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let data = root.join("regular");
+        let payload = nested.join("payload");
+        let link = root.join("alias");
+        fs::write(&data,b"abc").unwrap();
+        fs::hard_link(&data,nested.join("same-inode")).unwrap();
+        fs::write(&payload,b"payload").unwrap();
+        std::os::unix::fs::symlink(&root,&link).unwrap();
+        let meta = fs::symlink_metadata(&root).unwrap();
+        let summary = |id, request, dev, ino| json!({
+            "op":"subscribe","version":PROTOCOL,"id":id,"request":request,"path":root,
+            "cross_mounts":true,"force":true,"summary_only":true,
+            "expected_dev":u64::to_string(&dev),"expected_ino":u64::to_string(&ino)
+        });
+        let amounts = [&nested,&data,&payload,&link].map(|path| {
+            let m=fs::symlink_metadata(path).unwrap();
+            (m.len(),m.blocks()*512)
+        });
+        let expected = (amounts.iter().map(|x|x.0).sum::<u64>(),amounts.iter().map(|x|x.1).sum::<u64>());
+        let mut h = Harness::new(MAX_CACHE);
+        h.subscribe(1,&root,true,1);
+        h.command(summary(2,1,meta.dev(),meta.ino()));
+        h.drain();
+        let events=h.events();
+        let updates:Vec<_>=events.iter().filter(|v|v["id"]==2&&v["type"]=="summary").collect();
+        assert!(updates.iter().any(|v|v["status"]=="scanning"));
+        let final_total=updates.last().unwrap();
+        assert_eq!(final_total["status"],"complete");
+        assert_eq!(final_total["apparent"],expected.0.to_string());
+        assert_eq!(final_total["allocated"],expected.1.to_string());
+        assert_eq!(final_total["items"],5);
+        assert_eq!(final_total["errors"],0);
+        assert!(!events.iter().any(|v|v["id"]==2&&(v["type"]=="row"||v["type"]=="remove")));
+        assert_eq!(h.opened[&root],1);
+        assert_eq!(h.opened[&nested],1);
+        assert!(!h.opened.contains_key(&link));
+        let rows=h.rows(1);
+        assert_eq!(rows.values().map(|r|r["apparent"].as_u64().unwrap()).sum::<u64>(),expected.0);
+        // A mismatched snapshot identity must never enumerate a replacement.
+        h.command(summary(3,1,meta.dev(),meta.ino().wrapping_add(1)));
+        h.drain();
+        assert_eq!(h.state(3),"error");
+        assert_eq!(h.opened[&root],1);
+        h.command(json!({"op":"unsubscribe","id":2,"request":1}));
+        // A new dialog after completion requests a current tree; changing a
+        // nested file may not change the selected root's membership stamp.
+        fs::write(&payload,b"payload grew").unwrap();
+        h.command(summary(4,1,meta.dev(),meta.ino()));
+        assert!(h.step());
+        let updates=h.events().iter().filter(|v|v["id"]==4&&v["type"]=="summary").count();
+        assert!(updates>0);
+        h.command(json!({"op":"unsubscribe","id":4,"request":1}));
+        h.drain();
+        assert_eq!(h.events().iter().filter(|v|v["id"]==4&&v["type"]=="summary").count(),updates);
+        // Removing only the Properties demand leaves the existing scan
+        // subscriber alive and completed, including the changed nested file.
+        assert_eq!(h.state(1),"complete");
+        assert_eq!(h.rows(1).values().map(|r|r["apparent"].as_u64().unwrap()).sum::<u64>(),expected.0+5);
+    }
+
+    #[test]
     fn checked_native_navigation_rejects_symlink_or_replacement_before_scan() {
         let fixture = Fixture::new();
         let root = fs::canonicalize(&fixture.0).unwrap();
@@ -3468,6 +3602,7 @@ mod tests {
                     root: Some(tok),
                     expected: None,
                     cross,
+                    summary_only: false,
                     force_pending: false,
                     mode: Mode::Active,
                     revision: 0,
@@ -3541,6 +3676,7 @@ mod tests {
                     root: Some(e.arena.token(id)),
                     expected: None,
                     cross,
+                    summary_only: false,
                     force_pending: false,
                     mode: Mode::Active,
                     revision: 0,

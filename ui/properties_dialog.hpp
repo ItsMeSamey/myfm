@@ -7,6 +7,7 @@
 #include <limits>
 #include <utility>
 #include <functional>
+#include "usage_session.hpp"
 
 // The view has no filesystem access: snapshot and mutations run on the
 // backend process, and every mutation carries the original inode identity.
@@ -17,7 +18,14 @@ class FilePropertiesDialog final : public QDialog {
     QLineEdit *octal=nullptr,*ownerId=nullptr;
     QComboBox *group=nullptr;
     QPushButton *applyMode=nullptr,*applyGroup=nullptr,*applyOwner=nullptr;
-    QLabel *problem=nullptr,*explanation=nullptr;
+    QLabel *problem=nullptr,*explanation=nullptr,*defaultAppName=nullptr;
+    QPushButton*changeApp=nullptr;
+    QWidget*defaultAppRow=nullptr;
+    QFormLayout*generalForm=nullptr;
+    QString associationType;
+    QPointer<UsageSession> usage;
+    quint64 summaryId=0,summaryEpoch=0,summaryRequest=0;
+    bool summaryStarted=false,closed=false,summaryBegun=false;
     std::array<QCheckBox*,12> bits{};
     bool editable=false,busy=false;
     static constexpr std::array<unsigned,12> masks={0400,0200,0100,0040,0020,0010,0004,0002,0001,04000,02000,01000};
@@ -41,7 +49,50 @@ class FilePropertiesDialog final : public QDialog {
         applyOwner->setEnabled(data["owner_editable"].toBool()&&!busy&&ownerOk&&uid!=std::numeric_limits<unsigned>::max()&&ownerId->text()!=data["uid"].toString());
     }
     void syncBits(unsigned mode){for(size_t i=0;i<bits.size();++i){QSignalBlocker b(bits[i]);bits[i]->setChecked(mode&masks[i]);}}
-    void setField(const QString&key,const QString&value){if(auto*label=fields.value(key))label->setText(value);}
+    void setField(const QString&key,const QString&value){if(auto*label=fields.value(key);label&&label->text()!=value)label->setText(value);}
+    void stopContents(){
+        const auto id=std::exchange(summaryId,quint64(0));
+        if(id&&usage)usage->detach(id);
+        summaryBegun=false;
+    }
+    void contentsUnavailable(QString message){
+        setField("size","Unavailable");setField("allocated","Unavailable");
+        setField("contentsStatus",message.isEmpty()?QStringLiteral("Contents unavailable"):message);
+        setProperty("contentsState","error");stopContents();
+    }
+    void acceptContents(const QJsonObject&msg){
+        if(closed||!summaryId)return;
+        const auto type=msg["type"].toString();
+        if(type=="worker_error"){contentsUnavailable(msg["message"].toString());return;}
+        if(quint64(msg["request"].toInteger())!=summaryRequest)return;
+        const auto epoch=quint64(msg["epoch"].toInteger());
+        if(type=="begin"){
+            if(msg["version"].toInt()!=1){contentsUnavailable("Unsupported contents protocol");return;}
+            summaryEpoch=epoch;summaryBegun=true;return;
+        }
+        if(!summaryBegun||epoch!=summaryEpoch)return;
+        if(type=="state"&&msg["status"].toString()=="error"){contentsUnavailable(msg["message"].toString());return;}
+        if(type!="summary")return;
+        const auto status=msg["status"].toString();
+        bool a=false,b=false;const auto apparent=msg["apparent"].toString().toULongLong(&a),allocated=msg["allocated"].toString().toULongLong(&b);
+        const auto items=msg["items"].toInteger(-1),errors=msg["errors"].toInteger(-1);
+        if(msg["version"].toInt()!=1||!a||!b||items<0||errors<0||(status!="scanning"&&status!="complete"&&status!="error")){
+            contentsUnavailable("Invalid contents response");return;
+        }
+        // Values are known scanned descendants, never advertised as a
+        // complete total before the backend settles every requested branch.
+        setField("size",sizeText(QString::number(apparent)));
+        setField("allocated",sizeText(QString::number(allocated)));
+        auto text=QStringLiteral("%1 items").arg(QLocale().toString(items));
+        if(status=="scanning")text+=QStringLiteral(" · calculating…");
+        else if(status=="error")text+=QStringLiteral(" · incomplete");
+        if(errors)text+=QStringLiteral(" · %1 errors").arg(QLocale().toString(errors));
+        setField("contentsStatus",text);
+        fields.value("contentsStatus")->setToolTip(QStringLiteral("All mounted folders; symbolic links are not followed. Hardlinked data is counted once.")+(msg["message"].toString().isEmpty()?QString():QStringLiteral("\n")+msg["message"].toString().left(512)));
+        setProperty("contentsState",status);setProperty("contentsApparent",QString::number(apparent));
+        setProperty("contentsAllocated",QString::number(allocated));setProperty("contentsItems",items);
+        if(status!="scanning")stopContents();
+    }
     void perform(const QString&field,const QString&value){
         if(!change||busy)return;
         problem->clear();setBusy(true);
@@ -49,16 +100,55 @@ class FilePropertiesDialog final : public QDialog {
     }
 public:
     std::function<void(QString,QString,QJsonObject)> change;
+    std::function<void(QString)> changeDefault;
+    bool acceptsUpdates()const{return !closed;}
+    bool regularFile()const{return data["kind"].toString()=="File";}
+    void startContents(UsageSession*session){
+        stopContents();summaryStarted=true;usage=session;
+        if(closed||data["kind"].toString()!="Folder")return;
+        const auto path=data["scan_path"].toString(),dev=data["dev"].toString(),ino=data["ino"].toString();
+        setField("size","Calculating…");setField("allocated","Calculating…");
+        setField("contentsStatus","Calculating contents…");
+        fields.value("contentsStatus")->setToolTip(QStringLiteral("All mounted folders; symbolic links are not followed. Hardlinked data is counted once."));
+        setProperty("contentsState","scanning");setProperty("contentsApparent",QVariant());
+        setProperty("contentsAllocated",QVariant());setProperty("contentsItems",QVariant());
+        if(!session||!path.startsWith('/')||dev.isEmpty()||ino.isEmpty()){
+            contentsUnavailable("Could not establish the selected folder identity");return;
+        }
+        QPointer<FilePropertiesDialog> guard(this);
+        summaryId=session->attach([guard](QJsonObject message){if(guard)guard->acceptContents(message);});
+        session->subscribeSummary(summaryId,++summaryRequest,path,dev,ino);
+    }
+    void associationLoading(){
+        associationType.clear();defaultAppName->setText("Checking…");defaultAppName->setToolTip({});changeApp->setEnabled(false);
+    }
+    void setAssociation(const QString&type,const QString&name,const QString&error){
+        associationType=error.isEmpty()?type:QString();
+        defaultAppName->setText(error.isEmpty()?(name.isEmpty()?QStringLiteral("No default application"):name):QStringLiteral("Unavailable"));
+        defaultAppName->setToolTip(error.isEmpty()?type:error);
+        changeApp->setEnabled(!associationType.isEmpty()&&!closed);
+        setProperty("associationType",associationType);
+    }
+    ~FilePropertiesDialog()override{stopContents();}
+protected:
+    void closeEvent(QCloseEvent*e)override{closed=true;stopContents();QDialog::closeEvent(e);}
+public:
     FilePropertiesDialog(QString path,const QJsonObject&snapshot,QWidget*parent)
         :QDialog(parent),target(std::move(path)){
         setObjectName("filePropertiesDialog");setWindowTitle("Properties");setAttribute(Qt::WA_DeleteOnClose);
         auto*outer=new QVBoxLayout(this);auto*tabs=new QTabWidget(this);tabs->setObjectName("propertiesTabs");outer->addWidget(tabs);
-        auto*general=new QWidget(tabs);auto*form=new QFormLayout(general);form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        auto*general=new QWidget(tabs);auto*form=new QFormLayout(general);generalForm=form;form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
         auto field=[&](const QString&key,const QString&label){
             auto*v=new QLabel(general);v->setTextFormat(Qt::PlainText);v->setWordWrap(true);v->setTextInteractionFlags(Qt::TextSelectableByMouse|Qt::TextSelectableByKeyboard);
-            v->setMinimumWidth(150);fields.insert(key,v);form->addRow(label,v);
+            v->setObjectName("property_"+key);v->setMinimumWidth(150);fields.insert(key,v);form->addRow(label,v);
         };
-        field("name","Name:");field("location","Location:");field("kind","Type:");field("size","Size:");field("allocated","Allocated size:");
+        field("name","Name:");field("location","Location:");field("kind","Type:");field("size","Size:");field("allocated","Allocated size:");field("contentsStatus","Contents:");
+        defaultAppRow=new QWidget(general);auto*appLayout=new QHBoxLayout(defaultAppRow);appLayout->setContentsMargins(0,0,0,0);
+        defaultAppName=new QLabel(defaultAppRow);defaultAppName->setObjectName("propertyDefaultApp");defaultAppName->setTextFormat(Qt::PlainText);defaultAppName->setWordWrap(true);defaultAppName->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        changeApp=new QPushButton("Change…",defaultAppRow);changeApp->setObjectName("changeDefaultApp");changeApp->setEnabled(false);changeApp->setToolTip("Change the default for all files of this type, not just this file.");
+        appLayout->addWidget(defaultAppName,1);appLayout->addWidget(changeApp);form->addRow("Default application:",defaultAppRow);
+        connect(changeApp,&QPushButton::clicked,this,[this]{if(changeDefault&&!associationType.isEmpty())changeDefault(associationType);});
+        connect(this,&QDialog::finished,this,[this]{closed=true;stopContents();});
         field("modified","Modified:");field("accessed","Accessed:");field("changed","Metadata changed:");field("created","Created:");field("links","Hard links:");field("identity","Device / inode:");field("link","Link target:");
         tabs->addTab(general,"General");
         auto*permissions=new QWidget(tabs);auto*perm=new QVBoxLayout(permissions);
@@ -102,8 +192,16 @@ public:
         data=snapshot;editable=data["editable"].toBool();busy=false;setProperty("currentMode",data["mode"].toString());
         QFileInfo fi(target);setField("name",fi.fileName().isEmpty()?target:fi.fileName());setField("location",fi.absolutePath());
         auto kind=data["kind"].toString();if(kind=="File"){const auto type=QMimeDatabase().mimeTypeForFile(fi.fileName(),QMimeDatabase::MatchExtension);kind+=QStringLiteral(" — ")+type.comment();}setField("kind",kind);
-        setField("size",sizeText(data["size"].toString())+(data["kind"].toString()=="Folder"?" (directory entry; use Live Disk Usage for total contents)":""));
-        setField("allocated",sizeText(data["allocated"].toString()));setField("modified",timestamp(data["modified"]));setField("accessed",timestamp(data["accessed"]));setField("changed",timestamp(data["changed"]));setField("created",timestamp(data["created"]));setField("links",data["links"].toString());setField("identity",data["dev"].toString()+" / "+data["ino"].toString());setField("link",data["link"].isNull()?QStringLiteral("Not a symbolic link"):data["link"].toString());setField("owner",data["owner"].toString());
+        const bool folder=data["kind"].toString()=="Folder";
+        generalForm->setRowVisible(fields.value("contentsStatus"),folder);
+        generalForm->setRowVisible(defaultAppRow,regularFile());
+        if(!folder){
+            stopContents();summaryStarted=false;
+            setField("size",sizeText(data["size"].toString()));setField("allocated",sizeText(data["allocated"].toString()));
+        }else if(!summaryStarted){
+            setField("size","Calculating…");setField("allocated","Calculating…");setField("contentsStatus","Calculating contents…");
+        }
+        setField("modified",timestamp(data["modified"]));setField("accessed",timestamp(data["accessed"]));setField("changed",timestamp(data["changed"]));setField("created",timestamp(data["created"]));setField("links",data["links"].toString());setField("identity",data["dev"].toString()+" / "+data["ino"].toString());setField("link",data["link"].isNull()?QStringLiteral("Not a symbolic link"):data["link"].toString());setField("owner",data["owner"].toString());
         const bool root=data["owner_editable"].toBool();applyOwner->setVisible(root);ownerId->setText(data["uid"].toString());ownerId->setReadOnly(!root);
         {QSignalBlocker block(group);group->clear();for(auto v:data["groups"].toArray()){
             auto g=v.toObject();group->addItem(g["name"].toString()+QStringLiteral(" (%1)").arg(g["id"].toString()),g["id"].toString());
