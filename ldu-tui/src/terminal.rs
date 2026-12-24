@@ -2,7 +2,7 @@
 //! The signal self-pipe wakes the same blocking poll as the shared scan.
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
-    event::{DisableMouseCapture, EnableMouseCapture},
+    event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
     execute, queue,
     style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor},
     terminal::{
@@ -157,7 +157,13 @@ impl Terminal {
             mode.special_codes[SpecialCodeIndex::VTIME] = 0;
             tcsetattr(stdin.as_fd(), OptionalActions::Now, &mode)?;
         }
-        execute!(self.output, EnterAlternateScreen, DisableLineWrap, Hide)?;
+        execute!(
+            self.output,
+            EnterAlternateScreen,
+            DisableLineWrap,
+            Hide,
+            EnableBracketedPaste
+        )?;
         if self.mouse {
             execute!(self.output, EnableMouseCapture)?;
         }
@@ -181,6 +187,7 @@ impl Terminal {
             SetAttribute(Attribute::Reset),
             ResetColor,
             Show,
+            DisableBracketedPaste,
             EnableLineWrap,
             LeaveAlternateScreen
         );
