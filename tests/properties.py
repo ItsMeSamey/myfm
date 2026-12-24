@@ -1,5 +1,6 @@
 """Identity-bound metadata/permissions and native editable Properties; disposable only."""
 import json, os, pathlib, stat, subprocess, tempfile, zipfile
+from urllib.parse import quote
 root=pathlib.Path(__file__).resolve().parents[1]
 core=pathlib.Path(os.environ.get('MYFM_CORE',root/'target/release/myfm-core'))
 gui=pathlib.Path(os.environ.get('MYFM_GUI',root/'build/myfm'))
@@ -45,6 +46,6 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='properties-') as tmp:
     assert stat.S_IMODE(folder.stat().st_mode)==0o1750 and stat.S_IMODE(child.stat().st_mode)==0o600
     archive=p/'fixture.zip'
     with zipfile.ZipFile(archive,'w') as z:z.writestr('member.txt','hello world')
-    r=subprocess.run([gui,str(archive)+'!/','--properties-virtual-ui-test'],env=env,capture_output=True,text=True,timeout=15)
+    r=subprocess.run([gui,'archive:/'+quote(str(archive),safe='')+'!/','--properties-virtual-ui-test'],env=env,capture_output=True,text=True,timeout=15)
     assert r.returncode==0 and 'PROPERTIES_VIRTUAL PASS' in r.stderr,(r.returncode,r.stderr)
 print('Properties: exact metadata, mode 000 restore, stale/symlink refusal, folder permission and native Qt apply passed')
