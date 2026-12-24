@@ -35,6 +35,11 @@ with tempfile.TemporaryDirectory(dir=ROOT/".tmp",prefix="mtp-clipboard-routing-"
             "--object-path","/org/freedesktop/portal/desktop","--method","org.freedesktop.DBus.Properties.Get",
             "org.freedesktop.portal.FileChooser","version"],text=True)
         assert "uint32 4" in result,result
+        control=subprocess.run(["gdbus","call","--session","--dest","org.freedesktop.portal.Desktop",
+            "--object-path","/org/freedesktop/portal/desktop","--method","org.freedesktop.portal.FileChooser.OpenFile","","Synthetic audit control","{}"],capture_output=True,text=True,timeout=5)
+        assert control.returncode and "Unexpected picker/open" in control.stderr,control.stderr
+        assert portal_audit.read_text()=="org.freedesktop.portal.FileChooser.OpenFile\n"
+        portal_audit.write_text("")
         env.update(DBUS_SESSION_BUS_ADDRESS=bus,QT_QPA_PLATFORMTHEME="xdgdesktopportal",QT_QPA_PLATFORM="offscreen")
         bin_dir=work/"blocked-bin";bin_dir.mkdir();launch_audit=work/"external.log"
         for executable in ("xdg-open","kde-open","kde-open5","kde-open6","kioclient","kioclient6","gio"):
