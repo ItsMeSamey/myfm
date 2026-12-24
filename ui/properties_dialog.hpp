@@ -43,9 +43,9 @@ class FilePropertiesDialog final : public QDialog {
         return ok?QLocale().formattedDataSize(qint64(qMin(n,qulonglong(std::numeric_limits<qint64>::max()))))+QStringLiteral(" (%1 bytes)").arg(QLocale().toString(n)):QStringLiteral("Unavailable");
     }
     unsigned currentMode(bool*ok=nullptr)const{return octal->text().toUInt(ok,8);}
-    bool virtualItem()const{return data["virtual"].toBool();}
-    bool folderItem()const{return data["kind"].toString()=="Folder";}
-    unsigned storedMode()const{return data["mode"].toString().toUInt(nullptr,8);}
+    bool virtualItem()const{return data.value("virtual").toBool();}
+    bool folderItem()const{return data.value("kind").toString()=="Folder";}
+    unsigned storedMode()const{return data.value("mode").toString().toUInt(nullptr,8);}
     static QString modeText(unsigned mode){return QString::number(mode,8).rightJustified(4,'0');}
     static QLabel* heading(QString text,QWidget*parent){auto*l=new QLabel(std::move(text),parent);auto f=l->font();f.setWeight(QFont::DemiBold);l->setFont(f);return l;}
     static QLabel* hint(QString text,QWidget*parent){auto*l=new QLabel(std::move(text),parent);l->setWordWrap(true);l->setTextFormat(Qt::PlainText);l->setForegroundRole(QPalette::PlaceholderText);return l;}
@@ -67,16 +67,16 @@ class FilePropertiesDialog final : public QDialog {
         for(auto*c:access)c->setEnabled(editable&&available);
         octal->setEnabled(editable&&available);
         group->setEnabled(editable&&available);
-        ownerId->setEnabled(data["owner_editable"].toBool()&&available);
+        ownerId->setEnabled(data.value("owner_editable").toBool()&&available);
         bool ok=false;auto mode=currentMode(&ok);
         const bool changed=ok&&mode<=07777&&mode!=storedMode();
         applyMode->setEnabled(editable&&available&&changed);resetMode->setEnabled(editable&&available&&(!ok||changed));
         modeStatus->setText(virtualItem()?QStringLiteral("Mode unavailable"):!ok?QStringLiteral("Enter a valid octal mode"):QStringLiteral("%1 · %2").arg(modeText(mode),changed?QStringLiteral("Not applied"):QStringLiteral("Current permissions")));
-        const bool groupDraft=!group->currentData().toString().isEmpty()&&group->currentData().toString()!=data["gid"].toString();
+        const bool groupDraft=!group->currentData().toString().isEmpty()&&group->currentData().toString()!=data.value("gid").toString();
         applyGroup->setEnabled(editable&&available&&groupDraft);
-        bool ownerOk=false;auto uid=ownerId->text().toUInt(&ownerOk);const bool ownerDraft=ownerId->text()!=data["uid"].toString();
-        applyOwner->setEnabled(data["owner_editable"].toBool()&&available&&ownerOk&&uid!=std::numeric_limits<unsigned>::max()&&uid!=data["uid"].toString().toUInt());
-        resetOwnership->setEnabled(available&&((editable&&groupDraft)||(data["owner_editable"].toBool()&&ownerDraft)));
+        bool ownerOk=false;auto uid=ownerId->text().toUInt(&ownerOk);const bool ownerDraft=ownerId->text()!=data.value("uid").toString();
+        applyOwner->setEnabled(data.value("owner_editable").toBool()&&available&&ownerOk&&uid!=std::numeric_limits<unsigned>::max()&&uid!=data.value("uid").toString().toUInt());
+        resetOwnership->setEnabled(available&&((editable&&groupDraft)||(data.value("owner_editable").toBool()&&ownerDraft)));
     }
     void syncBits(unsigned mode){
         for(size_t i=0;i<bits.size();++i){QSignalBlocker b(bits[i]);bits[i]->setChecked(mode&masks[i]);}
@@ -134,7 +134,7 @@ class FilePropertiesDialog final : public QDialog {
     void confirmOwner(){
         if(!applyOwner->isEnabled()||closed||busy||confirmingOwner)return;
         const auto originalText=ownerId->text();const auto approved=QString::number(originalText.toUInt());const auto expected=data;
-        const bool hardlinked=data["kind"].toString()=="File"&&data["links"].toString().toULongLong()>1;
+        const bool hardlinked=data.value("kind").toString()=="File"&&data.value("links").toString().toULongLong()>1;
         auto text=QStringLiteral("Change ownership to UID %1? This can clear special permission bits. No subfolders are affected.").arg(approved);
         if(hardlinked)text+=QStringLiteral(" Every hard link to this inode is affected.");
         auto*box=new QMessageBox(QMessageBox::Warning,"Change owner",text,QMessageBox::Yes|QMessageBox::Cancel,this);
@@ -156,11 +156,11 @@ public:
     std::function<void(QString,QString,QJsonObject)> change;
     std::function<void(QString)> changeDefault;
     bool acceptsUpdates()const{return !closed;}
-    bool regularFile()const{return !virtualItem()&&data["kind"].toString()=="File";}
+    bool regularFile()const{return !virtualItem()&&data.value("kind").toString()=="File";}
     void startContents(UsageSession*session){
         stopContents();summaryStarted=true;usage=session;
-        if(closed||virtualItem()||data["kind"].toString()!="Folder")return;
-        const auto path=data["scan_path"].toString(),dev=data["dev"].toString(),ino=data["ino"].toString();
+        if(closed||virtualItem()||data.value("kind").toString()!="Folder")return;
+        const auto path=data.value("scan_path").toString(),dev=data.value("dev").toString(),ino=data.value("ino").toString();
         setField("size","Calculating…");setField("allocated","Calculating…");
         setField("contentsStatus","Calculating contents…");
         fields.value("contentsStatus")->setToolTip(QStringLiteral("All mounted folders; symbolic links are not followed. Hardlinked data is counted once."));
@@ -239,7 +239,7 @@ public:
         connect(applyMode,&QPushButton::clicked,this,[this]{if(applyMode->isEnabled())perform("mode",octal->text());});
         connect(applyGroup,&QPushButton::clicked,this,[this]{if(applyGroup->isEnabled())perform("group",group->currentData().toString());});
         connect(applyOwner,&QPushButton::clicked,this,[this]{confirmOwner();});
-        connect(resetOwnership,&QPushButton::clicked,this,[this]{group->setCurrentIndex(group->findData(data["gid"].toString()));ownerId->setText(data["uid"].toString());syncEnabled();});
+        connect(resetOwnership,&QPushButton::clicked,this,[this]{group->setCurrentIndex(group->findData(data.value("gid").toString()));ownerId->setText(data.value("uid").toString());syncEnabled();});
         connect(group,&QComboBox::currentIndexChanged,this,[this]{if(octal)syncEnabled();});
         connect(ownerId,&QLineEdit::textChanged,this,[this]{if(octal)syncEnabled();});
         problem=new QLabel(permissions);problem->setTextFormat(Qt::PlainText);problem->setWordWrap(true);problem->setObjectName("propertiesProblem");problem->setTextInteractionFlags(Qt::TextSelectableByMouse);perm->addWidget(problem);perm->addStretch(1);
@@ -260,44 +260,44 @@ public:
     void fail(const QString&error){pendingField.clear();pendingValue.clear();problem->setText(error.isEmpty()?QStringLiteral("Operation failed"):error);setBusy(false);}
     void setSnapshot(const QJsonObject&snapshot){
         const auto completedField=std::exchange(pendingField,QString()),requestedValue=std::exchange(pendingValue,QString());
-        const auto oldMode=data["mode"].toString();const auto draftMode=octal->text(),draftGroup=group->currentData().toString(),draftOwner=ownerId->text();
+        const auto oldMode=data.value("mode").toString();const auto draftMode=octal->text(),draftGroup=group->currentData().toString(),draftOwner=ownerId->text();
         const bool refreshing=!completedField.isEmpty();
         const bool keepMode=refreshing&&completedField!="mode"&&draftMode!=oldMode;
-        const bool keepGroup=refreshing&&completedField!="group"&&!draftGroup.isEmpty()&&draftGroup!=data["gid"].toString();
-        const bool keepOwner=refreshing&&completedField!="owner"&&draftOwner!=data["uid"].toString();
+        const bool keepGroup=refreshing&&completedField!="group"&&!draftGroup.isEmpty()&&draftGroup!=data.value("gid").toString();
+        const bool keepOwner=refreshing&&completedField!="owner"&&draftOwner!=data.value("uid").toString();
         QStringList notices;
-        data=snapshot;editable=!virtualItem()&&data["editable"].toBool();busy=false;rebuildAccess();setProperty("currentMode",data["mode"].toString());
-        QFileInfo fi(target);const auto shownName=virtualItem()?data["name"].toString():fi.fileName().isEmpty()?target:fi.fileName();
-        setField("name",shownName);setField("location",virtualItem()?data["location"].toString():fi.absolutePath());
+        data=snapshot;editable=!virtualItem()&&data.value("editable").toBool();busy=false;rebuildAccess();setProperty("currentMode",data.value("mode").toString());
+        QFileInfo fi(target);const auto shownName=virtualItem()?data.value("name").toString():fi.fileName().isEmpty()?target:fi.fileName();
+        setField("name",shownName);setField("location",virtualItem()?data.value("location").toString():fi.absolutePath());
         auto mime=QMimeDatabase().mimeTypeForFile(shownName,QMimeDatabase::MatchExtension);auto icon=QIcon::fromTheme(folderItem()?QStringLiteral("folder"):mime.iconName());
         if(icon.isNull())icon=style()->standardIcon(folderItem()?QStyle::SP_DirIcon:QStyle::SP_FileIcon);headerIcon->setPixmap(icon.pixmap(QSize(40,40),devicePixelRatioF()));
-        auto kind=data["kind"].toString();if(kind=="File"){const auto type=QMimeDatabase().mimeTypeForFile(shownName,QMimeDatabase::MatchExtension);if(!type.comment().isEmpty())kind+=QStringLiteral(" — ")+type.comment();}setField("kind",kind);
-        const bool folder=data["kind"].toString()=="Folder";
+        auto kind=data.value("kind").toString();if(kind=="File"){const auto type=QMimeDatabase().mimeTypeForFile(shownName,QMimeDatabase::MatchExtension);if(!type.comment().isEmpty())kind+=QStringLiteral(" — ")+type.comment();}setField("kind",kind);
+        const bool folder=data.value("kind").toString()=="Folder";
         generalForm->setRowVisible(fields.value("contentsStatus"),folder);
         generalForm->setRowVisible(defaultAppRow,regularFile());
-        generalForm->setRowVisible(fields.value("link"),data["kind"].toString()=="Symbolic link"&&!virtualItem());
-        generalForm->setRowVisible(fields.value("deleted"),!data["deletedDisplay"].toString().isEmpty());
+        generalForm->setRowVisible(fields.value("link"),data.value("kind").toString()=="Symbolic link"&&!virtualItem());
+        generalForm->setRowVisible(fields.value("deleted"),!data.value("deletedDisplay").toString().isEmpty());
         generalForm->setRowVisible(identifiersHeading,!virtualItem());generalForm->setRowVisible(fields.value("identity"),!virtualItem());generalForm->setRowVisible(fields.value("links"),!virtualItem());
         for(const auto*key:{"accessed","changed","created"})generalForm->setRowVisible(fields.value(QString::fromLatin1(key)),!virtualItem());
         if(virtualItem()){
-            stopContents();summaryStarted=false;setField("size",sizeText(data["size"].toString()));setField("allocated","Unavailable");setField("contentsStatus","Not scanned (virtual folder)");
+            stopContents();summaryStarted=false;setField("size",sizeText(data.value("size").toString()));setField("allocated","Unavailable");setField("contentsStatus","Not scanned (virtual folder)");
         }else if(!folder){
             stopContents();summaryStarted=false;
-            setField("size",sizeText(data["size"].toString()));setField("allocated",sizeText(data["allocated"].toString()));
+            setField("size",sizeText(data.value("size").toString()));setField("allocated",sizeText(data.value("allocated").toString()));
         }else if(!summaryStarted){
             setField("size","Calculating…");setField("allocated","Calculating…");setField("contentsStatus","Calculating contents…");
         }
-        setField("modified",virtualItem()?(data["modifiedDisplay"].toString().isEmpty()?QStringLiteral("Unavailable"):data["modifiedDisplay"].toString()):timestamp(data["modified"]));setField("deleted",data["deletedDisplay"].toString());setField("accessed",timestamp(data["accessed"]));setField("changed",timestamp(data["changed"]));setField("created",timestamp(data["created"]));setField("links",data["links"].toString());setField("identity",data["dev"].toString()+" / "+data["ino"].toString());setField("link",data["link"].isNull()?(data["kind"].toString()=="Symbolic link"?QStringLiteral("Unavailable"):QStringLiteral("Not a symbolic link")):data["link"].toString());setField("owner",data["owner"].toString()+(data["uid"].toString().isEmpty()?QString():QStringLiteral(" (UID %1)").arg(data["uid"].toString())));
-        const bool root=data["owner_editable"].toBool();applyOwner->setVisible(root);ownerId->setVisible(root);ownerId->setText(data["uid"].toString());ownerId->setReadOnly(!root);
-        {QSignalBlocker block(group);group->clear();for(auto v:data["groups"].toArray()){
+        setField("modified",virtualItem()?(data.value("modifiedDisplay").toString().isEmpty()?QStringLiteral("Unavailable"):data.value("modifiedDisplay").toString()):timestamp(data.value("modified")));setField("deleted",data.value("deletedDisplay").toString());setField("accessed",timestamp(data.value("accessed")));setField("changed",timestamp(data.value("changed")));setField("created",timestamp(data.value("created")));setField("links",data.value("links").toString());setField("identity",data.value("dev").toString()+" / "+data.value("ino").toString());setField("link",!data.value("link").isString()?(data.value("kind").toString()=="Symbolic link"?QStringLiteral("Unavailable"):QStringLiteral("Not a symbolic link")):data.value("link").toString());setField("owner",data.value("owner").toString()+(data.value("uid").toString().isEmpty()?QString():QStringLiteral(" (UID %1)").arg(data.value("uid").toString())));
+        const bool root=data.value("owner_editable").toBool();applyOwner->setVisible(root);ownerId->setVisible(root);ownerId->setText(data.value("uid").toString());ownerId->setReadOnly(!root);
+        {QSignalBlocker block(group);group->clear();for(auto v:data.value("groups").toArray()){
             auto g=v.toObject();group->addItem(g["name"].toString()+QStringLiteral(" (%1)").arg(g["id"].toString()),g["id"].toString());
-        }group->setCurrentIndex(group->findData(data["gid"].toString()));}
+        }group->setCurrentIndex(group->findData(data.value("gid").toString()));}
         // Ownership and permission changes are separate operations. Do not
         // silently discard another control's draft when refreshed metadata
         // arrives. If the draft is no longer permissible, state that clearly.
         if(keepGroup){const int index=group->findData(draftGroup);if(editable&&index>=0)group->setCurrentIndex(index);else notices<<"Unapplied group is no longer available; current group shown.";}
         if(keepOwner){if(root)ownerId->setText(draftOwner);else notices<<"Unapplied owner is no longer editable; current owner shown.";}
-        const auto actualMode=data["mode"].toString();auto modeDraft=keepMode&&editable?draftMode:actualMode;
+        const auto actualMode=data.value("mode").toString();auto modeDraft=keepMode&&editable?draftMode:actualMode;
         if(keepMode&&editable&&(completedField=="owner"||completedField=="group")){
             bool valid=false;const unsigned requested=draftMode.toUInt(&valid,8),old=oldMode.toUInt(nullptr,8),actual=storedMode();
             // Preserve explicitly edited special bits, but do not silently
@@ -309,12 +309,12 @@ public:
         {QSignalBlocker b(octal);octal->setText(modeDraft);}bool draftOk=false;const auto bitsMode=modeDraft.toUInt(&draftOk,8);syncBits(draftOk&&bitsMode<=07777?bitsMode:storedMode());
         if(completedField=="mode"&&requestedValue.toUInt(nullptr,8)!=storedMode())notices<<QStringLiteral("Requested mode %1; filesystem applied %2.").arg(modeText(requestedValue.toUInt(nullptr,8)),actualMode);
         if((completedField=="owner"||completedField=="group")&&oldMode!=actualMode)notices<<QStringLiteral("Ownership change updated the actual mode from %1 to %2.").arg(oldMode,actualMode);
-        if(completedField=="owner"&&requestedValue!=data["uid"].toString())notices<<QStringLiteral("Requested owner differs from the refreshed ownership.");
-        if(completedField=="group"&&requestedValue!=data["gid"].toString())notices<<QStringLiteral("Requested group differs from the refreshed ownership.");
+        if(completedField=="owner"&&requestedValue!=data.value("uid").toString())notices<<QStringLiteral("Requested owner differs from the refreshed ownership.");
+        if(completedField=="group"&&requestedValue!=data.value("gid").toString())notices<<QStringLiteral("Requested group differs from the refreshed ownership.");
         accessSection->setVisible(!virtualItem());ownershipSection->setVisible(!virtualItem());
         if(storedMode()&07000)advancedButton->setChecked(true);
-        auto scope=virtualItem()?data["readonlyReason"].toString():editable?QStringLiteral("Changes affect this inode, never recursively. Ownership changes may clear special mode bits according to Linux rules."):data["kind"].toString()=="Symbolic link"?QStringLiteral("Link metadata is shown read-only without following or changing its target."):QStringLiteral("The current account cannot change these permissions; no automatic elevation is performed.");
-        if(editable&&data["kind"].toString()=="File"&&data["links"].toString().toULongLong()>1)scope+=QStringLiteral(" This file has %1 hard links: every name sharing this inode is affected.").arg(data["links"].toString());
+        auto scope=virtualItem()?data.value("readonlyReason").toString():editable?QStringLiteral("Changes affect this inode, never recursively. Ownership changes may clear special mode bits according to Linux rules."):data.value("kind").toString()=="Symbolic link"?QStringLiteral("Link metadata is shown read-only without following or changing its target."):QStringLiteral("The current account cannot change these permissions; no automatic elevation is performed.");
+        if(editable&&data.value("kind").toString()=="File"&&data.value("links").toString().toULongLong()>1)scope+=QStringLiteral(" This file has %1 hard links: every name sharing this inode is affected.").arg(data.value("links").toString());
         explanation->setText(scope);problem->setText(notices.join(QChar('\n')));syncEnabled();
     }
 };
