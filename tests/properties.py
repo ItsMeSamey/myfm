@@ -48,4 +48,6 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='properties-') as tmp:
     with zipfile.ZipFile(archive,'w') as z:z.writestr('member.txt','hello world')
     r=subprocess.run([gui,'archive:/'+quote(str(archive),safe='')+'!/','--properties-virtual-ui-test'],env=env,capture_output=True,text=True,timeout=15)
     assert r.returncode==0 and 'PROPERTIES_VIRTUAL PASS' in r.stderr,(r.returncode,r.stderr)
+    r=subprocess.run([gui,'--properties-drafts-test'],env=env,capture_output=True,text=True,timeout=10)
+    assert r.returncode==0 and 'PROPERTIES_DRAFTS PASS' in r.stderr,(r.returncode,r.stderr)
 print('Properties: exact metadata, mode 000 restore, stale/symlink refusal, folder permission and native Qt apply passed')
