@@ -101,7 +101,43 @@ fn editable(m: &Metadata) -> bool {
         uid == 0 || uid == m.uid()
     }
 }
-fn snapshot(path: &Path, m: &Metadata, file: &File) -> Value {
+// Linux readlinkat with an empty path reads the exact symbolic-link
+// inode held by an O_PATH | O_NOFOLLOW descriptor. A pathname reread
+// could instead describe a replacement link (or unrelated file).
+fn pinned_link_target(file: &File, size_hint: u64) -> Option<String> {
+    const MAX_TARGET: usize = 64 * 1024;
+    let mut capacity = usize::try_from(size_hint.saturating_add(1))
+        .unwrap_or(MAX_TARGET)
+        .clamp(128, 4096);
+    loop {
+        let mut bytes = vec![0u8; capacity];
+        let read = unsafe {
+            libc::readlinkat(
+                file.as_raw_fd(),
+                c"".as_ptr(),
+                bytes.as_mut_ptr().cast(),
+                bytes.len(),
+            )
+        };
+        if read < 0 {
+            return None;
+        }
+        let read = read as usize;
+        if read < capacity {
+            bytes.truncate(read);
+            // Preserve the former display semantics for non-UTF-8 paths.
+            return Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        // readlinkat does not NUL-terminate or distinguish truncation from
+        // an exact fit. Retry a bounded number of times; never display a
+        // silently truncated target or fall back to the untrusted pathname.
+        if capacity == MAX_TARGET {
+            return None;
+        }
+        capacity = capacity.saturating_mul(2).min(MAX_TARGET);
+    }
+}
+fn snapshot(m: &Metadata, file: &File) -> Value {
     let can_edit = editable(m);
     let root = unsafe { libc::geteuid() } == 0;
     let group_ids = if can_edit {
@@ -114,9 +150,7 @@ fn snapshot(path: &Path, m: &Metadata, file: &File) -> Value {
         .map(|gid| json!({"id":gid.to_string(),"name":group_name(gid)}))
         .collect();
     let link = if m.file_type().is_symlink() {
-        fs::read_link(path)
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned())
+        pinned_link_target(file, m.size())
     } else {
         None
     };
@@ -142,7 +176,7 @@ fn snapshot(path: &Path, m: &Metadata, file: &File) -> Value {
 }
 pub fn inspect(path: &Path) -> Result<(), String> {
     let f = open(path)?;
-    println!("{}", snapshot(path, &metadata(&f)?, &f));
+    println!("{}", snapshot(&metadata(&f)?, &f));
     Ok(())
 }
 fn number(v: &str) -> Result<u64, String> {
@@ -229,7 +263,7 @@ pub fn change(path: &Path, expected: [&str; 5], field: &str, value: &str) -> Res
             "The selected inode was updated, but the path changed; reopen Properties".into(),
         );
     }
-    println!("{}", snapshot(path, &updated, &f));
+    println!("{}", snapshot(&updated, &f));
     Ok(())
 }
 pub fn chmod(path: &Path, value: &str) -> Result<(), String> {
@@ -238,4 +272,54 @@ pub fn chmod(path: &Path, value: &str) -> Result<(), String> {
         return Err("Cannot change permissions on a symbolic link, special file or file owned by another user".into());
     }
     set_mode(&f, mode(value)?)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::{ffi::OsStrExt, fs::{DirBuilderExt, symlink}};
+    use std::path::PathBuf;
+    #[test]
+    fn properties_symlink_snapshot_stays_bound_to_original_open_inode() {
+        let root = std::env::current_dir().unwrap().join(".tmp");
+        fs::create_dir_all(&root).unwrap();
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_nanos();
+        let dir = root.join(format!("properties-pinned-link-{}-{unique}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let link = dir.join("selected");
+        let old = dir.join("old");
+
+        // A large, non-UTF-8 dangling target, so the test also exercises
+        // bounded growth from an intentionally small size hint.
+        let mut expected = b"original-".to_vec();
+        expected.extend(std::iter::repeat_n(b'x', 530));
+        expected.push(0xff);
+        symlink(std::ffi::OsStr::from_bytes(&expected), &link).unwrap();
+        let original = open(&link).unwrap();
+        let original_meta = metadata(&original).unwrap();
+        fs::rename(&link, &old).unwrap();
+        symlink("replacement", &link).unwrap();
+
+        let displayed = String::from_utf8_lossy(&expected);
+        assert_eq!(pinned_link_target(&original, 0).as_deref(), Some(displayed.as_ref()));
+        let original_snapshot = snapshot(&original_meta, &original);
+        assert_eq!(original_snapshot["kind"], "Symbolic link");
+        assert_eq!(original_snapshot["link"].as_str(), Some(displayed.as_ref()));
+        assert_eq!(original_snapshot["ino"].as_str(), Some(original_meta.ino().to_string().as_str()));
+        assert_eq!(original_snapshot["editable"], false);
+
+        let replacement = open(&link).unwrap();
+        let replacement_meta = metadata(&replacement).unwrap();
+        assert_ne!(replacement_meta.ino(), original_meta.ino());
+        let replacement_snapshot = snapshot(&replacement_meta, &replacement);
+        assert_eq!(replacement_snapshot["link"], "replacement");
+        assert_eq!(replacement_snapshot["editable"], false);
+    }
 }
