@@ -24,8 +24,18 @@ struct Choices {
     QString error;
 };
 inline QString str(const char* s){return QString::fromUtf8(s?s:"");}
+inline bool externalChooser(GAppInfo* app) {
+    if(!app)return false;
+    const auto exe=QFileInfo(str(g_app_info_get_executable(app))).fileName();
+    // Desktop entries pointing back to a generic URI opener are not actual
+    // file applications; invoking one can recurse into an external chooser.
+    return exe=="xdg-open"||exe=="xdg-desktop-portal"||exe=="kde-open"||
+        exe=="kde-open5"||exe=="kde-open6"||exe=="gnome-open"||exe=="exo-open"||
+        exe=="mimeopen"||exe=="kioclient"||exe=="kioclient5"||exe=="kioclient6"||exe=="gio";
+}
 inline bool fileCapable(GAppInfo* app) {
-    return app && (g_app_info_supports_files(app)||g_app_info_supports_uris(app));
+    return app && !externalChooser(app) &&
+        (g_app_info_supports_files(app)||g_app_info_supports_uris(app));
 }
 inline Choice describe(App app,bool preferred,bool associated){
     Choice c;
@@ -129,7 +139,7 @@ inline Choices discover(const QStringList&paths){
     return discoverTypes(types);
 }
 inline QString launch(const App& app,const QStringList& paths){
-    if(!app||paths.isEmpty())return QStringLiteral("No application or file selected.");
+    if(!fileCapable(app.get())||paths.isEmpty())return QStringLiteral("Select an installed file application.");
     GList* files=nullptr;
     for(const auto& path:paths){
         if(!QDir::isAbsolutePath(path)){g_list_free_full(files,[](gpointer f){g_object_unref(f);});return QStringLiteral("Only local files can be opened.");}

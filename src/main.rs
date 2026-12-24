@@ -770,13 +770,6 @@ fn main() -> ExitCode {
                 run("gio", &["trash", "--", arg(2)?])?;
                 Ok(())
             }
-            "open" => {
-                Command::new("xdg-open")
-                    .arg(arg(2)?)
-                    .spawn()
-                    .map_err(ioerr)?;
-                Ok(())
-            }
             "text" => {
                 let mut f = fs::File::open(arg(2)?).map_err(ioerr)?;
                 let mut buf = Vec::new();
