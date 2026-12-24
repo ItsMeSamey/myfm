@@ -2361,13 +2361,16 @@ public:
   tabs->moveTab(0,1);
   if(activeTabIdentity()!=first||activeTab!=1||!until([&]{return at(target);})){qApp->exit(204);return;}
   navigate(directory);if(!until([&]{return at(directory);})){qApp->exit(205);return;}
-  openLocation(archive+"/folder");if(!archiveLocationResolver){qApp->exit(206);return;}
+  // The first folder is now in history, so its display path is resolved
+  // synchronously. Use an unvisited sibling to exercise the async close case.
+  const auto secondTarget=archiveChild(archiveRoot(archive),"second");
+  openLocation(archive+"/second");if(!archiveLocationResolver){qApp->exit(206);return;}
   closeTab(0);
-  if(activeTabIdentity()!=first||activeTab!=0||!until([&]{return at(target);})){qApp->exit(207);return;}
+  if(activeTabIdentity()!=first||activeTab!=0||!until([&]{return at(secondTarget);})){qApp->exit(207);return;}
   // No committed fallback for this deleted tab: recover to Home, with the
   // correct location and usable view, not the previous tab's breadcrumbs.
   addTab(other);if(!until([&]{return at(other);})){qApp->exit(208);return;}
-  tabs->setCurrentIndex(0);if(!until([&]{return at(target);})||!QDir().rmdir(other)){qApp->exit(209);return;}
+  tabs->setCurrentIndex(0);if(!until([&]{return at(secondTarget);})||!QDir().rmdir(other)){qApp->exit(209);return;}
   invalidate(other);tabs->setCurrentIndex(1);
   if(!until([&]{return at(QDir::homePath());})||address->text()!=QDir::homePath()){qApp->exit(210);return;}
   fprintf(stderr,"TAB_IDENTITY PASS archive resolver survives move and earlier close; missing restored directory recovers Home\n");qApp->exit(0);

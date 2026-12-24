@@ -6,7 +6,8 @@ core=pathlib.Path(os.environ.get('MYFM_CORE',root/'target/release/myfm-core')).r
 (root/'.tmp').mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='tab-identity-') as tmp:
  p=pathlib.Path(tmp);fixture=p/'fixture';fixture.mkdir();(fixture/'other').mkdir();(p/'home').mkdir()
- with zipfile.ZipFile(fixture/'outer.zip','w') as archive:archive.writestr('folder/file.txt','fixture')
+ with zipfile.ZipFile(fixture/'outer.zip','w') as archive:
+  archive.writestr('folder/file.txt','fixture');archive.writestr('second/file.txt','fixture')
  bin=p/'bin';bin.mkdir();application=bin/'myfm';shutil.copy2(gui,application)
  lib=p/'lib'/'myfm';lib.mkdir(parents=True);helper=lib/'myfm-core'
  helper.write_text('#!/usr/bin/python3\nimport os,sys,time\nif sys.argv[1]=="archive-locate":time.sleep(.4)\nos.execv('+repr(str(core))+',['+repr(str(core))+',*sys.argv[1:]])\n');helper.chmod(0o700)
