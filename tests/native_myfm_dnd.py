@@ -213,10 +213,11 @@ os.execv(real,[real,*a])
             if name=="local-folder":
                 dest=local/"destination";dest.mkdir()
                 env=client_env(case,"app")
-                a=launch(case,local,env,"app","folder",[src.name],label=dest.name)
+                second=file(local/"second 日本語.txt",b"second exact bytes")
+                a=launch(case,local,env,"app","folder",[src.name,second.name],label=dest.name)
                 d.drag(a,a)
-                wait(lambda:contents(dest/src.name,data),"local folder drop")
-                assert src.read_bytes()==data
+                wait(lambda:contents(dest/src.name,data) and contents(dest/second.name,b"second exact bytes"),"local multi-file folder drop")
+                assert src.read_bytes()==data and second.read_bytes()==b"second exact bytes"
                 d.stop(a)
             elif name in ("local-sidebar","local-tab","local-move","local-cancel"):
                 env=client_env(case,"app")
@@ -229,6 +230,44 @@ os.execv(real,[real,*a])
                 else:
                     wait(lambda:contents(dest/src.name,data),"local "+kind+" drop")
                     assert src.exists()==(name!="local-move")
+                d.stop(a)
+            elif name in ("local-self-copy","local-self-noop"):
+                env=client_env(case,"app")
+                a=launch(case,local,env,"app","blank",[src.name])
+                d.drag(a,a,ctrl=name=="local-self-copy")
+                duplicate=local/"drag source (copy).txt"
+                if name=="local-self-copy":
+                    wait(lambda:contents(duplicate,data),"explicit native Ctrl-copy within source directory")
+                else:
+                    time.sleep(.5);assert not duplicate.exists()
+                assert src.read_bytes()==data
+                d.stop(a)
+            elif name=="local-descendant":
+                env=client_env(case,"app")
+                folder=local/"parent";folder.mkdir();dest=folder/"child";dest.mkdir()
+                file(folder/"kept.txt",data)
+                a=launch(case,local,env,"app","tab",[folder.name],destination=dest)
+                d.drag(a,a)
+                time.sleep(.6)
+                assert (folder/"kept.txt").read_bytes()==data and not (dest/folder.name).exists()
+                d.stop(a)
+            elif name=="local-special":
+                env=client_env(case,"app")
+                fifo=local/"pipe";os.mkfifo(fifo,0o600);dest=local/"destination";dest.mkdir()
+                a=launch(case,local,env,"app","folder",[fifo.name],label=dest.name)
+                d.drag(a,a)
+                time.sleep(.6)
+                assert fifo.exists() and not any(dest.iterdir())
+                d.stop(a)
+            elif name=="local-trash":
+                env=client_env(case,"app")
+                a=launch(case,local,env,"app","sidebar",[src.name],destination="trash:/")
+                d.drag(a,a)
+                trash=pathlib.Path(env["XDG_DATA_HOME"])/"Trash"
+                stored=trash/"files"/src.name
+                wait(lambda:contents(stored,data) and not src.exists(),"trusted in-process drop to Trash")
+                info=trash/"info"/(src.name+".trashinfo")
+                assert info.is_file() and urllib.parse.quote(str(src),safe="/") in info.read_text()
                 d.stop(a)
             elif name in ("local-cross","archive-cross"):
                 target=case/"receiver";target.mkdir()
@@ -295,7 +334,8 @@ def main():
     parser.add_argument("--inside",type=pathlib.Path)
     parser.add_argument("--parent-pid-ns")
     parser.add_argument("--cases",nargs="+",default=["local-folder","local-cross","local-sidebar","local-tab",
-                                                        "local-move","local-cancel","archive-cross","trash-out","mtp-out","mtp-in"])
+                                                        "local-move","local-cancel","local-self-copy","local-self-noop","local-descendant","local-special",
+                                                        "local-trash","archive-cross","trash-out","mtp-out","mtp-in"])
     a=parser.parse_args()
     if a.inside:
         assert a.parent_pid_ns and os.readlink("/proc/self/ns/pid")!=a.parent_pid_ns
