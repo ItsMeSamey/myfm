@@ -1526,14 +1526,14 @@ impl Engine {
                     return Ok(());
                 };
                 if v["version"].as_u64() != Some(PROTOCOL) {
-                    out.begin(view, 0, request, &path)?;
+                    out.begin(view, 0, request, &path, None)?;
                     return write_json(
                         out,
                         &json!({"type":"state","id":view,"epoch":0,"request":request,"status":"error","message":"unsupported usage protocol version"}),
                     );
                 }
                 if self.subs.len() >= MAX_SUBS && !self.subs.contains_key(&view) {
-                    out.begin(view, 0, request, &path)?;
+                    out.begin(view, 0, request, &path, None)?;
                     return write_json(
                         out,
                         &json!({"type":"state","id":view,"epoch":0,"request":request,"status":"error","message":"too many usage views"}),
@@ -1578,7 +1578,7 @@ impl Engine {
                     // No begin before root resolution: emit begin even for
                     // a stopped-before-start view so its epoch is known.
                     if s.reset {
-                        out.begin(view, s.epoch, s.request, &s.path)?;
+                        out.begin(view, s.epoch, s.request, &s.path, None)?;
                         s.reset = false;
                     }
                     write_json(
@@ -1827,7 +1827,7 @@ impl Engine {
                 }
                 let s = self.subs.get_mut(&view).unwrap();
                 if s.reset {
-                    out.begin(view, epoch, s.request, &s.path)?;
+                    out.begin(view, epoch, s.request, &s.path, None)?;
                     s.reset = false;
                 }
                 s.status = "error";
@@ -1978,7 +1978,7 @@ impl Engine {
                 if s.root.is_some() && s.status != "error" {
                     let s = self.subs.get_mut(&view).unwrap();
                     if s.reset {
-                        out.begin(view, s.epoch, s.request, &s.path)?;
+                        out.begin(view, s.epoch, s.request, &s.path, None)?;
                         s.reset = false;
                     }
                     s.status = "error";
@@ -1997,7 +1997,7 @@ impl Engine {
             let cross = s.cross;
             let reset = s.reset;
             if reset {
-                out.begin(view, epoch, s.request, &s.path)?;
+                out.begin(view, epoch, s.request, &s.path, Some(self.arena.key(root)))?;
             } else {
                 for &(parent, node) in &self.removals {
                     if parent == self.arena.token(root) {
@@ -2139,7 +2139,14 @@ trait EventSink {
         Ok(())
     }
     fn control(&mut self, v: &Value) -> io::Result<()>;
-    fn begin(&mut self, view: u64, epoch: u64, request: u64, path: &Path) -> io::Result<()>;
+    fn begin(
+        &mut self,
+        view: u64,
+        epoch: u64,
+        request: u64,
+        path: &Path,
+        key: Option<Key>,
+    ) -> io::Result<()>;
     fn begin_rows(&mut self, view: u64, epoch: u64, request: u64) -> io::Result<()>;
     fn row(
         &mut self,
@@ -2170,7 +2177,14 @@ impl<W: Write> EventSink for W {
     fn control(&mut self, v: &Value) -> io::Result<()> {
         wire_json(self, v)
     }
-    fn begin(&mut self, view: u64, epoch: u64, request: u64, path: &Path) -> io::Result<()> {
+    fn begin(
+        &mut self,
+        view: u64,
+        epoch: u64,
+        request: u64,
+        path: &Path,
+        _key: Option<Key>,
+    ) -> io::Result<()> {
         wire_json(
             self,
             &json!({"type":"begin","version":PROTOCOL,"id":view,"epoch":epoch,"request":request,"path":path.to_string_lossy()}),
@@ -2442,6 +2456,7 @@ pub enum Event {
         request: u64,
         epoch: u64,
         path: PathBuf,
+        root_identity: Option<(u64, u64)>,
     },
     Rows {
         view: u64,
@@ -2574,12 +2589,20 @@ impl EventSink for NativeSink {
         };
         self.send(event)
     }
-    fn begin(&mut self, view: u64, epoch: u64, request: u64, path: &Path) -> io::Result<()> {
+    fn begin(
+        &mut self,
+        view: u64,
+        epoch: u64,
+        request: u64,
+        path: &Path,
+        key: Option<Key>,
+    ) -> io::Result<()> {
         self.send(Event::Begin {
             view,
             request,
             epoch,
             path: path.to_owned(),
+            root_identity: key.map(|key| (key.dev, key.ino)),
         })
     }
     fn begin_rows(&mut self, view: u64, epoch: u64, request: u64) -> io::Result<()> {
