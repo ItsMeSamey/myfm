@@ -134,6 +134,8 @@ public:
   return QProxyStyle::pixelMetric(metric,o,w);
  }
  int styleHint(StyleHint hint,const QStyleOption*o=nullptr,const QWidget*w=nullptr,QStyleHintReturn*ret=nullptr)const override{
+  // The native tip label uses a flat panel; no platform rounded mask.
+  if(hint==SH_ToolTip_Mask)return 0;
   if(menu(o,w)&&hint==SH_Menu_Mask)return 0;
   if(menu(o,w)&&hint==SH_Menu_Scrollable)return 1;
   return QProxyStyle::styleHint(hint,o,w,ret);
@@ -157,6 +159,16 @@ public:
   return QProxyStyle::sizeFromContents(type,o,s,w);
  }
  void drawPrimitive(PrimitiveElement element,const QStyleOption*o,QPainter*p,const QWidget*w=nullptr)const override{
+  if(o&&element==PE_PanelTipLabel){
+   // Do not style QToolTip through global QSS palette(window): Qt resolves
+   // that brush against the application palette and assigns it to QTipLabel
+   // even when its dedicated ToolTipBase palette is already correct.
+   const auto native=qApp->palette();const auto bg=menuSurface(native,QPalette::Active);
+   const auto edge=surfaceMix(bg,native.color(QPalette::Active,QPalette::WindowText),.16);
+   const auto r=o->rect;
+   p->save();p->fillRect(r,bg);p->setPen(edge);p->setBrush(Qt::NoBrush);
+   if(!r.isEmpty())p->drawRect(r.adjusted(0,0,-1,-1));p->restore();return;
+  }
   if(o&&menu(o,w)){if(element==PE_PanelMenu){p->fillRect(o->rect,background(o->palette));outline(p,o->rect,o->palette);return;}if(element==PE_FrameMenu){outline(p,o->rect,o->palette);return;}}
   QProxyStyle::drawPrimitive(element,o,p,w);
  }
