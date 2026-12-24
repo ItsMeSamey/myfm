@@ -8,7 +8,7 @@
  QHash<QString,quint32> mtpStorageFlags;
  QByteArray ownedMtpClipboard,ownedMtpDrag;
  QJsonArray mtpDeferredRelease;
- struct MtpRowsWork{QString token,origin;quint64 generation=0;QJsonArray rows;int next=0;};
+ struct MtpRowsWork{QString token,origin;quint64 generation=0;QJsonArray rows;int next=0;bool clipboardIntent=false;};
  struct MtpGetWork{QString token,dest;QJsonArray rows;int next=0;quint64 files=0,folders=0;bool moving=false;QByteArray payload;};
  struct MtpPutWork{QString token,dest;QStringList paths;QList<bool> directories;int next=0;quint64 files=0,folders=0;};
  struct MtpTreeCounts{quint64 files=0,folders=0,bytes=0,unknown=0;};
@@ -86,7 +86,7 @@
  using MtpPinned=std::function<void(QString,QJsonArray)>;
  void pinMtpNext(const std::shared_ptr<MtpRowsWork>&work,const MtpPinned&done){
   if(shuttingDown)return;
-  if(!mtp||mtp->token()!=work->token||generation!=work->generation||path!=work->origin){releaseMtpRows(work->token,work->rows);endMtpWork(false,"MTP selection changed");return;}
+  if(!mtp||mtp->token()!=work->token||(!work->clipboardIntent&&(generation!=work->generation||path!=work->origin))){releaseMtpRows(work->token,work->rows);endMtpWork(false,"MTP selection changed");return;}
   if(work->next>=work->rows.size()){done(work->token,work->rows);return;}
   const auto index=work->next;const auto row=work->rows[index].toObject();
   mtp->request("pin",row["uri"].toString(),{},[this,work,done,index,row](QByteArray reply){
@@ -94,18 +94,18 @@
    auto pinned=row;pinned.insert("ticket",QString::number(number));work->rows.replace(index,pinned);++work->next;pinMtpNext(work,done);
   },[this,work](QString error){releaseMtpRows(work->token,work->rows);endMtpWork(false,error);});
  }
- void pinMtpRows(QJsonArray rows,const MtpPinned&done){
-  if(rows.isEmpty()||!beginMtpWork())return;auto work=std::make_shared<MtpRowsWork>();work->token=mtp->token();work->origin=path;work->generation=generation;work->rows=std::move(rows);pinMtpNext(work,done);
+ void pinMtpRows(QJsonArray rows,const MtpPinned&done,bool clipboardIntent=false){
+  if(rows.isEmpty()||!beginMtpWork())return;auto work=std::make_shared<MtpRowsWork>();work->token=mtp->token();work->origin=path;work->generation=generation;work->rows=std::move(rows);work->clipboardIntent=clipboardIntent;pinMtpNext(work,done);
  }
  void copyMtpSelection(bool moving){
   auto rows=mtpSelectionRows(!moving,moving);if(rows.isEmpty()||(moving&&!mtpMoveRows(rows))){showOperationError("Select device files or folders to copy; moving requires regular files with known sizes and delete access");return;}
-  const auto request=clipboardGeneration;
+  const auto request=++clipboardGeneration;
   pinMtpRows(rows,[this,moving,request](QString token,QJsonArray rows){
    if(request!=clipboardGeneration){releaseMtpRows(token,rows);endMtpWork();return;}
    const auto old=QJsonDocument::fromJson(ownedMtpClipboard).object();releaseMtpRows(old["session"].toString(),old["rows"].toArray());
    ownedMtpClipboard=mtpPayload(token,rows,moving);auto*m=new QMimeData;m->setData(mtpClipboardMime,ownedMtpClipboard);m->setData("application/x-kde-cutselection",moving?"1":"0");clipboardPaths.clear();copied.clear();cut=moving;QApplication::clipboard()->setMimeData(m);
    endMtpWork(false,{},QString("%1 %2 device item(s)").arg(moving?"Cut":"Copied").arg(rows.size()));
-  });
+  },true);
  }
  static QStringList localClipboardFiles(const QMimeData*m,bool device=false){
   if(!m||!m->hasUrls())return {};QStringList result;QSet<QString> seen;for(const auto&url:m->urls()){auto file=url.toLocalFile();if(!url.isLocalFile()||!file.startsWith('/')||file.contains(QChar(0)))return {};if(device){while(file.size()>1&&file.endsWith('/'))file.chop(1);QFileInfo info(file);if((!info.isFile()&&!info.isDir())||info.isSymLink()||!mtpName(info.fileName()))return {};}if(!seen.contains(file)){seen.insert(file);result<<file;}if(device&&result.size()>maxMtpItems)return {};}

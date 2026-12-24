@@ -44,6 +44,9 @@ if args == ["mtp-detect"]:
     print(json.dumps([{"label": "Disposable writable MTP fixture", "mount": endpoint}]))
     sys.exit(0)
 if args != ["mtp-session", endpoint]:
+    if args and args[0] in ("open","open-with"):
+        audit(op="unexpected-external-open",argv=args)
+        sys.exit(92)
     if args and (args[0].startswith("mtp-") or (args[0] == "scan" and len(args) > 1 and args[1].startswith("mtp:/"))):
         audit(op="unexpected-stateless", argv=args)
         sys.exit(91)
@@ -63,6 +66,8 @@ if tree_mode:
     entries.pop(42);entries.pop(43);folder_trees.clear()
     entries[60]=["RemoteTree",b"",1]
     folder_trees[60]={"nested":None,"nested/child.txt":b"tree-child","top.txt":b"top","EmptyInside":None}
+    if os.environ.get("MYFM_MTP_CLIPBOARD_ROUTING")=="1":
+        entries[61]=["remote.zip",(fixture/"remote.zip").read_bytes(),0]
 
 def summary(contents):
     return {"files":sum(data is not None for data in contents.values()),
