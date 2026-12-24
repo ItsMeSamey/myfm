@@ -172,20 +172,20 @@
    mtp->request("delete",uri,{},[this,work](QByteArray){++work->files;++work->next;mtpTaskProgress(work->next,work->rows.size());mtpGetNext(work);},[this,work](QString error){finishMtpGet(work,"Copy retained; device source removal failed: "+error);},ticket);
   },[this,work](QString error){finishMtpGet(work,error);},ticket);
  }
- void downloadMtpPayload(const QByteArray&data,const QString&dest,bool forceCopy=false){
-  const auto admitted=admittedMtpPayload(data);if(admitted.isEmpty()||!dest.startsWith('/')||!QFileInfo(dest).isDir()){showOperationError("Device clipboard selection expired or incompatible destination");return;}
+ bool downloadMtpPayload(const QByteArray&data,const QString&dest,bool forceCopy=false){
+  const auto admitted=admittedMtpPayload(data);if(admitted.isEmpty()||!dest.startsWith('/')||!QFileInfo(dest).isDir()){showOperationError("Device clipboard selection expired or incompatible destination");return false;}
   const auto rows=admitted["rows"].toArray();const bool moving=!forceCopy&&admitted["moving"].toBool();
   // Validate every top-level name and local collision before the first
   // write. Individual tree requests then preflight all descendants and
   // atomically publish complete roots; earlier completed roots are retained.
   QSet<QString> names;for(const auto&v:rows){const auto row=v.toObject();const auto name=row["name"].toString();const auto key=name.toCaseFolded();
-   if(!mtpName(name)||row["ticket"].toString().isEmpty()||names.contains(key)){showOperationError("Device selection contains invalid or colliding destination names");return;}names.insert(key);
+   if(!mtpName(name)||row["ticket"].toString().isEmpty()||names.contains(key)){showOperationError("Device selection contains invalid or colliding destination names");return false;}names.insert(key);
    struct stat st{};const auto target=QFile::encodeName(QDir(dest).filePath(name));
-   if(::lstat(target.constData(),&st)==0||errno!=ENOENT){showOperationError("A download destination already exists or cannot be checked; choose another folder");return;}
+   if(::lstat(target.constData(),&st)==0||errno!=ENOENT){showOperationError("A download destination already exists or cannot be checked; choose another folder");return false;}
   }
   const auto requestGeneration=generation;const auto origin=path;
-  if(moving){if(!mtpMoveRows(rows)){showOperationError("Cannot safely move this selection");return;}QMessageBox confirm(QMessageBox::Warning,"Move from device",QString("Copy %1 file(s) here and permanently remove their device originals only after verified downloads? Device deletion cannot be undone.").arg(rows.size()),QMessageBox::Yes|QMessageBox::Cancel,this);confirm.setDefaultButton(QMessageBox::Cancel);confirm.setTextFormat(Qt::PlainText);if(confirm.exec()!=QMessageBox::Yes||generation!=requestGeneration||path!=origin||admittedMtpPayload(data).isEmpty())return;}
-  if(!beginMtpWork())return;auto work=std::make_shared<MtpGetWork>();work->token=admitted["session"].toString();work->dest=dest;work->rows=rows;work->moving=moving;work->payload=data;beginMtpTask(moving?QStringLiteral("Move from device"):QStringLiteral("Copy from device"),dest,rows.size());mtpGetNext(work);
+  if(moving){if(!mtpMoveRows(rows)){showOperationError("Cannot safely move this selection");return false;}QMessageBox confirm(QMessageBox::Warning,"Move from device",QString("Copy %1 file(s) here and permanently remove their device originals only after verified downloads? Device deletion cannot be undone.").arg(rows.size()),QMessageBox::Yes|QMessageBox::Cancel,this);confirm.setDefaultButton(QMessageBox::Cancel);confirm.setTextFormat(Qt::PlainText);if(confirm.exec()!=QMessageBox::Yes||generation!=requestGeneration||path!=origin||admittedMtpPayload(data).isEmpty())return false;}
+  if(!beginMtpWork())return false;auto work=std::make_shared<MtpGetWork>();work->token=admitted["session"].toString();work->dest=dest;work->rows=rows;work->moving=moving;work->payload=data;beginMtpTask(moving?QStringLiteral("Move from device"):QStringLiteral("Copy from device"),dest,rows.size());mtpGetNext(work);return true;
  }
  void finishMtpPut(const std::shared_ptr<MtpPutWork>&work,QString error={}){
   if(!error.isEmpty())error=QString("%1 — %2 of %3 uploaded; unprocessed files were left unchanged").arg(error).arg(work->next).arg(work->paths.size());
@@ -222,11 +222,11 @@
    w->setFuture(QtConcurrent::run([listing=std::move(listing),paths=work->paths]{return mtpUploadCollision(listing,paths);}));
   },[this,work](QString error){finishMtpPut(work,error);},{},false,true);
  }
- void uploadMtpFiles(const QString&dest,const QStringList&files){
-  if(!mtpValidDestination(dest)||files.isEmpty()||files.size()>maxMtpItems){showOperationError("Choose a writable device folder and local files or folders");return;}
+ bool uploadMtpFiles(const QString&dest,const QStringList&files){
+  if(!mtpValidDestination(dest)||files.isEmpty()||files.size()>maxMtpItems){showOperationError("Choose a writable device folder and local files or folders");return false;}
   QSet<QString> names;QList<bool> directories;
-  for(const auto&file:files){QFileInfo info(file);const auto name=info.fileName(),key=name.toCaseFolded();if(!info.isAbsolute()||(!info.isFile()&&!info.isDir())||info.isSymLink()||!mtpName(name)||names.contains(key)){showOperationError("Upload selection contains a symlink, unsupported item or colliding name");return;}names.insert(key);directories.append(info.isDir());}
-  if(!beginMtpWork())return;mtpListingToken.clear();auto work=std::make_shared<MtpPutWork>();work->token=mtp->token();work->dest=dest;work->paths=files;work->directories=directories;beginMtpTask(QStringLiteral("Copy to device"),dest,files.size());mtpPutNext(work);
+  for(const auto&file:files){QFileInfo info(file);const auto name=info.fileName(),key=name.toCaseFolded();if(!info.isAbsolute()||(!info.isFile()&&!info.isDir())||info.isSymLink()||!mtpName(name)||names.contains(key)){showOperationError("Upload selection contains a symlink, unsupported item or colliding name");return false;}names.insert(key);directories.append(info.isDir());}
+  if(!beginMtpWork())return false;mtpListingToken.clear();auto work=std::make_shared<MtpPutWork>();work->token=mtp->token();work->dest=dest;work->paths=files;work->directories=directories;beginMtpTask(QStringLiteral("Copy to device"),dest,files.size());mtpPutNext(work);return true;
  }
  void finishMtpDelete(const std::shared_ptr<MtpDeleteWork>&work,QString error={}){
   releaseMtpRows(work->token,work->rows);
