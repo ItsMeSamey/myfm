@@ -11,6 +11,11 @@ const OPEN_LIMIT: usize = 16;
 const DECODER_LIMIT: usize = 2;
 const READ_LIMIT: usize = 1024 * 1024;
 const NAME_BUDGET: usize = 8 * 1024 * 1024;
+const MAX_REPLAY: u64 = 256 * 1024 * 1024;
+const MAX_MEMBER_REPLAY: u64 = 128 * 1024 * 1024;
+const MAX_TOTAL_DECODE: u64 = 8 * 1024 * 1024 * 1024;
+const MAX_RESTARTS: u64 = 64;
+const MAX_INDEX_DECLARED: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone)]
 struct Node {
@@ -37,6 +42,10 @@ struct Mount {
     handles: HashMap<u64, Handle>,
     sequence: u64,
     clock: u64,
+    decoded: u64,
+    replayed: u64,
+    served: u64,
+    restarts: u64,
 }
 
 fn identity(meta: &fs::Metadata) -> String {
@@ -106,16 +115,31 @@ fn index(
     nested: &[String],
     selected: &BTreeMap<String, bool>,
 ) -> Result<BTreeMap<String, Node>, String> {
+    // Solid/filtered and nested archives can require replaying an entire
+    // enclosing stream for each seek. Use the existing bounded export
+    // before advertising any mount for those formats.
+    if !nested.is_empty() {
+        return Err("Nested archive streaming requires bounded export".into());
+    }
     let mut reader = source_reader(source, name, nested)?;
+    let mut declared = 0u64;
     let mut nodes = BTreeMap::from([("/".into(), dir())]);
     let mut names = 0;
     let mut found = BTreeSet::new();
     while let Some(h) = reader.next()? {
         // Raw compressed streams do not necessarily have a usable stat size.
         // They retain the pre-existing extraction fallback.
-        if unsafe { archive_format(reader.a) } == FORMAT_RAW {
-            return Err("Raw compression has no reliable streamed file size".into());
+        let format = unsafe { archive_format(reader.a) } & 0xff0000;
+        if !matches!(format, 0x30000 | 0x50000)
+            || (0..unsafe { archive_filter_count(reader.a) })
+                .any(|i| unsafe { archive_filter_code(reader.a, i) } > FILTER_NONE)
+        {
+            return Err("Archive format requires bounded export".into());
         }
+        declared = declared
+            .checked_add(h.size)
+            .filter(|n| *n <= MAX_INDEX_DECLARED)
+            .ok_or("Archive index exceeds streaming replay limit")?;
         let mut ancestor = h.path.as_str();
         let root = loop {
             if let Some(is_dir) = selected.get(ancestor) {
@@ -150,7 +174,7 @@ fn index(
             insert_node(&mut nodes, prefix.to_owned(), dir(), &mut names)?;
             parent = prefix;
         }
-        if h.regular && h.size > MAX_MEMBER_BYTES {
+        if h.regular && h.size > MAX_MEMBER_REPLAY {
             return Err("Archive streamed member exceeds size limit".into());
         }
         found.insert(root.to_owned());
@@ -173,6 +197,9 @@ fn index(
     reader.finish()?;
     if found.len() != selected.len() {
         return Err("Archive selection is missing".into());
+    }
+    if nodes.values().filter(|n| !n.dir).count() > MAX_RESTARTS as usize {
+        return Err("Archive group requires bounded export".into());
     }
     Ok(nodes)
 }
@@ -259,6 +286,10 @@ impl Mount {
             handles: HashMap::new(),
             sequence: 0,
             clock: 0,
+            decoded: 0,
+            replayed: 0,
+            served: 0,
+            restarts: 0,
         })
     }
     fn verify(&self) -> Result<(), i32> {
@@ -283,7 +314,20 @@ impl Mount {
             if offset >= handle.size || target.is_empty() {
                 return Ok(0);
             }
-            if offset < handle.offset || handle.reader.is_none() {
+            let restart = offset < handle.offset || handle.reader.is_none();
+            let skip = if restart {
+                offset
+            } else {
+                offset - handle.offset
+            };
+            let len = target.len().min((handle.size - offset) as usize);
+            if skip > MAX_MEMBER_REPLAY
+                || self.replayed.saturating_add(skip) > MAX_REPLAY
+                || self.decoded.saturating_add(skip).saturating_add(len as u64) > MAX_TOTAL_DECODE
+            {
+                return Err(-libc::EOVERFLOW);
+            }
+            if restart {
                 if handle.reader.is_none()
                     && self.handles.values().filter(|h| h.reader.is_some()).count() >= DECODER_LIMIT
                 {
@@ -297,6 +341,10 @@ impl Mount {
                         old.offset = 0;
                     }
                 }
+                if self.restarts >= MAX_RESTARTS {
+                    return Err(-libc::EOVERFLOW);
+                }
+                self.restarts += 1;
                 handle.reader = Some(self.reader(&handle.member, handle.size)?);
                 handle.offset = 0;
             }
@@ -312,8 +360,9 @@ impl Mount {
                     return Err(-libc::EIO);
                 }
                 handle.offset += got as u64;
+                self.decoded += got as u64;
+                self.replayed += got as u64;
             }
-            let len = target.len().min((handle.size - offset) as usize);
             let mut total = 0;
             while total < len {
                 let got = read_member(reader, &mut target[total..len])?;
@@ -322,6 +371,7 @@ impl Mount {
                 }
                 total += got;
                 handle.offset += got as u64;
+                self.decoded += got as u64;
             }
             if handle.offset == handle.size {
                 if read_member(reader, &mut scratch[..1])? != 0 {
@@ -332,6 +382,7 @@ impl Mount {
                 }
             }
             self.verify()?;
+            self.served += total as u64;
             Ok(total)
         })();
         if result.is_err() {
@@ -644,6 +695,13 @@ pub(super) fn mount(path: &Path, payload: &str, control: &Path) -> Result<(), St
                 socket.as_raw_fd(),
             )
         };
+        if std::env::var_os("MYFM_TEST_STREAM_MOUNT").as_deref() == Some(std::ffi::OsStr::new("1"))
+        {
+            eprintln!(
+                "STREAM_WORK decoded={} logical={} replayed={} restarts={}",
+                state.decoded, state.served, state.replayed, state.restarts
+            );
+        }
         if result == 0 {
             Ok(())
         } else {
@@ -715,6 +773,12 @@ mod tests {
         assert_eq!(&output, &bytes[13..77]);
         assert_eq!(mount.read(1, &mut output, 199_990).unwrap(), 10);
         assert_eq!(&output[..10], &bytes[199_990..]);
+        assert!(mount.replayed > 0 && mount.decoded > mount.served);
+        mount.replayed = MAX_REPLAY;
+        let before = mount.restarts;
+        assert_eq!(mount.read(1, &mut output, 100), Err(-libc::EOVERFLOW));
+        assert_eq!(mount.restarts, before);
+
         assert_eq!(fs::read_dir(&stage.0).unwrap().count(), 1);
         OpenOptions::new()
             .append(true)

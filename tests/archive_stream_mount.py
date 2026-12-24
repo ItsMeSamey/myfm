@@ -28,9 +28,10 @@ server = socket.socket(socket.AF_UNIX)
 try:
     assert len(os.fsencode(control)) < 108, "Use a short project-local MYFM_TEST_STREAM_TMP path"
     archive = fixture / "archive.zip"
-    data = bytes(range(251)) * 9000
+    data = bytes(range(251)) * 32000
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as z:
         z.writestr("tree/media.bin", data)
+        z.writestr("tree/stored.bin", data, compress_type=zipfile.ZIP_STORED)
         z.writestr("not-selected.txt", "private")
     st = archive.stat()
     identity = ":".join(str(v) for v in (st.st_dev, st.st_ino, st.st_ctime_ns // 10**9,
@@ -67,11 +68,23 @@ try:
     else:
         os.close(probe)
         raise AssertionError("read-only mount accepted write open")
+    for path in (visible, mount / "tree/stored.bin"):
+        first = os.open(path, os.O_RDONLY)
+        second = os.open(path, os.O_RDONLY)
+        try:
+            for offset in (len(data)-200, 17, len(data)-401, 1003):
+                for handle in (first, second):
+                    assert os.pread(handle, 97, offset) == data[offset:offset+97]
+            os.close(second); second = None
+            second = os.open(path, os.O_RDONLY)
+            assert os.pread(second, 97, len(data)-300) == data[-300:-203]
+            with mmap.mmap(first, 0, access=mmap.ACCESS_READ) as mapped:
+                assert mapped[100:150] == data[100:150]
+        finally:
+            os.close(first)
+            if second is not None:
+                os.close(second)
     fd = os.open(visible, os.O_RDONLY)
-    assert os.pread(fd, 97, 1_000_003) == data[1_000_003:1_000_100]
-    assert os.pread(fd, 97, 17) == data[17:114]
-    with mmap.mmap(fd, 0, access=mmap.ACCESS_READ) as mapped:
-        assert mapped[100:150] == data[100:150]
     # A canceled/expired lease denies new opens, but the fd held by a
     # recipient remains usable until it closes. No timed forced unmount.
     peer.sendall(b"C")
@@ -89,6 +102,12 @@ try:
     assert proc.poll() is None
     os.close(fd); fd = None
     assert proc.wait(timeout=10) == 0, proc.stderr.read()
+    report = proc.stderr.read().decode()
+    line = next(line for line in report.splitlines() if line.startswith("STREAM_WORK "))
+    work = dict(item.split("=") for item in line.split()[1:])
+    print("Native archive member work:", work)
+    assert 0 < int(work["logical"]) <= int(work["decoded"]) <= 8*1024**3
+    assert int(work["replayed"]) <= 256*1024**2 and int(work["restarts"]) <= 64
     assert not os.path.ismount(mount)
     assert archive.is_file()
     print("FUSE archive stream PASS: exact seek/mmap, selected files only, read-only, held-handle retirement")
