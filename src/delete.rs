@@ -96,6 +96,33 @@ pub(crate) fn held_path(file: &fs::File) -> PathBuf {
 fn same_inode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     (a.dev(), a.ino(), a.mode() & libc::S_IFMT) == (b.dev(), b.ino(), b.mode() & libc::S_IFMT)
 }
+// Return the kernel unlink result separately from identity/admission
+// failures. Only a genuine ENOTEMPTY/EEXIST may enter recursive traversal.
+fn unlink_current(
+    parent: &fs::File,
+    name: &OsStr,
+    expected: &fs::Metadata,
+    exact: bool,
+) -> Result<std::io::Result<()>, String> {
+    use std::os::fd::AsRawFd;
+    let current = open_child(parent, name)?
+        .metadata()
+        .map_err(|e| e.to_string())?;
+    if !same_inode(expected, &current)
+        || (exact
+            && (expected.ctime(), expected.ctime_nsec(), expected.size())
+                != (current.ctime(), current.ctime_nsec(), current.size()))
+    {
+        return Err("Selected object changed during deletion".into());
+    }
+    let name = std::ffi::CString::new(name.as_bytes()).map_err(|e| e.to_string())?;
+    let flags = if expected.is_dir() { libc::AT_REMOVEDIR } else { 0 };
+    Ok(if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    })
+}
 fn remove_child(
     parent: &fs::File,
     name: &OsStr,
@@ -105,7 +132,6 @@ fn remove_child(
     if depth > 512 {
         return Err("Folder nesting exceeds safe traversal depth".into());
     }
-    use std::os::fd::AsRawFd;
     let child = open_child(parent, name)?;
     let meta = child.metadata().map_err(|e| e.to_string())?;
     if !same_inode(&meta, expected)
@@ -115,33 +141,29 @@ fn remove_child(
         return Err("Selected object changed before deletion".into());
     }
     if meta.is_dir() {
+        // Removing an empty directory is governed by its parent's unlink
+        // permissions, not by permission to enumerate or enter the target.
+        // Try the atomic rmdir after exact no-follow identity checks. A
+        // genuine non-empty result is the only reason to walk contents.
+        match unlink_current(parent, name, &meta, true)? {
+            Ok(()) => return Ok(()),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) => {}
+            Err(e) => return Err(e.to_string()),
+        }
         // This traversal uses opened parent descriptors. Each next child is
         // independently checked by the kernel for mount crossings, including
         // same-device bind mounts, even if mounts change after preflight.
-        for entry in fs::read_dir(held_path(&child)).map_err(|e| e.to_string())? {
+        for entry in fs::read_dir(held_path(&child))
+            .map_err(|e| format!("Cannot enumerate non-empty folder: {e}"))?
+        {
             let entry = entry.map_err(|e| e.to_string())?;
             let current = entry.metadata().map_err(|e| e.to_string())?;
             remove_child(&child, &entry.file_name(), &current, depth + 1)?;
         }
     }
-    let current = open_child(parent, name)?
-        .metadata()
-        .map_err(|e| e.to_string())?;
-    if !same_inode(&meta, &current) {
-        return Err("Selected object changed during deletion".into());
-    }
-    let name = std::ffi::CString::new(name.as_bytes()).map_err(|e| e.to_string())?;
-    if unsafe {
-        libc::unlinkat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            if meta.is_dir() { libc::AT_REMOVEDIR } else { 0 },
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    Ok(())
+    // Recursive traversal may change a directory's ctime/size, but its
+    // original inode and type must still match the selected name.
+    unlink_current(parent, name, &meta, false)?.map_err(|e| e.to_string())
 }
 pub fn remove(path: &Path) -> Result<(), String> {
     if !path.is_absolute() || path.file_name().is_none() {
@@ -211,6 +233,59 @@ mod tests {
         remove(&target).unwrap();
         assert_eq!(fs::read(outside.join("untouched")).unwrap(), b"safe");
         remove(&path).unwrap();
+    }
+    #[test]
+    fn ordinary_rmdir_does_not_require_enumerating_empty_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(".tmp")
+            .join(format!("delete-empty-inaccessible-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let inaccessible = root.join("empty");
+        fs::create_dir(&inaccessible).unwrap();
+        fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0)).unwrap();
+        let identity = crate::undo::identity(&inaccessible).unwrap();
+        // Ordinary user-owned empty directories can be unlinked from a
+        // writable parent even if read_dir(target) returns EACCES.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(fs::read_dir(&inaccessible).is_err());
+        }
+        remove_checked(&inaccessible, Some(&identity)).unwrap();
+        assert!(!inaccessible.exists());
+
+        let nonempty = root.join("nonempty");
+        fs::create_dir(&nonempty).unwrap();
+        fs::write(nonempty.join("retained"), b"exact content").unwrap();
+        fs::set_permissions(&nonempty, fs::Permissions::from_mode(0)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            // Do not expand privileges or treat a failed enumeration as
+            // empty. The non-empty inaccessible tree must remain intact.
+            assert!(remove(&nonempty).is_err());
+        }
+        fs::set_permissions(&nonempty, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(fs::read(nonempty.join("retained")).unwrap(), b"exact content");
+
+        let nested = root.join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::create_dir(nested.join("unreadable-empty")).unwrap();
+        fs::set_permissions(nested.join("unreadable-empty"), fs::Permissions::from_mode(0)).unwrap();
+        remove(&nested).unwrap();
+        assert!(!nested.exists());
+
+        let stale = root.join("stale");
+        fs::create_dir(&stale).unwrap();
+        let old = crate::undo::identity(&stale).unwrap();
+        fs::rename(&stale, root.join("held-old")).unwrap();
+        fs::create_dir(&stale).unwrap();
+        assert!(remove_checked(&stale, Some(&old)).is_err());
+        assert!(stale.is_dir());
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&nonempty, &link).unwrap();
+        remove(&link).unwrap();
+        assert!(!link.exists());
+        assert_eq!(fs::read(nonempty.join("retained")).unwrap(), b"exact content");
+        remove(&root).unwrap();
     }
     #[test]
     fn mount_path_guards() {
