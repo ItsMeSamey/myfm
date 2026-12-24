@@ -13,6 +13,6 @@ lto = "thin"
 strip = true
 
 [workspace]
-members = ["ui-model", "usage-core"]
+members = ["ui-model", "usage-core", "ldu-tui"]
 default-members = [".", "ui-model", "usage-core"]
 resolver = "3"
