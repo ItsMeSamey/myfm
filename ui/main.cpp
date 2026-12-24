@@ -2042,7 +2042,12 @@ public:
   if(safeItem){menu.addSeparator();add(&menu,"Properties","document-properties","Alt+Return",[this,persistent=QPersistentModelIndex(index)]{if(persistent.isValid())showVirtualProperties(persistent);});}
   if(!menu.actions().isEmpty())menu.exec(v->viewport()->mapToGlobal(point));return;
  }
- bool local=path.startsWith('/');bool folder=item&&model.dir(index.row());QString target=item?selected():path;
+ bool local=path.startsWith('/');bool folder=item&&model.dir(index.row());
+ // A selected row need not be the current index in an extended selection.
+ // Single-target actions belong to the actual context-clicked row; preserve
+ // the full selection only for genuinely multi-item operations.
+ if(local&&item&&!model.safe(index.row())){showOperationError("Filename cannot be represented safely");return;}
+ const QString target=local&&item?QDir(path).filePath(model.file(index.row())):item?selected():path;
  if(local&&item&&model.deletionRestricted(index.row())){
   const bool leaf=!folder||model.symlink(index.row());
   const auto clicked=QDir(path).filePath(model.file(index.row()));const bool filesystemRestricted=model.accessFlags(index.row())&(64|128);
@@ -2051,7 +2056,22 @@ public:
   admin->setToolTip(filesystemRestricted?"Immutable, append-only or read-only filesystems require separate manual administration":!helper?"No trusted installed administrator helper is available":leaf?"Requires native authorization and a protected entry (including root-owned entries in sticky directories)":"Requires native authorization; only an empty, protected folder can be removed");menu.addSeparator();
  }
  if(archivePath(path)){if(item&&!model.safe(index.row()))return;const auto target=item?archiveChild(path,model.file(index.row())):path;if(item){if(folder){add(&menu,"Open in New Tab","tab-new","",[this,target]{addTab(target);});add(&menu,"Open in New Window","window-new","",[this,target]{openWindow(target);});add(&menu,"Extract Folder…","package-x-generic","",[this,target]{extractArchive(target,false,true);});}else{if(archiveFile(model.file(index.row())))add(&menu,"Extract Archive…","package-x-generic","",[this,target]{extractArchive(target+"!/",false,true);});add(&menu,"Extract File…","document-save-as","",[this,target]{const auto name=archiveLabel(target);const auto dst=chooseLocalDestination(this,"Extract file",QDir::home().filePath(name));if(!dst.isEmpty())job({"archive-member",target,dst});});}}else add(&menu,"Extract Archive Here","package-x-generic","",[this]{extractArchive(path);});menu.addSeparator();if(item)add(&menu,"Copy","edit-copy","Ctrl+C",[this]{copyArchiveSelection();});add(&menu,"Copy Location","edit-copy","",[this,target]{QApplication::clipboard()->setText(locationDisplay(target));});if(item){menu.addSeparator();add(&menu,"Properties","document-properties","Alt+Return",[this,persistent=QPersistentModelIndex(index)]{if(persistent.isValid())showVirtualProperties(persistent);});}menu.exec(v->viewport()->mapToGlobal(point));return;}
- if(item){if(local&&!folder){add(&menu,"Open","document-open","",[this]{openLocalFiles(selection());});const auto clicked=model.safe(index.row())?QDir(path).filePath(model.file(index.row())):QString();if(!clicked.isEmpty()&&archiveFile(clicked)){add(&menu,"Browse Archive","package-x-generic","",[this,clicked]{browseArchive(clicked);});add(&menu,"Extract Archive","package-x-generic","",[this,clicked]{extractArchive(archiveRoot(clicked));});const auto expected=trashActionIdentity(clicked);add(&menu,"Extract and Trash","user-trash","",[this,clicked,expected]{extractArchive(archiveRoot(clicked),true,false,expected);})->setEnabled(!expected.isEmpty());}}if(folder){add(&menu,"Open in New Tab","tab-new","",[this,target]{addTab(target);});if(local)add(&menu,"Open in New Window","window-new","",[this,target]{openWindow(target);});}menu.addSeparator();}
+ if(item){if(local&&!folder){
+  QStringList selectedFiles,selectedFolders;bool complete=true;
+  for(auto chosen:v->selectionModel()->selectedIndexes()){
+   if(chosen.column()!=0)continue;if(!model.safe(chosen.row())){complete=false;break;}
+   const auto file=QDir(path).filePath(model.file(chosen.row()));
+   (model.dir(chosen.row())?selectedFolders:selectedFiles)<<file;
+  }
+  if(selectedFiles.isEmpty()&&selectedFolders.isEmpty()&&complete)selectedFiles<<target;
+  add(&menu,"Open","document-open","",[this,selectedFiles,selectedFolders,complete]{
+   if(!complete){showOperationError("One or more selected filenames cannot be represented safely");return;}
+   // Existing model classification avoids filesystem work on the GUI
+   // thread. Local file launch still validates paths asynchronously;
+   // folders are opened through ordinary tab navigation, not GIO.
+   if(!selectedFiles.isEmpty())openLocalFiles(selectedFiles);
+   for(const auto&dir:selectedFolders)addTab(dir);
+  });const auto clicked=model.safe(index.row())?QDir(path).filePath(model.file(index.row())):QString();if(!clicked.isEmpty()&&archiveFile(clicked)){add(&menu,"Browse Archive","package-x-generic","",[this,clicked]{browseArchive(clicked);});add(&menu,"Extract Archive","package-x-generic","",[this,clicked]{extractArchive(archiveRoot(clicked));});const auto expected=trashActionIdentity(clicked);add(&menu,"Extract and Trash","user-trash","",[this,clicked,expected]{extractArchive(archiveRoot(clicked),true,false,expected);})->setEnabled(!expected.isEmpty());}}if(folder){add(&menu,"Open in New Tab","tab-new","",[this,target]{addTab(target);});if(local)add(&menu,"Open in New Window","window-new","",[this,target]{openWindow(target);});}menu.addSeparator();}
  if(local&&!item){auto*create=menu.addMenu(menuIcon("list-add",QStyle::SP_FileDialogNewFolder),"Create New");add(create,"Folder","folder-new","Ctrl+Shift+N",[this]{operation("mkdir");});add(create,"Text File","document-new","",[this]{const auto parent=path;const auto requestGeneration=generation,tab=activeTabIdentity();bool ok=false;auto n=askFileName(this,"New file","File name",QStringLiteral("New File.txt"),QStringLiteral("Create"),&ok);if(!ok)return;if(n.isEmpty()||n.contains('/')||n=="."||n==".."||n.contains(QChar(0))){showOperationError("Invalid filename");return;}if(!stableRows()||path!=parent||generation!=requestGeneration||activeTabIdentity()!=tab)return;job({"new-file",QDir(parent).filePath(n)},[this](auto){refresh();});});}
  if(item){if(local)add(&menu,"Cut","edit-cut","Ctrl+X",[this]{operation("cut");});add(&menu,"Copy","edit-copy","Ctrl+C",[this]{operation("copy");});}if(compatiblePaste(path,QApplication::clipboard()->mimeData()))add(&menu,"Paste","edit-paste","Ctrl+V",[this]{operation("paste");});if(local&&item)add(&menu,"Rename","edit-rename","F2",[this]{operation("rename");});
  if(!item){menu.addSeparator();auto*sort=menu.addMenu(menuIcon("view-sort-ascending"),"Sort By");const QStringList sortIcons{"sort-name","view-statistics","view-calendar-day"};for(auto pair:QList<QPair<QString,int>>{{"Name",0},{"Size",1},{"Modified",2}})add(sort,pair.first,sortIcons.at(pair.second),"",[this,pair]{model.sort(pair.second,Qt::AscendingOrder);});}
@@ -4064,6 +4084,35 @@ if(app.arguments().contains("--default-open-test")){
   }
  });timer->start();
 }
+if(app.arguments().contains("--context-launch-test"))QTimer::singleShot(400,&w,[&]{
+ const auto directory=QDir(app.arguments().value(1)).canonicalPath();
+ const auto fixture=QDir(qEnvironmentVariable("MYFM_CONTEXT_LAUNCH_ROOT")).canonicalPath();
+ if(fixture.isEmpty()||!directory.startsWith(fixture+"/")||!QFileInfo(qEnvironmentVariable("TERMINAL")).canonicalFilePath().startsWith(fixture+"/")){app.exit(221);return;}
+ auto*g=w.findChild<QListView*>("fileGrid");auto*tabs=w.findChild<QTabBar*>("documentTabs");auto*address=w.findChild<QLineEdit*>("locationEditor");
+ if(!g||!tabs||!address){app.exit(222);return;}
+ const QString folderName=QStringLiteral("odd \n日本 folder"), first=QStringLiteral("current space.txt"),second=QStringLiteral("other \n日本.txt");
+ auto find=[&](const QString&name){auto rows=g->model()->match(g->model()->index(0,0),Qt::DisplayRole,name,1,Qt::MatchExactly);return rows.isEmpty()?QModelIndex():rows.first();};
+ auto until=[&](auto pred){QElapsedTimer elapsed;elapsed.start();while(!pred()&&elapsed.elapsed()<6000){QEventLoop loop;QTimer::singleShot(15,&loop,&QEventLoop::quit);loop.exec();}return pred();};
+ if(!until([&]{return find(folderName).isValid()&&find(first).isValid()&&find(second).isValid();})){app.exit(223);return;}
+ auto folder=find(folderName),current=find(first),other=find(second);const auto target=QDir(directory).filePath(folderName);
+ g->selectionModel()->setCurrentIndex(current,QItemSelectionModel::ClearAndSelect);
+ g->selectionModel()->select(folder,QItemSelectionModel::Select);g->selectionModel()->select(other,QItemSelectionModel::Select);
+ auto trigger=[&](const QModelIndex&i,const QString&name){
+  bool seen=false;g->scrollTo(i);QTimer::singleShot(0,&w,[&]{for(auto*widget:QApplication::topLevelWidgets())if(auto*m=qobject_cast<QMenu*>(widget);m&&m->isVisible()&&m->objectName()=="fileContextMenu"){for(auto*a:m->actions())if(a->text()==name){seen=a->isEnabled();if(seen)a->trigger();break;}m->close();break;}});
+  g->customContextMenuRequested(g->visualRect(i).center());return seen;
+ };
+ if(!trigger(folder,"Copy Location")||QApplication::clipboard()->text()!=target||g->currentIndex()!=current){app.exit(224);return;}
+ if(!trigger(folder,"Open Terminal Here")){app.exit(225);return;}
+ const auto terminal=qEnvironmentVariable("MYFM_CONTEXT_TERMINAL_RECORD");
+ auto record=[&](const QString&name){QFile f(name);return f.open(QIODevice::ReadOnly)?QJsonDocument::fromJson(f.readAll()).array():QJsonArray{};};
+ if(!until([&]{return record(terminal)==QJsonArray{target};})){app.exit(226);return;}
+ const int initialTabs=tabs->count();if(!trigger(other,"Open")){app.exit(227);return;}
+ const auto opened=qEnvironmentVariable("MYFM_CONTEXT_OPEN_RECORD");
+ if(!until([&]{return record(opened).size()==2&&address->property("myfmRoute").toString()==target;})){app.exit(228);return;}
+ QSet<QString> actual;for(const auto&entry:record(opened))actual.insert(entry.toString());
+ if(actual!=QSet<QString>{QDir(directory).filePath(first),QDir(directory).filePath(second)}||tabs->count()!=initialTabs+1){app.exit(229);return;}
+ fprintf(stderr,"CONTEXT_LAUNCH PASS clicked target/terminal exact cwd and mixed Open with newline Unicode paths\n");app.exit(0);
+});
 if(app.arguments().contains("--open-with-test")||app.arguments().contains("--open-with-mixed-test"))QTimer::singleShot(650,&w,[&]{
  const bool mixed=app.arguments().contains("--open-with-mixed-test");const auto directory=app.arguments().value(1);w.openWithFixture({QDir(directory).filePath("space name.txt"),QDir(directory).filePath(mixed?"日本 $(literal).png":"日本 $(literal).txt")});
  auto*d=w.findChild<QDialog*>("openWithDialog");if(!d){app.exit(191);return;}
