@@ -59,8 +59,24 @@ static int menuGeometryFixture(QApplication&app){
   if(a<r.center().x()||b<r.center().x()||qAbs(a-b)>4)return 3;
   const auto sep=mixed.actionGeometry(separator);
   const auto line=surfaceMix(base,p.color(group,QPalette::WindowText),0.14);
-  if(sep.height()!=7||pixel(im,sep.topLeft())!=base||pixel(im,sep.bottomRight())!=base||
-     pixel(im,sep.center())!=line||pixel(im,sep.center()+QPoint(0,1))!=base||pixel(im,sep.center()-QPoint(0,1))!=base)return 6;
+  // The filled logical 1px line can cover one or two *physical* rows
+  // at fractional DPR; the old center-point test sampled the adjacent
+  // pixel when the rasterized center rounded to a different device row.
+  const qreal dpr=im.devicePixelRatio();
+  const int x=qFloor((sep.center().x()+0.5)*dpr);
+  int firstLine=-1,lastLine=-1,count=0,other=0;
+  for(int y=qCeil((sep.top()+1)*dpr);y<qFloor(sep.bottom()*dpr);++y){
+   const auto color=im.pixelColor(x,y);
+   if(color==line){if(firstLine<0)firstLine=y;lastLine=y;++count;}
+   else if(color!=base)++other;
+  }
+  if(sep.height()!=7||pixel(im,sep.topLeft())!=base||pixel(im,sep.bottomRight())!=base||other||
+     count<1||count>qCeil(dpr)||lastLine-firstLine+1!=count||
+     qAbs((firstLine+lastLine+1)/2.0/dpr-(sep.center().y()+0.5))>1.0){
+   fprintf(stderr,"MENU_SEPARATOR dpr=%.2f height=%d count=%d other=%d first=%d last=%d center=%d bg=%s line=%s\n",
+      dpr,sep.height(),count,other,firstLine,lastLine,sep.center().y(),qPrintable(base.name()),qPrintable(line.name()));
+   return 6;
+  }
   mixed.setActiveAction(shortKeys);auto selected=mixed.grab().toImage();
   const auto sr=mixed.actionGeometry(shortKeys);const auto selectedBg=menuSelectionSurface(p,group);
   if(selectedBg==base||pixel(selected,sr.topLeft())!=selectedBg||pixel(selected,sr.bottomRight())!=selectedBg||

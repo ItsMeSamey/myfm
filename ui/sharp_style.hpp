@@ -168,7 +168,7 @@ public:
   if(r.isEmpty())return;
   const auto group=menuGroup(m->palette,w);
   p->save();p->setClipRect(r,Qt::IntersectClip);p->fillRect(r,selected?menuSelectionSurface(qApp->palette(),group):menuSurface(qApp->palette(),group));
-  if(m->menuItemType==QStyleOptionMenuItem::Separator){const auto line=surfaceMix(menuSurface(qApp->palette(),group),qApp->palette().color(group,QPalette::WindowText),0.14);p->setPen(line);p->drawLine(r.left()+pad,r.center().y(),r.right()-pad,r.center().y());p->restore();return;}
+  if(m->menuItemType==QStyleOptionMenuItem::Separator){const auto line=surfaceMix(menuSurface(qApp->palette(),group),qApp->palette().color(group,QPalette::WindowText),0.14);p->fillRect(QRect(r.left()+pad,r.center().y(),qMax(0,r.width()-2*pad),1),line);p->restore();return;}
   if(m->menuItemType!=QStyleOptionMenuItem::Normal&&m->menuItemType!=QStyleOptionMenuItem::DefaultItem&&m->menuItemType!=QStyleOptionMenuItem::SubMenu){p->restore();QProxyStyle::drawControl(element,o,p,w);return;}
   const auto fg=foreground(m->palette,group,enabled);
   const auto vr=[&](QRect a){return visualRect(m->direction,r,a);};
