@@ -981,7 +981,8 @@ class Window:public QMainWindow{
    if(items.size()>64){showOperationError("Select at most 64 archive items per drag");return;}
   }
   if(items.isEmpty())return;
-  const auto archivePayload=QJsonDocument(archiveSelectionPayload()).toJson(QJsonDocument::Compact);
+  const auto archiveRows=archiveSelectionPayload();if(archiveRows.isEmpty())return;
+  const auto archivePayload=QJsonDocument(archiveRows).toJson(QJsonDocument::Compact);
   auto lease=DragLeases::instance()->begin(core);
   if(!lease){showOperationError("Archive drag storage is busy or full; use Extract for large transfers");return;}
   auto owner=QPointer<Window>(this);auto source=QPointer<FileGrid>(grid);
