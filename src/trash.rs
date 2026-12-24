@@ -291,7 +291,120 @@ pub fn change(op: &str, file: &str) -> Result<(), String> {
         .ok_or("Trash item not found")?;
     change_entry(op, &entry)
 }
+// Destructive operations detach both reviewed objects into a private directory
+// before removing anything. The live Trash names may be reused by another
+// application while a dialog is open: never delete an object by name alone.
+fn checked_delete_entry(entry: &Value) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    let stored=Path::new(entry["file"].as_str().ok_or("Invalid Trash item")?);
+    let info=Path::new(entry["info"].as_str().ok_or("Invalid Trash metadata")?);
+    let expected=entry["identity"].as_str().filter(|v|!v.is_empty()).ok_or("Missing Trash identity")?;
+    let expected_info=entry["info_identity"].as_str().filter(|v|!v.is_empty()).ok_or("Missing Trash metadata identity")?;
+    let leaf=stored.file_name().ok_or("Invalid Trash filename")?;
+    let files_path=stored.parent().ok_or("Invalid Trash directory")?;
+    let root_path=files_path.parent().ok_or("Invalid Trash directory")?;
+    let info_leaf=info.file_name().ok_or("Invalid Trash metadata filename")?;
+    let mut expected_name=leaf.to_os_string();expected_name.push(".trashinfo");
+    if !stored.is_absolute()||files_path.file_name()!=Some(std::ffi::OsStr::new("files"))||info.parent()!=Some(root_path.join("info").as_path())||info_leaf!=expected_name.as_os_str() {
+        return Err("Invalid paired Trash paths".into());
+    }
+    let root=browse_open(libc::AT_FDCWD,root_path,true,false)?;
+    let files=crate::delete::open_child(&root,std::ffi::OsStr::new("files"))?;
+    let infos=crate::delete::open_child(&root,std::ffi::OsStr::new("info"))?;
+    // User-owned directories may be readable but cannot allow another
+    // account to replace entries in the transaction. Private stage is 0700.
+    let owned=|f:&fs::File|f.metadata().is_ok_and(|m|m.is_dir()&&m.uid()==unsafe{libc::geteuid()}&&m.mode()&0o022==0);
+    if !owned(&root)||!owned(&files)||!owned(&infos){return Err("Trash directories are not safely owned; no deletion".into());}
+    let object=crate::delete::open_child(&files,leaf)?;
+    let metadata=crate::delete::open_child(&infos,info_leaf)?;
+    let object_meta=object.metadata().map_err(|e|e.to_string())?;
+    let info_meta=metadata.metadata().map_err(|e|e.to_string())?;
+    if browse_identity(&object_meta)!=expected||!info_meta.is_file()||browse_identity(&info_meta)!=expected_info{return Err("Trash item or metadata changed since confirmation; no deletion".into());}
+    let source=held_path(&files).join(leaf);let source_info=held_path(&infos).join(info_leaf);
+    if object_meta.is_dir(){crate::delete::guard_mounts(&source)?;}
+    let object_stamp=detached_stamp(&object_meta);let info_stamp=detached_stamp(&info_meta);
+    let mut pattern=std::ffi::CString::new(held_path(&root).join(".myfm-delete-XXXXXX").as_os_str().as_bytes()).map_err(|e|e.to_string())?.into_bytes_with_nul();
+    if unsafe{libc::mkdtemp(pattern.as_mut_ptr().cast())}.is_null(){return Err(io::Error::last_os_error().to_string());}
+    pattern.pop();let created=PathBuf::from(std::ffi::OsString::from_vec(pattern));
+    let stage_name=created.file_name().ok_or("Invalid Trash staging name")?.to_owned();
+    let recovery=root_path.join(&stage_name);
+    let stage=crate::delete::open_child(&root,&stage_name)?;
+    if !stage.metadata().is_ok_and(|m|m.is_dir()&&m.uid()==unsafe{libc::geteuid()}&&m.mode()&0o077==0){return Err(format!("Trash stage changed; inspect {}",recovery.display()));}
+    struct EmptyStage<'a>{root:&'a fs::File,dir:&'a fs::File,name:&'a std::ffi::OsStr}
+    impl Drop for EmptyStage<'_>{fn drop(&mut self){
+        let current=crate::delete::open_child(self.root,self.name).and_then(|f|f.metadata().map_err(|e|e.to_string()));
+        if current.ok().zip(self.dir.metadata().ok()).is_some_and(|(a,b)|(a.dev(),a.ino())==(b.dev(),b.ino())) {
+            if let Ok(name)=std::ffi::CString::new(self.name.as_bytes()){unsafe{libc::unlinkat(self.root.as_raw_fd(),name.as_ptr(),libc::AT_REMOVEDIR);}}
+        }
+    }}
+    let _cleanup=EmptyStage{root:&root,dir:&stage,name:&stage_name};
+    let payload=held_path(&stage).join("payload");let staged_info=held_path(&stage).join("info");
+    let current_matches=|p:&Path,id:&str|fs::symlink_metadata(p).is_ok_and(|m|browse_identity(&m)==id);
+    let detached_matches=|p:&Path,stamp|fs::symlink_metadata(p).is_ok_and(|m|detached_stamp(&m)==stamp);
+    // Recover without overwriting any newly created Trash entry. If the
+    // payload cannot be restored, never pair its metadata with a replacement.
+    let rollback=|reason:&str|->String{
+        if !fs::symlink_metadata(&payload).is_ok()||rename_noreplace(&payload,&source).is_err(){return format!("{reason}; remaining items retained for recovery at {}",recovery.display());}
+        if fs::symlink_metadata(&staged_info).is_ok()&&rename_noreplace(&staged_info,&source_info).is_err(){return format!("{reason}; Trash metadata retained for recovery at {}",recovery.display());}
+        format!("{reason}; remaining Trash entries returned without overwriting")
+    };
+    if !current_matches(&source,expected)||!current_matches(&source_info,expected_info){return Err("Trash item or metadata changed since confirmation; no deletion".into());}
+    rename_noreplace(&source,&payload).map_err(|e|format!("Trash item retained: {e}"))?;
+    if !detached_matches(&payload,object_stamp)||!object.metadata().is_ok_and(|m|detached_stamp(&m)==object_stamp){return Err(rollback("Trash item changed during detach; no deletion"));}
+    if !current_matches(&source_info,expected_info){return Err(rollback("Trash metadata changed during detach; no deletion"));}
+    if let Err(e)=rename_noreplace(&source_info,&staged_info){return Err(rollback(&format!("Cannot detach Trash metadata: {e}")));}
+    if !detached_matches(&staged_info,info_stamp)||!metadata.metadata().is_ok_and(|m|detached_stamp(&m)==info_stamp)||!detached_matches(&payload,object_stamp){return Err(rollback("Trash item or metadata changed during detach; no deletion"));}
+    // The root rename changes ctime. Check the exact detached inode again
+    // when calling the existing descriptor-anchored, mount-guarded remover.
+    let staged_meta=fs::symlink_metadata(&payload).map_err(|e|rollback(&e.to_string()))?;
+    if detached_stamp(&staged_meta)!=object_stamp{return Err(rollback("Staged Trash item changed; no deletion"));}
+    let staged_identity=browse_identity(&staged_meta);
+    if let Err(e)=crate::delete::remove_checked(&payload,Some(&staged_identity)){return Err(rollback(&format!("Trash deletion incomplete: {e}")));}
+    if !detached_matches(&staged_info,info_stamp){return Err(format!("Trash item deleted; metadata changed, retained for recovery at {}",recovery.display()));}
+    let staged_meta=fs::symlink_metadata(&staged_info).map_err(|e|format!("Trash item deleted; metadata retained at {}: {e}",recovery.display()))?;
+    if detached_stamp(&staged_meta)!=info_stamp{return Err(format!("Trash item deleted; changed metadata retained at {}",recovery.display()));}
+    let staged_identity=browse_identity(&staged_meta);
+    crate::delete::remove_checked(&staged_info,Some(&staged_identity)).map_err(|e|format!("Trash item deleted; metadata retained at {}: {e}",recovery.display()))
+}
+
+// One bounded, immutable confirmation snapshot sent on stdin; no ARG_MAX
+// failure for a large Empty Trash listing and no temporary receipt file.
+pub fn delete_snapshot_task() -> Result<(),String>{
+    use std::io::{BufRead,Read,Write};
+    const LIMIT:u64=32*1024*1024;
+    let mut raw=Vec::new();
+    std::io::stdin().lock().take(LIMIT+1).read_until(b'\n',&mut raw).map_err(|e|e.to_string())?;
+    if raw.len() as u64>LIMIT||raw.last()!=Some(&b'\n'){return Err("Missing or oversized Trash confirmation snapshot; no deletion".into());}
+    let receipts:Vec<Value>=serde_json::from_slice(&raw).map_err(|_|"Invalid Trash confirmation snapshot; no deletion")?;
+    drop(raw);
+    if receipts.is_empty(){return Err("No confirmed Trash entries".into());}
+    let listed=transfer_listing();let mut seen=HashSet::with_capacity(receipts.len());let mut approved=Vec::with_capacity(receipts.len());
+    for row in &receipts{
+        let stored=row["stored"].as_str().ok_or("Invalid Trash path in confirmation")?;
+        let expected=row["file"].as_str().filter(|v|!v.is_empty()).ok_or("Missing Trash file identity")?;
+        let info=row["info"].as_str().filter(|v|!v.is_empty()).ok_or("Missing Trash metadata identity")?;
+        if !seen.insert(stored){return Err("Duplicate Trash confirmation entry; no deletion".into());}
+        let entry=listed.get(stored).filter(|v|v["identity"].as_str()==Some(expected)&&v["info_identity"].as_str()==Some(info)).ok_or("Trash item or metadata changed since confirmation; no deletion")?;
+        approved.push(entry);
+    }
+    // All identities checked together before starting any mutation. Later
+    // changes are caught again by checked_delete_entry at each item boundary.
+    drop(seen);drop(receipts);
+    let control=crate::task_control::Control::start();let mut errors=0usize;let mut first_error=None;
+    for (i,entry) in approved.iter().enumerate(){
+        if !control.boundary(){break;}
+        match checked_delete_entry(entry) {
+            Ok(())=>println!("changed {}",json!({"path":entry["file"],"recursive":true})),
+            Err(e)=>{errors+=1;if first_error.is_none(){first_error=Some(format!("{}: {e}",entry["file"].as_str().unwrap_or("Trash item")));}}
+        }
+        println!("{} {}",i+1,approved.len());let _=std::io::stdout().flush();
+    }
+    if let Some(first)=first_error{Err(format!("{errors} Trash item(s) could not be removed: {first}"))}else{Ok(())}
+}
+
 fn change_entry(op: &str, entry: &Value) -> Result<(), String> {
+    if op=="trash-delete" {return checked_delete_entry(entry);}
+    if op!="restore" {return Err("Invalid Trash change operation".into());}
     let src = Path::new(entry["file"].as_str().unwrap());
     let info = Path::new(entry["info"].as_str().unwrap());
     if op == "restore" {
@@ -313,8 +426,6 @@ fn change_entry(op: &str, entry: &Value) -> Result<(), String> {
         {
             return Err(io::Error::last_os_error().to_string());
         }
-    } else {
-        crate::delete::remove_checked(src,entry["identity"].as_str())?;
     }
     if !fs::symlink_metadata(info).is_ok_and(|m|m.is_file()&&entry["info_identity"].as_str()==Some(browse_identity(&m).as_str())){
         return Err("Trash metadata changed; not removed".into());

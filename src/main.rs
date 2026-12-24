@@ -603,6 +603,7 @@ fn main() -> ExitCode {
             "trash-browse-preview" => {let mode=arg(5)?;if mode!="prefix"&&mode!="full"{return Err("Invalid Trash preview mode".into());}trash::browse_preview(arg(2)?,arg(3)?,arg(4)?,mode=="full")},
             "restore" | "trash-delete" => trash::change(arg(1)?, arg(2)?),
             "trash-empty" => trash::empty(),
+            "trash-delete-task" => trash::delete_snapshot_task(),
             "trash-watch" => {
                 trash::watch_paths();
                 Ok(())

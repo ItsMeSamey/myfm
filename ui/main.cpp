@@ -670,7 +670,7 @@ protected:
  QSplitterHandle*createHandle()override{return new PlacesSplitterHandle(orientation(),this);}
  void resizeEvent(QResizeEvent*event)override{QSplitter::resizeEvent(event);alignPreferred();}
 };
-enum { TrashPathRole=Qt::UserRole,TrashFolderRole=Qt::UserRole+1,TrashOriginalRole=Qt::UserRole+2,TrashSortRole=Qt::UserRole+3,TrashThumbKeyRole=Qt::UserRole+4,TrashIdentityRole=Qt::UserRole+5,TrashSymlinkRole=Qt::UserRole+6 };
+enum { TrashPathRole=Qt::UserRole,TrashFolderRole=Qt::UserRole+1,TrashOriginalRole=Qt::UserRole+2,TrashSortRole=Qt::UserRole+3,TrashThumbKeyRole=Qt::UserRole+4,TrashIdentityRole=Qt::UserRole+5,TrashSymlinkRole=Qt::UserRole+6,TrashInfoIdentityRole=Qt::UserRole+7 };
 class TrashItem final:public QStandardItem{
 public:
  using QStandardItem::QStandardItem;
@@ -1234,6 +1234,7 @@ class Window:public QMainWindow{
   if(op=="copy"||op=="archive-clipboard-copy"||op=="trash-clipboard-copy")return "Copy files";
   if(op=="move"||op=="trash-clipboard-move")return "Move files";
   if(op=="trash")return "Move to Trash";
+  if(op=="trash-delete-checked")return "Delete from Trash";
   if(op=="delete"||op=="trash-delete"||op=="trash-empty")return "Delete files";
   if(op=="restore")return "Restore from Trash";
   if(op=="archive")return "Compress archive";
@@ -1441,14 +1442,39 @@ class Window:public QMainWindow{
  void updateUsageTab(){auto label=path=="/"?QStringLiteral("/"):QFileInfo(path).fileName();tabs->setTabText(activeTab,label.isEmpty()?QStringLiteral("Disk Usage"):QStringLiteral("Usage · ")+label);tabs->setTabIcon(activeTab,themed("view-statistics"));tabs->setTabToolTip(activeTab,path);}
  void navigateUsage(QString p,bool record,bool force,int cursor=-1){if(model.isPreviewing())model.clear();model.cancelPendingLoad();cancelInlineRename();if(mtp&&!mtpBusy)mtp->leave();auto*panel=activeUsage();if(!panel)return;if(p.isEmpty()){showEmptyUsage(panel);return;}if(!p.startsWith('/')){showOperationError("Disk usage requires a local filesystem folder");return;}p=QDir::cleanPath(p);++generation;debounce.stop();cancelScan();hideHover();path=p;pending=p;view=panel->view();views->setCurrentWidget(panel);clearNavigationIntent();commitHistory(p,record,cursor);panel->showPath(p,force);updateLocation(p);updateUsageTab();}
  void confirmPermanentDelete(const QStringList&paths){if(paths.isEmpty())return;QJsonArray identities;for(const auto&item:paths){struct stat st{};if(::lstat(QFile::encodeName(item).constData(),&st)!=0){showOperationError("Selected item no longer exists");return;}identities.append(QString("%1:%2:%3:%4:%5:%6").arg(qulonglong(st.st_dev)).arg(qulonglong(st.st_ino)).arg(qlonglong(st.st_ctim.tv_sec)).arg(qlonglong(st.st_ctim.tv_nsec)).arg(qulonglong(st.st_size)).arg(qulonglong(st.st_mode)));}const auto requestGeneration=generation;const auto requestPath=path;const auto text=paths.size()==1?QStringLiteral("Permanently delete the selected item? This does not use Trash and cannot be undone."):QString("Permanently delete %1 selected items? This does not use Trash and cannot be undone.").arg(paths.size());if(confirmDestruction(this,"Delete permanently",text,"Delete Permanently")&&stableRows()&&generation==requestGeneration&&path==requestPath)batch("delete",QString::fromUtf8(QJsonDocument(identities).toJson(QJsonDocument::Compact)),paths);}
- void emptyTrashConfirmed(){if(mtpBusy||!trashFull)return;
-  if(confirmDestruction(this,"Empty Trash","Permanently remove all items currently in Trash? This cannot be undone.","Empty Trash")&&!mtpBusy&&!shuttingDown)job({"trash-empty"},[this](auto){if(path==trashPath)refresh();updateTrashIcon();});
+ struct TrashDeleteSnapshot{QStringList paths;QJsonArray receipts;bool valid=true;};
+ static void appendTrashDelete(TrashDeleteSnapshot&snapshot,const QString&stored,const QString&identity,const QString&info){
+  if(stored.isEmpty()||identity.isEmpty()||info.isEmpty()){snapshot.valid=false;return;}
+  snapshot.paths<<stored;snapshot.receipts.append(QJsonObject{{"stored",stored},{"file",identity},{"info",info}});
  }
- void deleteTrashConfirmed(){const auto approved=selection();if(approved.isEmpty())return;const auto origin=path;const auto tab=activeTabIdentity(),requestGeneration=generation;
-  const auto text=approved.size()==1?QStringLiteral("Permanently delete this Trash item? This cannot be undone."):QString("Permanently delete %1 Trash items? This cannot be undone.").arg(approved.size());
-  if(!confirmDestruction(this,"Delete permanently",text,"Delete Permanently"))return;
-  if(shuttingDown||mtpBusy||!stableRows()||path!=origin||activeTabIdentity()!=tab||generation!=requestGeneration||selection()!=approved){showOperationError("Trash selection changed; no items were deleted. Reopen the confirmation.");return;}
-  batch("trash-delete","",approved);
+ TrashDeleteSnapshot selectedTrashDelete()const{
+  TrashDeleteSnapshot snapshot;if(!stableRows()||path!=trashPath||view!=list)return snapshot;
+  auto rows=list->selectionModel()->selectedRows(0);if(rows.isEmpty()&&list->currentIndex().isValid())rows<<trashModel.index(list->currentIndex().row(),0);
+  for(const auto&row:rows)appendTrashDelete(snapshot,row.data(TrashPathRole).toString(),row.data(TrashIdentityRole).toString(),row.data(TrashInfoIdentityRole).toString());
+  return snapshot;
+ }
+ bool trashPlanPending=false;
+ void emptyTrashConfirmed(){if(mtpBusy||batchActive||trashPlanPending||!trashFull||!stableRows())return;
+  const auto origin=path;const auto tab=activeTabIdentity(),requestGeneration=generation;
+  trashPlanPending=true;job({"trash-list"},[this,origin,tab,requestGeneration](QByteArray bytes){
+   if(shuttingDown||mtpBusy||batchActive||!stableRows()||path!=origin||activeTabIdentity()!=tab||generation!=requestGeneration){trashPlanPending=false;return;}
+   const auto document=QJsonDocument::fromJson(bytes);TrashDeleteSnapshot snapshot;
+   if(!document.isArray()){trashPlanPending=false;showOperationError("Invalid Trash confirmation listing");return;}
+   for(const auto&value:document.array()){const auto row=value.toObject();appendTrashDelete(snapshot,row["file"].toString(),row["identity"].toString(),row["info_identity"].toString());}
+   if(!snapshot.valid){trashPlanPending=false;showOperationError("Trash contains an unverified entry; nothing deleted");return;}
+   if(snapshot.paths.isEmpty()){trashPlanPending=false;queueTrashIcon();return;}
+   const auto count=snapshot.paths.size();const auto text=count==1?QStringLiteral("Permanently remove the 1 item currently in Trash? New items added after this confirmation will be retained. This cannot be undone."):QString("Permanently remove these %1 Trash items? New items added after this confirmation will be retained. This cannot be undone.").arg(count);
+   const bool approved=confirmDestruction(this,"Empty Trash",text,"Empty Trash");trashPlanPending=false;
+   if(!approved||shuttingDown)return;if(mtpBusy||batchActive){showOperationError("Another operation is running; reopen Empty Trash to confirm");return;}
+   batch("trash-delete-checked",QString::fromUtf8(QJsonDocument(snapshot.receipts).toJson(QJsonDocument::Compact)),snapshot.paths);
+  },false,[this]{trashPlanPending=false;});
+ }
+ void deleteTrashConfirmed(){if(trashPlanPending||batchActive)return;const auto approved=selectedTrashDelete();if(approved.paths.isEmpty()||!approved.valid){if(!approved.valid)showOperationError("Trash selection contains an unverified entry; nothing deleted");return;}
+  const auto origin=path;const auto tab=activeTabIdentity(),requestGeneration=generation;
+  const auto text=approved.paths.size()==1?QStringLiteral("Permanently delete this Trash item? This cannot be undone."):QString("Permanently delete %1 Trash items? This cannot be undone.").arg(approved.paths.size());
+  trashPlanPending=true;const bool yes=confirmDestruction(this,"Delete permanently",text,"Delete Permanently");trashPlanPending=false;if(!yes)return;
+  const auto current=selectedTrashDelete();if(shuttingDown||mtpBusy||batchActive||!stableRows()||path!=origin||activeTabIdentity()!=tab||generation!=requestGeneration||!current.valid||current.receipts!=approved.receipts){showOperationError("Trash selection changed; no items were deleted. Reopen the confirmation.");return;}
+  batch("trash-delete-checked",QString::fromUtf8(QJsonDocument(approved.receipts).toJson(QJsonDocument::Compact)),approved.paths);
  }
  void deleteUsage(QStringList paths,bool permanent){if(paths.isEmpty())return;if(permanent)confirmPermanentDelete(paths);else batch("trash","",paths);}
 
@@ -1575,7 +1601,7 @@ class Window:public QMainWindow{
   const auto type=mime.mimeTypeForFile(name,QMimeDatabase::MatchExtension);
   const auto date=QDateTime::fromString(o["date"].toString(),Qt::ISODate);const auto bytes=quint64(o["size"].toInteger());
   auto*n=new TrashItem(folder?themed("folder"):mimeIcon(type),name);
-  n->setData(stored,TrashPathRole);n->setData(o["identity"].toString(),TrashIdentityRole);n->setData(o["symlink"].toBool(),TrashSymlinkRole);n->setData(original,TrashOriginalRole);n->setData(name,TrashSortRole);n->setToolTip(original);
+  n->setData(stored,TrashPathRole);n->setData(o["identity"].toString(),TrashIdentityRole);n->setData(o["info_identity"].toString(),TrashInfoIdentityRole);n->setData(o["symlink"].toBool(),TrashSymlinkRole);n->setData(original,TrashOriginalRole);n->setData(name,TrashSortRole);n->setToolTip(original);
   if(!folder&&type.name().startsWith("image/"))n->setData(stored+":"+o["date"].toString()+":"+QString::number(bytes),TrashThumbKeyRole);
   auto*location=new TrashItem(QFileInfo(original).absolutePath());location->setData(location->text(),TrashSortRole);location->setToolTip(original);
   auto*deleted=new TrashItem(trashDateLabel(date));deleted->setData(date,TrashSortRole);deleted->setToolTip(o["date"].toString());
@@ -1996,7 +2022,7 @@ public:
  void recordUndoIdentity(QString from,QString to,QByteArray b){auto identity=QString::fromUtf8(b).trimmed();if(!identity.isEmpty())undoMoves.append({from,to,identity});}
  bool undoBusy=false;void undoLast(){if(mtpBusy||batchActive||undoBusy||undoMoves.isEmpty())return;undoBusy=true;const auto undoIndex=undoMoves.size()-1;auto u=undoMoves.at(undoIndex);auto*p=new QProcess(this);const auto task=operationTasks.begin("Undo file operation",u.from);connect(p,&QProcess::finished,this,[this,p,u,undoIndex,task](int code,QProcess::ExitStatus st){undoBusy=false;auto error=QString::fromUtf8(p->readAllStandardError());operationTasks.finish(task,!code&&st==QProcess::NormalExit,error);if(!code&&st==QProcess::NormalExit){undoMoves.removeAt(undoIndex);if(usageSession){usageSession->invalidate(u.from,true);usageSession->invalidate(u.to,true);}if(!activeUsage())refresh();}else showOperationError(error);p->deleteLater();});connect(p,&QProcess::errorOccurred,this,[this,p,task](QProcess::ProcessError e){if(e==QProcess::FailedToStart){undoBusy=false;operationTasks.finish(task,false,p->errorString());showOperationError(p->errorString());p->deleteLater();}});p->start(core,u.trashed?QStringList{"undo-trash",u.from,u.identity}:u.copied?QStringList{"undo-copy",u.from,u.identity}:QStringList{"undo-move",u.from,u.to,u.identity});}
  void batch(QString op,QString dest,QStringList paths,bool clipboardMove=false){
-  if(mtpBusy||!stableRows()||trashBrowsePath(path)||paths.isEmpty())return;
+  if(mtpBusy||(op!="trash-delete-checked"&&(!stableRows()||trashBrowsePath(path)))||paths.isEmpty())return;
   if(batchActive){showOperationError("Another file operation is still running. See Tasks.");return;}
   batchActive=true;
   auto*p=new QProcess(this);
@@ -2075,6 +2101,7 @@ public:
     }
    }
    if(!activeUsage())refresh();else queueUsageDeviceRefresh();
+   if(op=="trash-delete-checked")queueTrashIcon();
    if((code||exitStatus!=QProcess::NormalExit)&&!cancelled)showOperationError(error);
   });
   connect(p,&QProcess::errorOccurred,this,[=,this](QProcess::ProcessError e){
@@ -2085,8 +2112,15 @@ public:
     p->deleteLater();
    }
   });
-  QStringList args=op=="archive-clipboard-copy"?QStringList{"archive-transfer-paste",dest}:trashTransfer?QStringList{"trash-transfer-paste",op=="trash-clipboard-move"?"move":"copy",dest}:QStringList{"batch-task",op,dest};args+=paths;
-  p->start(core,args);
+  if(op=="trash-delete-checked"){
+   // Receipt line precedes any task-control command. No ARG_MAX limit on a
+   // large Empty Trash snapshot; the worker validates every row first.
+   const auto payload=dest.toUtf8()+"\n";
+   if(payload.size()>32*1024*1024){batchActive=false;operationTasks.finish(task,false,"Trash confirmation is too large");showOperationError("Trash confirmation is too large; select a smaller group");p->deleteLater();return;}
+   p->start(core,{"trash-delete-task"});if(p->write(payload)!=payload.size()){p->closeWriteChannel();}
+  }else{
+   QStringList args=op=="archive-clipboard-copy"?QStringList{"archive-transfer-paste",dest}:trashTransfer?QStringList{"trash-transfer-paste",op=="trash-clipboard-move"?"move":"copy",dest}:QStringList{"batch-task",op,dest};args+=paths;p->start(core,args);
+  }
  }
  void newFolderInline(){
   if(!stableRows()||!path.startsWith('/')||!grid->isVisible())return;
@@ -4104,6 +4138,32 @@ if(app.arguments().contains("--trash-clipboard-test"))QTimer::singleShot(850,&w,
  auto folder=find(trash,"folder");trash->selectionModel()->setCurrentIndex(folder,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);if(!QMetaObject::invokeMethod(trash,"doubleClicked",Q_ARG(QModelIndex,folder))||!wait([&]{return grid->isVisible()&&find(grid,"nested.txt").isValid();})||!select(grid,"nested.txt")||!action("Ctrl+X")||!clipboard(1,true)||!location(dst)||!wait([&]{return grid->isVisible()&&address->text()==dst;})||!action("Ctrl+V")||!wait([&]{return find(grid,"nested.txt").isValid();})){app.exit(304);return;}
  if(!location("Trash")||!wait([&]{return trash->isVisible()&&find(trash,"b.txt").isValid();})||!select(trash,"b.txt")||!action("Ctrl+X")||!clipboard(1,true)||!location(dst)||!wait([&]{return grid->isVisible()&&address->text()==dst;})||!action("Ctrl+V")||!wait([&]{return find(grid,"b.txt").isValid();})){app.exit(305);return;}
  fprintf(stderr,"TRASH_CLIPBOARD PASS\n");app.exit(0);
+});
+if(app.arguments().contains("--trash-delete-identity-test"))QTimer::singleShot(1000,&w,[&]{
+ const auto source=QDir(qEnvironmentVariable("XDG_DATA_HOME")).canonicalPath();const QFileInfo data(source);const auto parent=data.dir();
+ if(!qEnvironmentVariableIsSet("MYFM_TEST_TRASH_HOME_ONLY")||source.isEmpty()||!parent.dirName().startsWith("trash-delete-ui-")||QFileInfo(parent.absolutePath()).dir().dirName()!=".tmp"){app.exit(361);return;}
+ auto*v=w.findChild<QTreeView*>("trashList");auto*empty=w.findChild<QAction*>("emptyTrashAction");QAction*del=nullptr;
+ for(auto*a:w.actions())if(a->shortcut()==QKeySequence("Delete"))del=a;
+ if(!v||!v->isVisible()||!del||!empty||v->model()->rowCount()!=2){app.exit(362);return;}
+ const auto files=QDir(source).filePath("Trash/files"),info=QDir(source).filePath("Trash/info");const auto victim=QDir(files).filePath("alpha.txt"),peer=QDir(files).filePath("beta.txt"),held=QDir(files).filePath("held-alpha"),late=QDir(files).filePath("late.txt");
+ QModelIndex chosen;for(int r=0;r<v->model()->rowCount();++r)if(v->model()->index(r,0).data(TrashPathRole).toString()==victim)chosen=v->model()->index(r,0);
+ if(!chosen.isValid()){app.exit(363);return;}v->selectionModel()->setCurrentIndex(chosen,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
+ auto replaced=std::make_shared<bool>(false);
+ QTimer::singleShot(0,&w,[&,victim,held,replaced]{auto*d=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());if(!d||d->windowTitle()!="Delete permanently"||d->defaultButton()!=d->button(QMessageBox::Cancel)){app.exit(364);return;}
+   if(!QFile::rename(victim,held)){app.exit(365);d->reject();return;}QFile replacement(victim);if(!replacement.open(QIODevice::WriteOnly)||replacement.write("replacement")!=11){app.exit(366);d->reject();return;}replacement.close();*replaced=true;d->button(QMessageBox::Yes)->click();});
+ del->trigger();
+ QTimer::singleShot(1000,&w,[&,victim,peer,held,late,info,empty,replaced]{
+  QFile replacement(victim);if(!*replaced||!replacement.open(QIODevice::ReadOnly)||replacement.readAll()!="replacement"||!QFileInfo::exists(peer)||!QFileInfo::exists(held)||!empty->isEnabled()){app.exit(367);return;}replacement.close();
+  // Empty Trash is global but only the identities listed before its dialog
+  // are confirmed. Simulate a new independent arrival while it is open.
+  auto*approve=new QTimer(&w);approve->setInterval(15);auto confirmed=std::make_shared<bool>(false);
+  QObject::connect(approve,&QTimer::timeout,&w,[&,approve,late,info,confirmed]{auto*d=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());if(!d||d->windowTitle()!="Empty Trash")return;approve->stop();approve->deleteLater();
+    QFile f(late);QFile m(QDir(info).filePath("late.txt.trashinfo"));if(!f.open(QIODevice::WriteOnly)||f.write("late")!=4||!m.open(QIODevice::WriteOnly)||m.write("[Trash Info]\nPath=/tmp/myfm-test-late.txt\nDeletionDate=2026-12-24T00:00:00\n")<0){app.exit(368);d->reject();return;}f.close();m.close();*confirmed=true;d->button(QMessageBox::Yes)->click();});
+  approve->start();empty->trigger();QTimer::singleShot(2200,&w,[&,victim,peer,held,late,info,confirmed]{
+   QFile newArrival(late);if(!*confirmed||QFileInfo::exists(victim)||QFileInfo::exists(peer)||!QFileInfo::exists(held)||!newArrival.open(QIODevice::ReadOnly)||newArrival.readAll()!="late"||!QFileInfo::exists(QDir(info).filePath("late.txt.trashinfo"))){app.exit(369);return;}
+   fprintf(stderr,"TRASH_DELETE_IDENTITY_UI PASS stale selection retained, exact Empty Trash snapshot and late arrival retained\n");app.exit(0);
+  });
+ });
 });
 if(app.arguments().contains("--trash-band-test"))QTimer::singleShot(1000,&w,[&]{
  if(!qEnvironmentVariableIsSet("MYFM_TEST_TRASH_HOME_ONLY")){app.exit(351);return;}
