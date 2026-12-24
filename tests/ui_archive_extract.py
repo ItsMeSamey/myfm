@@ -14,6 +14,7 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp', prefix='ui-extract-') as tmp:
             for member, contents in entries.items(): z.writestr(member, contents)
     home = p/'home'; home.mkdir()
     data = p/'data'; data.mkdir()
+    for directory in [data/'Trash',data/'Trash/files',data/'Trash/info']:directory.mkdir(mode=0o700)
     env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(p/'config'), XDG_STATE_HOME=str(p/'state'), XDG_CACHE_HOME=str(p/'cache'), XDG_DATA_HOME=str(data), MYFM_TEST_TRASH_HOME_ONLY='1', GIO_USE_VFS='local', QT_QPA_PLATFORM=os.environ.get('MYFM_TEST_PLATFORM', 'offscreen'))
     r = subprocess.run([gui, fixture, '--archive-extract-ui-test'], env=env, capture_output=True, timeout=20)
     assert r.returncode == 0, (r.returncode, r.stderr)

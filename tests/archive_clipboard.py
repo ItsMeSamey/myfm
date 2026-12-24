@@ -40,9 +40,14 @@ with tempfile.TemporaryDirectory(dir=root/".tmp", prefix="archive-copy-") as tmp
     paste(dest2, *rows, good=False)
     assert (dest2/"second.txt").read_text() == "sentinel"
     assert (dest2/"text 日本語.txt").read_text() == "payload"
+    route=json.loads(rows[0])["uri"].rsplit("!/",1)[0]+"!/"+enc("deep")
+    ok_scan=subprocess.run([core,"scan",route,stamp],capture_output=True,timeout=15)
+    assert ok_scan.returncode==0,ok_scan.stderr
     dest3 = p/"stale"; dest3.mkdir()
     outer.rename(p/"old.zip")
     outer.write_bytes((p/"old.zip").read_bytes())
+    stale_scan=subprocess.run([core,"scan",route,stamp],capture_output=True,timeout=15)
+    assert stale_scan.returncode!=0 and not stale_scan.stdout
     paste(dest3, *rows, good=False)
     assert not list(dest3.iterdir())
     dest4 = p/"unsafe"; dest4.mkdir()

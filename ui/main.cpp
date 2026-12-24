@@ -2162,7 +2162,7 @@ if(app.arguments().contains("--usage-test")){w.openUsage(app.arguments().value(1
  bool closed=stack->currentWidget()!=editor&&editor->text()==old&&grid->hasFocus();
  edit->trigger();bool shortcut=stack->currentWidget()==editor&&editor->hasFocus();QApplication::sendEvent(editor,&escape);app.exit(opened&&closed&&shortcut?0:4);
 });
-if(app.arguments().contains("--archive-clipboard-test")){
+if(app.arguments().contains("--archive-clipboard-test")||app.arguments().contains("--archive-copy-stale-test")){
  auto*timer=new QTimer(&w);timer->setInterval(25);auto elapsed=std::make_shared<QElapsedTimer>();elapsed->start();auto step=std::make_shared<int>(0);
  const auto initial=QDir(app.arguments().value(1)).canonicalPath(),dst=QDir(app.arguments().value(3)).canonicalPath(),scratch=QDir(QCoreApplication::applicationDirPath()+"/../.tmp").canonicalPath();
  if(scratch.isEmpty()||!initial.startsWith(scratch+"/")||!dst.startsWith(scratch+"/"))return 77;
@@ -2176,6 +2176,13 @@ if(app.arguments().contains("--archive-clipboard-test")){
   auto select=[&]{auto file=find("nested.txt"),folder=find("folder");if(!file.isValid()||!folder.isValid())return false;g->selectionModel()->setCurrentIndex(file,QItemSelectionModel::ClearAndSelect);g->selectionModel()->select(folder,QItemSelectionModel::Select);g->setFocus();return true;};
   if(*step==0){if(a->text()!=initial||!find("outer.zip").isValid())return;if(!location(initial+"/outer.zip/inner.zip/deep")){app.exit(78);return;}++*step;return;}
   if(*step==1&&a->text().endsWith("/inner.zip/deep")&&select()){
+   if(app.arguments().contains("--archive-copy-stale-test")){
+    const auto original=QDir(initial).filePath("outer.zip"),replaced=QDir(initial).filePath("old.zip"),replacement=QDir(dst).filePath("replacement.zip");
+    if(!QFile::rename(original,replaced)||!QFile::rename(replacement,original)){app.exit(84);return;}
+    QApplication::clipboard()->setText("unchanged clipboard");
+    if(!action("Ctrl+C")||QApplication::clipboard()->text()!="unchanged clipboard"||clipboard()){app.exit(85);return;}
+    timer->stop();fprintf(stderr,"ARCHIVE COPY STALE SOURCE REFUSED PASS\n");app.exit(0);return;
+   }
    // Ctrl+C must set clipboard synchronously and never launch a picker.
    QApplication::clipboard()->setText("previous clipboard");if(!action("Ctrl+C")||!clipboard()){app.exit(79);return;}
    // Right-click Copy must use the same virtual data (and no export).
