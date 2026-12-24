@@ -27,6 +27,9 @@ static QColor navigationSurface(const QPalette&p,QPalette::ColorGroup group){
 static QColor menuSurface(const QPalette&p,QPalette::ColorGroup group){
  return navigationSurface(p,group);
 }
+static QColor menuSelectionSurface(const QPalette&p,QPalette::ColorGroup group){
+ return surfaceMix(menuSurface(p,group),p.color(group,QPalette::Highlight),0.32);
+}
 
 // Retain the platform style for dialogs and controls. Menus reuse the
 // navigation surface, with one quiet outline and borderless item highlights.
@@ -41,7 +44,81 @@ class SharpMenuStyle final:public QProxyStyle{
  static QString shortcut(const QStyleOptionMenuItem&m){const auto tab=m.text.indexOf('\t');return tab<0?QString():m.text.mid(tab+1);}
  static constexpr qreal fontScale=1.08;
  static QFont itemFont(const QStyleOptionMenuItem&m){auto f=m.font;if(f.pointSizeF()>0)f.setPointSizeF(f.pointSizeF()*fontScale);else if(f.pixelSize()>0)f.setPixelSize(qCeil(f.pixelSize()*fontScale));if(m.menuItemType==QStyleOptionMenuItem::DefaultItem)f.setBold(true);return f;}
- static int shortcutWidth(const QStyleOptionMenuItem&m,const QFontMetrics&fm){return qMax(qCeil(m.reservedShortcutWidth*fontScale),fm.horizontalAdvance(shortcut(m)));}
+ // Qt reserves the maximum shortcut width itself, *after* its per-action
+ // sizeFromContents pass. Keep shortcut text at the menu font and account
+ // for only the extra gap in sizing. Paint uses the same widget/device font.
+ struct Columns{int arrows=0,shortcut=0;};
+ static QFont keysFont(const QStyleOptionMenuItem&m,const QWidget*w){return w?w->font():m.font;}
+ static Columns columns(const QStyleOptionMenuItem&m,const QWidget*w,bool measuring){
+  Columns c;const QFontMetrics fm(keysFont(m,w),w);
+  c.shortcut=qMax(m.reservedShortcutWidth,fm.horizontalAdvance(shortcut(m)));
+  if(m.menuItemType==QStyleOptionMenuItem::SubMenu)c.arrows=arrowWidth;
+  if(const auto*menu=qobject_cast<const QMenu*>(w)){
+   for(const auto*a:menu->actions()){
+    if(!a->isVisible()||a->isSeparator())continue;
+    if(a->menu())c.arrows=arrowWidth;
+    // In paint Qt has already populated the final global shortcut width.
+    if(!measuring){if(c.arrows)break;continue;}
+    const QString text=a->text();
+    const auto tab=text.indexOf('\t');
+    const auto keys=tab>=0?text.mid(tab+1):a->isShortcutVisibleInContextMenu()?a->shortcut().toString(QKeySequence::NativeText):QString();
+    c.shortcut=qMax(c.shortcut,fm.horizontalAdvance(keys));
+   }
+  }
+  return c;
+ }
+ static constexpr int keyGap=12;
+ static int titleWidth(const QStyleOptionMenuItem&m,const QWidget*w){
+  const QFontMetrics fm(itemFont(m),w);
+  return fm.size(Qt::TextSingleLine|Qt::TextShowMnemonic,label(m)).width()+2;
+ }
+ static QRect availableRow(const QStyleOptionMenuItem&m,const QWidget*w){
+  return w?m.rect.intersected(w->rect().adjusted(1,0,-1,0)):m.rect;
+ }
+ static QPalette::ColorGroup menuGroup(const QPalette&p,const QWidget*w){
+  // Qt explicitly marks each disabled action's option palette Disabled.
+  // All rows must share the actual popup's background, not their action's
+  // foreground group; disabled rows differ only in ink.
+  return w?w->palette().currentColorGroup():p.currentColorGroup();
+ }
+ static QColor foreground(const QPalette&p,QPalette::ColorGroup popupGroup,bool enabled){
+  const auto group=enabled?popupGroup:QPalette::Disabled;
+  // The selection is a subtle tint, not a fully saturated Highlight brush.
+  // WindowText remains the natural foreground on this related surface.
+  return p.color(group,QPalette::WindowText);
+ }
+ static void paintIcon(QPainter*p,const QIcon&icon,const QRect&r,const QColor&fg,bool enabled,bool checked){
+  const auto dpr=p->device()->devicePixelRatioF();
+  const auto state=checked?QIcon::On:QIcon::Off;
+  const auto mode=enabled?QIcon::Normal:QIcon::Disabled;
+  const auto key=QStringLiteral("myfm-menu-icon/%1/%2/%3/%4/%5").arg(icon.cacheKey()).arg(fg.rgba()).arg(dpr).arg(int(mode)).arg(int(state));
+  QPixmap pix;
+  if(!QPixmapCache::find(key,&pix)){
+   pix=icon.pixmap(r.size(),dpr,QIcon::Normal,state);
+   // The selected icon theme can contain hard-coded dark/light SVG ink.
+   // Recolor only monochrome neutral artwork; preserve multicolour and
+   // semantic coloured folder assets. Cache this tiny raster by state+DPR.
+   const auto im=pix.toImage().convertToFormat(QImage::Format_ARGB32);
+   QColor sample;bool neutral=true;
+   for(int y=0;y<im.height()&&neutral;++y){
+    const auto*line=reinterpret_cast<const QRgb*>(im.constScanLine(y));
+    for(int x=0;x<im.width();++x){const QRgb px=line[x];if(qAlpha(px)<96)continue;
+     const auto color=QColor::fromRgb(px);
+     if(qMax(color.red(),qMax(color.green(),color.blue()))-qMin(color.red(),qMin(color.green(),color.blue()))>32||
+        (sample.isValid()&&surfaceDistance(sample,color)>24)){neutral=false;break;}
+     sample=color;
+    }
+   }
+   if(neutral&&sample.isValid()){
+    QPainter tint(&pix);tint.setCompositionMode(QPainter::CompositionMode_SourceIn);
+    tint.fillRect(QRectF(QPointF(),pix.deviceIndependentSize()),fg);
+   }
+   else if(!enabled)pix=icon.pixmap(r.size(),dpr,QIcon::Disabled,state);
+   if(!pix.isNull())QPixmapCache::insert(key,pix);
+  }
+  const auto size=pix.deviceIndependentSize();
+  p->drawPixmap(QPointF(r.x()+(r.width()-size.width())/2,r.y()+(r.height()-size.height())/2),pix);
+ }
  static QColor background(const QPalette&p){return menuSurface(qApp->palette(),p.currentColorGroup());}
  static void outline(QPainter*p,const QRect&r,const QPalette&palette){
   if(r.isEmpty())return;
@@ -58,15 +135,23 @@ public:
  }
  int styleHint(StyleHint hint,const QStyleOption*o=nullptr,const QWidget*w=nullptr,QStyleHintReturn*ret=nullptr)const override{
   if(menu(o,w)&&hint==SH_Menu_Mask)return 0;
+  if(menu(o,w)&&hint==SH_Menu_Scrollable)return 1;
   return QProxyStyle::styleHint(hint,o,w,ret);
  }
  QSize sizeFromContents(ContentsType type,const QStyleOption*o,const QSize&s,const QWidget*w=nullptr)const override{
   if(type==CT_MenuItem)if(const auto*m=qstyleoption_cast<const QStyleOptionMenuItem*>(o)){
    if(m->menuItemType==QStyleOptionMenuItem::Separator)return QSize(1,7);
    if(m->menuItemType==QStyleOptionMenuItem::Normal||m->menuItemType==QStyleOptionMenuItem::DefaultItem||m->menuItemType==QStyleOptionMenuItem::SubMenu){
-    const QFontMetrics fm(itemFont(*m));const int title=fm.size(Qt::TextShowMnemonic,label(*m)).width();
-    const int keys=shortcutWidth(*m,fm);
-    return QSize(2*pad+checkSpace(*m)+iconSpace(*m)+title+(keys?12+keys:0)+arrowWidth,qMax(24,fm.height()+8));
+    const QFontMetrics fm(itemFont(*m),w);const auto c=columns(*m,w,true);
+    int width=2*pad+checkSpace(*m)+iconSpace(*m)+titleWidth(*m,w)+(c.shortcut?keyGap:0)+c.arrows;
+    // The native popup can be constrained by a tiny output, but must not
+    // arbitrarily inherit the file pane/window width. Qt adds shortcut
+    // width to the final column, so subtract its reservation from the cap.
+    if(w&&w->screen()){
+     const int screenWidth=w->screen()->availableGeometry().width()-2*pixelMetric(PM_MenuDesktopFrameWidth,o,w)-2;
+     width=qMin(width,qMax(1,qMin(screenWidth,w->maximumWidth()-2)-c.shortcut));
+    }
+    return QSize(qMax(1,width),qMax(24,fm.height()+8));
    }
   }
   return QProxyStyle::sizeFromContents(type,o,s,w);
@@ -79,12 +164,13 @@ public:
   if(o&&element==CE_MenuEmptyArea&&menu(o,w)){p->fillRect(o->rect,background(o->palette));return;}
   if(element!=CE_MenuItem){QProxyStyle::drawControl(element,o,p,w);return;}
   auto*m=qstyleoption_cast<const QStyleOptionMenuItem*>(o);if(!m){QProxyStyle::drawControl(element,o,p,w);return;}
-  const auto r=m->rect;const bool enabled=m->state&State_Enabled,selected=enabled&&(m->state&State_Selected);
-  p->save();p->fillRect(r,selected?m->palette.color(QPalette::Highlight):background(m->palette));
-  if(m->menuItemType==QStyleOptionMenuItem::Separator){auto line=m->palette.color(QPalette::Mid);line.setAlpha(120);p->setPen(line);p->drawLine(r.left()+pad,r.center().y(),r.right()-pad,r.center().y());p->restore();return;}
+  const auto r=availableRow(*m,w);const bool enabled=m->state&State_Enabled,selected=enabled&&(m->state&State_Selected);
+  if(r.isEmpty())return;
+  const auto group=menuGroup(m->palette,w);
+  p->save();p->setClipRect(r,Qt::IntersectClip);p->fillRect(r,selected?menuSelectionSurface(qApp->palette(),group):menuSurface(qApp->palette(),group));
+  if(m->menuItemType==QStyleOptionMenuItem::Separator){const auto line=surfaceMix(menuSurface(qApp->palette(),group),qApp->palette().color(group,QPalette::WindowText),0.14);p->setPen(line);p->drawLine(r.left()+pad,r.center().y(),r.right()-pad,r.center().y());p->restore();return;}
   if(m->menuItemType!=QStyleOptionMenuItem::Normal&&m->menuItemType!=QStyleOptionMenuItem::DefaultItem&&m->menuItemType!=QStyleOptionMenuItem::SubMenu){p->restore();QProxyStyle::drawControl(element,o,p,w);return;}
-  const auto group=enabled?QPalette::Active:QPalette::Disabled;
-  const auto fg=m->palette.color(group,selected?QPalette::HighlightedText:QPalette::WindowText);
+  const auto fg=foreground(m->palette,group,enabled);
   const auto vr=[&](QRect a){return visualRect(m->direction,r,a);};
   const int check=checkSpace(*m),icons=iconSpace(*m),cy=r.center().y(),left=r.left()+pad;
   if(m->checkType!=QStyleOptionMenuItem::NotCheckable){
@@ -92,13 +178,20 @@ public:
    if(m->checked){if(m->checkType==QStyleOptionMenuItem::Exclusive)p->fillRect(box.adjusted(3,3,-3,-3),fg);
     else{QPen pen(fg,1.5,Qt::SolidLine,Qt::SquareCap);p->setPen(pen);p->drawLine(box.left()+2,box.top()+5,box.left()+4,box.top()+7);p->drawLine(box.left()+4,box.top()+7,box.right()-1,box.top()+2);}}
   }
-  if(!m->icon.isNull()){auto ir=vr(QRect(left+check,cy-iconSize/2,iconSize,iconSize));m->icon.paint(p,ir,Qt::AlignCenter,enabled?(selected?QIcon::Selected:QIcon::Normal):QIcon::Disabled,m->checked?QIcon::On:QIcon::Off);}
+  if(!m->icon.isNull()){auto ir=vr(QRect(left+check,cy-iconSize/2,iconSize,iconSize));paintIcon(p,m->icon,ir,fg,enabled,m->checked);}
   const auto f=itemFont(*m);p->setFont(f);p->setPen(fg);
-  const auto keys=shortcut(*m);const int keyWidth=shortcutWidth(*m,QFontMetrics(f));const int right=r.right()-pad-arrowWidth;
-  auto titleRect=vr(QRect(left+check+icons,r.top(),qMax(0,right-(left+check+icons)-(keyWidth?keyWidth+12:0)+1),r.height()));
+  const auto keys=shortcut(*m);const auto c=columns(*m,w,false);
+  const int right=r.right()-pad-c.arrows,leading=left+check+icons;
+  const int available=qMax(0,right-leading+1);
+  const int keyWidth=keys.isEmpty()?0:qMin(c.shortcut,qMax(0,available-keyGap-20));
+  const int titleRoom=qMax(0,available-(keyWidth?keyWidth+keyGap:0));
+  const auto titleRect=vr(QRect(leading,r.top(),titleRoom,r.height()));
   const int mnemonic=styleHint(SH_UnderlineShortcut,m,w)?Qt::TextShowMnemonic:Qt::TextHideMnemonic;
-  p->drawText(titleRect,int(Qt::AlignLeading|Qt::AlignVCenter)|mnemonic,label(*m));
-  if(!keys.isEmpty()){auto k=vr(QRect(right-keyWidth+1,r.top(),keyWidth,r.height()));p->drawText(k,Qt::AlignTrailing|Qt::AlignVCenter,keys);}
+  const QFontMetrics fm(f,w);const bool rtl=m->direction==Qt::RightToLeft;
+  p->drawText(titleRect,int(Qt::AlignAbsolute|(rtl?Qt::AlignRight:Qt::AlignLeft)|Qt::AlignVCenter|Qt::TextSingleLine)|mnemonic,
+    fm.elidedText(label(*m),Qt::ElideRight,titleRoom,mnemonic));
+  if(keyWidth){const auto k=vr(QRect(right-keyWidth+1,r.top(),keyWidth,r.height()));const auto kf=keysFont(*m,w);p->setFont(kf);
+   p->drawText(k,Qt::AlignAbsolute|(rtl?Qt::AlignLeft:Qt::AlignRight)|Qt::AlignVCenter|Qt::TextSingleLine,QFontMetrics(kf,w).elidedText(keys,Qt::ElideLeft,keyWidth));}
   if(m->menuItemType==QStyleOptionMenuItem::SubMenu){const auto a=vr(QRect(r.right()-pad-arrowWidth+1,cy-4,arrowWidth,8));const int sign=m->direction==Qt::RightToLeft?-1:1;const int x=a.center().x();p->setPen(QPen(fg,1.2));p->drawLine(x-2*sign,cy-4,x+2*sign,cy);p->drawLine(x+2*sign,cy,x-2*sign,cy+4);}
   p->restore();
  }
