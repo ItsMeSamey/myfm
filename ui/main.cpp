@@ -12,6 +12,7 @@
 #include "open_with.hpp"
 #include "properties_dialog.hpp"
 #include "file_drag.hpp"
+#include "inline_rename.hpp"
 #include <QImageReader>
 #include <QFileSystemModel>
 #include <QCryptographicHash>
@@ -296,7 +297,21 @@ static int modelPreferenceRaceFixture(QApplication&app){
 class GridDelegate:public QStyledItemDelegate{
 public:
  void setModelData(QWidget*editor,QAbstractItemModel*m,const QModelIndex&i)const override{
-  auto*model=dynamic_cast<Model*>(m);if(!model||!editor||!editor->property("myfmEditEpoch").isValid()||editor->property("myfmEditEpoch").toULongLong()!=model->editEpoch())return;QStyledItemDelegate::setModelData(editor,m,i);
+  auto*model=dynamic_cast<Model*>(m);if(!model||!editor||!editor->property("myfmEditEpoch").isValid()||editor->property("myfmEditEpoch").toULongLong()!=model->editEpoch())return;
+  if(auto*wrapped=dynamic_cast<WrappedRenameEditor*>(editor)){const auto name=wrapped->name();if(WrappedRenameEditor::canWrap(name))m->setData(i,name,Qt::EditRole);return;}
+  QStyledItemDelegate::setModelData(editor,m,i);
+ }
+ void cancelRename(QWidget*editor){if(editor)emit closeEditor(editor,QAbstractItemDelegate::RevertModelCache);}
+ bool eventFilter(QObject*watched,QEvent*event)override{
+  if(auto*wrapped=dynamic_cast<WrappedRenameEditor*>(watched);wrapped&&event->type()==QEvent::KeyPress){
+   auto*key=static_cast<QKeyEvent*>(event);
+   if(key->key()==Qt::Key_Escape){if(wrapped->composing())wrapped->cancelComposition();else cancelRename(wrapped);return true;}
+   if(key->key()==Qt::Key_Return||key->key()==Qt::Key_Enter){
+    if(!wrapped->composing()){emit commitData(wrapped);emit closeEditor(wrapped,QAbstractItemDelegate::NoHint);}
+    return true;
+   }
+  }
+  return QStyledItemDelegate::eventFilter(watched,event);
  }
 private:
  mutable QCache<QString,QPixmap> thumbnails{16384};
@@ -464,9 +479,36 @@ public:
   const int columns=qMax(1,available/sz.width());if(v->model()->rowCount()>columns)sz.setWidth(qMax(sz.width(),available/columns));
   sz.setHeight(v->iconSize().height()+QFontMetrics(v->font()).lineSpacing()+22);return sz;
  }
- QWidget*createEditor(QWidget*parent,const QStyleOptionViewItem&,const QModelIndex&i)const override{auto*e=new QLineEdit(parent);e->setAlignment(Qt::AlignCenter);if(auto*m=dynamic_cast<const Model*>(i.model())){e->setProperty("myfmEditEpoch",QVariant::fromValue(m->editEpoch()));e->setObjectName("myfmInlineRenameEditor");}return e;}
- void setEditorData(QWidget*w,const QModelIndex&i)const override{auto*e=qobject_cast<QLineEdit*>(w);auto name=i.data(Qt::EditRole).toString();e->setText(name);int dot=name.lastIndexOf('.');e->setSelection(0,dot>0?dot:name.size());}
- void updateEditorGeometry(QWidget*w,const QStyleOptionViewItem&o,const QModelIndex&)const override{auto*v=qobject_cast<QListView*>(parent());int size=v?v->iconSize().width():56;w->setGeometry(o.rect.adjusted(1,size+5,-1,-2));}
+ static QRect labelRect(const QRect&cell,int iconSize){return cell.adjusted(2,2,-2,-2).adjusted(5,iconSize+13,-5,-3);}
+ bool filenameHit(QListView*v,const QModelIndex&i,QPoint point)const{
+  if(!v||!i.isValid())return false;auto r=labelRect(v->visualRect(i),v->iconSize().width());
+  if(!r.contains(point))return false;
+  // A short name in a taller visual row must not make the blank area a
+  // rename target. Measure this one deliberate click at its actual cell
+  // width, not a possibly pending resize's shared row-height cache.
+  QTextLayout layout(i.data().toString(),v->font());QTextOption opt;opt.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);layout.setTextOption(opt);
+  layout.beginLayout();int lines=0;while(lines<3){auto line=layout.createLine();if(!line.isValid())break;line.setLineWidth(qMax(1,r.width()));++lines;}layout.endLayout();
+  r.setHeight(qMin(r.height(),qMax(1,lines)*QFontMetrics(v->font()).lineSpacing()+2));return r.contains(point);
+ }
+ QWidget*createEditor(QWidget*parent,const QStyleOptionViewItem&o,const QModelIndex&i)const override{
+  const auto name=i.data(Qt::EditRole).toString();QWidget*editor;
+  if(WrappedRenameEditor::canWrap(name))editor=new WrappedRenameEditor(parent);
+  else{auto*e=new QLineEdit(parent);e->setAlignment(Qt::AlignCenter);editor=e;}
+  editor->setFont(o.font);editor->setObjectName("myfmInlineRenameEditor");
+  if(auto*m=dynamic_cast<const Model*>(i.model()))editor->setProperty("myfmEditEpoch",QVariant::fromValue(m->editEpoch()));
+  return editor;
+ }
+ void setEditorData(QWidget*w,const QModelIndex&i)const override{
+  auto name=i.data(Qt::EditRole).toString();
+  if(auto*wrapped=dynamic_cast<WrappedRenameEditor*>(w)){wrapped->setName(name);return;}
+  auto*e=qobject_cast<QLineEdit*>(w);e->setText(name);int dot=name.lastIndexOf('.');e->setSelection(0,dot>0?dot:name.size());
+ }
+ void updateEditorGeometry(QWidget*w,const QStyleOptionViewItem&o,const QModelIndex&)const override{
+  auto*v=qobject_cast<QListView*>(parent());int size=v?v->iconSize().width():56;auto rect=labelRect(o.rect,size);
+  // One-pixel frame around, rather than consuming, the text cell. The
+  // text viewport width stays the same while editing and wrapping.
+  w->setGeometry(rect.adjusted(-1,-1,1,1));
+ }
  QSize sizeHint(const QStyleOptionViewItem&,const QModelIndex&i)const override{
   auto*v=qobject_cast<QListView*>(parent());if(!v||!i.isValid())return cellSize(56);
   ensureLayout(v);const int visualRow=i.row()/layoutColumns;
@@ -487,7 +529,7 @@ public:
   themed("emblem-readonly",themed("object-locked",themed("dialog-error",QApplication::style()->standardIcon(QStyle::SP_MessageBoxWarning)))).paint(p,QRect(ir.right()-badge+1,ir.bottom()-badge+1,badge,badge));
  }
  p->setPen(o.palette.color(i==dropTarget?QPalette::HighlightedText:QPalette::Text));
- auto textRect=r.adjusted(5,size+13,-5,-3);
+ auto textRect=labelRect(o.rect,size);
  const int maxLines=qBound(1,textRect.height()/qMax(1,o.fontMetrics.lineSpacing()),3);
  if(textRect.width()>0){
   const int width=textRect.width();
@@ -794,7 +836,7 @@ class Window:public QMainWindow{
  GestureSettings gestureCurrent,gestureStored;QTimer gestureTimer,gridLayoutTimer; QLabel *status; QLabel *hoverInfo=nullptr; bool layoutDirty=false,gridLayoutForce=false,visualExposed=true,devicesDirty=false,detectDevicesDirty=false,trashIconDirty=false,themeDirty=false;
  QPointer<QWindow> exposureWindow;quint64 exposureEpoch=0;QString deferredDirectory,deferredError;int deviceQueries=0,trashQueries=0; std::unique_ptr<QTemporaryDir> archiveFiles; QHash<QString,QString> archiveOrigins; QFileSystemWatcher watcher,themeWatcher,trashWatcher; QTimer themeDelay; QTimer debounce,deviceDelay,usageDelay,trashIconDelay; bool trashFull=false;quint64 trashIconGeneration=0; QString path; QString pending;bool pendingRecord=false;int pendingCursor=-1; QHash<QString,QByteArray> directoryCache; QStringList cacheLru; qsizetype cacheBytes=0; QStringList history; int pos=-1; quint64 generation=0; QProcess *scan=nullptr; QProcess *deviceMonitor=nullptr; MtpSession*mtp=nullptr;QPointer<QProcess>mtpProbe;UsageSession*usageSession=nullptr;QString core;  QString copied; QStringList clipboardPaths; bool cut=false; bool batchActive=false;bool shuttingDown=false;
  using Callback=std::function<void(QByteArray)>;
- void cancelInlineRename(){if(!grid)return;if(auto*editor=grid->findChild<QWidget*>("myfmInlineRenameEditor")){QKeyEvent escape(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);QApplication::sendEvent(editor,&escape);}}
+ void cancelInlineRename(){if(!grid||!gridDelegate)return;if(auto*editor=grid->findChild<QWidget*>("myfmInlineRenameEditor"))gridDelegate->cancelRename(editor);}
  QString archiveOuterDisplay(const QString&outer)const{auto it=archiveOrigins.constFind(outer);return it==archiveOrigins.cend()?outer:*it+"/"+QFileInfo(outer).fileName();}
  QString locationDisplay(const QString&p)const{return p==trashPath?QStringLiteral("Trash"):archivePath(p)?archiveLocationDisplay(p,archiveOuterDisplay(archiveOuter(p))):p;}
  quint64 locationRequest=0;QPointer<QProcess> archiveLocationResolver;
@@ -1914,7 +1956,7 @@ public:
  auto*find=action("Search",QKeySequence("Ctrl+F"),[this]{searchFiles();});find->setObjectName("searchAction");liveActionIcon(find,"edit-find");addAction(find);
  diskUsageAction=action("Live Disk Usage",QKeySequence("Ctrl+Shift+U"),[this]{if(activeUsage())addTab(path);else openUsage(path.startsWith('/')?path:QString());});diskUsageAction->setObjectName("diskUsageAction");refreshUsageTool();addAction(diskUsageAction);auto*h=new QAction("Show Hidden Files",this);liveActionIcon(h,"view-hidden-files");hiddenAction=h;h->setObjectName("hiddenAction");h->setShortcut(QKeySequence("Ctrl+H"));addAction(h);connect(h,&QAction::toggled,this,[this,h](bool checked){if(activeUsage()){QSignalBlocker block(h);h->setChecked(!checked);return;}model.showHidden(checked);QSettings settings("ItsMeSamey","myfm");settings.setValue("showHidden",checked);});h->setCheckable(true);{QSettings settings("ItsMeSamey","myfm");bool hidden=settings.value("showHidden",false).toBool();h->setChecked(hidden);model.showHidden(hidden);model.sort(qBound(0,settings.value("sortColumn",0).toInt(),2),settings.value("sortOrder",0).toInt()==1?Qt::DescendingOrder:Qt::AscendingOrder);}
  auto*central=new QWidget;auto*layout=new QVBoxLayout(central);layout->setContentsMargins(0,0,0,0);layout->setSpacing(0);auto*tabRow=new QWidget;tabStrip=tabRow;tabRow->setObjectName("tabStrip");auto*tabLayout=new QHBoxLayout(tabRow);tabLayout->setContentsMargins(0,0,0,0);tabLayout->setSpacing(2);tabs=new CompactTabs;tabs->setTabsClosable(false);tabs->installEventFilter(this);tabs->setFixedHeight(27);tabs->setIconSize(QSize(16,16));tabs->setExpanding(false);tabs->setMovable(true);connect(tabs,&QTabBar::tabMoved,this,[this](int from,int to){tabStates.move(from,to);if(activeTab==from)activeTab=to;else if(from<activeTab&&to>=activeTab)--activeTab;else if(from>activeTab&&to<=activeTab)++activeTab;sessionTimer.start();});tabs->setDocumentMode(true);tabs->setUsesScrollButtons(true);tabs->setElideMode(Qt::ElideRight);tabs->addTab(themed("folder"),"Home");tabStates.append(TabState{});tabLayout->addWidget(tabs,1);auto*plus=new QToolButton;plus->setIcon(themed("list-add"));plus->setToolTip("New tab (Ctrl+T)");plus->setFixedSize(26,26);tabLayout->addWidget(plus);tabRow->setFixedHeight(28);connect(plus,&QToolButton::clicked,this,[this]{addTab(path);});connect(tabs,&QTabBar::currentChanged,this,[this](int i){switchTab(i);});connect(tabs,&QTabBar::tabCloseRequested,this,[this](int i){closeTab(i);});auto*newTab=new QAction(this);newTab->setShortcut(QKeySequence("Ctrl+T"));addAction(newTab);connect(newTab,&QAction::triggered,this,[this]{addTab(path);});for(int direction:{-1,1}){auto*a=new QAction(this);a->setShortcut(QKeySequence(direction==1?"Ctrl+Tab":"Ctrl+Shift+Tab"));addAction(a);connect(a,&QAction::triggered,this,[this,direction]{tabs->setCurrentIndex((tabs->currentIndex()+direction+tabs->count())%tabs->count());});}auto*close=new QAction(this);close->setShortcut(QKeySequence("Ctrl+W"));addAction(close);connect(close,&QAction::triggered,this,[this]{closeTab(activeTab);});auto*split=new PlacesSplitter;layout->addWidget(split,1);setCentralWidget(central);side=new QTreeWidget;ThinScrollStyle::install(side,QPalette::Window);side->setHeaderHidden(true);side->setObjectName("placesSidebar");refreshNavigationChrome();side->setRootIsDecorated(false);side->setUniformRowHeights(false);side->setIndentation(0);side->setItemsExpandable(false);side->setExpandsOnDoubleClick(false);side->setMouseTracking(true);side->setAcceptDrops(true);side->viewport()->setAcceptDrops(true);side->viewport()->installEventFilter(this);side->installEventFilter(this);side->setMinimumWidth(PlacesSplitter::sideMinimum);sidebarDelegate=new DeviceDelegate(side);side->setItemDelegate(sidebarDelegate);side->setIconSize(QSize(chromeNormal.sideIcon,chromeNormal.sideIcon));split->addWidget(side);auto*places=new QTreeWidgetItem(side,{"Places"});places->setFlags(Qt::ItemIsEnabled);auto font=places->font(0);font.setBold(true);places->setFont(0,font);struct Place{QString label,path,icon;};QList<Place> standard{{"Home",QDir::homePath(),"go-home"},{"Desktop",QStandardPaths::writableLocation(QStandardPaths::DesktopLocation),"user-desktop"},{"Documents",QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation),"folder-documents"},{"Downloads",QStandardPaths::writableLocation(QStandardPaths::DownloadLocation),"folder-download"},{"Music",QStandardPaths::writableLocation(QStandardPaths::MusicLocation),"folder-music"},{"Pictures",QStandardPaths::writableLocation(QStandardPaths::PicturesLocation),"folder-pictures"},{"Videos",QStandardPaths::writableLocation(QStandardPaths::MoviesLocation),"folder-videos"}};auto*other=new QTreeWidgetItem(side,{"Bookmarks"});other->setFlags(Qt::ItemIsEnabled);other->setFont(0,font);QSet<QString> added;for(auto place:standard){if(place.path.isEmpty()||added.contains(place.path)||(place.path!=trashPath&&!QFileInfo(place.path).isDir()))continue;added.insert(place.path);auto*i=new QTreeWidgetItem(places,{place.label});i->setData(0,Qt::UserRole,place.path);setSidebarIcon(i,place.icon,style()->standardIcon(place.path==trashPath?QStyle::SP_TrashIcon:QStyle::SP_DirIcon));}{QSettings settings("ItsMeSamey","myfm");for(auto p:settings.value("bookmarks").toStringList()){auto*i=new QTreeWidgetItem(other,{QFileInfo(p).fileName()});i->setData(0,Qt::UserRole,p);setSidebarIcon(i,"folder-bookmark");i->setData(0,Qt::UserRole+10,true);}}places->setExpanded(true);other->setExpanded(true);other->setHidden(other->childCount()==0);auto*trashPlace=new QTreeWidgetItem(side,{"Trash"});trashPlace->setData(0,Qt::UserRole,trashPath);setSidebarIcon(trashPlace,"user-trash",style()->standardIcon(QStyle::SP_TrashIcon));auto*deviceRoot=new QTreeWidgetItem(side,{"Devices"});devicesGroup=deviceRoot;deviceRoot->setFlags(Qt::ItemIsEnabled);deviceRoot->setFont(0,font);auto*rootPlace=new QTreeWidgetItem(deviceRoot,{"Root"});rootPlace->setData(0,Qt::UserRole,QStringLiteral("/"));rootPlace->setData(0,Qt::UserRole+2,true);rootPlace->setData(0,Qt::UserRole+13,true);setSidebarIcon(rootPlace,"drive-harddisk-root",style()->standardIcon(QStyle::SP_DriveHDIcon));deviceRoot->setExpanded(true);
- views=new QStackedWidget;grid=new FileGrid;grid->beginFileDrag=[this]{startFileDrag();};grid->cancelPreparation=[this]{cancelArchiveDrag();};grid->setObjectName("fileGrid");grid->setModel(&model);model.mimeRefillRequested=[this]{if(!shuttingDown&&visualExposed&&grid&&grid->isVisible())grid->viewport()->update();};grid->addAction(enter);grid->setEditTriggers(QAbstractItemView::NoEditTriggers);model.renameRequested=[this](QString from,QString to){if(mtpBusy||!stableRows())return;job({"rename-record",from,to},[this,from,to](QByteArray b){recordUndoIdentity(to,from,b);refresh();});};grid->setSelectionMode(QAbstractItemView::ExtendedSelection);grid->setDragEnabled(false);grid->setDropIndicatorShown(false);grid->setAcceptDrops(true);grid->viewport()->setAcceptDrops(true);grid->viewport()->installEventFilter(this);gridDelegate=new GridDelegate(grid);grid->setItemDelegate(gridDelegate);grid->installEventFilter(this);grid->setMouseTracking(true);grid->setViewMode(QListView::IconMode);grid->setFlow(QListView::LeftToRight);grid->setWrapping(true);grid->setResizeMode(QListView::Fixed);grid->setMovement(QListView::Static);grid->setLayoutMode(QListView::Batched);grid->setBatchSize(256);grid->setUniformItemSizes(false);{QSettings settings("ItsMeSamey","myfm");int size=qBound(24,settings.value("iconSize",64).toInt(),160);gestureCurrent.icon=gestureStored.icon=size;grid->setIconSize(QSize(size,size));}grid->setGridSize(QSize());connect(&model,&QAbstractItemModel::modelReset,grid,[this]{hideHover();gridDelegate->invalidateLayout();queueGridLayout();});connect(&model,&QAbstractItemModel::rowsInserted,grid,[this]{gridDelegate->invalidateLayout();queueGridLayout();});connect(&model,&QAbstractItemModel::rowsRemoved,grid,[this]{hideHover();gridDelegate->invalidateLayout();queueGridLayout();});connect(&model,&QAbstractItemModel::dataChanged,grid,[this](const QModelIndex&first,const QModelIndex&last,const QList<int>&roles){if(first.column()==0&&(roles.isEmpty()||roles.contains(Qt::DisplayRole)||roles.contains(Qt::EditRole))){gridDelegate->invalidateLabels(first.row(),last.row());queueGridLayout();}});grid->setWordWrap(true);grid->setSpacing(0);grid->setTextElideMode(Qt::ElideRight);grid->setSelectionRectVisible(true);{auto*style=new GridStyle;style->setParent(grid);grid->setStyle(style);ThinScrollStyle::install(grid);}grid->setStyleSheet("QListView#fileGrid::item{border:0;border-radius:0;outline:0;} QListView#fileGrid QRubberBand{background:rgba(90,130,200,48);border:0;border-radius:0;}");views->addWidget(grid);
+ views=new QStackedWidget;grid=new FileGrid;grid->beginFileDrag=[this]{startFileDrag();};grid->cancelPreparation=[this]{cancelArchiveDrag();};grid->setObjectName("fileGrid");grid->setModel(&model);model.mimeRefillRequested=[this]{if(!shuttingDown&&visualExposed&&grid&&grid->isVisible())grid->viewport()->update();};grid->addAction(enter);grid->setEditTriggers(QAbstractItemView::NoEditTriggers);model.renameRequested=[this](QString from,QString to){if(mtpBusy||!stableRows())return;job({"rename-record",from,to},[this,from,to](QByteArray b){recordUndoIdentity(to,from,b);refresh();});};grid->setSelectionMode(QAbstractItemView::ExtendedSelection);grid->setDragEnabled(false);grid->setDropIndicatorShown(false);grid->setAcceptDrops(true);grid->viewport()->setAcceptDrops(true);grid->viewport()->installEventFilter(this);gridDelegate=new GridDelegate(grid);grid->setItemDelegate(gridDelegate);grid->renameLabelHit=[this](const QModelIndex&i,QPoint pt){return stableRows()&&path.startsWith('/')&&model.safe(i.row())&&gridDelegate->filenameHit(grid,i,pt);};grid->beginInlineRename=[this]{operation("rename");};grid->installEventFilter(this);grid->setMouseTracking(true);grid->setViewMode(QListView::IconMode);grid->setFlow(QListView::LeftToRight);grid->setWrapping(true);grid->setResizeMode(QListView::Fixed);grid->setMovement(QListView::Static);grid->setLayoutMode(QListView::Batched);grid->setBatchSize(256);grid->setUniformItemSizes(false);{QSettings settings("ItsMeSamey","myfm");int size=qBound(24,settings.value("iconSize",64).toInt(),160);gestureCurrent.icon=gestureStored.icon=size;grid->setIconSize(QSize(size,size));}grid->setGridSize(QSize());connect(&model,&QAbstractItemModel::modelReset,grid,[this]{hideHover();gridDelegate->invalidateLayout();queueGridLayout();});connect(&model,&QAbstractItemModel::rowsInserted,grid,[this]{gridDelegate->invalidateLayout();queueGridLayout();});connect(&model,&QAbstractItemModel::rowsRemoved,grid,[this]{hideHover();gridDelegate->invalidateLayout();queueGridLayout();});connect(&model,&QAbstractItemModel::dataChanged,grid,[this](const QModelIndex&first,const QModelIndex&last,const QList<int>&roles){if(first.column()==0&&(roles.isEmpty()||roles.contains(Qt::DisplayRole)||roles.contains(Qt::EditRole))){gridDelegate->invalidateLabels(first.row(),last.row());queueGridLayout();}});grid->setWordWrap(true);grid->setSpacing(0);grid->setTextElideMode(Qt::ElideRight);grid->setSelectionRectVisible(true);{auto*style=new GridStyle;style->setParent(grid);grid->setStyle(style);ThinScrollStyle::install(grid);}grid->setStyleSheet("QListView#fileGrid::item{border:0;border-radius:0;outline:0;} QListView#fileGrid QRubberBand{background:rgba(90,130,200,48);border:0;border-radius:0;}");views->addWidget(grid);
  hoverInfo=new QLabel(grid->viewport());hoverInfo->setObjectName("hoverInfo");hoverInfo->setTextFormat(Qt::PlainText);hoverInfo->setAttribute(Qt::WA_TransparentForMouseEvents);hoverInfo->setWordWrap(true);hoverInfo->setContentsMargins(6,3,6,3);hoverInfo->setStyleSheet("QLabel#hoverInfo{background:palette(window);color:palette(window-text);border:0;}");hoverInfo->hide();connect(grid,&QAbstractItemView::entered,this,[this](const QModelIndex&i){showHover(i);});connect(grid,&QAbstractItemView::viewportEntered,this,[this]{hideHover();});connect(grid->verticalScrollBar(),&QScrollBar::valueChanged,this,[this]{hideHover();});
  list=new QTreeView;ThinScrollStyle::install(list);list->setObjectName("trashList");trashModel.setHorizontalHeaderLabels({"Name","Original location","Deleted","Size"});list->setModel(&trashModel);list->setItemDelegate(new TrashDelegate(list));list->addAction(enter);list->setSelectionMode(QAbstractItemView::ExtendedSelection);list->setSelectionBehavior(QAbstractItemView::SelectRows);list->setRootIsDecorated(false);list->setUniformRowHeights(true);list->setIconSize(QSize(20,20));list->setAllColumnsShowFocus(true);list->setAlternatingRowColors(true);list->setSortingEnabled(true);list->sortByColumn(0,Qt::AscendingOrder);list->header()->resizeSection(0,180);list->header()->setSectionResizeMode(1,QHeaderView::Stretch);list->header()->resizeSection(2,155);list->header()->resizeSection(3,90);{QSettings settings("ItsMeSamey","myfm");const int mask=settings.value("trashHiddenColumns",0).toInt()&14;for(int c=1;c<4;++c)list->setColumnHidden(c,mask&(1<<c));list->setColumnHidden(0,false);}
  list->header()->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -2570,14 +2612,63 @@ if(app.arguments().contains("--dialog-size-test"))QTimer::singleShot(650,&w,[&]{
 if(app.arguments().contains("--pending-rename-test"))QTimer::singleShot(900,&w,[&]{
  auto*grid=w.findChild<QListView*>("fileGrid");auto*address=w.findChild<QLineEdit*>("locationEditor");QAction*edit=nullptr,*rename=nullptr;for(auto*a:w.actions()){if(a->shortcut()==QKeySequence("Ctrl+L"))edit=a;if(a->shortcut()==QKeySequence("F2"))rename=a;}
  if(!grid||!address||!edit||!rename){app.exit(112);return;}
- auto start=[grid,rename]()->QLineEdit*{auto rows=grid->model()->match(grid->model()->index(0,0),Qt::DisplayRole,QStringLiteral("same.txt"),1,Qt::MatchExactly);if(rows.isEmpty())return nullptr;grid->setFocus();grid->selectionModel()->setCurrentIndex(rows.first(),QItemSelectionModel::ClearAndSelect);rename->trigger();return grid->findChild<QLineEdit*>("myfmInlineRenameEditor");};
- auto*editor=start();if(!editor){app.exit(113);return;}editor->setText("stale.txt");
+ auto start=[grid,rename]()->QWidget*{auto rows=grid->model()->match(grid->model()->index(0,0),Qt::DisplayRole,QStringLiteral("same.txt"),1,Qt::MatchExactly);if(rows.isEmpty())return nullptr;grid->setFocus();grid->selectionModel()->setCurrentIndex(rows.first(),QItemSelectionModel::ClearAndSelect);rename->trigger();return grid->findChild<QWidget*>("myfmInlineRenameEditor");};
+ auto*editor=start();if(!editor){app.exit(113);return;}if(auto*wrapped=dynamic_cast<WrappedRenameEditor*>(editor))wrapped->setPlainText("stale.txt");else qobject_cast<QLineEdit*>(editor)->setText("stale.txt");
  const auto source=QFileInfo(app.arguments().value(1)).absoluteFilePath(),target=QFileInfo(app.arguments().value(2)).absoluteFilePath();
  edit->trigger();address->setText(target);QMetaObject::invokeMethod(address,"returnPressed");
- QTimer::singleShot(1250,&w,[&,source,target,address,grid,start]{if(auto*stale=grid->findChild<QLineEdit*>("myfmInlineRenameEditor")){QKeyEvent enter(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);QApplication::sendEvent(stale,&enter);}
+ QTimer::singleShot(1250,&w,[&,source,target,address,grid,start]{if(auto*stale=grid->findChild<QWidget*>("myfmInlineRenameEditor")){QKeyEvent enter(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);QApplication::sendEvent(stale,&enter);}
  if(address->text()!=target||!QFileInfo::exists(QDir(source).filePath("same.txt"))||!QFileInfo::exists(QDir(target).filePath("same.txt"))||QFileInfo::exists(QDir(source).filePath("stale.txt"))||QFileInfo::exists(QDir(target).filePath("stale.txt"))){app.exit(114);return;}
- auto*current=start();if(!current){app.exit(115);return;}current->setText("renamed.txt");QKeyEvent enter(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);QApplication::sendEvent(current,&enter);
+ auto*current=start();if(!current){app.exit(115);return;}if(auto*wrapped=dynamic_cast<WrappedRenameEditor*>(current))wrapped->setPlainText("renamed.txt");else qobject_cast<QLineEdit*>(current)->setText("renamed.txt");QKeyEvent enter(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);QApplication::sendEvent(current,&enter);
  QTimer::singleShot(800,&w,[&,source,target]{if(!QFileInfo::exists(QDir(source).filePath("same.txt"))||QFileInfo::exists(QDir(target).filePath("same.txt"))||!QFileInfo::exists(QDir(target).filePath("renamed.txt"))){app.exit(116);return;}fprintf(stderr,"PENDING_RENAME PASS canceled stale editor and normal destination rename\n");app.exit(0);});});
+});
+
+if(app.arguments().contains("--wrapped-inline-rename-test"))QTimer::singleShot(900,&w,[&]{
+ auto*g=w.findChild<QListView*>("fileGrid");QAction*rename=nullptr;
+ for(auto*a:w.actions())if(a->shortcut()==QKeySequence("F2"))rename=a;
+ if(!g||!rename){app.exit(250);return;}
+ const auto dir=app.arguments().value(1),original=app.arguments().value(2);
+ auto settle=[](int ms=30){QEventLoop loop;QTimer::singleShot(ms,&loop,&QEventLoop::quit);loop.exec();};
+ auto find=[&](const QString&name){const auto matches=g->model()->match(g->model()->index(0,0),Qt::DisplayRole,name,1,Qt::MatchExactly);return matches.isEmpty()?QModelIndex():matches.first();};
+ auto editor=[&]()->WrappedRenameEditor*{for(auto*e:g->findChildren<QPlainTextEdit*>("myfmInlineRenameEditor"))if(e->isVisible())return dynamic_cast<WrappedRenameEditor*>(e);return nullptr;};
+ auto click=[&](QPoint p,Qt::KeyboardModifiers mods=Qt::NoModifier){const auto global=g->viewport()->mapToGlobal(p);QMouseEvent press(QEvent::MouseButtonPress,p,global,Qt::LeftButton,Qt::LeftButton,mods);QApplication::sendEvent(g->viewport(),&press);QMouseEvent release(QEvent::MouseButtonRelease,p,global,Qt::LeftButton,Qt::NoButton,mods);QApplication::sendEvent(g->viewport(),&release);settle();};
+ auto key=[&](QWidget*e,int k){QKeyEvent event(QEvent::KeyPress,k,Qt::NoModifier);QApplication::sendEvent(e,&event);settle();};
+ const int slow=QApplication::doubleClickInterval()+60;
+ const auto row=find(original),other=find("other.txt");if(!row.isValid()||!other.isValid()){app.exit(251);return;}
+ w.resize(820,620);settle(250);g->scrollTo(row);g->setFocus();settle();
+ auto label=GridDelegate::labelRect(g->visualRect(row),g->iconSize().width());
+ const QPoint text(label.center().x(),label.top()+QFontMetrics(g->font()).lineSpacing()/2);
+ const auto cell=g->visualRect(row);const QPoint icon(cell.center().x(),cell.top()+g->iconSize().height()/2);
+ g->selectionModel()->clearSelection();click(text);if(editor()){app.exit(252);return;}
+ settle(slow);click(icon);if(editor()){app.exit(253);return;} // selected icon is not a rename
+ settle(slow);click(text,Qt::ControlModifier);if(editor()){app.exit(254);return;}
+ g->selectionModel()->clearSelection();click(text);click(text);if(editor()){app.exit(255);return;} // fast pair not rename
+ settle(slow);g->selectionModel()->select(other,QItemSelectionModel::Select);click(text);if(editor()){app.exit(256);return;}
+ g->selectionModel()->clearSelection();click(text);settle(slow);click(text);
+ auto*e=editor();if(!e){app.exit(257);return;}settle();
+ const auto oldStem=original.left(original.lastIndexOf('.'));
+ if(e->name()!=original||e->textCursor().selectedText()!=oldStem||
+    e->document()->firstBlock().layout()->lineCount()<2||g->visualRect(row)!=cell||
+    e->geometry()!=label.adjusted(-1,-1,1,1)){app.exit(258);return;}
+ e->setName("should-not-exist.txt");key(e,Qt::Key_Escape);
+ if(editor()||!QFileInfo::exists(QDir(dir).filePath(original))||QFileInfo::exists(QDir(dir).filePath("should-not-exist.txt"))){app.exit(259);return;}
+ g->setFocus();g->selectionModel()->setCurrentIndex(row,QItemSelectionModel::ClearAndSelect);rename->trigger();settle();e=editor();if(!e){app.exit(260);return;}
+ // Offscreen/isolated clipboard; paste replaces only the stem and cannot
+ // insert actual newline separators into the visual wrapped filename.
+ QApplication::clipboard()->setText("renamed\nwrapped");e->paste();
+ if(e->name()!="renamed wrapped.txt"){fprintf(stderr,"WRAPPED_RENAME bad paste: %s\n",qPrintable(e->name()));app.exit(261);return;}
+ key(e,Qt::Key_Return);
+ for(int i=0;i<40&&!QFileInfo::exists(QDir(dir).filePath("renamed wrapped.txt"));++i)settle(50);
+ if(QFileInfo::exists(QDir(dir).filePath(original))||!QFileInfo::exists(QDir(dir).filePath("renamed wrapped.txt"))){app.exit(262);return;}
+ // Real double-click event sequence must keep the existing folder-open
+ // behavior, not activate a rename with the second click.
+ const auto folder=find("double-click-folder");if(!folder.isValid()){app.exit(263);return;}
+ g->scrollTo(folder);settle();const auto pt=GridDelegate::labelRect(g->visualRect(folder),g->iconSize().width()).topLeft()+QPoint(10,5);
+ click(pt);const auto global=g->viewport()->mapToGlobal(pt);
+ QMouseEvent dbl(QEvent::MouseButtonDblClick,pt,global,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(g->viewport(),&dbl);
+ QMouseEvent rel(QEvent::MouseButtonRelease,pt,global,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(g->viewport(),&rel);
+ for(int i=0;i<40&&!find("inside.txt").isValid();++i)settle(50);
+ if(editor()||!find("inside.txt").isValid()){app.exit(264);return;}
+ fprintf(stderr,"WRAPPED_RENAME PASS live wrapping, unchanged geometry, extension selection, slow/fast/icon/modifier/multiselect, Escape, F2, paste/Enter commit and double-click open\n");app.exit(0);
 });
 if(app.arguments().contains("--comfortable-grid-test"))QTimer::singleShot(1000,&w,[&]{
  auto*g=w.findChild<QListView*>("fileGrid");if(!g||g->model()->rowCount()!=5||g->iconSize().width()!=64){app.exit(170);return;}

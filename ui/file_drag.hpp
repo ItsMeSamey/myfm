@@ -15,12 +15,20 @@
 // QListView's static icon layout must still support a real native drag.
 // Blank-space presses remain entirely with QListView's native rubber-band.
 class FileGrid final : public QListView {
-    QPersistentModelIndex anchor;
+    QPersistentModelIndex anchor, clickIndex, renameCandidate, previousClick;
     QItemSelection previous;
-    QPoint origin;
+    QPoint origin, clickOrigin;
+    QElapsedTimer clickAge;
     bool tracking=false, consumed=false, directArchiveDrop=false;
+    bool soleSelected(const QModelIndex&i)const{
+        if(!i.isValid()||!selectionModel()->isSelected(i))return false;
+        const auto selection=selectionModel()->selection();
+        return selection.size()==1&&selection.first().top()==selection.first().bottom();
+    }
+    void forgetClick(){previousClick=QPersistentModelIndex();renameCandidate=QPersistentModelIndex();clickIndex=QPersistentModelIndex();clickAge.invalidate();}
 public:
-    std::function<void()> beginFileDrag, cancelPreparation;
+    std::function<void()> beginFileDrag, cancelPreparation, beginInlineRename;
+    std::function<bool(const QModelIndex&,QPoint)> renameLabelHit;
     static constexpr auto localMarker="application/x-myfm-local-drag";
     static constexpr auto archiveMarker="application/x-myfm-archive-copy";
     explicit FileGrid(QWidget *parent=nullptr):QListView(parent){}
@@ -57,15 +65,32 @@ protected:
             if(cancelPreparation)cancelPreparation();
             consumed=false;tracking=false;previous.clear();anchor=QPersistentModelIndex();
             const auto hit=indexAt(event->position().toPoint());
+            clickIndex=QPersistentModelIndex();renameCandidate=QPersistentModelIndex();clickOrigin=event->position().toPoint();
+            if(event->modifiers()==Qt::NoModifier&&hit.isValid()){
+                clickIndex=hit;
+                const int interval=QApplication::doubleClickInterval();
+                const qint64 elapsed=clickAge.isValid()?clickAge.elapsed():-1;
+                // A second deliberate click, never the selection click or
+                // a fast double-click. Selected icon clicks establish the
+                // first click but only an actual filename label may rename.
+                if(previousClick==hit&&elapsed>=interval&&elapsed<=qMax<qint64>(1500,qint64(interval)*4)&&
+                   soleSelected(hit)&&
+                   renameLabelHit&&renameLabelHit(hit,clickOrigin))renameCandidate=hit;
+            }else forgetClick();
             if(hit.isValid() && (model()->flags(hit)&Qt::ItemIsDragEnabled)){
                 anchor=hit;origin=event->position().toPoint();tracking=true;
                 if(selectionModel()->isSelected(hit)&&event->modifiers()==Qt::NoModifier)
                     previous=selectionModel()->selection();
             }
-        }
+        }else forgetClick();
         QListView::mousePressEvent(event);
     }
+    void mouseDoubleClickEvent(QMouseEvent*event)override{
+        forgetClick();QListView::mouseDoubleClickEvent(event);
+    }
     void mouseMoveEvent(QMouseEvent *event) override {
+        if((event->buttons()&Qt::LeftButton)&&clickIndex.isValid()&&
+           (event->position().toPoint()-clickOrigin).manhattanLength()>=QApplication::startDragDistance())forgetClick();
         if(consumed){
             if(event->buttons()&Qt::LeftButton){event->accept();return;}
             // Native QDrag may consume the physical release itself. Resume
@@ -78,7 +103,7 @@ protected:
             if((event->position().toPoint()-origin).manhattanLength()<QApplication::startDragDistance()){
                 event->accept();return;
             }
-            tracking=false;consumed=true;
+            tracking=false;consumed=true;forgetClick();
             if(!previous.isEmpty())selectionModel()->select(previous,QItemSelectionModel::ClearAndSelect);
             previous.clear();
             if(!selectionModel()->isSelected(anchor))
@@ -94,14 +119,27 @@ protected:
         if(event->button()==Qt::LeftButton){
             tracking=false;anchor=QPersistentModelIndex();previous.clear();
             if(std::exchange(consumed,false)){
+                forgetClick();
                 if(cancelPreparation)cancelPreparation();
                 setState(QAbstractItemView::NoState);
                 event->accept();return;
             }
+            const auto point=event->position().toPoint();const QPersistentModelIndex hit(indexAt(point));
+            const bool ordinary=event->modifiers()==Qt::NoModifier&&clickIndex.isValid()&&clickIndex==hit&&
+                (point-clickOrigin).manhattanLength()<QApplication::startDragDistance();
+            const bool rename=ordinary&&renameCandidate==hit&&soleSelected(hit)&&renameLabelHit&&renameLabelHit(hit,point);
+            clickIndex=QPersistentModelIndex();renameCandidate=QPersistentModelIndex();
+            QListView::mouseReleaseEvent(event);
+            if(rename&&hit.isValid()&&soleSelected(hit)&&beginInlineRename){forgetClick();beginInlineRename();return;}
+            if(ordinary&&hit.isValid()&&soleSelected(hit)){previousClick=hit;clickAge.start();}else forgetClick();
+            return;
         }
-        QListView::mouseReleaseEvent(event);
+        forgetClick();QListView::mouseReleaseEvent(event);
     }
+    void focusOutEvent(QFocusEvent*event)override{forgetClick();QListView::focusOutEvent(event);}
+    void wheelEvent(QWheelEvent*event)override{forgetClick();QListView::wheelEvent(event);}
     void keyPressEvent(QKeyEvent *event) override {
+        forgetClick();
         if(event->key()==Qt::Key_Escape&&consumed){
             if(cancelPreparation)cancelPreparation();
             event->accept();return;
