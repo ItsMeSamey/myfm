@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap,HashSet},
     env, fs, io,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
@@ -118,12 +118,13 @@ fn items() -> Vec<Value> {
             if !entry.file_type().is_ok_and(|t| t.is_file()) {
                 continue;
             }
-            if !entry.metadata().is_ok_and(|m| m.len() <= 65536) {
-                continue;
-            }
+            let Ok(info_meta) = fs::symlink_metadata(entry.path()) else { continue; };
+            if !info_meta.is_file() || info_meta.len() > 65536 { continue; }
+            let info_id = browse_identity(&info_meta);
             let Ok(info) = fs::read_to_string(entry.path()) else {
                 continue;
             };
+            if !fs::symlink_metadata(entry.path()).is_ok_and(|m| browse_identity(&m)==info_id) { continue; }
             let mut original = None;
             let mut date = "";
             for line in info.lines() {
@@ -150,7 +151,7 @@ fn items() -> Vec<Value> {
             if original.to_str().is_none() || file.to_str().is_none() {
                 continue;
             }
-            out.push(json!({"name":original.file_name().unwrap_or_default().to_string_lossy(),"original":original,"date":date,"file":file,"info":entry.path(),"size":meta.size(),"dir":meta.is_dir(),"symlink":meta.file_type().is_symlink(),"identity":browse_identity(&meta)}));
+            out.push(json!({"name":original.file_name().unwrap_or_default().to_string_lossy(),"original":original,"date":date,"file":file,"info":entry.path(),"size":meta.size(),"dir":meta.is_dir(),"symlink":meta.file_type().is_symlink(),"identity":browse_identity(&meta),"info_identity":info_id}));
         }
     }
     out
@@ -339,4 +340,276 @@ pub fn browse_preview(stored:&str,expected:&str,relative:&str,full:bool)->Result
     still_listed(&entry,expected)?;
     let mut out=io::stdout().lock();
     out.write_all(&size.to_le_bytes()).and_then(|_|out.write_all(&bytes)).map_err(|e|e.to_string())
+}
+
+// Trash clipboard references are capabilities for listed objects, not ordinary
+// paths into the private "files" directory. Never give a generic move command
+// those storage paths: that would leave top-level .trashinfo metadata behind.
+struct TransferSource {
+    entry: Value,
+    parent: fs::File,
+    leaf: String,
+    relative: String,
+    metadata: fs::Metadata,
+    name: String,
+}
+fn same_object(a: &str, b: &str) -> bool {
+    let mut a=a.splitn(3,':');let mut b=b.splitn(3,':');
+    a.next().zip(b.next()).is_some_and(|(a,b)|!a.is_empty()&&a==b)
+        && a.next().zip(b.next()).is_some_and(|(a,b)|!a.is_empty()&&a==b)
+        && a.next().is_some() && b.next().is_some()
+}
+fn transfer_listing()->HashMap<String,Value>{
+    items().into_iter().filter_map(|item|Some((item["file"].as_str()?.to_owned(),item))).collect()
+}
+fn transfer_source(listed: &HashMap<String,Value>, stored: &str, expected: &str, relative: &str, snapshot: bool) -> Result<TransferSource, String> {
+    use std::os::fd::AsRawFd;
+    let child = checked_relative(relative)?;
+    let stored_path = Path::new(stored);
+    // A successful move of another child may change its parent's ctime.
+    // The pasted leaf still must have exactly its captured identity; for
+    // nested entries only the root's stable device/inode is compared.
+    let entry = listed.get(stored).filter(|e| {
+        e["identity"].as_str().is_some_and(|id| {
+                if snapshot || relative.is_empty() { id == expected } else { same_object(id, expected) }
+            })
+    }).cloned().ok_or("Trash item no longer exists or changed")?;
+    let root_dir = entry["dir"].as_bool().unwrap_or(false);
+    let root = browse_open(libc::AT_FDCWD, stored_path, root_dir, false)?;
+    let root_metadata = root.metadata().map_err(|e| e.to_string())?;
+    let root_now = browse_identity(&root_metadata);
+    if if snapshot || relative.is_empty() { root_now != expected } else { !same_object(&root_now, expected) } {
+        return Err("Trash item no longer exists or changed".into());
+    }
+    let (parent, leaf, name) = if relative.is_empty() {
+        let parent_path = stored_path.parent().ok_or("Invalid Trash path")?;
+        let leaf = stored_path.file_name().and_then(|n| n.to_str()).ok_or("Invalid Trash filename")?;
+        let name = entry["name"].as_str().ok_or("Invalid original filename")?;
+        (browse_open(libc::AT_FDCWD, parent_path, true, false)?, leaf.to_owned(), name.to_owned())
+    } else {
+        if !root_dir { return Err("Trash item is not a directory".into()); }
+        let leaf = child.file_name().and_then(|n| n.to_str()).ok_or("Invalid Trash filename")?;
+        let p = child.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        (browse_open(root.as_raw_fd(), p, true, true)?, leaf.to_owned(), leaf.to_owned())
+    };
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err("Invalid original filename".into());
+    }
+    let handle = browse_open(parent.as_raw_fd(), Path::new(&leaf), false, true)?;
+    let metadata = handle.metadata().map_err(|e| e.to_string())?;
+    if relative.is_empty() && browse_identity(&metadata) != expected {
+        return Err("Trash item no longer exists or changed".into());
+    }
+    if !metadata.is_dir() && !metadata.is_file() && !metadata.file_type().is_symlink() {
+        return Err("Unsupported special Trash item".into());
+    }
+    Ok(TransferSource { entry, parent, leaf, relative: relative.to_owned(), metadata, name })
+}
+pub fn transfer_describe(paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() || paths.len() % 3 != 0 { return Err("Invalid Trash clipboard selection".into()); }
+    let listed = transfer_listing();
+    let mut rows = Vec::new();
+    for triplet in paths.chunks_exact(3) {
+        let src = transfer_source(&listed, &triplet[0], &triplet[1], &triplet[2], true)?;
+        let info = fs::symlink_metadata(src.entry["info"].as_str().ok_or("Invalid Trash metadata")?).map_err(|e|e.to_string())?;
+        if !info.is_file()||src.entry["info_identity"].as_str()!=Some(browse_identity(&info).as_str()){return Err("Trash metadata changed".into());}
+        rows.push(json!({"stored":triplet[0],"root":triplet[1],"relative":triplet[2],
+            "leaf":browse_identity(&src.metadata),"name":src.name,"info":browse_identity(&info)}));
+    }
+    println!("{}", json!(rows));
+    Ok(())
+}
+fn descriptor<'a>(row: &'a Value, key: &str) -> Result<&'a str, String> {
+    row[key].as_str().ok_or_else(|| "Invalid Trash clipboard selection".into())
+}
+fn held_path(dir: &fs::File) -> PathBuf {
+    use std::os::fd::AsRawFd;
+    // External cp runs in a child with CLOEXEC descriptors; the originating
+    // process retains its verified directory descriptor during the command.
+    PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), dir.as_raw_fd()))
+}
+fn rename_noreplace(source: &Path, target: &Path) -> io::Result<()> {
+    let a = std::ffi::CString::new(source.as_os_str().as_bytes())?;
+    let b = std::ffi::CString::new(target.as_os_str().as_bytes())?;
+    if unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
+        Ok(())
+    } else { Err(io::Error::last_os_error()) }
+}
+struct TransferStage { path: PathBuf, preserve: bool }
+impl TransferStage {
+    fn new(dir: &Path) -> Result<Self, String> {
+        let mut bytes = std::ffi::CString::new(dir.join(".myfm-trash-transfer-XXXXXX").as_os_str().as_bytes())
+            .map_err(|e| e.to_string())?.into_bytes_with_nul();
+        if unsafe { libc::mkdtemp(bytes.as_mut_ptr().cast()) }.is_null() {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        bytes.pop();
+        Ok(Self { path: PathBuf::from(std::ffi::OsString::from_vec(bytes)), preserve: false })
+    }
+    fn payload(&self) -> PathBuf { self.path.join("payload") }
+}
+impl Drop for TransferStage {
+    fn drop(&mut self) { if !self.preserve { let _ = fs::remove_dir_all(&self.path); } }
+}
+fn verify_leaf(path: &Path, expected: &str) -> Result<(), String> {
+    if fs::symlink_metadata(path).is_ok_and(|m| browse_identity(&m) == expected) {
+        Ok(())
+    } else { Err("Trash item no longer exists or changed".into()) }
+}
+fn tree_receipt(path: &Path, device: u64) -> Result<u64, String> {
+    use std::hash::{Hash, Hasher};
+    // For cross-device cuts a directory is copied before deleting it.
+    // Detect changes anywhere in that tree between the two passes, with
+    // bounded traversal memory and without following symlinks or mounts.
+    let mut h=std::hash::DefaultHasher::new();
+    let mut pending=vec![path.to_path_buf()];
+    while let Some(p)=pending.pop(){
+        let m = fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
+        if m.dev() != device { return Err("Trash folder crosses a filesystem boundary".into()); }
+        if !m.is_dir() && !m.is_file() && !m.file_type().is_symlink() {
+            return Err("Trash folder contains an unsupported special file".into());
+        }
+        p.strip_prefix(path).unwrap_or(&p).hash(&mut h);
+        browse_identity(&m).hash(&mut h);
+        m.mtime().hash(&mut h);
+        m.mtime_nsec().hash(&mut h);
+        if m.is_dir() {
+            let mut names = fs::read_dir(&p).map_err(|e| e.to_string())?
+                .map(|e| e.map(|x| x.file_name())).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+            names.sort_unstable();
+            pending.extend(names.into_iter().rev().map(|n|p.join(n)));
+        }
+    }
+    Ok(h.finish())
+}
+fn remove_info(src: &TransferSource, expected: &str) -> Result<(), String> {
+    if src.relative.is_empty() {
+        // Recheck the metadata object type; do not traverse a replaced link.
+        let info = Path::new(src.entry["info"].as_str().ok_or("Invalid Trash metadata")?);
+        let parent=browse_open(libc::AT_FDCWD,info.parent().ok_or("Invalid Trash metadata")?,true,false)?;
+        let held=held_path(&parent).join(info.file_name().ok_or("Invalid Trash metadata")?);
+        if !fs::symlink_metadata(&held).is_ok_and(|m| m.is_file() && browse_identity(&m)==expected) { return Err("Trash metadata changed".into()); }
+        fs::remove_file(held).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+fn transfer_item(listed: &HashMap<String,Value>, row: &Value, dest: &Path, moving: bool) -> Result<(PathBuf, Option<String>), String> {
+    let stored = descriptor(row,"stored")?;
+    let root = descriptor(row,"root")?;
+    let relative = descriptor(row,"relative")?;
+    let expected = descriptor(row,"leaf")?;
+    let expected_info = descriptor(row,"info")?;
+    let src = transfer_source(listed, stored, root, relative, false)?;
+    let info = Path::new(src.entry["info"].as_str().ok_or("Invalid Trash metadata")?);
+    if src.entry["info_identity"].as_str()!=Some(expected_info) || !fs::symlink_metadata(info).is_ok_and(|m|m.is_file() && browse_identity(&m)==expected_info) || src.name!=descriptor(row,"name")? { return Err("Trash metadata changed".into()); }
+    if browse_identity(&src.metadata) != expected { return Err("Trash item no longer exists or changed".into()); }
+    let target = dest.join(&src.name);
+    let source = held_path(&src.parent).join(&src.leaf);
+    if fs::symlink_metadata(&target).is_ok() {return Err(format!("Destination exists: {}",src.name));}
+    verify_leaf(&source, expected)?;
+    if moving && src.metadata.dev() == fs::metadata(dest).map_err(|e| e.to_string())?.dev() {
+        // Same-filesystem move is an atomic, non-overwriting rename. Only the
+        // root move consumes its .trashinfo; moving descendants keeps it.
+        rename_noreplace(&source, &target).map_err(|e| e.to_string())?;
+        if !fs::symlink_metadata(&target).is_ok_and(|m|same_object(&browse_identity(&m),expected)) {
+            let rolled_back=rename_noreplace(&target,&source).is_ok();
+            return Err(if rolled_back{"Trash item changed during move; operation rolled back".into()}else{"Trash item changed during move; destination retained for recovery".into()});
+        }
+        return Ok((target, remove_info(&src, expected_info).err().map(|e| format!("Item moved, but Trash metadata cleanup failed: {e}"))));
+    }
+    // Stage in the destination filesystem. A copy failure, conflict, or
+    // changed source leaves the original Trash object and metadata intact.
+    let stage = TransferStage::new(dest)?;
+    let receipt = if src.metadata.is_dir() { Some(tree_receipt(&source, src.metadata.dev())?) } else { None };
+    let outcome = std::process::Command::new("cp")
+        .args(["-a","--reflink=auto","--one-file-system","--no-target-directory","--"])
+        .arg(&source).arg(stage.payload()).output().map_err(|e| e.to_string())?;
+    if !outcome.status.success() {
+        return Err(format!("Trash copy failed: {}", String::from_utf8_lossy(&outcome.stderr).trim()));
+    }
+    verify_leaf(&source, expected)?;
+    if let Some(receipt) = receipt {
+        if tree_receipt(&source, src.metadata.dev())? != receipt { return Err("Trash folder changed during copy".into()); }
+    }
+    rename_noreplace(&stage.payload(), &target).map_err(|e| e.to_string())?;
+    if !moving { return Ok((target, None)); }
+    // Cross-device cut: only after the full copy is published atomically
+    // detach the source in its own filesystem. Keep data recoverable if
+    // source cleanup fails; never risk removing the finished destination.
+    if let Err(e) = verify_leaf(&source, expected) {
+        return Err(format!("Copied to {}, original retained: {e}", src.name));
+    }
+    let mut removed = TransferStage::new(&held_path(&src.parent))
+        .map_err(|e| format!("Copied to {}, original retained: {e}",src.name))?;
+    let payload = removed.payload();
+    rename_noreplace(&source, &payload)
+        .map_err(|e| format!("Copied to {}, original retained: {e}",src.name))?;
+    if !fs::symlink_metadata(&payload).is_ok_and(|m|same_object(&browse_identity(&m),expected)) {
+        if rename_noreplace(&payload,&source).is_err(){removed.preserve=true;}
+        return Err("Destination copy completed; changed source retained for recovery".into());
+    }
+    if let Err(e) = remove_info(&src, expected_info) {
+        removed.preserve = true;
+        let recovery = (if relative.is_empty(){PathBuf::from(stored)}else{Path::new(stored).join(relative)}).parent().unwrap_or(Path::new(stored)).join(removed.path.file_name().unwrap()).join("payload");
+        return Ok((target, Some(format!("Item moved, but Trash metadata cleanup failed: {e}. Source backup retained at {}", recovery.display()))));
+    }
+    if let Err(e) = fs::remove_dir_all(&removed.path) {
+        removed.preserve = true;
+        let recovery = (if relative.is_empty(){PathBuf::from(stored)}else{Path::new(stored).join(relative)}).parent().unwrap_or(Path::new(stored)).join(removed.path.file_name().unwrap()).join("payload");
+        return Ok((target, Some(format!("Item moved, but source cleanup failed: {e}. Remaining backup at {}", recovery.display()))));
+    }
+    Ok((target, None))
+}
+pub fn transfer_paste(mode: &str, destination: &str, descriptors: &[String]) -> Result<(), String> {
+    use std::io::Write;
+    let moving = match mode { "move"=>true,"copy"=>false,_=>return Err("Invalid Trash clipboard operation".into()) };
+    let dest = Path::new(destination).canonicalize().map_err(|e| e.to_string())?;
+    if !dest.is_dir() || roots().iter().any(|(r,_)| r.canonicalize().is_ok_and(|p| dest.starts_with(p))) {
+        return Err("Choose a regular destination outside Trash".into());
+    }
+    let dest_handle = browse_open(libc::AT_FDCWD, &dest, true, false)?;
+    let dest_fd = held_path(&dest_handle);
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    for raw in descriptors {
+        let row: Value = serde_json::from_str(raw).map_err(|_|"Invalid Trash clipboard selection")?;
+        let key=(descriptor(&row,"stored")?.to_owned(),descriptor(&row,"relative")?.to_owned());
+        if !seen.insert(key) { return Err("Duplicate Trash clipboard item".into()); }
+        rows.push(row);
+    }
+    for (stored,relative) in &seen {
+        if !relative.is_empty() && (seen.contains(&(stored.clone(),String::new()))
+            || relative.match_indices('/').any(|(i,_)|seen.contains(&(stored.clone(),relative[..i].to_owned())))) {
+            return Err("Overlapping Trash clipboard items".into());
+        }
+    }
+    if rows.is_empty() { return Err("Empty Trash clipboard".into()); }
+    let listed=transfer_listing();
+    let mut errors = Vec::new();
+    for (i,row) in rows.iter().enumerate() {
+        match transfer_item(&listed,row,&dest_fd,moving) {
+            Ok((target, warning)) => {
+                if moving {
+                    println!("trash-consumed {i}");
+                    let stored=row["stored"].as_str().unwrap();
+                    let old=row["root"].as_str().unwrap();
+                    let now=fs::symlink_metadata(stored).ok().map(|m|browse_identity(&m))
+                        .filter(|id|same_object(id,old)).unwrap_or_default();
+                    println!("trash-root {}",json!({"stored":stored,"old":old,"identity":now}));
+                }
+                let actual = dest.join(target.file_name().unwrap());
+                println!("changed {}",json!({"path":actual,"recursive":true}));
+                if !moving && fs::symlink_metadata(&target).is_ok_and(|m| m.is_file()||m.file_type().is_symlink()) {
+                    if let Ok(identity) = super::undo::identity(&target) {
+                        println!("undo-copy {}",json!({"from":actual,"identity":identity}));
+                    }
+                }
+                if let Some(warning) = warning { errors.push(warning); }
+            }
+            Err(e) => errors.push(format!("{}: {e}",row["name"].as_str().unwrap_or("Trash item"))),
+        }
+        println!("{} {}",i+1,rows.len());
+        let _ = io::stdout().flush();
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
 }
