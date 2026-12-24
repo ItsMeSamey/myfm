@@ -1,5 +1,16 @@
 #pragma once
 #include <QtWidgets>
+#include <QtMath>
+
+// A subtle tint derived from the current palette, not a fixed theme color.
+// Using the foreground direction distinguishes chrome even when Window and
+// Button are identical in the chosen theme. Active/disabled roles stay native.
+static QColor chromeSurface(const QPalette&p,QPalette::ColorGroup group,qreal strength){
+ const auto base=p.color(group,QPalette::Window),ink=p.color(group,QPalette::WindowText);
+ return QColor(qRound(base.red()+(ink.red()-base.red())*strength),
+  qRound(base.green()+(ink.green()-base.green())*strength),
+  qRound(base.blue()+(ink.blue()-base.blue())*strength),base.alpha());
+}
 
 // Retain the platform style for dialogs and controls. Only menus get a
 // predictable square, borderless presentation; QMenu still handles actions,
@@ -11,7 +22,10 @@ class SharpMenuStyle final:public QProxyStyle{
  static int iconSpace(const QStyleOptionMenuItem&m){return m.maxIconWidth>0||!m.icon.isNull()?iconSize+iconGap:0;}
  static QString label(const QStyleOptionMenuItem&m){return m.text.section('\t',0,0);}
  static QString shortcut(const QStyleOptionMenuItem&m){const auto tab=m.text.indexOf('\t');return tab<0?QString():m.text.mid(tab+1);}
- static QFont itemFont(const QStyleOptionMenuItem&m){auto f=m.font;if(m.menuItemType==QStyleOptionMenuItem::DefaultItem)f.setBold(true);return f;}
+ static constexpr qreal fontScale=1.08;
+ static QFont itemFont(const QStyleOptionMenuItem&m){auto f=m.font;if(f.pointSizeF()>0)f.setPointSizeF(f.pointSizeF()*fontScale);else if(f.pixelSize()>0)f.setPixelSize(qCeil(f.pixelSize()*fontScale));if(m.menuItemType==QStyleOptionMenuItem::DefaultItem)f.setBold(true);return f;}
+ static int shortcutWidth(const QStyleOptionMenuItem&m,const QFontMetrics&fm){return qMax(qCeil(m.reservedShortcutWidth*fontScale),fm.horizontalAdvance(shortcut(m)));}
+ static QColor background(const QPalette&p){return chromeSurface(p,p.currentColorGroup(),0.065);}
 public:
  using QProxyStyle::QProxyStyle;
  int pixelMetric(PixelMetric metric,const QStyleOption*o=nullptr,const QWidget*w=nullptr)const override{
@@ -27,22 +41,22 @@ public:
    if(m->menuItemType==QStyleOptionMenuItem::Separator)return QSize(1,7);
    if(m->menuItemType==QStyleOptionMenuItem::Normal||m->menuItemType==QStyleOptionMenuItem::DefaultItem||m->menuItemType==QStyleOptionMenuItem::SubMenu){
     const QFontMetrics fm(itemFont(*m));const int title=fm.size(Qt::TextShowMnemonic,label(*m)).width();
-    const int keys=qMax(m->reservedShortcutWidth,fm.horizontalAdvance(shortcut(*m)));
+    const int keys=shortcutWidth(*m,fm);
     return QSize(2*pad+checkSpace(*m)+iconSpace(*m)+title+(keys?12+keys:0)+arrowWidth,qMax(24,fm.height()+8));
    }
   }
   return QProxyStyle::sizeFromContents(type,o,s,w);
  }
  void drawPrimitive(PrimitiveElement element,const QStyleOption*o,QPainter*p,const QWidget*w=nullptr)const override{
-  if(o&&menu(o,w)){if(element==PE_PanelMenu){p->fillRect(o->rect,o->palette.window());return;}if(element==PE_FrameMenu)return;}
+  if(o&&menu(o,w)){if(element==PE_PanelMenu){p->fillRect(o->rect,background(o->palette));return;}if(element==PE_FrameMenu)return;}
   QProxyStyle::drawPrimitive(element,o,p,w);
  }
  void drawControl(ControlElement element,const QStyleOption*o,QPainter*p,const QWidget*w=nullptr)const override{
-  if(o&&element==CE_MenuEmptyArea&&menu(o,w)){p->fillRect(o->rect,o->palette.window());return;}
+  if(o&&element==CE_MenuEmptyArea&&menu(o,w)){p->fillRect(o->rect,background(o->palette));return;}
   if(element!=CE_MenuItem){QProxyStyle::drawControl(element,o,p,w);return;}
   auto*m=qstyleoption_cast<const QStyleOptionMenuItem*>(o);if(!m){QProxyStyle::drawControl(element,o,p,w);return;}
   const auto r=m->rect;const bool enabled=m->state&State_Enabled,selected=enabled&&(m->state&State_Selected);
-  p->save();p->fillRect(r,selected?m->palette.highlight():m->palette.window());
+  p->save();p->fillRect(r,selected?m->palette.color(QPalette::Highlight):background(m->palette));
   if(m->menuItemType==QStyleOptionMenuItem::Separator){auto line=m->palette.color(QPalette::Mid);line.setAlpha(120);p->setPen(line);p->drawLine(r.left()+pad,r.center().y(),r.right()-pad,r.center().y());p->restore();return;}
   if(m->menuItemType!=QStyleOptionMenuItem::Normal&&m->menuItemType!=QStyleOptionMenuItem::DefaultItem&&m->menuItemType!=QStyleOptionMenuItem::SubMenu){p->restore();QProxyStyle::drawControl(element,o,p,w);return;}
   const auto group=enabled?QPalette::Active:QPalette::Disabled;
@@ -56,7 +70,7 @@ public:
   }
   if(!m->icon.isNull()){auto ir=vr(QRect(left+check,cy-iconSize/2,iconSize,iconSize));m->icon.paint(p,ir,Qt::AlignCenter,enabled?(selected?QIcon::Selected:QIcon::Normal):QIcon::Disabled,m->checked?QIcon::On:QIcon::Off);}
   const auto f=itemFont(*m);p->setFont(f);p->setPen(fg);
-  const auto keys=shortcut(*m);const int keyWidth=qMax(m->reservedShortcutWidth,QFontMetrics(f).horizontalAdvance(keys));const int right=r.right()-pad-arrowWidth;
+  const auto keys=shortcut(*m);const int keyWidth=shortcutWidth(*m,QFontMetrics(f));const int right=r.right()-pad-arrowWidth;
   auto titleRect=vr(QRect(left+check+icons,r.top(),qMax(0,right-(left+check+icons)-(keyWidth?keyWidth+12:0)+1),r.height()));
   const int mnemonic=styleHint(SH_UnderlineShortcut,m,w)?Qt::TextShowMnemonic:Qt::TextHideMnemonic;
   p->drawText(titleRect,int(Qt::AlignLeading|Qt::AlignVCenter)|mnemonic,label(*m));
