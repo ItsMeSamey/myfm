@@ -96,15 +96,12 @@ pub(crate) fn held_path(file: &fs::File) -> PathBuf {
 fn same_inode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     (a.dev(), a.ino(), a.mode() & libc::S_IFMT) == (b.dev(), b.ino(), b.mode() & libc::S_IFMT)
 }
-// Return the kernel unlink result separately from identity/admission
-// failures. Only a genuine ENOTEMPTY/EEXIST may enter recursive traversal.
-fn unlink_current(
+fn verify_current(
     parent: &fs::File,
     name: &OsStr,
     expected: &fs::Metadata,
     exact: bool,
-) -> Result<std::io::Result<()>, String> {
-    use std::os::fd::AsRawFd;
+) -> Result<(), String> {
     let current = open_child(parent, name)?
         .metadata()
         .map_err(|e| e.to_string())?;
@@ -115,6 +112,18 @@ fn unlink_current(
     {
         return Err("Selected object changed during deletion".into());
     }
+    Ok(())
+}
+// Return the kernel unlink result separately from identity/admission
+// failures. Only a genuine ENOTEMPTY/EEXIST may enter recursive traversal.
+fn unlink_current(
+    parent: &fs::File,
+    name: &OsStr,
+    expected: &fs::Metadata,
+    exact: bool,
+) -> Result<std::io::Result<()>, String> {
+    use std::os::fd::AsRawFd;
+    verify_current(parent, name, expected, exact)?;
     let name = std::ffi::CString::new(name.as_bytes()).map_err(|e| e.to_string())?;
     let flags = if expected.is_dir() { libc::AT_REMOVEDIR } else { 0 };
     Ok(if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } == 0 {
@@ -150,6 +159,11 @@ fn remove_child(
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) => {}
             Err(e) => return Err(e.to_string()),
         }
+        // The failed rmdir may have raced a rename of the original. Do
+        // not start walking its pinned descriptor if its selected parent
+        // name now resolves to a different object. The final unlink also
+        // verifies identity; no pathname test makes arbitrary races atomic.
+        verify_current(parent, name, &meta, false)?;
         // This traversal uses opened parent descriptors. Each next child is
         // independently checked by the kernel for mount crossings, including
         // same-device bind mounts, even if mounts change after preflight.
@@ -276,8 +290,22 @@ mod tests {
         let stale = root.join("stale");
         fs::create_dir(&stale).unwrap();
         let old = crate::undo::identity(&stale).unwrap();
+        use std::os::unix::fs::OpenOptionsExt;
+        let parent = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(&root)
+            .unwrap();
+        let held = open_child(&parent, OsStr::new("stale")).unwrap();
+        let before = held.metadata().unwrap();
         fs::rename(&stale, root.join("held-old")).unwrap();
         fs::create_dir(&stale).unwrap();
+        // A deterministic name swap exercises the same predicate used
+        // after a failed rmdir, without an unsafe timing-dependent race.
+        assert!(verify_current(&parent, OsStr::new("stale"), &before, false).is_err());
+        assert!(same_inode(&before, &held.metadata().unwrap()));
+        drop(held);
+        drop(parent);
         assert!(remove_checked(&stale, Some(&old)).is_err());
         assert!(stale.is_dir());
         let link = root.join("link");
