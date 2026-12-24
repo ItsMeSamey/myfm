@@ -14,11 +14,10 @@ optdepends=('breeze-icons: KDE Breeze MIME and folder icons' 'ffmpeg: video thum
 options=('!debug' '!lto')
 source=()
 sha256sums=()
-prepare(){ cd "$startdir"; cargo fetch --locked --offline; }
-build(){ cd "$startdir"; cargo build --locked --offline --release; mkdir -p build; cd build; qmake6 ../myfm.pro; make; }
+build(){ cd "$startdir"; cargo build --locked --offline --release -p myfm-core -p myfm-ui; mkdir -p build; cd build; qmake6 ../myfm.pro; make; }
 check(){
  cd "$startdir"; mkdir -p .tmp
- cargo test --locked --offline
+ cargo test --locked --offline -p myfm-core -p myfm-ui -p myfm-usage
  local sandbox; sandbox=$(mktemp -d "$startdir/.tmp/pkg-test.XXXXXX")
  # Never inherit host Wayland/GTK theme plugins in the offscreen checks.
  unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET QT_QPA_PLATFORMTHEME GDK_BACKEND QT_STYLE_OVERRIDE MYFM_TEST_PLATFORM
@@ -47,19 +46,8 @@ package(){
  install -Dm644 packaging/myfm-usage.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myfm-usage.svg"
  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
  install -Dm644 THIRD_PARTY_LICENSES "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_LICENSES"
- # Include the exact build toolchain's full standard-library notices, not
- # a hand-selected subset. Compression avoids unnecessary installed size.
- local rust_notice
- for rust_notice in "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" \
-                    /usr/share/doc/rust/html/COPYRIGHT-library.html \
-                    /usr/share/licenses/rust/COPYRIGHT-library.html; do
-   if [[ -f "$rust_notice" ]]; then
-     gzip -n -9 -c "$rust_notice" > "$pkgdir/usr/share/licenses/$pkgname/RUST-STDLIB-COPYRIGHT.html.gz"
-     break
-   fi
- done
- if [[ ! -s "$pkgdir/usr/share/licenses/$pkgname/RUST-STDLIB-COPYRIGHT.html.gz" ]]; then
-   echo "Rust standard library copyright notices not found for the build toolchain" >&2
-   return 1
- fi
+ # Same source notices cover the shared disk-usage implementation without
+ # pulling the standalone TUI executable or its dependencies into MyFM.
+ install -Dm644 packaging/ldu-notices/LICENSE-LDU "$pkgdir/usr/share/licenses/$pkgname/LICENSE-LDU"
+ bash packaging/install-rust-notice.sh "$pkgdir/usr/share/licenses/$pkgname"
 }

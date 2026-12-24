@@ -1,0 +1,20 @@
+pkgbase = itsmesamey.ldu
+	pkgdesc = Interactive terminal disk usage with the shared MyFM scanner
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/ItsMeSamey/myfm
+	arch = x86_64
+	license = MIT
+	makedepends = rust
+	makedepends = gcc
+	makedepends = python
+	makedepends = gzip
+	depends = glibc
+	depends = libgcc
+	provides = ldu=0.1.0
+	conflicts = ldu
+	conflicts = ldu-bin
+	options = !debug
+	options = !lto
+
+pkgname = itsmesamey.ldu

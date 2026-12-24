@@ -1,0 +1,47 @@
+# Maintainer: ItsMeSamey
+# From a checkout of MyFM; this local source recipe matches the top-level
+# MyFM package workflow. A future AUR publication must pin/download a release
+# source archive rather than rely on a surrounding checkout.
+pkgname=itsmesamey.ldu
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Interactive terminal disk usage with the shared MyFM scanner'
+arch=('x86_64')
+url='https://github.com/ItsMeSamey/myfm'
+license=('MIT')
+depends=('glibc' 'libgcc')
+makedepends=('rust' 'gcc' 'python' 'gzip')
+provides=("ldu=$pkgver")
+conflicts=('ldu' 'ldu-bin')
+options=('!debug' '!lto')
+source=()
+sha256sums=()
+
+build(){
+    local repo
+    repo=$(cd "$startdir/../../.." && pwd)
+    cd "$repo"
+    export CARGO_TARGET_DIR="$srcdir/target"
+    # A selected package/bin builds only the TUI and the shared Rust core.
+    # No Qt, MyFM binary, desktop plugins or MyFM UI model are needed.
+    cargo build --locked --offline --release -p ldu-tui --bin ldu
+    python packaging/collect-ldu-notices.py "$srcdir/LDU-THIRD-PARTY-NOTICES.txt.gz"
+}
+check(){
+    local repo
+    repo=$(cd "$startdir/../../.." && pwd)
+    cd "$repo"
+    export CARGO_TARGET_DIR="$srcdir/target"
+    cargo test --locked --offline -p ldu-tui -p myfm-usage
+    "$CARGO_TARGET_DIR/release/ldu" --help >/dev/null
+}
+package(){
+    local repo
+    repo=$(cd "$startdir/../../.." && pwd)
+    cd "$repo"
+    install -Dm755 "$srcdir/target/release/ldu" "$pkgdir/usr/bin/ldu"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 packaging/ldu-notices/LICENSE-LDU "$pkgdir/usr/share/licenses/$pkgname/LICENSE-LDU"
+    install -Dm644 "$srcdir/LDU-THIRD-PARTY-NOTICES.txt.gz" "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-NOTICES.txt.gz"
+    bash packaging/install-rust-notice.sh "$pkgdir/usr/share/licenses/$pkgname"
+}
