@@ -1,8 +1,49 @@
 #include "../ui/operation_task_panel.hpp"
 #include <cstdio>
 #include <QSocketNotifier>
+#include <QtDBus/QDBusVirtualObject>
 #include <unistd.h>
 
+
+// Only on the private fixture bus. The ordinary peer receives the real
+// production Notify call without exposing a desktop notification daemon.
+class FixtureNotificationSink final:public QDBusVirtualObject {
+public:
+ using QDBusVirtualObject::QDBusVirtualObject;
+ QString introspect(const QString&)const override{return {};}
+ bool handleMessage(const QDBusMessage&message,const QDBusConnection&connection)override{
+  if(message.interface()!=QStringLiteral("org.freedesktop.Notifications")||message.member()!=QStringLiteral("Notify"))return false;
+  const auto a=message.arguments();
+  if(a.size()!=8||a.at(0).toString()!=QStringLiteral("MyFM")||a.at(3).toString()!=QStringLiteral("File operation completed")||a.at(4).toString()!=QStringLiteral("Open MyFM Tasks for details.")){
+   fprintf(stderr,"TEST_NATIVE_NOTIFY unexpected payload\n");qApp->exit(21);return true;
+  }
+  fprintf(stdout,"TEST_NATIVE_NOTIFY received generic completed\n");fflush(stdout);
+  // Keep the sending process's quit lock observable across the actual
+  // asynchronous service reply. No production delay or timer.
+  QTimer::singleShot(100,this,[connection,message]{connection.send(message.createReply(QVariant::fromValue(uint(1))));});
+  return true;
+ }
+};
+static bool privateFocusBus(){return qEnvironmentVariable("MYFM_PRIVATE_TASK_FOCUS_BUS")=="1"&&qEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS").endsWith("/task-focus-bus");}
+static int closingNotificationFixture(QApplication&app){
+ if(!privateFocusBus())return 20;
+ auto*window=new QMainWindow;window->setWindowTitle("Task notification closing");window->resize(360,240);
+ OperationTasks tasks;
+ new OperationTaskPanel(&tasks,window->addToolBar("Navigation"),[](const QString&,QStyle::StandardPixmap icon){return qApp->style()->standardIcon(icon);});
+ auto state=[]{fprintf(stdout,"TASK_CLOSE_STATE %s\n",QGuiApplication::applicationState()==Qt::ApplicationActive?"active":"inactive");fflush(stdout);};
+ QObject::connect(&app,&QGuiApplication::applicationStateChanged,&app,[state](Qt::ApplicationState){state();});
+ QSocketNotifier input(STDIN_FILENO,QSocketNotifier::Read,&app);
+ QObject::connect(&input,&QSocketNotifier::activated,&app,[&]{
+  char bytes[128];const auto n=::read(STDIN_FILENO,bytes,sizeof(bytes));
+  input.setEnabled(false);
+  if(n<=0||QByteArray(bytes,n).trimmed()!="complete-close"||QGuiApplication::applicationState()==Qt::ApplicationActive){app.exit(22);return;}
+  const auto task=tasks.begin("Delete",QStringLiteral("/private/fixture"));tasks.finish(task,true);tasks.finish(task,true);
+  if(tasks.active()){app.exit(23);return;}
+  window->close();delete window;window=nullptr;
+  fprintf(stdout,"TASK_CLOSE_PANEL_DESTROYED\n");fflush(stdout);
+ });
+ window->show();state();return app.exec();
+}
 
 // Opt-in native-platform fixture. A separate peer process takes real
 // compositor focus; private stdin commands only complete synthetic tasks.
@@ -10,7 +51,12 @@ static int focusNotificationsFixture(QApplication&app,bool peer,bool secondInsta
  QMainWindow primary,secondary;
  primary.setWindowTitle(peer?QStringLiteral("Task notification peer"):secondInstance?QStringLiteral("Task notification other MyFM"):QStringLiteral("Task notification primary"));
  primary.resize(360,240);primary.show();
- if(peer)return app.exec();
+ if(peer){
+  if(!privateFocusBus())return 20;
+  auto bus=QDBusConnection::sessionBus();FixtureNotificationSink sink;
+  if(!bus.registerVirtualObject("/org/freedesktop/Notifications",&sink)||!bus.registerService("org.freedesktop.Notifications"))return 24;
+  return app.exec();
+ }
  secondary.setWindowTitle(QStringLiteral("Task notification secondary"));secondary.resize(360,240);
  OperationTasks tasks;QStringList notifications;
  OperationTaskPanel panel(&tasks,primary.addToolBar("Navigation"),[](const QString&,QStyle::StandardPixmap icon){return qApp->style()->standardIcon(icon);},
@@ -79,6 +125,7 @@ int main(int argc,char**argv){
  bool focusFixture=false;for(int i=1;i<argc;++i)if(QByteArray(argv[i]).startsWith("--focus-"))focusFixture=true;
  if(!focusFixture)qputenv("DBUS_SESSION_BUS_ADDRESS","unix:path=/dev/null/myfm-test-no-bus");
  QApplication app(argc,argv);
+ if(app.arguments().contains("--focus-close-notification"))return closingNotificationFixture(app);
  if(focusFixture)return focusNotificationsFixture(app,app.arguments().contains("--focus-peer"),app.arguments().contains("--focus-other-myfm"));
  QMainWindow window;
  auto*toolbar=window.addToolBar("Navigation");
@@ -192,6 +239,23 @@ int main(int argc,char**argv){
  const auto center=scroll->viewport()->rect().center();
  QWheelEvent wheel(center,scroll->viewport()->mapToGlobal(center),QPoint(),QPoint(0,-120),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
  QApplication::sendEvent(scroll->viewport(),&wheel);app.processEvents();CHECK(vertical->value()>start);
+ tasks.clearFinished();app.processEvents();CHECK(vertical->maximum()==0&&!vertical->isVisible());
+ // A targeted progress update must not reconcile every unaffected row.
+ // Deliberately mark the unrelated label; a structural reconcile later
+ // restores it. This directly tests the panel, not merely callback IDs.
+ const auto first=tasks.begin("Old running",{},3,"items"),second=tasks.begin("Other running",{},3,"items");
+ app.processEvents();auto*firstRow=getRow(first);auto*secondRow=getRow(second);CHECK(firstRow&&secondRow&&tasks.activeCount()==2);
+ auto*unrelated=secondRow->findChild<QLabel*>("taskTitle");CHECK(unrelated);unrelated->setText("unchanged sentinel");
+ tasks.progress(first,2,3,"items");CHECK(unrelated->text()=="unchanged sentinel"&&firstRow->findChild<QProgressBar*>("taskProgress")->value()==666);
+ tasks.progress(first,5,3,"items");CHECK(tasks.row(first)->done==3);
+ auto*firstDetail=firstRow->findChild<QLabel*>("taskDetail");CHECK(firstDetail);firstDetail->setText("normalized sentinel");
+ tasks.progress(first,6,3,"items");CHECK(firstDetail->text()=="normalized sentinel");
+ finish(second,true);CHECK(tasks.activeCount()==1&&tasks.row(first));
+ // An older task finishing after 32 newer jobs must be the newest recent
+ // row, not immediately evicted by the bounded history.
+ for(int i=0;i<32;++i){const auto recentId=tasks.begin("Newer copy "+QString::number(i));finish(recentId,true);}
+ CHECK(tasks.rows().size()==33&&tasks.row(first));finish(first,true);CHECK(!tasks.active()&&tasks.rows().size()==32&&tasks.rows().last().id==first&&getRow(first));
+ auto*host=qobject_cast<QVBoxLayout*>(getRow(first)->parentWidget()->layout());CHECK(host&&host->indexOf(getRow(first))==1);
  tasks.clearFinished();app.processEvents();CHECK(vertical->maximum()==0&&!vertical->isVisible());
  tasks.shutdown();worker.closeWriteChannel();CHECK(worker.waitForFinished(1500));
  CHECK(notifications.size()==expectedNotifications);

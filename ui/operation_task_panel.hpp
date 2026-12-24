@@ -8,6 +8,7 @@
 #include <QtDBus/QDBusPendingCallWatcher>
 #include <QtDBus/QDBusPendingReply>
 #include <functional>
+#include <memory>
 #include <limits>
 
 // MyFM's own foreground presence, shared by independently opened windows.
@@ -38,8 +39,11 @@ public:
   if(QGuiApplication::applicationState()==Qt::ApplicationActive)return;
   if(!bus_.isConnected()){notify();return;}
   auto message=request(QStringLiteral("NameHasOwner"));message<<name();
+  // Keep the event loop (not the window) alive through the bounded
+  // query if the last window closes after the task became terminal.
+  auto keepAlive=std::make_shared<QEventLoopLocker>();
   auto*watcher=new QDBusPendingCallWatcher(bus_.asyncCall(message,2000),this);
-  connect(watcher,&QDBusPendingCallWatcher::finished,this,[watcher,notify=std::move(notify)]{
+  connect(watcher,&QDBusPendingCallWatcher::finished,this,[watcher,notify=std::move(notify),keepAlive]{
    const QDBusPendingReply<bool> reply=*watcher;watcher->deleteLater();
    // If the session bus fails, retain the local-focus fallback. Never
    // block the UI waiting for another process or a desktop service.
@@ -184,7 +188,12 @@ private:
    QStringLiteral("/org/freedesktop/Notifications"),QStringLiteral("org.freedesktop.Notifications"),QStringLiteral("Notify"));
   const QVariantMap hints{{QStringLiteral("desktop-entry"),QStringLiteral("myfm")}};
   message.setArguments({QStringLiteral("MyFM"),uint(0),QStringLiteral("myfm"),summary,body,QStringList(),hints,int(-1)});
-  QDBusConnection::sessionBus().asyncCall(message,2000);
+  const auto bus=QDBusConnection::sessionBus();if(!bus.isConnected())return;
+  // The previous foreground query may release the last quit lock. Keep
+  // this one until the actual Notify call is delivered or times out.
+  auto keepAlive=std::make_shared<QEventLoopLocker>();
+  auto*watcher=new QDBusPendingCallWatcher(bus.asyncCall(message,2000),qApp);
+  connect(watcher,&QDBusPendingCallWatcher::finished,qApp,[watcher,keepAlive]{watcher->deleteLater();});
  }
  void finished(const Task&t){
   // Registry/task rows and inline errors are independent of desktop
@@ -194,9 +203,13 @@ private:
   else if(t.state==State::Failed)summary=tr("File operation failed");
   else if(t.state==State::Cancelled)summary=tr("File operation cancelled");
   else return;
-  TaskNotificationFocus::instance().ifBackground([weak=QPointer<OperationTaskPanel>(this),summary]{
-   if(weak)weak->notify_(summary,tr("Open MyFM Tasks for details."));
-  });
+  const auto body=tr("Open MyFM Tasks for details.");
+  if(!notify_){
+   // The production sink is application-owned and does not depend on the
+   // panel surviving an asynchronous foreground query. Injected sinks
+   // may capture widget/fixture state, so retain their explicit guard.
+   TaskNotificationFocus::instance().ifBackground([summary,body]{nativeNotify(summary,body);});
+  }else TaskNotificationFocus::instance().ifBackground([weak=QPointer<OperationTaskPanel>(this),summary,body]{if(weak)weak->notify_(summary,body);});
  }
  void makeContents(){
   if(contents_)return;
@@ -297,7 +310,9 @@ private:
    if(rows_->indexOf(box)!=i+1){rows_->removeWidget(box);rows_->insertWidget(i+1,box);box->show();geometryChanged=true;}
   }
   empty_->setVisible(order.isEmpty());clear_->setEnabled(recent);
-  if(!geometryChanged)return;
+  if(geometryChanged)fitPopup(order.isEmpty());
+ }
+ void fitPopup(bool noRows){
   // Use the larger space above/below the toolbar, bounded by the output.
   // A native menu can position itself on either side of its anchor. Keep
   // a little surrounding context instead of capping to half the screen.
@@ -310,7 +325,7 @@ private:
   if(scroll_->minimumWidth()!=width||scroll_->maximumWidth()!=width)scroll_->setFixedWidth(width);
   rows_->invalidate();rows_->activate();
   const int content=qMax(1,rows_->minimumSize().height());
-  const int wanted=qMin(available,order.isEmpty()?qMax(content,menu_->fontMetrics().height()*2):content);
+  const int wanted=qMin(available,noRows?qMax(content,menu_->fontMetrics().height()*2):content);
   if(scroll_->minimumHeight()!=wanted||scroll_->maximumHeight()!=wanted)scroll_->setFixedHeight(wanted);
   // Explicit admission avoids disappearing/transient native scrollbars on
   // QWidgetAction popups. The row host minimum is the actual visible rows.
@@ -334,13 +349,19 @@ private:
    if(auto*l=i->activity->layout())l->setContentsMargins(iconExtent()+5,0,0,0);
   }
  }
- void refresh(){
-  int count=0;for(const auto&t:tasks_->rows())count+=active(t.state);
-  button_->setCount(count);reconcile();
+ void refresh(quint64 id=0){
+  if(id){
+   if(!open_)return;
+   const auto*t=tasks_->row(id);auto found=widgets_.find(id);
+   if(!t||found==widgets_.end()){reconcile();return;}
+   if(update(*found,*t))fitPopup(false);
+   return;
+  }
+  button_->setCount(tasks_->activeCount());reconcile();
  }
 public:
  OperationTaskPanel(OperationTasks*tasks,QToolBar*toolbar,IconResolver icon,Notify notify={},QObject*parent=nullptr)
-  :QObject(parent?parent:toolbar),tasks_(tasks),icon_(std::move(icon)),notify_(notify?std::move(notify):Notify(nativeNotify)),
+  :QObject(parent?parent:toolbar),tasks_(tasks),icon_(std::move(icon)),notify_(std::move(notify)),
    button_(new Button(toolbar)),menu_(new QMenu(button_)){
   TaskNotificationFocus::instance();
   button_->setObjectName(QStringLiteral("operationTasksButton"));button_->setAccessibleName(tr("Tasks"));button_->setToolTip(tr("Tasks"));button_->setAutoRaise(true);
@@ -352,7 +373,7 @@ public:
   connect(menu_,&QMenu::aboutToShow,this,[this]{open_=true;refreshPopupMetrics();reconcile(true);QTimer::singleShot(0,this,[this]{if(open_)scroll_->setFocus(Qt::PopupFocusReason);});});
   connect(menu_,&QMenu::aboutToHide,this,[this]{open_=false;});
   const QPointer<OperationTaskPanel> weak(this);
-  tasks_->changed=[weak]{if(weak)weak->refresh();};
+  tasks_->changed=[weak](quint64 id){if(weak)weak->refresh(id);};
   tasks_->terminal=[weak](const Task&t){if(weak)weak->finished(t);};
   refresh();
  }

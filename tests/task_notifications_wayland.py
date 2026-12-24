@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Actual Qt application focus transitions in private MyWM, no file operations.
 
-The test panel binary from tests/task_panel.cpp uses an injected local sink.
-No desktop notification service or physical devices are exposed.
+The panel uses an injected sink for focus counts, then a private synthetic
+D-Bus service for close-safe production delivery. No host service/device.
 """
 import argparse
 import os
@@ -29,6 +29,7 @@ def run(root, panel, wm, weston, parent_pid_ns, parent_mnt_ns):
                              desktop.env, "task-focus-bus")
         wait(lambda: (desktop.runtime / "task-focus-bus").is_socket(), "private focus bus")
         desktop.env["DBUS_SESSION_BUS_ADDRESS"] = address
+        desktop.env["MYFM_PRIVATE_TASK_FOCUS_BUS"] = "1"
 
         def foreground_owner():
             assert bus.poll() is None
@@ -112,6 +113,34 @@ def run(root, panel, wm, weston, parent_pid_ns, parent_mnt_ns):
         send("quit")
         assert owner.wait(timeout=5) == 0
         print("NATIVE_TASK_NOTIFICATION_FOCUS PASS", flush=True)
+
+        # Run the default production sink, not a panel-owned injection.
+        # Close and destroy its last window immediately after background
+        # completion, before NameHasOwner's asynchronous reply can run.
+        before_windows = set(desktop.windows())
+        close_log = root / "task-focus-closing.log"
+        with close_log.open("wb") as output:
+            closing = subprocess.Popen([panel, "--focus-close-notification"], env=desktop.env,
+                                       stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT)
+        desktop.procs.append(closing)
+        closer = new_window(before_windows)
+        desktop.ipc("focus", id=external)
+        wait(lambda: desktop.windows().get(external, {}).get("focused"), "non-MyFM focus for close")
+        def close_inactive():
+            assert closing.poll() is None, (closing.returncode, close_log.read_text(errors="replace"))
+            states = [line for line in close_log.read_text(errors="replace").splitlines()
+                      if line.startswith("TASK_CLOSE_STATE ")]
+            return states and states[-1] == "TASK_CLOSE_STATE inactive"
+        wait(close_inactive, "closing MyFM inactive")
+        wait(lambda: foreground_owner() is None, "no foreground MyFM before close")
+        closing.stdin.write(b"complete-close\n"); closing.stdin.flush()
+        peer_log = root / "task-focus-peer.log"
+        wait(lambda: "TEST_NATIVE_NOTIFY received generic completed" in peer_log.read_text(errors="replace"),
+             "production notification after closing window")
+        assert closing.wait(timeout=5) == 0, close_log.read_text(errors="replace")
+        assert "TASK_CLOSE_PANEL_DESTROYED" in close_log.read_text(errors="replace")
+        assert peer_log.read_text(errors="replace").count("TEST_NATIVE_NOTIFY received generic completed") == 1
+        print("NATIVE_TASK_NOTIFICATION_CLOSE PASS generic exactly-once after panel destruction", flush=True)
     finally:
         desktop.close()
 
