@@ -183,6 +183,8 @@ int mtp_session_request(void *handle,unsigned storage,unsigned parent,unsigned o
  else if(op==2&&fd>=0&&name&&session_folder_valid(d,storage,parent,expected_parent,expected)){
   LIBMTP_file_t*f=LIBMTP_new_file_t();
   if(f){f->filename=strdup(name);if(f->filename){
+   /* libmtp Send_File_From_File_Descriptor wants parent_id=0 for root.
+    * Create_Folder below instead requires LIBMTP_FILES_AND_FOLDERS_ROOT. */
    f->filesize=size;f->storage_id=storage;f->parent_id=parent==LIBMTP_FILES_AND_FOLDERS_ROOT?0:parent;f->filetype=LIBMTP_FILETYPE_UNKNOWN;
    r=LIBMTP_Send_File_From_File_Descriptor(d,fd,f,session_progress,&transfer);
    if(!r&&(!f->item_id||f->item_id==LIBMTP_FILES_AND_FOLDERS_ROOT||
@@ -190,7 +192,9 @@ int mtp_session_request(void *handle,unsigned storage,unsigned parent,unsigned o
   }LIBMTP_destroy_file_t(f);}
  }
  else if(op==3&&name&&session_folder_valid(d,storage,parent,expected_parent,expected)){
-  char*copy=strdup(name);if(copy){uint32_t id=LIBMTP_Create_Folder(d,copy,parent==LIBMTP_FILES_AND_FOLDERS_ROOT?0:parent,storage);free(copy);r=id&&id!=LIBMTP_FILES_AND_FOLDERS_ROOT&&!emit(ctx,name,0,0,1,id)?0:-1;}
+  /* libmtp 1.1.23 Create_Folder explicitly uses 0xffffffff for the
+   * storage root, unlike the file-upload metadata API. Keep storage explicit. */
+  char*copy=strdup(name);if(copy){uint32_t id=LIBMTP_Create_Folder(d,copy,parent,storage);free(copy);r=id&&id!=LIBMTP_FILES_AND_FOLDERS_ROOT&&!emit(ctx,name,0,0,1,id)?0:-1;}
  }
  else if(op==4&&name){
   LIBMTP_file_t*f=session_object(d,storage,parent,expected_parent,expected);
