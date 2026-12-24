@@ -79,7 +79,8 @@ private:
  QLabel *empty_=nullptr;
  QPushButton *clear_=nullptr;
  QHash<quint64,Row> widgets_;
- bool open_=false;
+ bool open_=false,popupMetricsReady_=false;
+ QFont popupMetricsFont_;
 
  static bool active(State state){
   return state==State::Running||state==State::Pausing||state==State::Paused||state==State::Cancelling;
@@ -123,7 +124,7 @@ private:
   if(state==State::Cancelling)return tr("Cancelling…");
   return stateText(state);
  }
- int iconExtent()const{return qMax(button_->fontMetrics().height()-2,button_->style()->pixelMetric(QStyle::PM_SmallIconSize,nullptr,button_));}
+ int iconExtent()const{return qMax(menu_->fontMetrics().height()-2,menu_->style()->pixelMetric(QStyle::PM_SmallIconSize,nullptr,menu_));}
  void rowIcon(Row&r,State state){
   const auto name=state==State::Completed?QStringLiteral("dialog-ok-apply"):state==State::Failed?QStringLiteral("dialog-error"):state==State::Cancelled?QStringLiteral("process-stop"):state==State::Paused?QStringLiteral("media-playback-pause"):QStringLiteral("view-task");
   const auto fallback=state==State::Completed?QStyle::SP_DialogApplyButton:state==State::Failed?QStyle::SP_MessageBoxCritical:state==State::Cancelled?QStyle::SP_DialogCancelButton:state==State::Paused?QStyle::SP_MediaPause:QStyle::SP_FileDialogDetailedView;
@@ -175,9 +176,12 @@ private:
  }
  Row create(const Task&t){
   Row r;r.box=new QWidget(rowHost_);r.box->setObjectName(QStringLiteral("taskRow"));r.box->setProperty("taskId",QVariant::fromValue(t.id));
+  // The viewport can be taller than the list. Only the final stretch may
+  // absorb spare height; a task row remains its natural one/two-line hint.
+  r.box->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Fixed);
   auto*column=new QVBoxLayout(r.box);column->setSpacing(2);column->setContentsMargins(2,1,2,1);
   auto*top=new QHBoxLayout;top->setContentsMargins(0,0,0,0);top->setSpacing(5);
-  r.icon=new QLabel(r.box);top->addWidget(r.icon);
+  r.icon=new QLabel(r.box);r.icon->setObjectName(QStringLiteral("taskIcon"));top->addWidget(r.icon);
   auto line=[&](const char*name){auto*l=new Line(r.box);l->setObjectName(QString::fromLatin1(name));l->setTextFormat(Qt::PlainText);l->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);return l;};
   r.title=line("taskTitle");top->addWidget(r.title,1);
   r.state=new QLabel(r.box);r.state->setObjectName(QStringLiteral("taskState"));r.state->setTextFormat(Qt::PlainText);top->addWidget(r.state);
@@ -189,7 +193,7 @@ private:
   connect(r.cancel,&QToolButton::clicked,this,[this,id=t.id]{tasks_->cancel(id);});
   column->addLayout(top);
   r.activity=new QWidget(r.box);auto*activity=new QHBoxLayout(r.activity);activity->setContentsMargins(iconExtent()+5,0,0,0);activity->setSpacing(5);
-  r.progress=new QProgressBar(r.activity);r.progress->setObjectName(QStringLiteral("taskProgress"));r.progress->setTextVisible(false);r.progress->setFixedHeight(qMax(5,button_->fontMetrics().height()/3));activity->addWidget(r.progress,1);
+  r.progress=new QProgressBar(r.activity);r.progress->setObjectName(QStringLiteral("taskProgress"));r.progress->setTextVisible(false);r.progress->setFixedHeight(qMax(5,menu_->fontMetrics().height()/3));activity->addWidget(r.progress,1);
   r.detail=line("taskDetail");activity->addWidget(r.detail,2);column->addWidget(r.activity);
   return r;
  }
@@ -254,7 +258,7 @@ private:
   // A native menu can position itself on either side of its anchor. Keep
   // a little surrounding context instead of capping to half the screen.
   const QRect screen=button_->screen()->availableGeometry();
-  const int width=qMax(1,qMin(button_->fontMetrics().averageCharWidth()*84,screen.width()-24));
+  const int width=qMax(1,qMin(menu_->fontMetrics().averageCharWidth()*84,screen.width()-24));
   const int header=clear_->sizeHint().height()+16;
   const int above=qMax(0,button_->mapToGlobal(QPoint(0,0)).y()-screen.top());
   const int below=qMax(0,screen.bottom()-button_->mapToGlobal(QPoint(0,button_->height())).y());
@@ -262,12 +266,29 @@ private:
   if(scroll_->minimumWidth()!=width||scroll_->maximumWidth()!=width)scroll_->setFixedWidth(width);
   rows_->invalidate();rows_->activate();
   const int content=qMax(1,rows_->minimumSize().height());
-  const int wanted=qMin(available,order.isEmpty()?qMax(content,button_->fontMetrics().height()*2):content);
+  const int wanted=qMin(available,order.isEmpty()?qMax(content,menu_->fontMetrics().height()*2):content);
   if(scroll_->minimumHeight()!=wanted||scroll_->maximumHeight()!=wanted)scroll_->setFixedHeight(wanted);
   // Explicit admission avoids disappearing/transient native scrollbars on
   // QWidgetAction popups. The row host minimum is the actual visible rows.
   const auto policy=content>wanted?Qt::ScrollBarAlwaysOn:Qt::ScrollBarAlwaysOff;
   if(scroll_->verticalScrollBarPolicy()!=policy)scroll_->setVerticalScrollBarPolicy(policy);
+ }
+ // A QMenu is a top-level popup; Qt may preserve a different font from
+ // its toolbar parent. Do not size its row icons from the toolbar while
+ // painting smaller text (or vice versa). Explicitly synchronize at show
+ // and theme/font change, without a timer or hidden-row progress churn.
+ void refreshPopupMetrics(bool force=false){
+  const auto wanted=button_->font();
+  const bool fontChanged=!popupMetricsReady_||popupMetricsFont_!=wanted||menu_->font()!=wanted;
+  if(menu_->font()!=wanted)menu_->setFont(wanted);
+  if(!fontChanged&&!force)return;
+  popupMetricsFont_=wanted;popupMetricsReady_=true;
+  for(auto i=widgets_.begin();i!=widgets_.end();++i){
+   rowIcon(*i,i->lastState);pauseStyle(*i);
+   controlStyle(i->cancel,QStringLiteral("process-stop"),QStyle::SP_DialogCancelButton,tr("Cancel"));
+   i->progress->setFixedHeight(qMax(5,menu_->fontMetrics().height()/3));
+   if(auto*l=i->activity->layout())l->setContentsMargins(iconExtent()+5,0,0,0);
+  }
  }
  void refresh(){
   int count=0;for(const auto&t:tasks_->rows())count+=active(t.state);
@@ -278,12 +299,12 @@ public:
   :QObject(parent?parent:toolbar),tasks_(tasks),icon_(std::move(icon)),notify_(notify?std::move(notify):Notify(nativeNotify)),
    button_(new Button(toolbar)),menu_(new QMenu(button_)){
   button_->setObjectName(QStringLiteral("operationTasksButton"));button_->setAccessibleName(tr("Tasks"));button_->setToolTip(tr("Tasks"));button_->setAutoRaise(true);
-  button_->setPopupMode(QToolButton::InstantPopup);menu_->setObjectName(QStringLiteral("operationTasksMenu"));button_->setMenu(menu_);
+  button_->setPopupMode(QToolButton::InstantPopup);menu_->setFont(button_->font());menu_->setObjectName(QStringLiteral("operationTasksMenu"));button_->setMenu(menu_);
   toolbar->addWidget(button_);refreshTheme(toolbar->iconSize());
   // Build the widget action before showing a native menu (Qt can decline
   // to popup an empty menu); no task row widget exists until first show.
   makeContents();
-  connect(menu_,&QMenu::aboutToShow,this,[this]{open_=true;reconcile(true);QTimer::singleShot(0,this,[this]{if(open_)scroll_->setFocus(Qt::PopupFocusReason);});});
+  connect(menu_,&QMenu::aboutToShow,this,[this]{open_=true;refreshPopupMetrics();reconcile(true);QTimer::singleShot(0,this,[this]{if(open_)scroll_->setFocus(Qt::PopupFocusReason);});});
   connect(menu_,&QMenu::aboutToHide,this,[this]{open_=false;});
   const QPointer<OperationTaskPanel> weak(this);
   tasks_->changed=[weak]{if(weak)weak->refresh();};
@@ -294,12 +315,7 @@ public:
   button_->setIcon(icon_(QStringLiteral("view-task"),QStyle::SP_FileDialogDetailedView));button_->setIconSize(icons);
   if(!contents_)return;
   clear_->setIcon(icon_(QStringLiteral("edit-clear"),QStyle::SP_DialogResetButton));
-  for(auto i=widgets_.begin();i!=widgets_.end();++i){
-   rowIcon(*i,i->lastState);pauseStyle(*i);
-   controlStyle(i->cancel,QStringLiteral("process-stop"),QStyle::SP_DialogCancelButton,tr("Cancel"));
-   i->progress->setFixedHeight(qMax(5,button_->fontMetrics().height()/3));
-   if(auto*l=i->activity->layout())l->setContentsMargins(iconExtent()+5,0,0,0);
-  }
+  refreshPopupMetrics(true);
   reconcile(true);
  }
 };

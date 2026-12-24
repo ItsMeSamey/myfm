@@ -94,10 +94,18 @@ int main(int argc,char**argv){
  CHECK(button->menu()->isVisible()&&scroll->isVisible());
  auto*recent=getRow(newest);CHECK(recent);
  CHECK(!recent->findChild<QProgressBar*>("taskProgress")->isVisible());
- CHECK(recent->height()<=recent->fontMetrics().height()+10);
  auto*summary=recent->findChild<QLabel*>("taskSummary");CHECK(summary&&summary->isVisible()&&summary->toolTip().contains("Partial operation"));
+ auto*title=recent->findChild<QLabel*>("taskTitle");auto*terminalState=recent->findChild<QLabel*>("taskState");auto*statusIcon=recent->findChild<QLabel*>("taskIcon");CHECK(title&&terminalState&&statusIcon);
+ // Measure the actual one-line contents, including native icon metrics,
+ // rather than assuming a default-font pixel height on a scaled desktop.
+ const auto margins=recent->layout()->contentsMargins();
+ const int line=qMax(qMax(title->sizeHint().height(),summary->sizeHint().height()),qMax(terminalState->sizeHint().height(),statusIcon->height()));
+ fprintf(stderr,"TASK_PANEL recent height=%d hint=%d minimum=%d line=%d margins=%d font=%d toolbar=%d icon=%d\n",recent->height(),recent->sizeHint().height(),recent->minimumSizeHint().height(),line,margins.top()+margins.bottom(),recent->fontMetrics().height(),button->fontMetrics().height(),statusIcon->height());
+ CHECK(recent->fontMetrics().height()==button->menu()->fontMetrics().height());
+ CHECK(recent->height()==recent->sizeHint().height()&&recent->height()<=line+margins.top()+margins.bottom()+1);
+ for(auto*label:{title,terminalState,summary,statusIcon})CHECK(label->isVisible()&&label->geometry().top()>=0&&label->geometry().bottom()<recent->height());
  const auto screen=button->screen()->availableGeometry();CHECK(button->menu()->height()<=screen.height()&&button->menu()->width()<=screen.width());
- auto*vertical=scroll->verticalScrollBar();CHECK(vertical->isVisible()&&vertical->maximum()>vertical->minimum()&&vertical->width()==ThinScrollStyle::extent);
+ auto*vertical=scroll->verticalScrollBar();fprintf(stderr,"TASK_PANEL overflow viewport=%d host=%d range=%d height=%d screen=%d scrollbar=%d\n",scroll->viewport()->height(),scroll->widget()->height(),vertical->maximum()-vertical->minimum(),scroll->height(),screen.height(),vertical->width());CHECK(vertical->isVisible()&&vertical->maximum()>vertical->minimum()&&vertical->width()==ThinScrollStyle::extent);
  vertical->setValue(vertical->minimum());const int start=vertical->value();
  QKeyEvent page(QEvent::KeyPress,Qt::Key_PageDown,Qt::NoModifier);QApplication::sendEvent(scroll,&page);app.processEvents();
  CHECK(vertical->value()>start);
