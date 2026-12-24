@@ -17,6 +17,9 @@ if os.environ.get("MYFM_TEST_STREAM_MOUNT") != "1":
 parent_namespace = os.environ.get("MYFM_TEST_PARENT_MNT_NS")
 if not parent_namespace or parent_namespace == os.readlink("/proc/self/ns/mnt"):
     raise SystemExit("Run the fixture in a separate private mount namespace")
+parent_pid_namespace=os.environ.get("MYFM_TEST_PARENT_PID_NS")
+if not parent_pid_namespace or parent_pid_namespace == os.readlink("/proc/self/ns/pid"):
+    raise SystemExit("Run the fixture in a separate PID namespace for guaranteed descendant cleanup")
 with open("/proc/self/mountinfo") as info:
     if any(any(part.startswith("shared:") for part in line.split(" - ", 1)[0].split()[6:])
            for line in info):

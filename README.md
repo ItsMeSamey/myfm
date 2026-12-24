@@ -25,10 +25,12 @@ The optional archive stream test requires an existing usable FUSE installation a
 
 ```sh
 MYFM_TEST_STREAM_MOUNT=1 MYFM_TEST_PARENT_MNT_NS="$(readlink /proc/self/ns/mnt)" \
-  unshare --mount --propagation private -- python tests/archive_stream_mount.py
+  MYFM_TEST_PARENT_PID_NS="$(readlink /proc/self/ns/pid)" \
+  unshare --user --map-root-user --mount --propagation private --pid --fork --kill-child -- python tests/archive_stream_mount.py
 ```
 
 If the isolated namespace or FUSE device is unavailable, leave this test disabled; no additional privileges or live desktop mounts are required for ordinary tests.
+For the actual Qt drag-and-drop handoff, use the same private namespace command with `tests/native_external_drag.py`, setting `MYFM_TEST_STREAM_GUI=1` and `MYFM_TEST_XVFB` to an existing isolated Xvfb executable. The receiving process opens the selected archive paths after accepting the drag; the fixture explicitly retires only its own synthetic mount afterward.
 
 ## Archives and devices
 

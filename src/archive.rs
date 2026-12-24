@@ -71,6 +71,8 @@ unsafe extern "C" {
     fn archive_entry_pathname(e: *mut c_void) -> *const c_char;
     fn archive_entry_filetype(e: *mut c_void) -> libc::mode_t;
     fn archive_entry_size(e: *mut c_void) -> i64;
+    fn archive_entry_size_is_set(e: *mut c_void) -> i32;
+    fn archive_entry_is_encrypted(e: *mut c_void) -> i32;
     fn archive_entry_mtime(e: *mut c_void) -> libc::time_t;
     fn archive_entry_hardlink(e: *mut c_void) -> *const c_char;
     fn archive_entry_symlink(e: *mut c_void) -> *const c_char;
@@ -185,6 +187,7 @@ struct Reader {
     raw: Option<String>,
     skipped: usize,
     seen: usize,
+    require_stream_metadata: bool,
 }
 struct Nested {
     parent: Reader,
@@ -245,6 +248,7 @@ impl Reader {
             raw,
             skipped: 0,
             seen: 0,
+            require_stream_metadata: false,
         };
         if unsafe { archive_read_support_filter_all(a) } < WARN
             || unsafe { archive_read_support_format_all(a) } < WARN
@@ -381,6 +385,11 @@ impl Reader {
             if !dir && !regular {
                 self.skipped += 1;
                 continue;
+            }
+            if self.require_stream_metadata && regular &&
+                unsafe { archive_entry_size_is_set(e) == 0 ||
+                    archive_entry_size(e) < 0 || archive_entry_is_encrypted(e) != 0 } {
+                return Err("Archive member requires bounded extraction".into());
             }
             return Ok(Some(Header {
                 path,

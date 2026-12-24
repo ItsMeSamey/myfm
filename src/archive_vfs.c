@@ -57,6 +57,7 @@ void myfm_archive_fuse_cancel(void) {
     atomic_fetch_or(&handles, RETIRING);
     wake();
 }
+void myfm_archive_fuse_accept(void) { touch(); wake(); }
 static int reserve_handle(void) {
     unsigned current = atomic_load(&handles);
     do {
@@ -150,7 +151,7 @@ static void *init_cb(struct fuse_conn_info *conn, struct fuse_config *cfg) {
     }
     return state();
 }
-int myfm_archive_fuse(const char *mount, void *data, int control) {
+static void *load_fuse(void) {
     // No mandatory runtime dependency; installations without fuse3 can fall
     // back to the existing bounded export mechanism.
     #if FUSE_VERSION >= FUSE_MAKE_VERSION(3,17)
@@ -159,6 +160,26 @@ int myfm_archive_fuse(const char *mount, void *data, int control) {
     #else
     void *lib = dlopen("libfuse3.so.3", RTLD_NOW | RTLD_LOCAL);
     #endif
+    return lib;
+}
+int myfm_archive_fuse_available(void) {
+    void *lib=load_fuse();
+    if (!lib) return 0;
+    #if FUSE_VERSION >= FUSE_MAKE_VERSION(3,17)
+    int usable=dlsym(lib,"fuse_main_real_versioned")!=NULL;
+    #else
+    int usable=dlsym(lib,"fuse_main_real")!=NULL;
+    #endif
+    usable=usable && dlsym(lib,"fuse_get_context")!=NULL;
+    dlclose(lib);
+    if (!usable) return 0;
+    int fd=open("/dev/fuse",O_RDWR|O_CLOEXEC);
+    if (fd<0) return 0;
+    close(fd);
+    return 1;
+}
+int myfm_archive_fuse(const char *mount, void *data, int control) {
+    void *lib=load_fuse();
     if (!lib) return -ENOSYS;
     #if FUSE_VERSION >= FUSE_MAKE_VERSION(3,17)
     int (*main_fn)(int, char **, const struct fuse_operations *, size_t, struct libfuse_version *, void *);

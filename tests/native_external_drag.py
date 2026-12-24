@@ -6,6 +6,8 @@ Creates its own X display, never uses an inherited graphical session.
 Run against the exact package binary via MYFM_GUI, in an isolated sandbox.
 """
 import ctypes
+import contextlib
+import shutil
 import ctypes.util
 import io
 import json
@@ -21,18 +23,46 @@ import zipfile
 root = pathlib.Path(__file__).resolve().parents[1]
 gui = pathlib.Path(os.environ.get("MYFM_GUI", root / "build/myfm")).resolve()
 xvfb = pathlib.Path(os.environ["MYFM_TEST_XVFB"]).resolve()
-(root / ".tmp").mkdir(exist_ok=True)
-with tempfile.TemporaryDirectory(prefix="native-drag-", dir=root / ".tmp") as tmp:
+stream_mode = os.environ.get("MYFM_TEST_STREAM_GUI") == "1"
+if stream_mode:
+    parent_ns = os.environ.get("MYFM_TEST_PARENT_MNT_NS")
+    assert parent_ns and parent_ns != os.readlink("/proc/self/ns/mnt"), "Private mount namespace required"
+    parent_pid_ns = os.environ.get("MYFM_TEST_PARENT_PID_NS")
+    assert parent_pid_ns and parent_pid_ns != os.readlink("/proc/self/ns/pid"), "Private PID namespace required"
+    with open("/proc/self/mountinfo") as info:
+        assert not any(any(part.startswith("shared:") for part in line.split(" - ", 1)[0].split()[6:])
+                       for line in info), "Shared mount propagation refused"
+base = pathlib.Path(os.environ.get("MYFM_TEST_STREAM_TMP", root / ".tmp")).resolve()
+base.mkdir(exist_ok=True)
+
+@contextlib.contextmanager
+def fixture_dir():
+    path = pathlib.Path(tempfile.mkdtemp(prefix="native-drag-", dir=base))
+    try:
+        yield path
+    finally:
+        # Only test-owned paths in the verified private namespace. Never
+        # recursively remove an active FUSE mount even on test failure.
+        active = [p for p in (path / "runtime").glob("myfm-stream-*/files") if os.path.ismount(p)]
+        for mount in active:
+            subprocess.run(["umount", "--", str(mount)], check=False, timeout=10)
+        if any(os.path.ismount(p) for p in active):
+            raise RuntimeError(f"Retained test directory with live private mount: {path}")
+        shutil.rmtree(path)
+
+with fixture_dir() as tmp:
     p = pathlib.Path(tmp)
     env = dict(os.environ)
     for name in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "QT_QPA_PLATFORMTHEME",
                  "QT_STYLE_OVERRIDE", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS"):
         env.pop(name, None)
-    env.update(QT_QPA_PLATFORM="xcb", MYFM_PRIVATE_DRAG_TEST="1", MYFM_TEST_DISABLE_STREAM_DRAG="1",
+    env.update(QT_QPA_PLATFORM="xcb", MYFM_PRIVATE_DRAG_TEST="1",
                MYFM_TEST_TRASH_HOME_ONLY="1", HOME=str(p / "home"),
                XDG_CONFIG_HOME=str(p / "config"), XDG_STATE_HOME=str(p / "state"),
                XDG_DATA_HOME=str(p / "data"), XDG_CACHE_HOME=str(p / "cache"),
                XDG_RUNTIME_DIR=str(p / "runtime"), TMPDIR=str(p / "private-temp"))
+    if stream_mode: env.pop("MYFM_TEST_DISABLE_STREAM_DRAG", None)
+    else: env["MYFM_TEST_DISABLE_STREAM_DRAG"] = "1"
     for name in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME",
                  "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "TMPDIR"):
         pathlib.Path(env[name]).mkdir(mode=0o700)
@@ -103,6 +133,11 @@ with tempfile.TemporaryDirectory(prefix="native-drag-", dir=root / ".tmp") as tm
             z.writestr("nested.zip", inner.getvalue())
         enc = lambda s: urllib.parse.quote(str(s), safe="")
         nested = "archive:/" + enc(outer) + "!/" + enc("nested.zip") + "!/"
+        if stream_mode:
+            # Streaming admission intentionally permits top-level ZIP only.
+            outer = p / "streamed.zip"
+            outer.write_bytes(inner.getvalue())
+            nested = "archive:/" + enc(outer) + "!/"
 
         for tag, location, selected, expected in (
             ("local", str(local), names, dict(zip(names, ("local one", "local two")))),
@@ -135,9 +170,21 @@ with tempfile.TemporaryDirectory(prefix="native-drag-", dir=root / ".tmp") as tm
                     assert {pathlib.Path(r["path"]).parent for r in records} == {local}
                     assert all((local / n).is_file() for n in names), "source files deleted"
                 else:
-                    assert pathlib.Path(records[0]["path"]).parent.parent == pathlib.Path(env["TMPDIR"])
+                    if stream_mode:
+                        mount = pathlib.Path(records[0]["path"]).parent
+                        assert mount.name == "files" and mount.parent.parent == pathlib.Path(env["XDG_RUNTIME_DIR"]), records
+                        assert os.path.ismount(mount), "streaming unexpectedly fell back to staging"
+                        assert all(pathlib.Path(r["path"]).parent == mount for r in records)
+                        assert not list(pathlib.Path(env["TMPDIR"]).glob("myfm-drag-*")), "streaming staged files"
+                    else:
+                        assert pathlib.Path(records[0]["path"]).parent.parent == pathlib.Path(env["TMPDIR"])
                     assert all(pathlib.Path(r["path"]).exists() for r in records), "lease released too early"
                     assert outer.is_file(), "source archive deleted"
+                    if stream_mode:
+                        # The receiver process has exited and closed all FDs.
+                        # Explicitly retire this exact synthetic mount rather
+                        # than waiting through the production idle lease.
+                        subprocess.run(["umount", "--", str(mount)], check=True, timeout=10)
                 stop(source)
             print(f"NATIVE_DND {tag} PASS exact multi-file copy URIs, receiver read after drop")
     finally:

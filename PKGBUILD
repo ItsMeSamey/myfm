@@ -26,11 +26,14 @@ check(){
  for t in ui_icon_theme ui_surface_palette ui_chrome_scale ui_sidebar_narrow core deletion_access properties icons devices device_actions archive archive_clipboard archive_extract_here archive_export_identity search search_session open_with usage usage_session usage_delete rename ui_bulk_preview ui_read_worker rename_record fileops_regression ui_cut_clipboard batch batch_undo progress progress_dirs undo undo_copy trash trash_browse trash_clipboard trash_state undo_trash mtp_uri mtp_protocol mtp_session ui_layout ui_archive ui_archive_clipboard ui_archive_extract ui_mtp_mock ui_interactions ui_dialog_size ui_usage_tabs ui_usage_navigation ui_clipboard ui_model ui_model_mixed model_navigation ui_session_writes ui_hidden ui_trash ui_trash_activation ui_trash_clipboard ui_places; do python "tests/$t.py"; done
  # Optional true cross-process XDND gate uses an explicitly supplied
  # isolated Xvfb and existing libXtst; no new runtime/build dependency.
- if [[ -n "${MYFM_TEST_XVFB:-}" ]]; then MYFM_GUI="$startdir/build/myfm" python tests/native_external_drag.py; fi
+ if [[ -n "${MYFM_TEST_XVFB:-}" ]]; then MYFM_TEST_STREAM_GUI=0 MYFM_GUI="$startdir/build/myfm" python tests/native_external_drag.py; fi
  # Explicit opt-in only. Refuse the mount test if an isolated mount namespace
  # cannot be created using existing permissions; ordinary checks never mount.
  if [[ "${MYFM_TEST_STREAM_MOUNT:-0}" == 1 ]]; then
-  MYFM_TEST_PARENT_MNT_NS="$(readlink /proc/self/ns/mnt)" unshare --mount --propagation private -- python tests/archive_stream_mount.py
+  MYFM_TEST_PARENT_MNT_NS="$(readlink /proc/self/ns/mnt)" MYFM_TEST_PARENT_PID_NS="$(readlink /proc/self/ns/pid)" unshare --user --map-root-user --mount --propagation private --pid --fork --kill-child -- python tests/archive_stream_mount.py
+  if [[ "${MYFM_TEST_STREAM_GUI:-0}" == 1 && -n "${MYFM_TEST_XVFB:-}" ]]; then
+   MYFM_TEST_PARENT_MNT_NS="$(readlink /proc/self/ns/mnt)" MYFM_TEST_PARENT_PID_NS="$(readlink /proc/self/ns/pid)" MYFM_GUI="$startdir/build/myfm" unshare --user --map-root-user --mount --propagation private --pid --fork --kill-child -- python tests/native_external_drag.py
+  fi
  fi
  rm -rf -- "$sandbox"
 }

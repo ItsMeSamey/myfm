@@ -122,6 +122,7 @@ fn index(
         return Err("Nested archive streaming requires bounded export".into());
     }
     let mut reader = source_reader(source, name, nested)?;
+    reader.require_stream_metadata = true;
     let mut declared = 0u64;
     let mut nodes = BTreeMap::from([("/".into(), dir())]);
     let mut names = 0;
@@ -552,6 +553,8 @@ extern "C" fn myfm_vfs_release(data: *mut c_void, handle: u64) -> i32 {
 unsafe extern "C" {
     fn myfm_archive_fuse(mount: *const c_char, state: *mut c_void, control: i32) -> i32;
     fn myfm_archive_fuse_cancel();
+    fn myfm_archive_fuse_accept();
+    fn myfm_archive_fuse_available() -> i32;
 }
 struct EmptyDir {
     path: PathBuf,
@@ -612,6 +615,9 @@ pub(super) fn mount(path: &Path, payload: &str, control: &Path) -> Result<(), St
     }
     let target = CString::new(path.as_os_str().as_bytes()).map_err(|_| "Invalid mount path")?;
     let socket = UnixStream::connect(control).map_err(|e| e.to_string())?;
+    if unsafe { myfm_archive_fuse_available() } == 0 {
+        return Err("Optional archive FUSE helper unavailable".into());
+    }
     // An abstract Unix socket is an automatically released process slot.
     // The limit covers accepted helpers even across MyFM restarts, without
     // a lock file, persistent index or a resident daemon.
@@ -657,6 +663,9 @@ pub(super) fn mount(path: &Path, payload: &str, control: &Path) -> Result<(), St
                         for &b in &bytes[..n] {
                             if b == b'A' {
                                 accepted = true;
+                                unsafe {
+                                    myfm_archive_fuse_accept();
+                                }
                             }
                             if b == b'C' {
                                 cancel = true;
@@ -787,6 +796,26 @@ mod tests {
             .write_all(b"changed")
             .unwrap();
         assert_eq!(mount.read(1, &mut output, 0), Err(-libc::ESTALE));
+    }
+    #[test]
+    fn encrypted_entry_never_advertised() {
+        // Synthetic one-member ZIP: local and central encryption flags are
+        // both set. Even before a decoder is opened it cannot be advertised.
+        let hex = "504b0304140001000000e471985dc241243503000000030000000400000066696c65616263504b01021403140001000000e471985dc2412435030000000300000004000000000000000000000080010000000066696c65504b0506000000000100010032000000250000000000";
+        let mut bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        fs::create_dir_all(".tmp").unwrap();
+        let stage = staging(Path::new(".tmp/vfs-encrypted")).unwrap();
+        let path = stage.0.join("fixture.zip");
+        fs::write(&path, &bytes).unwrap();
+        assert!(Mount::new(&payload(&path, "file", "file")).is_err());
+        bytes[6] = 0;
+        let central = bytes.windows(4).position(|b| b == b"PK\x01\x02").unwrap();
+        bytes[central + 8] = 0;
+        fs::write(&path, &bytes).unwrap();
+        assert!(Mount::new(&payload(&path, "file", "file")).is_ok());
     }
     #[test]
     fn duplicate_or_unsafe_entries_rejected() {
