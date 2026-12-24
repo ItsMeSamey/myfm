@@ -19,7 +19,7 @@ class FileGrid final : public QListView {
     QItemSelection previous;
     QPoint origin, clickOrigin;
     QElapsedTimer clickAge;
-    bool tracking=false, consumed=false, directArchiveDrop=false;
+    bool tracking=false, consumed=false, directArchiveDrop=false, leftPress=false, revoked=false;
     bool soleSelected(const QModelIndex&i)const{
         if(!i.isValid()||!selectionModel()->isSelected(i))return false;
         const auto selection=selectionModel()->selection();
@@ -32,7 +32,17 @@ public:
     static constexpr auto localMarker="application/x-myfm-local-drag";
     static constexpr auto archiveMarker="application/x-myfm-archive-copy";
     explicit FileGrid(QWidget *parent=nullptr):QListView(parent){}
-    bool heldDrag() const { return consumed && (QApplication::mouseButtons() & Qt::LeftButton); }
+    bool heldDrag() const { return consumed && !revoked && (QApplication::mouseButtons() & Qt::LeftButton); }
+    // Invalidate only this view's old press. Never let a delayed mouse move
+    // or release act on a different folder/model after route replacement.
+    // An already-running native QDrag owns its MIME data independently;
+    // revocation only prevents a not-yet-admitted asynchronous export.
+    void cancelRouteGesture() {
+        if(!leftPress&&!tracking&&!consumed&&state()!=QAbstractItemView::DragSelectingState){forgetClick();return;}
+        tracking=false;anchor=QPersistentModelIndex();previous.clear();forgetClick();
+        revoked=true;consumed=leftPress||consumed;setState(QAbstractItemView::NoState);
+        viewport()->update();
+    }
     void archiveCopiedDirectly(){directArchiveDrop=true;}
     bool archiveWasCopiedDirectly()const{return directArchiveDrop;}
     Qt::DropAction exportUrls(const QList<QUrl>&urls,bool archive,const QByteArray&archiveItems={}) {
@@ -63,7 +73,7 @@ protected:
     void mousePressEvent(QMouseEvent *event) override {
         if(event->button()==Qt::LeftButton){
             if(cancelPreparation)cancelPreparation();
-            consumed=false;tracking=false;previous.clear();anchor=QPersistentModelIndex();
+            consumed=false;tracking=false;revoked=false;leftPress=true;previous.clear();anchor=QPersistentModelIndex();
             const auto hit=indexAt(event->position().toPoint());
             clickIndex=QPersistentModelIndex();renameCandidate=QPersistentModelIndex();clickOrigin=event->position().toPoint();
             if(event->modifiers()==Qt::NoModifier&&hit.isValid()){
@@ -77,7 +87,10 @@ protected:
                    soleSelected(hit)&&
                    renameLabelHit&&renameLabelHit(hit,clickOrigin))renameCandidate=hit;
             }else forgetClick();
-            if(hit.isValid() && (model()->flags(hit)&Qt::ItemIsDragEnabled)){
+            // Shift/Ctrl at press belongs to native range/toggle selection,
+            // not an outbound drag. Modifiers pressed during an ordinary
+            // admitted drag still reach the internal drop receiver.
+            if(event->modifiers()==Qt::NoModifier&&hit.isValid() && (model()->flags(hit)&Qt::ItemIsDragEnabled)){
                 anchor=hit;origin=event->position().toPoint();tracking=true;
                 if(selectionModel()->isSelected(hit)&&event->modifiers()==Qt::NoModifier)
                     previous=selectionModel()->selection();
@@ -95,11 +108,12 @@ protected:
             if(event->buttons()&Qt::LeftButton){event->accept();return;}
             // Native QDrag may consume the physical release itself. Resume
             // hover immediately on the next unpressed move.
-            consumed=false;
+            consumed=false;revoked=false;leftPress=false;
             if(cancelPreparation)cancelPreparation();
         }
+        if(!(event->buttons()&Qt::LeftButton)){leftPress=false;tracking=false;previous.clear();anchor=QPersistentModelIndex();}
         if(tracking && (event->buttons()&Qt::LeftButton)){
-            if(!anchor.isValid()){tracking=false;return;}
+            if(!anchor.isValid()){cancelRouteGesture();event->accept();return;}
             if((event->position().toPoint()-origin).manhattanLength()<QApplication::startDragDistance()){
                 event->accept();return;
             }
@@ -117,7 +131,7 @@ protected:
     }
     void mouseReleaseEvent(QMouseEvent *event) override {
         if(event->button()==Qt::LeftButton){
-            tracking=false;anchor=QPersistentModelIndex();previous.clear();
+            leftPress=false;tracking=false;anchor=QPersistentModelIndex();previous.clear();revoked=false;
             if(std::exchange(consumed,false)){
                 forgetClick();
                 if(cancelPreparation)cancelPreparation();
@@ -136,11 +150,21 @@ protected:
         }
         forgetClick();QListView::mouseReleaseEvent(event);
     }
-    void focusOutEvent(QFocusEvent*event)override{forgetClick();QListView::focusOutEvent(event);}
+    void focusOutEvent(QFocusEvent*event)override{
+        // Native drag-out may legitimately transfer focus; do not revoke an
+        // admitted drag or its async preparation merely on focus change.
+        if(!consumed)cancelRouteGesture();else forgetClick();
+        QListView::focusOutEvent(event);
+    }
+    bool viewportEvent(QEvent*event)override{
+        if(event->type()==QEvent::Hide||(event->type()==QEvent::UngrabMouse&&!consumed))cancelRouteGesture();
+        return QListView::viewportEvent(event);
+    }
     void wheelEvent(QWheelEvent*event)override{forgetClick();QListView::wheelEvent(event);}
     void keyPressEvent(QKeyEvent *event) override {
         forgetClick();
         if(event->key()==Qt::Key_Escape&&consumed){
+            revoked=true;
             if(cancelPreparation)cancelPreparation();
             event->accept();return;
         }
