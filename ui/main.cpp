@@ -947,7 +947,7 @@ class Window:public QMainWindow{
    if(items.size()>64){showOperationError("Select at most 64 archive items per drag");return;}
   }
   if(items.isEmpty())return;
-  auto lease=DragLeases::instance()->begin();
+  auto lease=DragLeases::instance()->begin(core);
   if(!lease){showOperationError("Archive drag storage is busy or full; use Extract for large transfers");return;}
   auto owner=QPointer<Window>(this);auto source=QPointer<FileGrid>(grid);
   const auto original=path;const auto tab=activeTab;

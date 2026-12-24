@@ -8,7 +8,7 @@ use std::{
     io::{self, Write},
     os::unix::{
         ffi::OsStrExt,
-        fs::{DirBuilderExt, OpenOptionsExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
         io::AsRawFd,
     },
     path::{Path, PathBuf},
@@ -596,10 +596,17 @@ pub(crate) fn publish(from: &Path, to: &Path) -> Result<(), String> {
         Err(err.to_string())
     }
 }
-struct Stage(PathBuf);
+struct Stage(PathBuf, File);
 impl Drop for Stage {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        // Never recursively remove a replacement directory or mount reached
+        // through the original staging pathname. Keep data if the identity
+        // or mount boundary has changed since we created the scratch root.
+        let Ok(original)=self.1.metadata() else {return;};
+        let Ok(current)=fs::symlink_metadata(&self.0) else {return;};
+        if !current.is_dir()||(original.dev(),original.ino())!=(current.dev(),current.ino()){return;}
+        let expected=format!("{}:{}:{}:{}:{}:{}",current.dev(),current.ino(),current.ctime(),current.ctime_nsec(),current.size(),current.mode());
+        let _=crate::delete::remove_checked(&self.0,Some(&expected));
     }
 }
 fn resolved_dest(dest: &Path) -> Result<PathBuf, String> {
@@ -639,9 +646,11 @@ fn staging(dest: &Path) -> Result<Stage, String> {
         return Err(io::Error::last_os_error().to_string());
     }
     use std::os::unix::ffi::OsStringExt;
-    Ok(Stage(PathBuf::from(std::ffi::OsString::from_vec(
-        pattern[..pattern.len() - 1].to_vec(),
-    ))))
+    let path=PathBuf::from(std::ffi::OsString::from_vec(pattern[..pattern.len()-1].to_vec()));
+    let handle=OpenOptions::new().read(true)
+        .custom_flags(libc::O_PATH|libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC)
+        .open(&path).map_err(|e|e.to_string())?;
+    Ok(Stage(path,handle))
 }
 pub fn member(uri: &str, dest: &Path) -> Result<(), String> {
     member_limited(uri, dest, MAX_MEMBER_BYTES).map(|_| ())
@@ -761,6 +770,23 @@ pub fn export(uri: &str, dest: &Path, kind: &str, bytes: u64, nodes: usize) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stage_cleanup_preserves_replacement_inode(){
+        fs::create_dir_all(".tmp").unwrap();
+        let stage=staging(Path::new(".tmp/archive-stage-fixture")).unwrap();
+        let path=stage.0.clone();
+        let moved=path.with_extension("original");
+        fs::write(path.join("original"),b"keep").unwrap();
+        fs::rename(&path,&moved).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("replacement"),b"keep").unwrap();
+        drop(stage);
+        assert_eq!(fs::read(path.join("replacement")).unwrap(),b"keep");
+        assert_eq!(fs::read(moved.join("original")).unwrap(),b"keep");
+        crate::delete::remove(&path).unwrap();
+        crate::delete::remove(&moved).unwrap();
+    }
+
     #[test]
     fn budget_counts_skipped_headers() {
         // Two minimal USTAR regular headers. Start one below the bound;

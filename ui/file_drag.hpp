@@ -5,6 +5,9 @@
 #include <chrono>
 #include <memory>
 #include <utility>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 // QListView's static icon layout must still support a real native drag.
 // Blank-space presses remain entirely with QListView's native rubber-band.
@@ -95,8 +98,44 @@ protected:
 // while in use. No periodic timer, permanent cache, or unbounded extraction.
 struct DragLease {
     QTemporaryDir dir{QDir(QDir::tempPath()).filePath("myfm-drag-XXXXXX")};
+    QString core;
+    int root=-1;
+    bool cleanupAttempted=false;
     quint64 budget=0, used=0;
     int nodeBudget=0, nodes=0;
+    explicit DragLease(QString program):core(std::move(program)){
+        // Qt's recursive auto-removal can cross a receiver-created bind
+        // mount. Hold the original inode and delegate all removal to core.
+        dir.setAutoRemove(false);
+        if(dir.isValid())root=::open(QFile::encodeName(dir.path()).constData(),O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    }
+    QStringList cleanupArgs() const {
+        struct stat old{},now{};
+        if(root<0||::fstat(root,&old)!=0||::lstat(QFile::encodeName(dir.path()).constData(),&now)!=0
+           ||!S_ISDIR(now.st_mode)||old.st_dev!=now.st_dev||old.st_ino!=now.st_ino)return {};
+        const auto id=QString("%1:%2:%3:%4:%5:%6").arg(qulonglong(now.st_dev)).arg(qulonglong(now.st_ino))
+            .arg(qlonglong(now.st_ctim.tv_sec)).arg(qlonglong(now.st_ctim.tv_nsec)).arg(qulonglong(now.st_size)).arg(qulonglong(now.st_mode));
+        return {"batch","delete",QString::fromUtf8(QJsonDocument(QJsonArray{id}).toJson(QJsonDocument::Compact)),dir.path()};
+    }
+    bool cleanup(){
+        cleanupAttempted=true;
+        const auto args=cleanupArgs();if(args.isEmpty())return false;
+        QProcess process;process.setStandardOutputFile(QProcess::nullDevice());process.setStandardErrorFile(QProcess::nullDevice());
+        process.start(core,args);
+        if(!process.waitForFinished(30000)){process.kill();process.waitForFinished(2000);return false;}
+        return process.exitStatus()==QProcess::NormalExit&&process.exitCode()==0;
+    }
+    ~DragLease(){
+        // On app shutdown only, let the same unprivileged identity-checked
+        // cleanup finish asynchronously. Never retry a failed cleanup which
+        // may have encountered a mount; its directory is recoverable.
+        if(!cleanupAttempted){const auto args=cleanupArgs();if(!args.isEmpty()){
+            QProcess process;process.setProgram(core);process.setArguments(args);
+            process.setStandardOutputFile(QProcess::nullDevice());process.setStandardErrorFile(QProcess::nullDevice());
+            process.startDetached();
+        }}
+        if(root>=0)::close(root);
+    }
 };
 class DragLeases final : public QObject {
     QList<std::shared_ptr<DragLease>> retained;
@@ -115,7 +154,7 @@ class DragLeases final : public QObject {
             if(removed){cleaningBytes-=bytes;cleaningNodes-=nodes;--cleaningCount;}
         });
         watcher->setFuture(QtConcurrent::run([lease=std::move(lease)]()mutable{
-            const bool removed=lease->dir.remove();lease.reset();return removed;
+            const bool removed=lease->cleanup();lease.reset();return removed;
         }));
     }
 public:
@@ -127,13 +166,13 @@ public:
         return manager;
     }
     explicit DragLeases(QObject*parent):QObject(parent){}
-    std::shared_ptr<DragLease> begin(){
+    std::shared_ptr<DragLease> begin(const QString&core){
         if(preparing||retained.size()+cleaningCount>=8)return {};
         quint64 used=cleaningBytes;int nodes=cleaningNodes;
         for(const auto&lease:retained){used+=lease->used;nodes+=lease->nodes;}
         if(used>=quota||nodes>=nodeQuota)return {};
-        auto lease=std::make_shared<DragLease>();
-        if(!lease->dir.isValid())return {};
+        auto lease=std::make_shared<DragLease>(core);
+        if(!lease->dir.isValid()||lease->root<0)return {};
         lease->budget=quota-used;lease->nodeBudget=nodeQuota-nodes;
         preparing=true;return lease;
     }
