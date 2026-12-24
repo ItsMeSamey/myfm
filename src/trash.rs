@@ -121,10 +121,16 @@ fn items() -> Vec<Value> {
             let Ok(info_meta) = fs::symlink_metadata(entry.path()) else { continue; };
             if !info_meta.is_file() || info_meta.len() > 65536 { continue; }
             let info_id = browse_identity(&info_meta);
-            let Ok(info) = fs::read_to_string(entry.path()) else {
-                continue;
-            };
-            if !fs::symlink_metadata(entry.path()).is_ok_and(|m| browse_identity(&m)==info_id) { continue; }
+            use std::io::Read;
+            use std::os::unix::fs::OpenOptionsExt;
+            let Ok(mut handle)=fs::OpenOptions::new().read(true)
+                .custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK|libc::O_CLOEXEC)
+                .open(entry.path()) else {continue;};
+            if !handle.metadata().is_ok_and(|m|m.is_file()&&browse_identity(&m)==info_id){continue;}
+            let mut info=String::new();
+            if (&mut handle).take(65537).read_to_string(&mut info).is_err()||info.len()>65536 {continue;}
+            if !handle.metadata().is_ok_and(|m|browse_identity(&m)==info_id)
+                || !fs::symlink_metadata(entry.path()).is_ok_and(|m| browse_identity(&m)==info_id) { continue; }
             let mut original = None;
             let mut date = "";
             for line in info.lines() {
@@ -189,7 +195,10 @@ fn change_entry(op: &str, entry: &Value) -> Result<(), String> {
             return Err(io::Error::last_os_error().to_string());
         }
     } else {
-        crate::delete::remove(src)?;
+        crate::delete::remove_checked(src,entry["identity"].as_str())?;
+    }
+    if !fs::symlink_metadata(info).is_ok_and(|m|m.is_file()&&entry["info_identity"].as_str()==Some(browse_identity(&m).as_str())){
+        return Err("Trash metadata changed; not removed".into());
     }
     fs::remove_file(info).map_err(|e| e.to_string())
 }
