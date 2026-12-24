@@ -295,6 +295,11 @@ pub fn change(op: &str, file: &str) -> Result<(), String> {
 // before removing anything. The live Trash names may be reused by another
 // application while a dialog is open: never delete an object by name alone.
 fn checked_delete_entry(entry: &Value) -> Result<(), String> {
+    checked_delete_entry_after_detach(entry, || {})
+}
+// Boundary callback is monomorphized to a no-op in production; the private
+// unit test replaces metadata at this exact point without racing a thread.
+fn checked_delete_entry_after_detach(entry:&Value, after_detach:impl FnOnce()) -> Result<(),String> {
     use std::os::fd::AsRawFd;
     let stored=Path::new(entry["file"].as_str().ok_or("Invalid Trash item")?);
     let info=Path::new(entry["info"].as_str().ok_or("Invalid Trash metadata")?);
@@ -341,25 +346,25 @@ fn checked_delete_entry(entry: &Value) -> Result<(), String> {
     let payload=held_path(&stage).join("payload");let staged_info=held_path(&stage).join("info");
     let current_matches=|p:&Path,id:&str|fs::symlink_metadata(p).is_ok_and(|m|browse_identity(&m)==id);
     let detached_matches=|p:&Path,stamp|fs::symlink_metadata(p).is_ok_and(|m|detached_stamp(&m)==stamp);
-    // Recover without overwriting any newly created Trash entry. If the
-    // payload cannot be restored, never pair its metadata with a replacement.
-    let rollback=|reason:&str|->String{
-        if !fs::symlink_metadata(&payload).is_ok()||rename_noreplace(&payload,&source).is_err(){return format!("{reason}; remaining items retained for recovery at {}",recovery.display());}
-        if fs::symlink_metadata(&staged_info).is_ok()&&rename_noreplace(&staged_info,&source_info).is_err(){return format!("{reason}; Trash metadata retained for recovery at {}",recovery.display());}
-        format!("{reason}; remaining Trash entries returned without overwriting")
-    };
+    // After any detach, never publish a payload back beside live metadata:
+    // even a checked name can be replaced between verification and rename.
+    // Paired restoration is not atomic across files/ and info/. Preserve
+    // the private recovery stage, including any remaining partial payload,
+    // instead of associating an old payload with a different original path.
+    let retain=|reason:&str|format!("{reason}; remaining detached entries retained for recovery at {} (not automatically restored)",recovery.display());
     if !current_matches(&source,expected)||!current_matches(&source_info,expected_info){return Err("Trash item or metadata changed since confirmation; no deletion".into());}
     rename_noreplace(&source,&payload).map_err(|e|format!("Trash item retained: {e}"))?;
-    if !detached_matches(&payload,object_stamp)||!object.metadata().is_ok_and(|m|detached_stamp(&m)==object_stamp){return Err(rollback("Trash item changed during detach; no deletion"));}
-    if !current_matches(&source_info,expected_info){return Err(rollback("Trash metadata changed during detach; no deletion"));}
-    if let Err(e)=rename_noreplace(&source_info,&staged_info){return Err(rollback(&format!("Cannot detach Trash metadata: {e}")));}
-    if !detached_matches(&staged_info,info_stamp)||!metadata.metadata().is_ok_and(|m|detached_stamp(&m)==info_stamp)||!detached_matches(&payload,object_stamp){return Err(rollback("Trash item or metadata changed during detach; no deletion"));}
+    if !detached_matches(&payload,object_stamp)||!object.metadata().is_ok_and(|m|detached_stamp(&m)==object_stamp){return Err(retain("Trash item changed during detach; no deletion"));}
+    after_detach();
+    if !current_matches(&source_info,expected_info){return Err(retain("Trash metadata changed during detach; no deletion"));}
+    if let Err(e)=rename_noreplace(&source_info,&staged_info){return Err(retain(&format!("Cannot detach Trash metadata: {e}")));}
+    if !detached_matches(&staged_info,info_stamp)||!metadata.metadata().is_ok_and(|m|detached_stamp(&m)==info_stamp)||!detached_matches(&payload,object_stamp){return Err(retain("Trash item or metadata changed during detach; no deletion"));}
     // The root rename changes ctime. Check the exact detached inode again
     // when calling the existing descriptor-anchored, mount-guarded remover.
-    let staged_meta=fs::symlink_metadata(&payload).map_err(|e|rollback(&e.to_string()))?;
-    if detached_stamp(&staged_meta)!=object_stamp{return Err(rollback("Staged Trash item changed; no deletion"));}
+    let staged_meta=fs::symlink_metadata(&payload).map_err(|e|retain(&e.to_string()))?;
+    if detached_stamp(&staged_meta)!=object_stamp{return Err(retain("Staged Trash item changed; no deletion"));}
     let staged_identity=browse_identity(&staged_meta);
-    if let Err(e)=crate::delete::remove_checked(&payload,Some(&staged_identity)){return Err(rollback(&format!("Trash deletion incomplete: {e}")));}
+    if let Err(e)=crate::delete::remove_checked(&payload,Some(&staged_identity)){return Err(retain(&format!("Trash deletion incomplete: {e}")));}
     if !detached_matches(&staged_info,info_stamp){return Err(format!("Trash item deleted; metadata changed, retained for recovery at {}",recovery.display()));}
     let staged_meta=fs::symlink_metadata(&staged_info).map_err(|e|format!("Trash item deleted; metadata retained at {}: {e}",recovery.display()))?;
     if detached_stamp(&staged_meta)!=info_stamp{return Err(format!("Trash item deleted; changed metadata retained at {}",recovery.display()));}
@@ -948,5 +953,28 @@ mod checked_archive_trash_tests {
         assert!(checked_archive_trash_in(&a,&expected,candidates.clone()).is_err());assert_eq!(fs::read(&a).unwrap(),b"second");
         let (second,_)=checked_archive_trash_in(&a,&current,candidates).unwrap();assert_ne!(second,file);
         assert_eq!(fs::read(second).unwrap(),b"second");assert_eq!(fs::read(file).unwrap(),b"archive");
+    }
+}
+
+#[cfg(test)]
+mod checked_trash_delete_tests {
+    use super::*;
+    #[test]
+    fn trash_post_detach_metadata_replacement_never_republishes_payload(){
+        let work=std::env::current_dir().unwrap().join(".tmp");fs::create_dir_all(&work).unwrap();
+        let fixture=TransferStage::new(&work).unwrap();let trash=fixture.path.join("Trash");
+        let files=trash.join("files");let infos=trash.join("info");fs::create_dir(&trash).unwrap();fs::create_dir(&files).unwrap();fs::create_dir(&infos).unwrap();
+        let stored=files.join("owned");let info=infos.join("owned.trashinfo");let old_info=infos.join("original-held");
+        fs::write(&stored,b"reviewed payload").unwrap();fs::write(&info,b"reviewed origin").unwrap();
+        let entry=json!({"file":stored,"info":info,"identity":browse_identity(&fs::symlink_metadata(&stored).unwrap()),"info_identity":browse_identity(&fs::symlink_metadata(&info).unwrap())});
+        let error=checked_delete_entry_after_detach(&entry,||{
+            assert!(!stored.exists());
+            fs::rename(&info,&old_info).unwrap();fs::write(&info,b"replacement origin").unwrap();
+        }).unwrap_err();
+        assert!(!stored.exists(),"a detached payload must never be published next to replacement metadata");
+        assert_eq!(fs::read(&info).unwrap(),b"replacement origin");assert_eq!(fs::read(&old_info).unwrap(),b"reviewed origin");
+        let stages:Vec<_>=fs::read_dir(&trash).unwrap().map(|e|e.unwrap().path()).filter(|p|p.file_name().unwrap().to_string_lossy().starts_with(".myfm-delete-")).collect();
+        assert_eq!(stages.len(),1);assert_eq!(fs::read(stages[0].join("payload")).unwrap(),b"reviewed payload");
+        assert!(!stages[0].join("info").exists());assert!(error.contains("no deletion")&&error.contains(stages[0].to_str().unwrap()),"{error}");
     }
 }
