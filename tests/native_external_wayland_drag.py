@@ -130,24 +130,55 @@ try:
             assert len(fresh)<=1,(tag,fresh)
             return next(iter(fresh)) if fresh and readjson(ready) else None
         return proc,wait(active,f"{tag} mapped")
-    def point(window,ready,key):
-        def sample():
-            r=readjson(ready);w=windows().get(window)
-            if not r or not w:return None
-            x,y,width,height=w["rect"]
+    def geometry_sample(specs):
+        # Every global point is derived from one compositor snapshot and one
+        # readiness record per client. Individual queries can straddle a
+        # focus-induced tile rearrangement and mix different window origins.
+        snapshot=windows()
+        rects={ident:tuple(snapshot[ident]["rect"]) for ident,_,_ in specs if ident in snapshot}
+        if len(rects)!=len(specs) or set(snapshot)!=set(rects):return None
+        points={}
+        for ident,ready,keys in specs:
+            r=readjson(ready)
+            if not r:return None
+            x,y,width,height=rects[ident]
             if (width,height)!=(r["width"],r["height"]):return None
-            p=r.get(key)
-            if not p:return None
-            assert 0<=p[0]<width and 0<=p[1]<height,(r,w)
-            return x+p[0],y+p[1]
-        return wait(sample,f"stable point {ready.name}")
+            for key in keys:
+                p=r.get(key)
+                if not p:return None
+                assert 0<=p[0]<width and 0<=p[1]<height,(r,rects)
+                points[ident,key]=(x+p[0],y+p[1])
+        return rects,points
+
+    def assert_hit(rects,ident,p):
+        hits=[window for window,(x,y,w,h) in rects.items()
+              if x<=p[0]<x+w and y<=p[1]<y+h]
+        assert hits==[ident],("fixture hit-test ambiguity",ident,p,rects,hits)
+
+    def settled_geometry(specs):
+        last=None;since=None
+        def sample():
+            nonlocal last,since
+            now=time.monotonic();current=geometry_sample(specs)
+            if current is None or current!=last:
+                last=current;since=now
+                return None
+            # Do not rely on a single lucky stable frame after focus.
+            return current if now-since>=.30 else None
+        return wait(sample,"two-client atomic geometry settled")
     def move(p):ipc("pointer",x=p[0],y=p[1])
     def button(pressed):ipc("button",code=272,pressed=pressed)
     def key(code,pressed):ipc("key",code=code,pressed=pressed)
-    def drag(sx,tx,action,transit=None):
+    def drag(sx,tx,action,transit,rects,specs,source_id,target_id):
         mod=29 if action in ("copy","mixed") else 42 # evdev left Ctrl / Shift
         before=stats()["drags"]
+        def unchanged():
+            actual={ident:tuple(w["rect"]) for ident,w in windows().items()}
+            assert actual==rects,("fixture geometry drift; do not credit a product drop",rects,actual)
+        assert_hit(rects,source_id,sx);assert_hit(rects,target_id,tx)
+        if transit is not None:assert_hit(rects,target_id,transit)
         move(sx);time.sleep(.12)
+        unchanged()
         button(True)
         try:
             # Initiate without modifiers so MyFM treats the initial click
@@ -156,6 +187,7 @@ try:
             dx=24 if tx[0]>=sx[0] else -24
             move((sx[0]+dx,sx[1]))
             wait(lambda:(v if (v:=stats())["drags"]==before+1 and v["drag_active"] else None),"actual native drag start")
+            unchanged()
             key(mod,True)
             ox,oy=sx[0]+dx,sx[1]
             if transit is not None:
@@ -164,12 +196,27 @@ try:
                 assert transit!=tx
                 move(transit);time.sleep(.35)
                 assert stats()["drag_active"],"drag retired over invalid transit"
+                unchanged()
                 ox,oy=transit
             for i in range(1,13):
                 move((ox+(tx[0]-ox)*i//12,oy+(tx[1]-oy)*i//12))
                 time.sleep(.035)
             time.sleep(.55 if transit is not None else .30)
+            unchanged()
+            # Re-read the declared local target and hit-test the exact final
+            # pointer against the same fresh origin before actual release.
+            final=geometry_sample(specs)
+            assert final and final[0]==rects,("fixture geometry changed at release",rects,final)
+            receiver_keys=next(keys for ident,_,keys in specs if ident==target_id)
+            assert final[1][target_id,receiver_keys[0]]==tx,("fixture target moved before release",tx,final)
+            assert_hit(final[0],target_id,tx)
             button(False);time.sleep(.15)
+        except BaseException:
+            # A fixture geometry failure must never be credited as a drop;
+            # request normal native cancellation before releasing the button.
+            if stats()["drag_active"]:
+                key(1,True);key(1,False)
+            raise
         finally:
             button(False);key(mod,False)
         wait(lambda:not stats()["drag_active"],"native drag retirement")
@@ -213,11 +260,16 @@ try:
                 value.write_bytes(wire.encode("ascii"))
             extproc,extid=new_client([peer,root,peerready,result,value,
                 f"EXTERNAL_{tag}","receive" if outgoing else "send","move" if action=="fail-copy" else action],caseenv,f"{tag}-external",peerready)
-            ipc("focus",id=fmid if outgoing else extid)
-            a=point(fmid,fmready,"source" if outgoing else "target")
-            b=point(extid,peerready,"point")
-            transit=point(fmid,fmready,"transit") if recover else None
-            drag(a if outgoing else b,b if outgoing else a,action,transit)
+            source_id,target_id=(fmid,extid) if outgoing else (extid,fmid)
+            ipc("focus",id=source_id)
+            fmkey="source" if outgoing else "target"
+            specs=((fmid,fmready,(fmkey,"transit") if recover else (fmkey,)),
+                   (extid,peerready,("point",)))
+            rects,points=settled_geometry(specs)
+            a,b=points[fmid,fmkey],points[extid,"point"]
+            transit=points[fmid,"transit"] if recover else None
+            print(f"NATIVE_GEOMETRY {tag} {rects} source={a if outgoing else b} target={b if outgoing else a} transit={transit}",flush=True)
+            drag(a if outgoing else b,b if outgoing else a,action,transit,rects,specs,source_id,target_id)
             r=wait(lambda:readjson(result),f"{tag} external actual drop/drag-exec")
             # External transfers are deliberately copy-only at an async
             # boundary. Shift must not misreport success as Move, which
