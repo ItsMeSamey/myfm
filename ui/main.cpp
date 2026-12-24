@@ -1077,7 +1077,64 @@ class Window:public QMainWindow{
  }
  void activate(QModelIndex i){if(!stableRows()||!i.isValid())return;if(path==trashPath){previewTrash(i);return;}if(trashBrowsePath(path)){if(!model.safe(i.row()))return;const auto name=model.file(i.row()),child=trashBrowseChild(path,name);if(model.dir(i.row())&&!model.symlink(i.row()))navigate(child);else if(auto target=trashTarget(child))requestTrashPreview(target->root,target->relative,name,model.symlink(i.row()));return;}if(path.startsWith("mtp:/")){if(model.dir(i.row())){navigate(path+"/"+QString::number(model.object(i.row())));}else if(model.safe(i.row())){const auto bytes=model.fileSize(i.row());QStorageInfo storage(archiveFiles?archiveFiles->path():QDir::tempPath());if(bytes>8ull*1024*1024*1024||storage.isValid()&&storage.bytesAvailable()>=0&&bytes>quint64(storage.bytesAvailable())){showOperationError("File is too large for a private preview; use Copy to download it");return;}auto dest=temporaryArchiveFile(model.file(i.row()));if(dest.isEmpty())return;auto origin=path;auto uri=path.split('/').mid(0,4).join('/')+"/"+QString::number(model.object(i.row()));job({"mtp-get",uri,dest},[this,dest,origin](auto){if(archiveFile(dest)){archiveOrigins.insert(dest,origin);if(path==origin)navigate(archiveRoot(dest));else showOperationError("Archive downloaded; reopen it from the device to browse");}else job({"open",dest});});}return;}
  if(archivePath(path)){if(!model.safe(i.row()))return;const auto name=model.file(i.row());const auto child=archiveChild(path,name);if(model.dir(i.row()))navigate(child);else if(archiveFile(name))navigate(child+"!/");else {auto dest=temporaryArchiveFile(name);if(!dest.isEmpty())job({"archive-member",child,dest},[this,dest](auto){job({"open",dest});});}return;}if(!model.safe(i.row())){status->setText("Filename cannot be represented safely");return;}auto p=QDir(path).filePath(model.file(i.row()));if(model.dir(i.row()))navigate(p);else if(archiveFile(p))browseArchive(p);else job({"open",p});}
- void bulkRename(){auto paths=selection();if(paths.size()<2)return;auto*d=new QDialog(this);d->setAttribute(Qt::WA_DeleteOnClose);d->setWindowTitle("Bulk Rename");d->setObjectName("bulkRenameDialog");auto*l=new QVBoxLayout(d);auto*pattern=new QLineEdit("{name}-{n}");l->addWidget(new QLabel("Pattern: {name} = original name, {n} = sequence number"));l->addWidget(pattern);auto*preview=new QPlainTextEdit;ThinScrollStyle::install(preview);preview->setReadOnly(true);l->addWidget(preview);auto*buttons=new QDialogButtonBox(QDialogButtonBox::Apply|QDialogButtonBox::Cancel);l->addWidget(buttons);auto*apply=buttons->button(QDialogButtonBox::Apply);apply->setEnabled(false);auto*p=new QProcess(d);auto*timer=new QTimer(d);timer->setSingleShot(true);timer->setInterval(200);connect(pattern,&QLineEdit::textChanged,d,[=]{apply->setEnabled(false);timer->start();});connect(timer,&QTimer::timeout,d,[=,this]{if(p->state()!=QProcess::NotRunning){timer->start();return;}QStringList args{"bulk-rename-preview",pattern->text()};args+=paths;p->setProperty("pattern",pattern->text());p->start(core,args);});connect(p,&QProcess::finished,d,[=](int code,QProcess::ExitStatus){QString text;for(auto line:p->readAllStandardOutput().split('\n')){auto o=QJsonDocument::fromJson(line).object();if(!o.isEmpty())text+=QFileInfo(o["from"].toString()).fileName()+" → "+QFileInfo(o["to"].toString()).fileName()+"\n";}if(code)text=QString::fromUtf8(p->readAllStandardError());preview->setPlainText(text);apply->setEnabled(!code&&p->property("pattern").toString()==pattern->text());});connect(apply,&QPushButton::clicked,d,[=,this]{QStringList args{"bulk-rename",pattern->text()};args+=paths;job(args,[this](auto){refresh();});d->close();});connect(buttons,&QDialogButtonBox::rejected,d,&QDialog::close);timer->start();fitNaturalDialog(d,this,60,17);d->show();}
+ void bulkRename(QString previewProgram={}){
+  auto paths=selection();if(paths.size()<2)return;
+  if(previewProgram.isEmpty())previewProgram=core;
+  auto*d=new QDialog(this);d->setAttribute(Qt::WA_DeleteOnClose);d->setWindowTitle("Bulk Rename");d->setObjectName("bulkRenameDialog");
+  auto*l=new QVBoxLayout(d);auto*pattern=new QLineEdit("{name}-{n}");l->addWidget(new QLabel("Pattern: {name} = original name, {n} = sequence number"));l->addWidget(pattern);
+  auto*preview=new QPlainTextEdit;ThinScrollStyle::install(preview);preview->setReadOnly(true);l->addWidget(preview);
+  auto*buttons=new QDialogButtonBox(QDialogButtonBox::Apply|QDialogButtonBox::Cancel);l->addWidget(buttons);auto*apply=buttons->button(QDialogButtonBox::Apply);apply->setEnabled(false);
+  // Process lifetime is independent of the dialog. QProcess destruction can
+  // block waiting for a still-running child, even when the dialog uses DeleteOnClose.
+  auto*p=new QProcess(this);p->setObjectName("bulkRenameWorker");
+  auto*timer=new QTimer(d);timer->setObjectName("bulkRenameDebounce");timer->setSingleShot(true);timer->setInterval(200);
+  struct PreviewState{quint64 generation=1,running=0,approved=0;bool ready=false;};
+  auto state=std::make_shared<PreviewState>();
+  auto launch=[=]{
+   if(!state->ready||state->running||p->state()!=QProcess::NotRunning)return;
+   state->ready=false;state->running=state->generation;
+   QStringList args{"bulk-rename-preview",pattern->text()};args+=paths;
+   p->start(previewProgram,args);
+  };
+  auto settle=[=](bool success,QString text){
+   const auto generation=std::exchange(state->running,quint64(0));
+   if(generation&&generation==state->generation){
+    preview->setPlainText(text);state->approved=success?generation:0;apply->setEnabled(success);
+   }
+   // A debounce that expired while busy leaves one pending generation, not
+   // a timer polling the process. A newer edit can still revoke readiness.
+   launch();
+  };
+  connect(pattern,&QLineEdit::textChanged,d,[=]{
+   ++state->generation;state->approved=0;state->ready=false;apply->setEnabled(false);preview->setPlainText("Preparing preview…");timer->start();
+  });
+  connect(timer,&QTimer::timeout,d,[=]{state->ready=true;launch();});
+  connect(p,&QProcess::finished,d,[=](int code,QProcess::ExitStatus exit){
+   const auto output=p->readAllStandardOutput();const auto diagnostics=p->readAllStandardError();
+   bool success=code==0&&exit==QProcess::NormalExit;QStringList rows;auto lines=output.split('\n');
+   if(success)for(const auto&line:lines){if(line.isEmpty())continue;auto o=QJsonDocument::fromJson(line).object();
+    if(!o["from"].isString()||!o["to"].isString()){success=false;break;}
+    rows<<QFileInfo(o["from"].toString()).fileName()+" → "+QFileInfo(o["to"].toString()).fileName();
+   }
+   success=success&&rows.size()==paths.size();
+   settle(success,success?rows.join('\n'):diagnostics.isEmpty()?QStringLiteral("Could not prepare a complete rename preview."):QString::fromUtf8(diagnostics));
+  });
+  connect(p,&QProcess::errorOccurred,d,[=](QProcess::ProcessError e){if(e==QProcess::FailedToStart)settle(false,p->errorString());});
+  connect(apply,&QPushButton::clicked,d,[=,this]{
+   if(state->approved!=state->generation||state->running||!apply->isEnabled())return;
+   QStringList args{"bulk-rename",pattern->text()};args+=paths;job(args,[this](auto){refresh();});d->close();
+  });
+  connect(buttons,&QDialogButtonBox::rejected,d,&QDialog::close);
+  connect(d,&QDialog::finished,d,[=]{
+   timer->stop();p->disconnect(d);
+   if(p->state()==QProcess::NotRunning){p->deleteLater();return;}
+   connect(p,&QProcess::finished,p,&QObject::deleteLater);
+   connect(p,&QProcess::errorOccurred,p,[p](QProcess::ProcessError e){if(e==QProcess::FailedToStart)p->deleteLater();});
+   connect(p,&QProcess::started,p,[p]{p->kill();});p->kill();
+  });
+  preview->setPlainText("Preparing preview…");timer->start();fitNaturalDialog(d,this,60,17);d->show();
+ }
+
  QString temporaryArchiveFile(const QString&name){if(!archiveFiles)archiveFiles=std::make_unique<QTemporaryDir>();if(!archiveFiles->isValid()||name.isEmpty()||name=="."||name==".."||name.contains('/')){showOperationError("Cannot create private archive preview");return {};}QTemporaryDir folder(archiveFiles->filePath("member-XXXXXX"));if(!folder.isValid()){showOperationError("Cannot create private archive preview");return {};}folder.setAutoRemove(false);return folder.filePath(name);}
  void browseArchive(QString target){navigate(archivePath(target)?target+"!/":archiveRoot(target));}
  void extractArchive(QString source){auto outer=archiveOuter(source);if(outer.isEmpty())return;auto start=archiveOrigins.value(outer,QFileInfo(outer).absolutePath());if(!start.startsWith('/'))start=QDir::homePath();bool ok=false;auto dest=QInputDialog::getText(this,"Extract archive","New destination folder",QLineEdit::Normal,QDir(start).filePath(archiveLabel(source)),&ok);if(ok&&!dest.isEmpty())job({"archive-extract",source,QFileInfo(dest).absoluteFilePath()},[this](auto){refresh();});}
@@ -1455,6 +1512,12 @@ protected:
 public:
  void openWithFixture(const QStringList& files){openWith(files);}
  void openPropertiesFixture(const QString& file){showProperties(file);}
+ void bulkRenameFixture(const QString&program){
+  if(!path.startsWith('/')||!stableRows())return;
+  auto*selection=grid->selectionModel();selection->clearSelection();
+  for(int i=0;i<model.rowCount();++i){auto index=model.index(i,0);if(index.data().toString()=="example.txt"||index.data().toString()=="second.txt")selection->select(index,QItemSelectionModel::Select|QItemSelectionModel::Rows);}
+  bulkRename(program);
+ }
  void openDialogSizeFixtures(){if(!path.startsWith('/')||model.rowCount()<2)return;searchFiles();auto*selection=grid->selectionModel();selection->clearSelection();selection->select(model.index(0,0),QItemSelectionModel::Select|QItemSelectionModel::Rows);selection->select(model.index(1,0),QItemSelectionModel::Select|QItemSelectionModel::Rows);bulkRename();}
  void openUsage(QString p={},bool partitionOnly=false,bool replaceEmpty=false){if(shuttingDown)return;if(!replaceEmpty)saveTab();auto*panel=new UsagePanel(usageSession,views);panel->setWindowExposed(visualExposed);panel->setPartitionOnly(partitionOnly);panel->navigateRequested=[this,panel](QString target){if(activeUsage()==panel)navigate(target);};panel->locationResolved=[this,panel](QString previous,QString resolved){if(shuttingDown)return;if(activeUsage()==panel&&path==previous){path=resolved;pending=resolved;if(pos>=0&&pos<history.size()&&history[pos]==previous)history[pos]=resolved;updateLocation(resolved);updateUsageTab();}else for(auto&t:tabStates)if(t.usage==panel&&t.path==previous){t.path=resolved;if(t.pos>=0&&t.pos<t.history.size()&&t.history[t.pos]==previous)t.history[t.pos]=resolved;break;}};panel->chooseRequested=[this,panel]{if(activeUsage()!=panel)return;auto picked=QFileDialog::getExistingDirectory(this,"Choose Folder for Disk Usage",path.isEmpty()?QDir::homePath():path);if(!picked.isEmpty())navigate(picked);};panel->deleteRequested=[this](QStringList paths,bool permanent){deleteUsage(std::move(paths),permanent);};panel->openFileTabRequested=[this](QString target){addTab(target);};views->addWidget(panel);QSignalBlocker block(tabs);if(replaceEmpty&&tabStates.size()==1&&path.isEmpty()){tabs->removeTab(0);tabStates.clear();}TabState state;state.usage=panel;state.path=p;if(!p.isEmpty()){state.history={p};state.pos=0;}tabStates.append(state);activeTab=tabs->addTab(themed("view-statistics"),"Disk Usage");tabs->setCurrentIndex(activeTab);history=state.history;pos=state.pos;restoringTab=false;path.clear();pending.clear();if(p.isEmpty())showEmptyUsage(panel);else navigateUsage(p,false,false);}
  // Logical retirement precedes QWidget/QObject child destruction. Qt's
@@ -2332,6 +2395,41 @@ if(app.arguments().contains("--model-mixed-test"))QTimer::singleShot(1400,&w,[&]
   bool okay=m->rowCount()==5&&names==QSet<QString>{"a.txt","bb.txt","c.txt","dd.txt","e.txt"}&&kept&&*inserts>=2&&*removes>=2&&*resets==0;
   if(!okay)std::fprintf(stderr,"MIXED rows=%d inserts=%d removes=%d resets=%d kept=%d names=%s\n",m->rowCount(),*inserts,*removes,*resets,int(kept),names.values().join(",").toUtf8().constData());
   app.exit(okay?0:36);
+ });
+});
+if(app.arguments().contains("--bulk-preview-test")||app.arguments().contains("--bulk-preview-missing-test"))QTimer::singleShot(850,&w,[&]{
+ const bool missing=app.arguments().contains("--bulk-preview-missing-test");
+ w.bulkRenameFixture(qEnvironmentVariable("MYFM_TEST_BULK_PREVIEW"));
+ auto*d=w.findChild<QDialog*>("bulkRenameDialog");auto*p=w.findChild<QProcess*>("bulkRenameWorker");
+ if(!d||!p){app.exit(201);return;}
+ auto*q=d->findChild<QLineEdit*>();auto*view=d->findChild<QPlainTextEdit*>();auto*box=d->findChild<QDialogButtonBox*>();auto*debounce=d->findChild<QTimer*>("bulkRenameDebounce");
+ if(!q||!view||!box||!debounce){app.exit(202);return;}auto*apply=box->button(QDialogButtonBox::Apply);
+ QTimer::singleShot(7000,&w,[&]{app.exit(203);});
+ if(missing){
+  QObject::connect(p,&QProcess::errorOccurred,d,[&,d,p,view,apply](QProcess::ProcessError error){
+   if(error!=QProcess::FailedToStart||apply->isEnabled()||view->toPlainText().isEmpty()||view->toPlainText()=="Preparing preview…"){app.exit(204);return;}
+   QObject::connect(p,&QObject::destroyed,&w,[&]{fprintf(stderr,"BULK_PREVIEW failed start safely reaped\n");app.exit(0);});d->close();
+  });return;
+ }
+ auto phase=std::make_shared<int>(0),timeouts=std::make_shared<int>(0);
+ QObject::connect(debounce,&QTimer::timeout,d,[timeouts]{++*timeouts;});
+ QObject::connect(p,&QProcess::started,d,[&,d,p,q,view,apply,debounce,phase,timeouts]{
+  if(*phase==0){*phase=1;q->setText("latest-{n}");if(apply->isEnabled()){app.exit(205);return;}}
+  else if(*phase==3){
+   *phase=4;QPointer<QProcess> worker=p;auto reaped=std::make_shared<bool>(false),responsive=std::make_shared<bool>(false);
+   auto finish=[&,reaped,responsive]{if(*reaped&&*responsive){fprintf(stderr,"BULK_PREVIEW latest generation, no busy polling, nonblocking close/reap PASS\n");app.exit(0);}};
+   QObject::connect(p,&QObject::destroyed,&w,[reaped,finish]{*reaped=true;finish();});
+   d->close();if(!worker||worker->parent()!=&w){app.exit(206);return;}
+   QTimer::singleShot(0,&w,[responsive,finish]{*responsive=true;finish();});
+  }
+ });
+ QObject::connect(p,&QProcess::finished,d,[&,q,view,apply,debounce,phase,timeouts](int code,QProcess::ExitStatus status){
+  if(code||status!=QProcess::NormalExit){app.exit(207);return;}
+  if(*phase==1){if(apply->isEnabled()||view->toPlainText()!="Preparing preview…"||*timeouts!=2||debounce->isActive()){app.exit(208);return;}*phase=2;}
+  else if(*phase==2){
+   const auto text=view->toPlainText();if(!apply->isEnabled()||!text.contains("latest-1.txt")||!text.contains("latest-2.txt")||*timeouts!=2){app.exit(209);return;}
+   *phase=3;q->setText("busy-{n}");if(apply->isEnabled()){app.exit(210);return;}
+  }
  });
 });
 if(app.arguments().contains("--rename-ui-test"))QTimer::singleShot(1500,&w,[&]{
