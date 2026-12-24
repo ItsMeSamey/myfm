@@ -1,13 +1,21 @@
 # Standalone LDU Arch package
 
-From the root of the merged MyFM checkout:
+On Arch Linux x86_64, install the normal package-building prerequisites
+(`base-devel`, `git`, `rust`, `python` and `gzip`). The Rust compiler must be
+1.99 or newer. No Qt, MyFM installation or checkout of the former LDU
+repository is required.
 
 ```sh
-# Once on a connected build machine, if the locked Rust crates are not cached:
+git clone https://github.com/ItsMeSamey/myfm.git
+cd myfm
+# Populate the locked Rust dependency cache; the package builds offline.
 cargo fetch --locked --manifest-path ldu-tui/Cargo.toml
-cd packaging/aur/ldu
-makepkg
+# Build, run package checks, and install the resulting pacman package.
+(cd packaging/aur/ldu && makepkg --install)
+ldu --help
 ```
+
+Use `makepkg` without `--install` to build the package without installing it.
 
 The recipe produces `itsmesamey.ldu-0.1.0-1-x86_64.pkg.tar.zst`, with
 `/usr/bin/ldu` and the applicable licenses. It installs independently of
@@ -16,18 +24,27 @@ Build targets are private by default. A controlled checkout build may explicitly
 the old `ldu` or `ldu-bin` package from owning the same executable path; no
 automatic replacement or repository deletion is implied.
 
-To build only the terminal executable from source (no Qt toolchain):
+To build only the terminal executable from source, from the checkout root
+(no Qt toolchain):
 
 ```sh
 cargo build --locked --release -p ldu-tui --bin ldu
 ./target/release/ldu
 ```
 
+For a local user-only installation instead of a pacman package:
+`install -Dm755 target/release/ldu "$HOME/.local/bin/ldu"` (ensure that
+directory is in your PATH).
+
 The MyFM recipe at the repository root remains independent: it selects only
 its own Rust core and Qt UI model and does not install `ldu`.
 
 This is a checkout-local Arch recipe. A standalone AUR submission still needs
 a pinned merged-repository archive or release tag and source checksums before
-publication. Historical Homebrew and Nix recipes can be found in
-`packaging/ldu-notices/upstream-distribution/`; their old release artifacts
-do not verify the new implementation.
+publication. The former Homebrew tap, Nix flake install command, and
+download-and-run legacy installer are retired for this implementation. Do
+not use the old repositories or release binaries to install this version.
+Historical Homebrew and Nix recipes in
+`packaging/ldu-notices/upstream-distribution/` are references only. The new
+implementation's package supports Linux x86_64; other platforms have not
+been qualified.

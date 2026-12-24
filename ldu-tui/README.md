@@ -1,6 +1,6 @@
 # LDU terminal frontend
 
-The standalone `ldu` executable uses the same in-process bounded RAM usage scheduler as MyFM. It does not launch or require MyFM, Qt, or a separate indexing daemon. Source/behavior reference: SmallThingz/ldu commit `d8684d871d74732c719886518918d1cce617fb0e` (MIT; see `LICENSE-ldu`).
+The standalone `ldu` executable uses the same in-process bounded RAM usage scheduler as MyFM. It does not launch or require MyFM, Qt, or a separate indexing daemon. See the [standalone build and install instructions](../packaging/aur/ldu/README.md) for a fresh checkout of this repository. Source/behavior reference: SmallThingz/ldu commit `d8684d871d74732c719886518918d1cce617fb0e` (MIT; see `LICENSE-ldu`).
 
 ```
 ldu [PATH]

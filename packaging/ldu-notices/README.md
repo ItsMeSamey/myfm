@@ -12,3 +12,10 @@ source, toolchain and packaging. None of their binaries, checksums, signatures
 or Rust 1.99.0 runtime notice bundle represent this new implementation.
 A new source formula or flake must use the merged repository and separately
 validate its target platform, dependency graph, license notices and executable.
+
+The restored terminal input patches are carried in `vendor/crossterm` and
+`vendor/filedescriptor` from the same LDU source reference. Both upstream MIT
+license texts are retained beside their source and included in the selected
+standalone package's compressed third-party notice catalog. These paths are
+part of this checkout; the build does not obtain them from the prior LDU
+repository or a migration backup.
