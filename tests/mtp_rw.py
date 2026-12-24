@@ -36,7 +36,7 @@ def decode_rows(data):
 class Worker:
     serial = 0
 
-    def __init__(self, work, library, mode="normal"):
+    def __init__(self, work, library, mode="normal", extra_env=None):
         Worker.serial += 1
         self.home = work / f"session-{Worker.serial}"
         self.home.mkdir(mode=0o700)
@@ -49,7 +49,7 @@ class Worker:
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=dict(os.environ, LD_PRELOAD=str(library),
                      MYFM_MTP_RW_LOG=str(self.log), MYFM_MTP_RW_CONTROL=str(self.control),
-                     MYFM_MTP_RW_MODE=mode),
+                     MYFM_MTP_RW_MODE=mode, **(extra_env or {})),
         )
         try:
             assert self.read() == (0, 0, b"")
