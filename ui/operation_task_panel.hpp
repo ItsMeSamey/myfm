@@ -5,8 +5,48 @@
 #include <QtDBus/QDBusConnection>
 #include <QtDBus/QDBusMessage>
 #include <QtDBus/QDBusPendingCall>
+#include <QtDBus/QDBusPendingCallWatcher>
+#include <QtDBus/QDBusPendingReply>
 #include <functional>
 #include <limits>
+
+// MyFM's own foreground presence, shared by independently opened windows.
+// D-Bus owns the lease: disconnect removes it even on abnormal exit. Requests
+// are ordered on one connection; ReleaseName also cancels a queued request,
+// so a process which lost focus cannot later acquire a stale lease.
+class TaskNotificationFocus final:public QObject {
+ QDBusConnection bus_=QDBusConnection::sessionBus();
+ static QString name(){return QStringLiteral("io.github.ItsMeSamey.MyFM.Foreground");}
+ static QDBusMessage request(const QString&method){
+  return QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.DBus"),
+   QStringLiteral("/org/freedesktop/DBus"),QStringLiteral("org.freedesktop.DBus"),method);
+ }
+ void publish(Qt::ApplicationState state){
+  if(!bus_.isConnected())return;
+  const bool active=state==Qt::ApplicationActive;
+  auto message=request(active?QStringLiteral("RequestName"):QStringLiteral("ReleaseName"));
+  message<<name();if(active)message<<uint(0); // queue if previous owner has not released yet
+  bus_.asyncCall(message,2000);
+ }
+ explicit TaskNotificationFocus(QObject*parent):QObject(parent){
+  connect(qApp,&QGuiApplication::applicationStateChanged,this,[this](Qt::ApplicationState state){publish(state);});
+  publish(QGuiApplication::applicationState());
+ }
+public:
+ static TaskNotificationFocus& instance(){static auto*focus=new TaskNotificationFocus(qApp);return *focus;}
+ void ifBackground(std::function<void()> notify){
+  if(QGuiApplication::applicationState()==Qt::ApplicationActive)return;
+  if(!bus_.isConnected()){notify();return;}
+  auto message=request(QStringLiteral("NameHasOwner"));message<<name();
+  auto*watcher=new QDBusPendingCallWatcher(bus_.asyncCall(message,2000),this);
+  connect(watcher,&QDBusPendingCallWatcher::finished,this,[watcher,notify=std::move(notify)]{
+   const QDBusPendingReply<bool> reply=*watcher;watcher->deleteLater();
+   // If the session bus fails, retain the local-focus fallback. Never
+   // block the UI waiting for another process or a desktop service.
+   if(QGuiApplication::applicationState()!=Qt::ApplicationActive&&(reply.isError()||!reply.value()))notify();
+  });
+ }
+};
 
 // One window-wide operation entry point. No hidden progress widgets or idle
 // refresh timer: the toolbar badge follows registry changes, the popup is
@@ -147,15 +187,16 @@ private:
   QDBusConnection::sessionBus().asyncCall(message,2000);
  }
  void finished(const Task&t){
-  // Task registry's terminal callback is exactly once; task rows and inline
-  // errors are independent of desktop notifications. Sample native app focus
-  // at completion, including other windows and popups of this instance.
-  // Visibility alone is not focus (e.g. another app can cover this window).
-  if(QGuiApplication::applicationState()==Qt::ApplicationActive)return;
-  // Use generic status, never untrusted title/error paths in notification.
-  if(t.state==State::Completed)notify_(tr("File operation completed"),tr("Open MyFM Tasks for details."));
-  else if(t.state==State::Failed)notify_(tr("File operation failed"),tr("Open MyFM Tasks for details."));
-  else if(t.state==State::Cancelled)notify_(tr("File operation cancelled"),tr("Open MyFM Tasks for details."));
+  // Registry/task rows and inline errors are independent of desktop
+  // notifications. Only a background completion may reach the desktop.
+  QString summary;
+  if(t.state==State::Completed)summary=tr("File operation completed");
+  else if(t.state==State::Failed)summary=tr("File operation failed");
+  else if(t.state==State::Cancelled)summary=tr("File operation cancelled");
+  else return;
+  TaskNotificationFocus::instance().ifBackground([weak=QPointer<OperationTaskPanel>(this),summary]{
+   if(weak)weak->notify_(summary,tr("Open MyFM Tasks for details."));
+  });
  }
  void makeContents(){
   if(contents_)return;
@@ -301,6 +342,7 @@ public:
  OperationTaskPanel(OperationTasks*tasks,QToolBar*toolbar,IconResolver icon,Notify notify={},QObject*parent=nullptr)
   :QObject(parent?parent:toolbar),tasks_(tasks),icon_(std::move(icon)),notify_(notify?std::move(notify):Notify(nativeNotify)),
    button_(new Button(toolbar)),menu_(new QMenu(button_)){
+  TaskNotificationFocus::instance();
   button_->setObjectName(QStringLiteral("operationTasksButton"));button_->setAccessibleName(tr("Tasks"));button_->setToolTip(tr("Tasks"));button_->setAutoRaise(true);
   button_->setPopupMode(QToolButton::InstantPopup);menu_->setFont(button_->font());menu_->setObjectName(QStringLiteral("operationTasksMenu"));button_->setMenu(menu_);
   toolbar->addWidget(button_);refreshTheme(toolbar->iconSize());

@@ -6,9 +6,9 @@
 
 // Opt-in native-platform fixture. A separate peer process takes real
 // compositor focus; private stdin commands only complete synthetic tasks.
-static int focusNotificationsFixture(QApplication&app,bool peer){
+static int focusNotificationsFixture(QApplication&app,bool peer,bool secondInstance){
  QMainWindow primary,secondary;
- primary.setWindowTitle(peer?QStringLiteral("Task notification peer"):QStringLiteral("Task notification primary"));
+ primary.setWindowTitle(peer?QStringLiteral("Task notification peer"):secondInstance?QStringLiteral("Task notification other MyFM"):QStringLiteral("Task notification primary"));
  primary.resize(360,240);primary.show();
  if(peer)return app.exec();
  secondary.setWindowTitle(QStringLiteral("Task notification secondary"));secondary.resize(360,240);
@@ -31,8 +31,8 @@ static int focusNotificationsFixture(QApplication&app,bool peer){
    if(command=="show-secondary"){secondary.show();continue;}
    if(command=="state"){state();continue;}
    if(command=="quit"){app.quit();return;}
-   if(command!="foreground"&&command!="background"){app.exit(2);return;}
-   const bool focused=command=="foreground";const auto before=notifications.size();
+   if(command!="foreground"&&command!="background"&&command!="other-myfm"){app.exit(2);return;}
+   const bool focused=command=="foreground", expectNotifications=command=="background";const auto before=notifications.size();
    if((QGuiApplication::applicationState()==Qt::ApplicationActive)!=focused){app.exit(3);return;}
    const auto completed=tasks.begin("Delete",QStringLiteral("/private/fixture"),2,"items");
    tasks.progress(completed,1,2,"items");
@@ -46,13 +46,26 @@ static int focusNotificationsFixture(QApplication&app,bool peer){
    if(rows.size()<3||tasks.active()||
       rows.at(rows.size()-3).state!=OperationTasks::State::Completed||rows.at(rows.size()-3).done!=2||
       rows.at(rows.size()-2).state!=OperationTasks::State::Failed||rows.at(rows.size()-2).error!=QStringLiteral("Private inline error")||
-      rows.last().state!=OperationTasks::State::Cancelled||
-      notifications.size()!=before+(focused?0:3)){app.exit(5);return;}
-   if(!focused&&(!notifications.at(before).contains("completed")||!notifications.at(before+1).contains("failed")||
-      !notifications.at(before+2).contains("cancelled")||notifications.at(before).contains("/private/fixture")||
-      notifications.at(before+1).contains("Private inline error"))){app.exit(6);return;}
-   fprintf(stdout,"TASK_FOCUS_NOTIFY_PASS %s delta=%lld total=%lld\n",command.constData(),
-           static_cast<long long>(notifications.size()-before),static_cast<long long>(notifications.size()));fflush(stdout);
+      rows.last().state!=OperationTasks::State::Cancelled){app.exit(5);return;}
+   // Barrier on the same connection, after all three NameHasOwner calls.
+   // Test-only delay lets queued finished callbacks settle; no product timer.
+   input.setEnabled(false);
+   auto barrier=QDBusMessage::createMethodCall("org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","GetId");
+   auto*watcher=new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(barrier,2000),&primary);
+   QObject::connect(watcher,&QDBusPendingCallWatcher::finished,&primary,[&,watcher,before,command,expectNotifications]{
+    const QDBusPendingReply<QString> reply=*watcher;watcher->deleteLater();
+    if(reply.isError()){app.exit(7);return;}
+    QTimer::singleShot(100,&primary,[&,before,command,expectNotifications]{
+     if(notifications.size()!=before+(expectNotifications?3:0)){app.exit(5);return;}
+     if(expectNotifications&&(!notifications.at(before).contains("completed")||!notifications.at(before+1).contains("failed")||
+        !notifications.at(before+2).contains("cancelled")||notifications.at(before).contains("/private/fixture")||
+        notifications.at(before+1).contains("Private inline error"))){app.exit(6);return;}
+     fprintf(stdout,"TASK_FOCUS_NOTIFY_PASS %s delta=%lld total=%lld\n",command.constData(),
+             static_cast<long long>(notifications.size()-before),static_cast<long long>(notifications.size()));fflush(stdout);
+     input.setEnabled(true);
+    });
+   });
+   return;
   }
  });
  state();return app.exec();
@@ -62,9 +75,11 @@ static int focusNotificationsFixture(QApplication&app,bool peer){
 // sink. A harmless cat process captures control protocol bytes. No host
 // notification service, clipboard, device, or user filesystem access.
 int main(int argc,char**argv){
+ // Ordinary panel checks deliberately exercise the disconnected fallback.
+ bool focusFixture=false;for(int i=1;i<argc;++i)if(QByteArray(argv[i]).startsWith("--focus-"))focusFixture=true;
+ if(!focusFixture)qputenv("DBUS_SESSION_BUS_ADDRESS","unix:path=/dev/null/myfm-test-no-bus");
  QApplication app(argc,argv);
- if(app.arguments().contains("--focus-notifications")||app.arguments().contains("--focus-peer"))
-  return focusNotificationsFixture(app,app.arguments().contains("--focus-peer"));
+ if(focusFixture)return focusNotificationsFixture(app,app.arguments().contains("--focus-peer"),app.arguments().contains("--focus-other-myfm"));
  QMainWindow window;
  auto*toolbar=window.addToolBar("Navigation");
  OperationTasks tasks;

@@ -23,6 +23,21 @@ def run(root, panel, wm, weston, parent_pid_ns, parent_mnt_ns):
                    ("/dev/dri", "/dev/nvidiactl", "/dev/snd", "/dev/fuse", "/dev/bus/usb"))
     desktop = Desktop(root, wm, weston, parent_pid_ns, parent_mnt_ns, use_portal=False)
     try:
+        # Separate synthetic session bus, no host services or notification daemon.
+        address = f"unix:path={desktop.runtime}/task-focus-bus"
+        bus = desktop.launch(["dbus-daemon", "--session", "--nofork", "--address=" + address],
+                             desktop.env, "task-focus-bus")
+        wait(lambda: (desktop.runtime / "task-focus-bus").is_socket(), "private focus bus")
+        desktop.env["DBUS_SESSION_BUS_ADDRESS"] = address
+
+        def foreground_owner():
+            assert bus.poll() is None
+            result = subprocess.run(["busctl", "--address=" + address, "call", "org.freedesktop.DBus",
+                                     "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", "s",
+                                     "io.github.ItsMeSamey.MyFM.Foreground"],
+                                    text=True, capture_output=True, timeout=3)
+            return result.stdout.split('"')[1] if result.returncode == 0 else None
+
         log = root / "task-focus-owner.log"
         with log.open("wb") as output:
             owner = subprocess.Popen([panel, "--focus-notifications"], env=desktop.env,
@@ -43,6 +58,12 @@ def run(root, panel, wm, weston, parent_pid_ns, parent_mnt_ns):
         secondary = new_window({primary})
         peer = desktop.launch([panel, "--focus-peer"], desktop.env, "task-focus-peer")
         external = new_window({primary, secondary})
+        other_log = root / "task-focus-other.log"
+        with other_log.open("wb") as output:
+            other = subprocess.Popen([panel, "--focus-other-myfm"], env=desktop.env,
+                                     stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT)
+        desktop.procs.append(other)
+        other_window = new_window({primary, secondary, external})
 
         def focus_and_state(ident, state, title=""):
             expected = ("TASK_FOCUS_STATE " + state + (" " + title if title else "")).rstrip()
@@ -71,15 +92,22 @@ def run(root, panel, wm, weston, parent_pid_ns, parent_mnt_ns):
             print(expected, flush=True)
 
         focus_and_state(primary, "active", "Task notification primary")
+        owner_name = wait(foreground_owner, "first MyFM foreground lease")
         complete("foreground", 0, 0)
         # The task panel belongs to primary; focus another window in the same
         # application and prove it still suppresses completion notifications.
         focus_and_state(secondary, "active", "Task notification secondary")
         complete("foreground", 0, 0)
         assert peer.poll() is None
+        focus_and_state(other_window, "inactive")
+        wait(lambda: (name := foreground_owner()) and name != owner_name,
+             "independent MyFM foreground lease")
+        complete("other-myfm", 0, 0)
         focus_and_state(external, "inactive")
+        wait(lambda: foreground_owner() is None, "foreground lease released")
         complete("background", 3, 3)
         focus_and_state(primary, "active", "Task notification primary")
+        wait(lambda: foreground_owner() == owner_name, "original foreground lease reacquired")
         complete("foreground", 0, 3)
         send("quit")
         assert owner.wait(timeout=5) == 0
