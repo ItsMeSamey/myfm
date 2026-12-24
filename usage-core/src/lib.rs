@@ -2760,7 +2760,7 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::ffi::OsStringExt;
+    use std::os::{fd::AsRawFd, unix::ffi::OsStringExt};
 
     struct Fixture(PathBuf);
     impl Fixture {
