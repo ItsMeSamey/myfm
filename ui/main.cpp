@@ -2266,6 +2266,56 @@ protected:
  const bool move=!e->mimeData()->hasFormat(FileGrid::archiveMarker)&&(e->proposedAction()==Qt::MoveAction||(localSource&&e->modifiers().testFlag(Qt::ShiftModifier)));
  batch(move?"move":"copy",dest,paths);e->acceptProposedAction();return true;}}}if(side&&obj==side->viewport()&&event->type()==QEvent::MouseButtonRelease){auto*m=static_cast<QMouseEvent*>(event);auto i=side->indexAt(m->position().toPoint());if(m->button()==Qt::LeftButton&&DeviceDelegate::ejectable(i)&&sidebarDelegate->ejectRect(side->visualRect(i),side->layoutDirection()).contains(m->position().toPoint())){auto d=i.data(Qt::UserRole+1).toString();job({"unmount",d},[this](auto){devices();});return true;}}return QMainWindow::eventFilter(obj,event);}
 public:
+ // Geometry-only setup for the isolated compositor fixture. All actual
+ // drag admission, motion, MIME negotiation and drops use real input events.
+ void privateNativeDragPointsFixture(){
+  const auto plan=QJsonDocument::fromJson(qgetenv("MYFM_PRIVATE_DND_PLAN")).object();
+  const auto ready=plan["ready"].toString(),kind=plan["kind"].toString(),destination=plan["destination"].toString(),label=plan["label"].toString();
+  const auto names=plan["names"].toArray();const auto initial=QCoreApplication::arguments().value(1);
+  const auto tag=plan["tag"].toString();
+  const auto originalTab=activeTab;auto phase=std::make_shared<int>(0);auto selected=std::make_shared<bool>(false);
+  auto*timer=new QTimer(this);timer->setInterval(50);auto ticks=std::make_shared<int>(0);
+  connect(timer,&QTimer::timeout,this,[=,this]{
+   if(++*ticks>600){qApp->exit(89);return;}
+   if(!stableRows()||!view||!view->isVisible()||(path.startsWith("mtp:/")&&!mtpListed()))return;
+   if(kind=="tab"&&*phase==0){*phase=1;addTab(destination);return;}
+   if(kind=="tab"&&*phase==1){if(path!=destination)return;*phase=2;tabs->setCurrentIndex(originalTab);return;}
+   if(!initial.startsWith("mtp:/")&&path!=initial)return;
+   if(initial.startsWith("mtp:/")&&path!=initial){
+    // MTP mount navigation only admits a connected endpoint; traverse
+    // its real listing in order rather than skipping to an unverified ID.
+    if(!initial.startsWith(path+"/"))return;
+    const auto next=path+"/"+initial.mid(path.size()+1).section('/',0,0);
+    bool found=false;for(int i=0;i<model.rowCount();++i){if(mtpChildFolder(i)==next){found=true;break;}}
+    if(found)navigate(next);return;
+   }
+   if(windowTitle()!=tag)setWindowTitle(tag);
+   QPoint source,target;bool hasSource=false,hasTarget=false;
+   if(!names.isEmpty()){
+    QModelIndexList chosen;for(const auto&name:names){auto matches=view->model()->match(view->model()->index(0,0),Qt::DisplayRole,name.toString(),1,Qt::MatchExactly);if(matches.isEmpty())return;chosen<<matches.first();}
+    const auto hit=chosen.first();if(!*selected){view->setFocus();view->selectionModel()->setCurrentIndex(hit,QItemSelectionModel::ClearAndSelect);for(auto i:chosen)view->selectionModel()->select(i,QItemSelectionModel::Select);view->scrollTo(hit);*selected=true;}
+    const auto rect=view->visualRect(hit);if(!rect.isValid()||!view->viewport()->rect().contains(rect.center()))return;
+    source=view->viewport()->mapTo(this,rect.center());hasSource=true;
+   }
+   if(kind=="folder"){
+    auto matches=view->model()->match(view->model()->index(0,0),Qt::DisplayRole,label,1,Qt::MatchExactly);if(matches.isEmpty())return;
+    const auto rect=view->visualRect(matches.first());if(!rect.isValid()||!view->viewport()->rect().contains(rect.center()))return;
+    target=view->viewport()->mapTo(this,rect.center());hasTarget=true;
+   }else if(kind=="blank"){
+    auto*vp=view->viewport();for(int y=vp->height()-12;y>10&&!hasTarget;y-=23)for(int x=vp->width()-12;x>10;x-=23){const QPoint p(x,y);if(!view->indexAt(p).isValid()){target=vp->mapTo(this,p);hasTarget=true;break;}}
+   }else if(kind=="sidebar"){
+    for(QTreeWidgetItemIterator it(side);*it;++it){auto*i=*it;if(i->data(0,Qt::UserRole).toString()!=destination)continue;
+     const auto rect=side->visualItemRect(i);if(!rect.isValid()||!side->viewport()->rect().contains(rect.center()))return;target=side->viewport()->mapTo(this,rect.center());hasTarget=true;break;}
+   }else if(kind=="tab"&&*phase==2){
+    for(int i=0;i<tabStates.size();++i){if(i==activeTab||tabStates[i].path!=destination)continue;const auto rect=tabs->tabRect(i);if(!rect.isValid())return;target=tabs->mapTo(this,rect.center());hasTarget=true;break;}
+   }
+   if((!names.isEmpty()&&!hasSource)||(kind!="source"&&!hasTarget))return;
+   QJsonObject result{{"width",width()},{"height",height()},{"title",tag},{"source",hasSource?QJsonArray{source.x(),source.y()}:QJsonArray{}},{"target",hasTarget?QJsonArray{target.x(),target.y()}:QJsonArray{}}};
+   const auto data=QJsonDocument(result).toJson(QJsonDocument::Compact);
+   QFile before(ready);if(before.open(QIODevice::ReadOnly)&&before.readAll()==data)return;
+   QSaveFile out(ready);if(!out.open(QIODevice::WriteOnly)||out.write(data)!=data.size()||!out.commit()){qApp->exit(90);return;}
+  });timer->start();
+ }
  // This fixture is only admitted in a copied synthetic installation with
  // a mock worker alongside it. Never use a connected phone for these writes.
  int mtpFailedNavigationFixture(){
@@ -2789,6 +2839,15 @@ if(app.arguments().contains("--mtp-rw-ui-test")||app.arguments().contains("--mtp
  // immediately starts device enumeration. The fixture uses a script.
  if(root.isEmpty()||scratch.isEmpty()||!scratch.startsWith(root+"/")||QFileInfo(root+"/lib/myfm/myfm-core").exists()||QFileInfo(mock.fileName()).canonicalFilePath()!=mock.fileName()||!mock.open(QIODevice::ReadOnly)||mock.read(2)!="#!")return 320;
 }
+if(app.arguments().contains("--dnd-points-test")){
+ const auto root=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath();
+ const auto fixture=QDir(qEnvironmentVariable("MYFM_PRIVATE_DND_ROOT")).canonicalPath();
+ const auto plan=QJsonDocument::fromJson(qgetenv("MYFM_PRIVATE_DND_PLAN")).object();
+ QFile mock(root+"/target/release/myfm-core");
+ if(qEnvironmentVariable("MYFM_PRIVATE_DRAG_TEST")!="1"||fixture.isEmpty()||root.isEmpty()||!root.startsWith(fixture+"/")||
+    QFileInfo(root+"/lib/myfm/myfm-core").exists()||QFileInfo(mock.fileName()).canonicalFilePath()!=mock.fileName()||
+    !mock.open(QIODevice::ReadOnly)||mock.read(2)!="#!"||!QFileInfo(plan["ready"].toString()).absolutePath().startsWith(fixture+"/"))return 91;
+}
 Window w;
 if(app.arguments().contains("--external-drag-ui-test")){
  if(qEnvironmentVariable("MYFM_PRIVATE_DRAG_TEST")!="1"||app.platformName()!="xcb")return 87;
@@ -2828,6 +2887,7 @@ if(app.arguments().contains("--system-palette-test"))QTimer::singleShot(400,&w,[
  if(!verify(true)){app.exit(257);return;}
  fprintf(stderr,"SYSTEM_PALETTE PASS generic fallback dark/light, palette-matched Breeze icons, atomic replacement, removal/recreation\n");app.exit(0);
 });
+if(app.arguments().contains("--dnd-points-test"))w.privateNativeDragPointsFixture();
 if(app.arguments().contains("--external-drag-ui-test")){
  auto*timer=new QTimer(&w);timer->setInterval(50);auto ticks=std::make_shared<int>(0);
  QObject::connect(timer,&QTimer::timeout,&w,[&,timer,ticks]{

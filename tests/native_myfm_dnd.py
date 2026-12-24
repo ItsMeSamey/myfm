@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Actual MyFM native Wayland drag/drop via an isolated MyWM compositor.
+
+Uses the compositor's existing pointer/button IPC on a private nested
+session only. The GUI hook reports coordinates/setup; no synthesized Qt
+drop events, no direct operation callbacks, no discovered host device.
+Expects exact packaged binaries and an existing Weston/bwrap.
+"""
+import argparse
+import json
+import os
+import pathlib
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import zipfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+WORKER = ROOT / "tests/fixtures/mtp_rw_ui_worker.py"
+
+
+def wait(predicate, label, timeout=12):
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        result = predicate()
+        if result:
+            return result
+        time.sleep(.04)
+    raise AssertionError("Timed out: " + label)
+
+
+class Desktop:
+    def __init__(self, root, wm, weston_prefix):
+        self.root = root
+        self.procs = []
+        self.runtime = root / "runtime"
+        home = root / "wm-home"
+        for p in (self.runtime, home, root/"config", root/"cache", root/"state", root/"data"):
+            p.mkdir(mode=0o700)
+        self.env = dict(os.environ, HOME=str(home), XDG_RUNTIME_DIR=str(self.runtime),
+                        XDG_CONFIG_HOME=str(root/"config"), XDG_CACHE_HOME=str(root/"cache"),
+                        XDG_STATE_HOME=str(root/"state"), XDG_DATA_HOME=str(root/"data"),
+                        DBUS_SESSION_BUS_ADDRESS=f"unix:path={self.runtime}/no-session",
+                        DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={self.runtime}/no-system",
+                        LIBGL_ALWAYS_SOFTWARE="1", LP_NUM_THREADS="1",
+                        __EGL_VENDOR_LIBRARY_FILENAMES="/usr/share/glvnd/egl_vendor.d/50_mesa.json")
+        for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "QT_QPA_PLATFORMTHEME",
+                    "QT_STYLE_OVERRIDE", "QT_SCALE_FACTOR", "QT_SCREEN_SCALE_FACTORS", "XAUTHORITY"):
+            self.env.pop(key, None)
+        weston_env = dict(self.env)
+        if weston_prefix:
+            base = pathlib.Path(weston_prefix)
+            backend = next((base/"lib").rglob("headless-backend.so"))
+            modules = backend.parent
+            weston_bin = base/"bin/weston"
+            weston_env.update(
+                LD_LIBRARY_PATH=f"{base}/lib:{base}/lib/weston",
+                WESTON_MODULE_MAP=f"headless-backend.so={backend};pixman-renderer.so={modules}/pixman-renderer.so;kiosk-shell.so={base}/lib/weston/kiosk-shell.so")
+        else:
+            weston_bin = shutil.which("weston")
+        assert weston_bin
+        self.launch([weston_bin,"--backend=headless","--renderer=pixman","--shell=kiosk",
+                     "--socket=dnd-parent","--width=1600","--height=900","--no-config","--idle-time=0",
+                     f"--log={root}/weston.log"],weston_env,"weston-start")
+        wait(lambda:(self.runtime/"dnd-parent").is_socket(),"private Weston socket")
+        self.launch([wm],dict(self.env,WAYLAND_DISPLAY="dnd-parent"),"mywm")
+        def ctl_ready():
+            m = re.search(r"mywm nested socket: ([^\s]+)",(root/"mywm.log").read_text(errors="replace"))
+            return m.group(1) if m and (self.runtime/f"mywm-{m.group(1)}.ctl").is_socket() else None
+        display = wait(ctl_ready,"private MyWM socket")
+        self.ctl = self.runtime/f"mywm-{display}.ctl"
+        self.env.update(WAYLAND_DISPLAY=display,QT_QPA_PLATFORM="wayland",
+                        QT_WAYLAND_DISABLE_WINDOWDECORATION="1")
+
+    def launch(self, args, env, tag):
+        with (self.root/(tag+".log")).open("wb") as log:
+            proc = subprocess.Popen(args,env=env,stdout=log,stderr=subprocess.STDOUT)
+        self.procs.append(proc)
+        return proc
+
+    def ipc(self, action, **args):
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
+            s.settimeout(3)
+            s.connect(str(self.ctl))
+            s.sendall(json.dumps(dict(action=action,**args)).encode()+b"\n")
+            reply=json.loads(s.makefile().readline())
+        assert reply["ok"],reply
+        return reply["result"]
+
+    def windows(self):
+        return {w["id"]:w for w in self.ipc("windows") if w["rect"]}
+
+    def client(self, binary, location, env, plan):
+        old = set(self.windows())
+        ready = pathlib.Path(plan["ready"])
+        proc = self.launch([binary, location, "--dnd-points-test"],
+                           dict(env,MYFM_PRIVATE_DND_PLAN=json.dumps(plan)),plan["tag"])
+        ident = wait(lambda:next(iter(set(self.windows())-old),None),"actual client Wayland surface")
+        wait(lambda:ready.exists() and proc.poll() is None,"client points "+plan["tag"])
+        return proc,ident,ready
+
+    def geometry(self, client, point):
+        proc,ident,ready=client
+        def aligned():
+            assert proc.poll() is None,(proc.returncode,ready)
+            w=self.windows().get(ident)
+            if not w or not ready.exists():return None
+            p=json.loads(ready.read_text())
+            x,y,width,height=w["rect"]
+            # Use no client-side decoration; ensure local QWidget size
+            # agrees with compositor geometry before interpreting points.
+            if (width,height)!=(p["width"],p["height"]):return None
+            if not p[point]:return None
+            px,py=p[point]
+            assert 0<=px<width and 0<=py<height,(w,p)
+            return x+px,y+py
+        return wait(aligned,f"matching compositor/client geometry: {ready.name}")
+
+    def drag(self, source, receiver, *, shift=False, ctrl=False, cancel=False, settle=.7):
+        self.ipc("focus",id=source[1])
+        sx,sy=self.geometry(source,"source")
+        tx,ty=self.geometry(receiver,"target")
+        assert (sx,sy)!=(tx,ty)
+        self.ipc("pointer",x=sx,y=sy)
+        time.sleep(.10)
+        self.ipc("button",code=272,pressed=True)
+        modifier=42 if shift else 29 if ctrl else None
+        try:
+            dx = 25 if tx>=sx else -25
+            self.ipc("pointer",x=sx+dx,y=sy)
+            time.sleep(settle)
+            if modifier:self.ipc("key",code=modifier,pressed=True)
+            for i in range(1,13):
+                self.ipc("pointer",x=sx+dx+(tx-sx-dx)*i//12,y=sy+(ty-sy)*i//12)
+                time.sleep(.025)
+            time.sleep(.55)
+            if cancel:
+                self.ipc("key",code=1,pressed=True)
+                self.ipc("key",code=1,pressed=False)
+        finally:
+            self.ipc("button",code=272,pressed=False)
+            if modifier:self.ipc("key",code=modifier,pressed=False)
+
+    def stop(self, *clients):
+        for entry in clients:
+            proc=entry[0]
+            if proc.poll() is None:
+                proc.terminate()
+                try:proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:proc.kill();proc.wait()
+        wait(lambda:not self.windows(),"all fixture surfaces retired")
+
+    def close(self):
+        for proc in reversed(self.procs):
+            if proc.poll() is None:
+                proc.terminate()
+                try:proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:proc.kill();proc.wait()
+
+
+def run_cases(root, gui, core, wm, weston, cases):
+    install=root/"install"
+    (install/"build").mkdir(parents=True)
+    (install/"target/release").mkdir(parents=True)
+    (install/".tmp").mkdir()
+    exe=install/"build/myfm"
+    subprocess.run(["cp","--reflink=auto",gui,exe],check=True)
+    fake=install/"target/release/myfm-core"
+    fake.write_text("#!"+sys.executable+"\n"+'''import os,runpy,sys
+a=sys.argv[1:]
+if a==["devices"]:print("[]");sys.exit(0)
+if os.environ.get("MYFM_DND_MTP")=="1":
+    runpy.run_path(os.environ["MYFM_DND_MTP_WORKER"],run_name="__main__")
+    sys.exit(0)
+if a==["mtp-detect"]:print("[]");sys.exit(0)
+if a and (a[0].startswith("mtp-") or a[0] in ("open","open-with") or (a[0]=="scan" and len(a)>1 and a[1].startswith("mtp:/"))):sys.exit(92)
+real=os.environ["MYFM_MTP_RW_REAL_CORE"]
+os.execv(real,[real,*a])
+''')
+    fake.chmod(0o700)
+    d=Desktop(root,wm,weston)
+    def client_env(case,sub,mtp=False):
+        p=case/sub
+        p.mkdir()
+        env=dict(d.env,MYFM_PRIVATE_DRAG_TEST="1",MYFM_PRIVATE_DND_ROOT=str(root),
+                 MYFM_TEST_TRASH_HOME_ONLY="1",MYFM_TEST_DISABLE_STREAM_DRAG="1",
+                 MYFM_MTP_RW_REAL_CORE=str(core),MYFM_DND_MTP_WORKER=str(WORKER),
+                 MYFM_DND_MTP="1" if mtp else "0",MYFM_MTP_RW_TEST_DIR=str(case),
+                 MYFM_MTP_RW_AUDIT=str(case/"mtp-audit.jsonl"))
+        for key,name in (("HOME","home"),("XDG_CONFIG_HOME","config"),("XDG_DATA_HOME","data"),
+                         ("XDG_CACHE_HOME","cache"),("XDG_STATE_HOME","state"),("TMPDIR","tmp")):
+            target=p/name;target.mkdir(mode=0o700);env[key]=str(target)
+        return env
+    def launch(case, location, env, sub, kind, names=(), destination="", label=""):
+        tag=case.name+"-"+sub
+        return d.client(exe, str(location), env, dict(ready=str(case/(sub+".json")),kind=kind,
+                           tag=tag,names=list(names),destination=str(destination),label=label))
+    def file(path, data):
+        path.write_bytes(data);return path
+    def contents(path,data):
+        return path.is_file() and path.read_bytes()==data
+    try:
+        for name in cases:
+            case=root/name;case.mkdir()
+            local=case/"local";local.mkdir()
+            data=b"native drop exact bytes"
+            src=file(local/"drag source.txt",data)
+            if name=="local-folder":
+                dest=local/"destination";dest.mkdir()
+                env=client_env(case,"app")
+                a=launch(case,local,env,"app","folder",[src.name],label=dest.name)
+                d.drag(a,a)
+                wait(lambda:contents(dest/src.name,data),"local folder drop")
+                assert src.read_bytes()==data
+                d.stop(a)
+            elif name in ("local-sidebar","local-tab","local-move","local-cancel"):
+                env=client_env(case,"app")
+                dest=pathlib.Path(env["HOME"])
+                kind="tab" if name=="local-tab" else "sidebar"
+                a=launch(case,local,env,"app",kind,[src.name],destination=dest)
+                d.drag(a,a,shift=name=="local-move",cancel=name=="local-cancel")
+                if name=="local-cancel":
+                    time.sleep(.6);assert not (dest/src.name).exists() and src.read_bytes()==data
+                else:
+                    wait(lambda:contents(dest/src.name,data),"local "+kind+" drop")
+                    assert src.exists()==(name!="local-move")
+                d.stop(a)
+            elif name in ("local-cross","archive-cross"):
+                target=case/"receiver";target.mkdir()
+                env=client_env(case,"source");recv_env=client_env(case,"receiver-app")
+                if name=="archive-cross":
+                    archive=case/"outer.zip"
+                    with zipfile.ZipFile(archive,"w") as z:z.writestr(src.name,data)
+                    loc="archive:/"+urllib.parse.quote(str(archive),safe="")+"!/"
+                else:loc=str(local)
+                a=launch(case,loc,env,"source","source",[src.name])
+                b=launch(case,target,recv_env,"receiver-app","blank")
+                d.drag(a,b,settle=1.2 if name=="archive-cross" else .6)
+                wait(lambda:contents(target/src.name,data),"actual receiving MyFM grid")
+                assert src.read_bytes()==data
+                if name=="archive-cross":assert archive.is_file()
+                d.stop(a,b)
+            elif name=="trash-out":
+                env=client_env(case,"app")
+                trash=pathlib.Path(env["XDG_DATA_HOME"])/"Trash"
+                (trash/"files").mkdir(parents=True);(trash/"info").mkdir()
+                stored=file(trash/"files"/src.name,data)
+                file(trash/"info"/(src.name+".trashinfo"),
+                     ("[Trash Info]\nPath="+urllib.parse.quote(str(src))+"\nDeletionDate=2026-12-24T00:00:00\n").encode())
+                dest=pathlib.Path(env["HOME"])
+                a=launch(case,"trash:/",env,"app","sidebar",[src.name],destination=dest)
+                d.drag(a,a,settle=1.2)
+                wait(lambda:contents(dest/src.name,data),"Trash receipt drag copy")
+                assert stored.read_bytes()==data and (trash/"info"/(src.name+".trashinfo")).is_file()
+                d.stop(a)
+            elif name=="mtp-out":
+                env=client_env(case,"app",mtp=True)
+                dest=pathlib.Path(env["HOME"])
+                a=launch(case,"mtp:/99/1/3/4",env,"app","sidebar",["alpha.txt"],destination=dest)
+                d.drag(a,a,settle=1.5)
+                wait(lambda:contents(dest/"alpha.txt",b"alpha"),"mock MTP ticket copy")
+                d.stop(a)
+                events=[json.loads(x) for x in (case/"mtp-audit.jsonl").read_text().splitlines()]
+                assert len([e for e in events if e.get("op")=="get" and e.get("result")=="ok"])==1,events
+                assert not any(e.get("op") in ("put","delete","delete-tree") for e in events),events
+            elif name=="mtp-in":
+                src.rename(local/"upload-a.txt");src=local/"upload-a.txt"
+                a=launch(case,local,client_env(case,"source"),"source","source",[src.name])
+                b=launch(case,"mtp:/99/1/3/4",client_env(case,"receiver",mtp=True),"receiver","blank")
+                d.drag(a,b)
+                def uploaded():
+                    audit=case/"mtp-audit.jsonl"
+                    if not audit.exists():return False
+                    return any(e.get("op")=="put" and e.get("result")=="ok" for e in map(json.loads,audit.read_text().splitlines()))
+                wait(uploaded,"mock MTP upload")
+                assert src.read_bytes()==data
+                d.stop(a,b)
+            else:raise ValueError(name)
+            print("NATIVE_MYFM_WAYLAND_DND",name,"PASS",flush=True)
+    finally:
+        d.close()
+
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--gui",required=True,type=pathlib.Path)
+    parser.add_argument("--core",required=True,type=pathlib.Path)
+    parser.add_argument("--wm",required=True,type=pathlib.Path)
+    parser.add_argument("--weston")
+    parser.add_argument("--inside",type=pathlib.Path)
+    parser.add_argument("--parent-pid-ns")
+    parser.add_argument("--cases",nargs="+",default=["local-folder","local-cross","local-sidebar","local-tab",
+                                                        "local-move","local-cancel","archive-cross","trash-out","mtp-out","mtp-in"])
+    a=parser.parse_args()
+    if a.inside:
+        assert a.parent_pid_ns and os.readlink("/proc/self/ns/pid")!=a.parent_pid_ns
+        assert not any(pathlib.Path(p).exists() for p in ("/dev/dri","/dev/nvidiactl","/dev/snd","/dev/bus/usb","/dev/fuse"))
+        run_cases(a.inside,a.gui,a.core,a.wm,a.weston,a.cases)
+        return
+    # The Wayland and compositor Unix socket paths must fit sun_path,
+    # including when this script lives in a long detached worktree.
+    repo=pathlib.Path(subprocess.check_output(["git","-C",str(ROOT),"rev-parse","--path-format=absolute","--git-common-dir"],text=True).strip()).parent
+    root=pathlib.Path(tempfile.mkdtemp(prefix="dnd.",dir=repo/".tmp"))
+    # Keep only fixture-generated logs / files for diagnosis; mount and
+    # PID namespaces die with the subprocess. No host Wayland or user bus.
+    cmd=["bwrap","--ro-bind","/","/","--bind",str(root),str(root),"--dev","/dev","--tmpfs","/dev/shm",
+         "--tmpfs","/tmp","--tmpfs","/run/user","--proc","/proc","--unshare-pid","--unshare-ipc","--unshare-net","--die-with-parent",
+         sys.executable,__file__,"--gui",str(a.gui.resolve()),"--core",str(a.core.resolve()),"--wm",str(a.wm.resolve()),
+         "--inside",str(root),"--parent-pid-ns",os.readlink("/proc/self/ns/pid"),"--cases",*a.cases]
+    if a.weston:cmd.extend(("--weston",a.weston))
+    print("Private Wayland drag fixture:",root,flush=True)
+    subprocess.run(cmd,check=True)
+
+
+if __name__=="__main__":main()
