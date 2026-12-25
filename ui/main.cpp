@@ -2106,10 +2106,22 @@ class Window:public QMainWindow{
   if(mtpProbe&&mtpProbe->state()!=QProcess::NotRunning){auto probe=mtpProbe;connect(probe,&QProcess::finished,this,[launch](int,QProcess::ExitStatus){launch();},Qt::SingleShotConnection);connect(probe,&QProcess::errorOccurred,this,[launch](QProcess::ProcessError e){if(e==QProcess::FailedToStart)launch();},Qt::SingleShotConnection);probe->terminate();QTimer::singleShot(500,probe,[probe]{if(probe&&probe->state()!=QProcess::NotRunning)probe->kill();});}else launch();
  }
  void navigate(QString p,bool record=true,bool force=false,int cursor=-1){mtpReadRetry.reset();clearDestinationDropFeedback();cancelArchiveDrag();++locationRequest;cancelArchiveLocation();if(activeUsage()){navigateUsage(p,record,force,cursor);return;}refreshUsageTool();if(grid)if(auto*old=grid->viewport()->findChild<QWidget*>("inlineFolderCreator")){old->hide();old->deleteLater();}if(p=="trash:"||p=="trash:/"||p=="trash:///")p=trashPath;else if(!archivePath(p)&&!trashBrowsePath(p))p=QDir::cleanPath(p);if(!p.startsWith('/')&&!p.startsWith("mtp:/")&&!archivePath(p)&&!trashBrowsePath(p)&&p!=trashPath)p=QDir(path).absoluteFilePath(p);rememberHistoryView(p);if(p.startsWith("mtp:/")&&mtp){const auto mount=MtpSession::endpoint(p);if(mount.isEmpty()){showOperationError("Invalid MTP location");return;}if(mtp->stoppingReadMount()==mount){
+  // Tab restoration/new-tab admission starts with an empty path. The
+  // previous tab may still own a local scan, model load or visible rows.
+  // Install an inert route before returning: the cancellation is scoped
+  // to the MTP worker, not permission to retain another tab's generation.
+  if(path.isEmpty()){
+   ++generation;cancelScan();model.cancelPendingLoad();debounce.stop();hideHover();cancelInlineRename();
+   if(grid)grid->cancelRouteGesture();pendingViewRestore.reset();
+   mtpListingToken.clear();mtpListingPath.clear();trashListingReceipts.clear();trashReceiptGeneration=0;trashReceiptPath.clear();
+   path=p;pending=p;unavailableDirectory=p;endDirectoryWatch();clearNavigationIntent();
+   tabStates[activeTab].mtpNav.reset();model.setMutationAllowed(false);model.clear();model.setBase(p);gridDelegate->setDirectory(p);
+   grid->selectionModel()->clear();view=grid;views->setCurrentWidget(grid);commitHistory(p,record,cursor);updateLocation(p,true);
+  }
   // Admit only a newly requested device root. Keep it at the Window
   // until the old worker is proven terminal; never queue numeric IDs.
   if(p==mount){mtpReadRetry=MtpReadRetry{path,mount,activeTabIdentity(),locationRequest,exposureEpoch,record,cursor};status->setText("Finishing cancelled device listing — reconnecting at device root…");}
-  else status->setText("Device listing is stopping — open the device root again after it ends.");
+  else status->setText("Device listing is stopping — refresh or open the device root after it ends.");
   return;
  }if(!mtp->matches(mount)&&p!=mount){p=mount;record=true;force=true;cursor=-1;}}else{if(mtp&&!mtpBusy)mtp->leave();if(model.isPreviewing())model.clear();if(activeTab>=0&&activeTab<tabStates.size())tabStates[activeTab].mtpNav.reset();}if(!force&&p==path&&pending==path&&p!=unavailableDirectory&&p!=staleDirectoryIdentity){if(cursor>=0){commitHistory(p,record,cursor);updateLocation(p);}return;}const auto departedMtpToken=mtpListed()?mtp->token():QString();mtpListingToken.clear();mtpListingPath.clear();cancelScan();model.cancelPendingLoad();pendingRecord=record;pendingCursor=cursor;beginDirectoryWatch(p);if(p!=path){if(grid)grid->cancelRouteGesture();model.setMutationAllowed(false);cancelInlineRename();}
  if(p==trashPath){auto id=++generation;trashListingReceipts.clear();trashReceiptGeneration=0;trashReceiptPath.clear();pending=p;model.setMutationAllowed(p==path&&p!=unavailableDirectory&&p!=staleDirectoryIdentity);debounce.stop();cancelScan();job({"trash-list"},[=,this](QByteArray b){if(id!=generation)return;const int sortColumn=list->header()->sortIndicatorSection();const auto sortOrder=list->header()->sortIndicatorOrder();list->setSortingEnabled(false);
@@ -3674,7 +3686,7 @@ public:
   const auto scratch=QDir(qEnvironmentVariable("MYFM_MTP_RW_TEST_DIR")).canonicalPath();
   if(root.isEmpty()||scratch.isEmpty()||!scratch.startsWith(root+"/")||QFileInfo(core).canonicalFilePath()!=root+"/target/release/myfm-core")return 487;
   const auto mode=qEnvironmentVariable("MYFM_MTP_READ_RETRY_MODE"),mount=QStringLiteral("mtp:/99/1"),storage=mount+"/3",owned=storage+"/4";
-  if(mode!="retry"&&mode!="protected"&&mode!="navigate-away"&&mode!="navigate-away-failed"&&mode!="hide-reveal"&&mode!="local-refresh"&&mode!="fresh-root"&&mode!="other-device"&&mode!="lost-terminal")return 488;
+  if(mode!="retry"&&mode!="protected"&&mode!="navigate-away"&&mode!="navigate-away-failed"&&mode!="hide-reveal"&&mode!="local-refresh"&&mode!="fresh-root"&&mode!="other-device"&&mode!="lost-terminal"&&mode!="tab-reentry"&&mode!="root-new-tab")return 488;
   auto until=[&](auto predicate){QElapsedTimer elapsed;elapsed.start();while(!predicate()&&elapsed.elapsed()<6000){QEventLoop wait;QTimer::singleShot(10,&wait,&QEventLoop::quit);wait.exec();}return predicate();};
   auto at=[&](const QString&uri){return path==uri&&stableRows()&&(!uri.startsWith("mtp:/")||mtpListed());};
   auto find=[&](const QString&name){const auto rows=model.match(model.index(0,0),Qt::DisplayRole,name,1,Qt::MatchExactly);return rows.isEmpty()?QModelIndex():rows.first();};
@@ -3731,6 +3743,24 @@ public:
     if(!until([&]{return !mtp->isOpen()&&!mtpReadRetry;})||path!=owned||status->text().contains("reconnecting"))return 505;
     // Allow the already-posted completion callback to run.
     QCoreApplication::processEvents();if(mtp->isOpen()||path!=owned)return 506;
+   }else if(mode=="root-new-tab"){
+    const auto before=generation;const int previousTab=activeTab;addTab(mount);
+    if(activeTab==previousTab||path!=mount||pending!=mount||generation<=before||stableRows()||mtpListed()||model.rowCount()!=0||!mtpReadRetry||mtpReadRetry->tab!=activeTabIdentity()||address->property("myfmRoute").toString()!=mount)return 522;
+    if(!until([&]{return at(mount)&&mtp->token()!=oldToken&&!mtp->token().isEmpty();})||mtpReadRetry)return 523;
+    fprintf(stderr,"MTP_READ_RETRY PASS %s\n",qPrintable(mode));return 0;
+   }else if(mode=="tab-reentry"){
+    const int deviceTab=activeTab;const auto local=QDir(scratch).filePath("download");
+    addTab(local);const int localTab=activeTab;
+    if(localTab==deviceTab||pending!=local||!scan||!mtp->stoppingReadListing())return 516;
+    const auto localGeneration=generation;QPointer<QProcess> localWorker=scan;
+    if(!until([&]{return QFileInfo::exists(QDir(scratch).filePath("reentry-local-ready"));})||!mtp->stoppingReadListing())return 517;
+    tabs->setCurrentIndex(deviceTab);
+    if(activeTab!=deviceTab||path!=owned||pending!=owned||generation<=localGeneration||scan||stableRows()||mtpListed()||model.rowCount()!=0||address->property("myfmRoute").toString()!=owned||mtpReadRetry)return 518;
+    const auto inertGeneration=generation;
+    if(!until([&]{return !localWorker&&!mtp->isOpen()&&!mtp->stoppingReadListing();})||path!=owned||generation<=inertGeneration||stableRows()||model.rowCount()!=0||mtpReadRetry)return 519;
+    if(!status->text().contains("refresh to reconnect"))return 520;
+    refresh(true);if(!until([&]{return at(mount)&&mtp->token()!=oldToken&&!mtp->token().isEmpty();}))return 521;
+    fprintf(stderr,"MTP_READ_RETRY PASS %s\n",qPrintable(mode));return 0;
    }else if(mode=="other-device"){
     const auto other=QStringLiteral("mtp:/99/2");navigate(other,true,true);
     if(path!=other||!mtp->stoppingReadListing()||mtpReadRetry)return 508;

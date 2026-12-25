@@ -143,6 +143,13 @@ if args != ["mtp-session", endpoint]:
     if args and (args[0].startswith("mtp-") or (args[0] == "scan" and len(args) > 1 and args[1].startswith("mtp:/"))):
         audit(op="unexpected-stateless", argv=args)
         sys.exit(91)
+    if read_retry_mode=="tab-reentry" and args==["scan",str(fixture/"download")]:
+        audit(op="reentry-local-start")
+        (fixture/"reentry-local-ready").touch(exist_ok=False)
+        # The UI must retire this unrelated read-only worker, not wait for
+        # it or allow its future result to commit into the restored tab.
+        time.sleep(8)
+        sys.exit(89)
     if read_retry_mode in ("navigate-away","navigate-away-failed") and args==["scan",str(fixture/"download")]:
         import subprocess
         audit(op="local-scan-start")
@@ -223,7 +230,7 @@ try:
                 latest=writable; frame(request,0,rows(listing))
             elif uri == owned:
                 if read_retry_mode and (fixture/"read-stall-arm").exists() and not (fixture/"read-stall-ready").exists():
-                    if read_retry_mode in ("hide-reveal","local-refresh","fresh-root","other-device","lost-terminal"):
+                    if read_retry_mode in ("hide-reveal","local-refresh","fresh-root","other-device","lost-terminal","tab-reentry","root-new-tab"):
                         # Keep the exact private read-only worker alive until
                         # the production bounded kill, not a fabricated state.
                         import signal

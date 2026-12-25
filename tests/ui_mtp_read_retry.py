@@ -7,8 +7,12 @@ import tempfile
 from ui_mtp_rw_mock import prepare, ROOT
 
 assert os.environ.get("MYFM_MTP_READ_RETRY_FIXTURE")=="1"
+all_modes=("retry","protected","navigate-away","navigate-away-failed","hide-reveal","local-refresh","fresh-root","other-device","lost-terminal","tab-reentry","root-new-tab")
+selected=os.environ.get("MYFM_MTP_READ_RETRY_CASES")
+modes=tuple(selected.split(",")) if selected is not None else all_modes
+assert modes and len(set(modes))==len(modes) and all(mode in all_modes for mode in modes)
 with tempfile.TemporaryDirectory(dir=ROOT/".tmp",prefix="mtp-read-retry-") as directory:
-    for mode in ("retry","protected","navigate-away","navigate-away-failed","hide-reveal","local-refresh","fresh-root","other-device","lost-terminal"):
+    for mode in modes:
         work=Path(directory)/mode
         fixture,audit,env=prepare(work,{"MYFM_MTP_READ_RETRY_MODE":mode})
         if mode=="navigate-away":
@@ -18,13 +22,15 @@ with tempfile.TemporaryDirectory(dir=ROOT/".tmp",prefix="mtp-read-retry-") as di
         assert r.returncode==0 and "MTP_READ_RETRY PASS "+mode in r.stderr,(mode,r.returncode,r.stderr)
         events=[json.loads(line) for line in audit.read_text().splitlines()]
         assert sum(e["op"]=="read-stall" for e in events)==1,events
-        assert sum(e["op"]=="open" for e in events)==(2 if mode in ("retry","fresh-root","other-device","lost-terminal") else 1),events
+        assert sum(e["op"]=="open" for e in events)==(2 if mode in ("retry","fresh-root","other-device","lost-terminal","tab-reentry","root-new-tab") else 1),events
         assert not any(e["op"] in ("get","get-tree","put","put-tree","delete","delete-tree","mkdir","rename","unexpected-stateless","unexpected-external-open") for e in events),events
         if mode=="protected":
             assert sum(e["op"]=="pin" for e in events)==1 and not any(e["op"]=="unpin" for e in events),events
-        if mode in ("retry","fresh-root"):
+        if mode in ("retry","fresh-root","tab-reentry","root-new-tab"):
             last_open=max(i for i,e in enumerate(events) if e["op"]=="open")
             assert all(e.get("uri")=="mtp:/99/1" for e in events[last_open+1:] if e["op"]=="scan"),events
+        if mode=="tab-reentry":
+            assert sum(e["op"]=="reentry-local-start" for e in events)==1,events
         if mode=="lost-terminal":
             assert sum(e["op"]=="terminal-lost" for e in events)==1,events
             last_open=max(i for i,e in enumerate(events) if e["op"]=="open")
