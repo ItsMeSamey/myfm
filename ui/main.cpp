@@ -1314,59 +1314,75 @@ class Window:public QMainWindow{
    else if(d->regularFile())loadPropertiesAssociation(target,guard);
   });
  }
- struct ArchiveSummaryRequest{
-  QString uri,identity;
+ struct VirtualSummaryRequest{
+  QStringList args;
   QList<QPointer<FilePropertiesDialog>> observers;
  };
- QHash<QProcess*,ArchiveSummaryRequest> archiveSummaries;
- void finishArchiveSummary(QProcess*p,QString error){
-  auto it=archiveSummaries.find(p);if(it==archiveSummaries.end())return;
-  const auto observers=std::move(it->observers);archiveSummaries.erase(it);
+ QHash<QProcess*,VirtualSummaryRequest> virtualSummaries;
+ void finishVirtualSummary(QProcess*p,QString error){
+  auto it=virtualSummaries.find(p);if(it==virtualSummaries.end())return;
+  const bool trash=it->args.value(0)=="trash-folder-summary";
+  const auto observers=std::move(it->observers);virtualSummaries.erase(it);
   const auto bytes=p->readAllStandardOutput();
-  if(error.isEmpty()&&bytes.size()>4096)error=QStringLiteral("Invalid archive contents response");
+  if(error.isEmpty()&&bytes.size()>4096)error=QStringLiteral("Invalid contents response");
   const auto result=error.isEmpty()?QJsonDocument::fromJson(bytes).object():QJsonObject();
   p->disconnect(this);p->deleteLater();
   if(shuttingDown)return;
-  for(const auto&observer:observers)if(observer&&observer->acceptsUpdates())observer->archiveContentsResult(result,error);
+  for(const auto&observer:observers)if(observer&&observer->acceptsUpdates()){
+   if(trash)observer->trashContentsResult(result,error);
+   else observer->archiveContentsResult(result,error);
+  }
  }
- void detachArchiveSummary(QProcess*p,FilePropertiesDialog*d){
-  auto it=archiveSummaries.find(p);if(it==archiveSummaries.end())return;
+ void detachVirtualSummary(QProcess*p,FilePropertiesDialog*d){
+  auto it=virtualSummaries.find(p);if(it==virtualSummaries.end())return;
   it->observers.removeIf([d](const auto&observer){return !observer||observer.data()==d;});
-  // A cancelled worker stays counted until its terminal event. This keeps
-  // rapid close/reopen bounded, without blocking on QProcess destruction.
+  // A cancelled read-only worker stays counted until its terminal event.
   if(it->observers.isEmpty())p->kill();
  }
- void startArchiveSummary(FilePropertiesDialog*d,const QString&uri,const QString&identity){
-  d->archiveContentsLoading();
-  if(uri.isEmpty()||identity.isEmpty()){d->archiveContentsResult({},QStringLiteral("Archive listing changed; reopen it"));return;}
+ void startVirtualSummary(FilePropertiesDialog*d,const QStringList&args){
+  if(shuttingDown||!d||!d->acceptsUpdates())return;
+  const bool trash=args.value(0)=="trash-folder-summary";
+  if(trash)d->trashContentsLoading();else d->archiveContentsLoading();
+  auto error=[d,trash](const QString&message){
+   if(trash)d->trashContentsResult({},message);else d->archiveContentsResult({},message);
+  };
+  const bool valid=trash?(args.size()==6&&args[1].startsWith('/')&&!args[2].isEmpty()&&!args[4].isEmpty()&&!args[5].isEmpty()):
+                         (args.size()==3&&args[0]=="archive-folder-summary"&&!args[1].isEmpty()&&!args[2].isEmpty());
+  if(!valid){error(trash?QStringLiteral("Trash listing changed; reopen it"):QStringLiteral("Archive listing changed; reopen it"));return;}
   QProcess*p=nullptr;
-  for(auto it=archiveSummaries.begin();it!=archiveSummaries.end();++it)
-   if(it->uri==uri&&it->identity==identity&&!it->observers.isEmpty()){p=it.key();break;}
-  if(p&&archiveSummaries.constFind(p)->observers.size()>=32){d->archiveContentsResult({},QStringLiteral("Too many open Properties dialogs"));return;}
+  for(auto it=virtualSummaries.begin();it!=virtualSummaries.end();++it)
+   if(it->args==args&&!it->observers.isEmpty()){p=it.key();break;}
+  if(p&&virtualSummaries.constFind(p)->observers.size()>=32){error(QStringLiteral("Too many open Properties dialogs"));return;}
   const bool fresh=!p;
   if(fresh){
-   if(archiveSummaries.size()>=4){d->archiveContentsResult({},QStringLiteral("Too many archive contents scans; close another Properties dialog"));return;}
-   p=new QProcess(this);p->setObjectName("archiveContentsWorker");
-   archiveSummaries.insert(p,{uri,identity,{}});
-   connect(p,&QProcess::started,this,[this,p]{auto it=archiveSummaries.constFind(p);if(it==archiveSummaries.cend()||it->observers.isEmpty())p->kill();});
+   if(virtualSummaries.size()>=4){error(QStringLiteral("Too many contents scans; close another Properties dialog"));return;}
+   p=new QProcess(this);p->setObjectName(trash?"trashContentsWorker":"archiveContentsWorker");
+   virtualSummaries.insert(p,{args,{}});
+   connect(p,&QProcess::started,this,[this,p]{auto it=virtualSummaries.constFind(p);if(it==virtualSummaries.cend()||it->observers.isEmpty())p->kill();});
    connect(p,&QProcess::finished,this,[this,p](int code,QProcess::ExitStatus exit){
     const auto error=(code||exit!=QProcess::NormalExit)?QString::fromUtf8(p->readAllStandardError()).trimmed():QString();
-    finishArchiveSummary(p,code||exit!=QProcess::NormalExit?(error.isEmpty()?QStringLiteral("Archive contents scan ended"):error):QString());
+    finishVirtualSummary(p,code||exit!=QProcess::NormalExit?(error.isEmpty()?QStringLiteral("Contents scan ended"):error):QString());
    });
-   connect(p,&QProcess::errorOccurred,this,[this,p](QProcess::ProcessError e){if(e==QProcess::FailedToStart)finishArchiveSummary(p,p->errorString());});
+   connect(p,&QProcess::errorOccurred,this,[this,p](QProcess::ProcessError e){if(e==QProcess::FailedToStart)finishVirtualSummary(p,p->errorString());});
   }
-  archiveSummaries[p].observers.append(QPointer<FilePropertiesDialog>(d));
+  virtualSummaries[p].observers.append(QPointer<FilePropertiesDialog>(d));
   QPointer<QProcess> worker(p);
-  connect(d,&QDialog::finished,this,[this,worker,d]{if(!shuttingDown&&worker)detachArchiveSummary(worker,d);});
-  connect(d,&QObject::destroyed,this,[this,worker,d]{if(!shuttingDown&&worker)detachArchiveSummary(worker,d);});
-  if(fresh)p->start(core,{"archive-folder-summary",uri,identity});
+  connect(d,&QDialog::finished,this,[this,worker,d]{if(!shuttingDown&&worker)detachVirtualSummary(worker,d);});
+  connect(d,&QObject::destroyed,this,[this,worker,d]{if(!shuttingDown&&worker)detachVirtualSummary(worker,d);});
+  if(fresh)p->start(core,args);
  }
  void showVirtualProperties(QModelIndex index){
   if(!stableRows()||activeUsage()||!view||!index.isValid()||index.model()!=view->model()||path.startsWith('/'))return;
-  QJsonObject snapshot{{"virtual",true},{"editable",false}};QString name,location,reason;bool folder=false,link=false;
+  QJsonObject snapshot{{"virtual",true},{"editable",false}};QString name,location,reason;QStringList summaryArgs;bool folder=false,link=false;
   if(path==trashPath){
    const auto row=trashModel.index(index.row(),0);name=row.data().toString();location=row.data(TrashOriginalRole).toString();
    folder=row.data(TrashFolderRole).toBool();link=row.data(TrashSymlinkRole).toBool();
+   if(folder&&!link){
+    const auto stored=row.data(TrashPathRole).toString(),identity=row.data(TrashIdentityRole).toString(),info=row.data(TrashInfoIdentityRole).toString();
+    // At the Trash root the selected leaf and admitted root are one inode.
+    // Use exactly the receipt from this displayed row, never a fresh path.
+    summaryArgs={"trash-folder-summary",stored,identity,QString(),identity,info};
+   }
    if(!folder){bool ok=false;const auto bytes=trashModel.index(index.row(),3).data(TrashSortRole).toULongLong(&ok);if(ok)snapshot.insert("size",QString::number(bytes));}
    snapshot.insert("deletedDisplay",trashModel.index(index.row(),2).data(Qt::DisplayRole).toString());
    reason=QStringLiteral("Trash metadata is read-only here. Restore the entry before changing its access permissions.");
@@ -1380,7 +1396,12 @@ class Window:public QMainWindow{
   }
   if(name.isEmpty())return;snapshot.insert("name",name);snapshot.insert("location",location);snapshot.insert("kind",link?"Symbolic link":folder?"Folder":"File");snapshot.insert("readonlyReason",reason);
   auto*d=new FilePropertiesDialog(name,snapshot,this);fitNaturalDialog(d,this,72,22);d->show();
-  if(folder&&!link&&archivePath(path))startArchiveSummary(d,archiveChild(path,name),archiveListingPath==path?archiveListingIdentity:QString());
+  if(folder&&!link){
+   if(archivePath(path))startVirtualSummary(d,{"archive-folder-summary",archiveChild(path,name),archiveListingPath==path?archiveListingIdentity:QString()});
+   else if(path==trashPath)startVirtualSummary(d,summaryArgs);
+   else if(trashBrowsePath(path))d->virtualContentsUnavailable(QStringLiteral("Nested Trash folder contents unavailable: no exact selected listing receipt"));
+   else if(path.startsWith("mtp:/"))d->virtualContentsUnavailable(QStringLiteral("Device folder contents not scanned; shared MTP session must remain available"));
+  }
  }
  void activateSidebarEntry(QTreeWidgetItem*item){
   if(shuttingDown||!item||item->isDisabled()||!(item->flags()&Qt::ItemIsSelectable))return;
@@ -3934,15 +3955,15 @@ public:
   const auto row=model.index(model.findVisibleName("folder"),0);if(!model.dir(row.row()))return 2;
   showVirtualProperties(row);showVirtualProperties(row);
   auto dialogs=findChildren<QDialog*>("filePropertiesDialog");
-  if(dialogs.size()!=2||archiveSummaries.size()!=1||archiveSummaries.cbegin()->observers.size()!=2)return 3;
+  if(dialogs.size()!=2||virtualSummaries.size()!=1||virtualSummaries.cbegin()->observers.size()!=2)return 3;
   if(cancel){
    const auto marker=qEnvironmentVariable("MYFM_ARCHIVE_SUMMARY_MARKER");
    if(marker.isEmpty()||!until([&]{return QFileInfo::exists(marker);}))return 4;
    dialogs.first()->close();
-   if(archiveSummaries.size()!=1||archiveSummaries.cbegin()->observers.size()!=1||
-      archiveSummaries.cbegin().key()->state()!=QProcess::Running)return 5;
+   if(virtualSummaries.size()!=1||virtualSummaries.cbegin()->observers.size()!=1||
+      virtualSummaries.cbegin().key()->state()!=QProcess::Running)return 5;
    dialogs.last()->close();
-   if(!until([&]{return archiveSummaries.isEmpty();}))return 6;
+   if(!until([&]{return virtualSummaries.isEmpty();}))return 6;
   }else{
    if(!until([&]{return std::all_of(dialogs.begin(),dialogs.end(),[](auto*d){return d->property("contentsState").toString()=="complete";});}))return 7;
    for(auto*d:dialogs){
@@ -3950,13 +3971,44 @@ public:
        d->findChild<QLabel*>("property_allocated")->text()!="Unavailable")return 8;
     d->close();
    }
-   if(!archiveSummaries.isEmpty())return 9;
+   if(!virtualSummaries.isEmpty())return 9;
   }
   fprintf(stderr,"ARCHIVE_CONTENTS shared scalar metadata and %s PASS\n",cancel?"last observer cancellation":"declared size");
   return 0;
  }
 
-
+ int trashContentsFixture(const QString&mode){
+  auto until=[&](auto predicate){QElapsedTimer elapsed;elapsed.start();while(!predicate()&&elapsed.elapsed()<8000){QEventLoop wait;QTimer::singleShot(15,&wait,&QEventLoop::quit);wait.exec();}return predicate();};
+  auto find=[&]{for(int i=0;i<trashModel.rowCount();++i)if(trashModel.index(i,0).data().toString()=="folder")return trashModel.index(i,0);return QModelIndex();};
+  if(!until([&]{return path==trashPath&&stableRows()&&find().isValid();}))return 1;
+  const auto row=find();if(!row.data(TrashFolderRole).toBool())return 2;
+  showVirtualProperties(row);showVirtualProperties(row);
+  auto dialogs=findChildren<QDialog*>("filePropertiesDialog");
+  if(dialogs.size()!=2||virtualSummaries.size()!=1||virtualSummaries.cbegin()->observers.size()!=2)return 3;
+  if(mode=="cancel"){
+   const auto marker=qEnvironmentVariable("MYFM_TRASH_SUMMARY_MARKER");
+   if(marker.isEmpty()||!until([&]{return QFileInfo::exists(marker);}))return 4;
+   dialogs.first()->close();
+   if(virtualSummaries.size()!=1||virtualSummaries.cbegin()->observers.size()!=1||virtualSummaries.cbegin().key()->state()!=QProcess::Running)return 5;
+   dialogs.last()->close();if(!until([&]{return virtualSummaries.isEmpty();}))return 6;
+  }else{
+   const auto expected=mode=="stale"?QStringLiteral("error"):mode=="partial"?QStringLiteral("incomplete"):QStringLiteral("complete");
+   if(!until([&]{return std::all_of(dialogs.begin(),dialogs.end(),[&](auto*d){return d->property("contentsState").toString()==expected;});}))return 7;
+   for(auto*d:dialogs){
+    if(mode=="stale"){
+     if(d->findChild<QLabel*>("property_size")->text()!="Unavailable"||d->property("contentsApparent").isValid())return 8;
+    }else if(d->property("contentsApparent").toString()!=qEnvironmentVariable("MYFM_TRASH_SUMMARY_APPARENT")||
+       d->property("contentsAllocated").toString()!=qEnvironmentVariable("MYFM_TRASH_SUMMARY_ALLOCATED")||
+       d->property("contentsItems").toInt()!=qEnvironmentVariableIntValue("MYFM_TRASH_SUMMARY_ITEMS"))return 9;
+    if(mode=="partial"&&(!d->findChild<QLabel*>("property_size")->text().startsWith("Known:")||
+       !d->findChild<QLabel*>("property_allocated")->text().startsWith("Known:")||
+       !d->findChild<QLabel*>("property_contentsStatus")->text().contains("incomplete")))return 11;
+    d->close();
+   }
+   if(!virtualSummaries.isEmpty())return 10;
+  }
+  fprintf(stderr,"TRASH_CONTENTS %s PASS\n",qPrintable(mode));return 0;
+ }
 
  void historySelectionFixture(const QString&directory){
   const QString targetName="folder-180",child=QDir(directory).filePath(targetName),leaf="leaf-095.txt";
@@ -5493,6 +5545,7 @@ if(app.arguments().contains("--properties-ui-test"))QTimer::singleShot(650,&w,[&
  });timer->start(20);
 });
 if(app.arguments().contains("--properties-archive-contents-test"))QTimer::singleShot(650,&w,[&]{app.exit(w.archiveContentsFixture(qEnvironmentVariableIntValue("MYFM_ARCHIVE_SUMMARY_CANCEL")!=0));});
+if(app.arguments().contains("--properties-trash-contents-test"))QTimer::singleShot(650,&w,[&]{app.exit(w.trashContentsFixture(qEnvironmentVariable("MYFM_TRASH_SUMMARY_MODE")));});
 if(app.arguments().contains("--properties-virtual-ui-test")){
  auto*timer=new QTimer(&w);auto timeout=std::make_shared<QElapsedTimer>();timeout->start();auto opened=std::make_shared<bool>(false);
  QObject::connect(timer,&QTimer::timeout,&w,[&,timer,timeout,opened]{

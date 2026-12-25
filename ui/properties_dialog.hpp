@@ -178,7 +178,7 @@ public:
         setField("size","Calculating…");setField("allocated","Unavailable");
         setField("contentsStatus","Calculating contents…");
         fields.value("contentsStatus")->setToolTip(QStringLiteral("Declared uncompressed archive sizes only. No files are extracted."));
-        setProperty("contentsState","scanning");
+        setProperty("contentsState","scanning");setProperty("contentsApparent",QVariant());setProperty("contentsItems",QVariant());
     }
     void archiveContentsResult(const QJsonObject&msg,const QString&error){
         if(closed||!virtualItem()||!folderItem())return;
@@ -196,6 +196,34 @@ public:
         if(skipped)text+=QStringLiteral(" · %1 skipped archive entries").arg(QLocale().toString(skipped));
         setField("contentsStatus",text);setProperty("contentsState",complete?"complete":"incomplete");
         setProperty("contentsApparent",QString::number(bytes));setProperty("contentsItems",items);
+    }
+    void virtualContentsUnavailable(const QString&message){
+        if(!closed&&virtualItem()&&folderItem())contentsUnavailable(message);
+    }
+    void trashContentsLoading(){
+        if(closed||!virtualItem()||!folderItem())return;
+        setField("size","Calculating…");setField("allocated","Calculating…");
+        setField("contentsStatus","Calculating contents…");
+        fields.value("contentsStatus")->setToolTip(QStringLiteral("Metadata only. Symbolic links and mount points are not followed; hardlinked data is counted once."));
+        setProperty("contentsState","scanning");setProperty("contentsApparent",QVariant());
+        setProperty("contentsAllocated",QVariant());setProperty("contentsItems",QVariant());
+    }
+    void trashContentsResult(const QJsonObject&msg,const QString&error){
+        if(closed||!virtualItem()||!folderItem())return;
+        bool apparentOk=false,allocatedOk=false;
+        const auto apparent=msg["apparent"].toString().toULongLong(&apparentOk),allocated=msg["allocated"].toString().toULongLong(&allocatedOk);
+        const auto items=msg["items"].toInteger(-1),errors=msg["errors"].toInteger(-1);
+        if(!error.isEmpty()||msg["version"].toInt()!=1||!apparentOk||!allocatedOk||items<0||errors<0||
+           !msg["complete"].isBool()||msg["complete"].toBool()!=(errors==0)){
+            contentsUnavailable(error.isEmpty()?QStringLiteral("Invalid Trash contents response"):error.left(512));return;
+        }
+        const bool complete=msg["complete"].toBool();
+        auto display=[complete](quint64 value){const auto size=sizeText(QString::number(value));return complete?size:QStringLiteral("Known: %1").arg(size);};
+        setField("size",display(apparent));setField("allocated",display(allocated));
+        auto text=QStringLiteral("%1 items").arg(QLocale().toString(items));
+        if(!complete)text+=QStringLiteral(" · incomplete · %1 skipped or unreadable").arg(QLocale().toString(errors));
+        setField("contentsStatus",text);setProperty("contentsState",complete?"complete":"incomplete");
+        setProperty("contentsApparent",QString::number(apparent));setProperty("contentsAllocated",QString::number(allocated));setProperty("contentsItems",items);
     }
     void associationLoading(){
         associationType.clear();defaultAppName->setText("Checking…");defaultAppName->setToolTip({});changeApp->setEnabled(false);
