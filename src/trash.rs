@@ -224,73 +224,95 @@ fn roots() -> Vec<(PathBuf, Option<PathBuf>)> {
     }
     out
 }
+// Full listing and exact single-item lookup use the same metadata parser and
+// bounded read/identity checks. The latter does not enumerate Trash names.
+fn read_trash_row(file:&Path,info_path:&Path,mount:Option<&Path>,meta:&fs::Metadata,
+                  info_meta:&fs::Metadata,mut handle:fs::File)->Option<Value>{
+    use std::io::Read;
+    if !info_meta.is_file()||info_meta.len()>65536{return None;}
+    let info_id=browse_identity(info_meta);
+    if !handle.metadata().is_ok_and(|m|m.is_file()&&browse_identity(&m)==info_id){return None;}
+    let mut info=String::new();
+    if (&mut handle).take(65537).read_to_string(&mut info).is_err()||info.len()>65536{return None;}
+    if !handle.metadata().is_ok_and(|m|browse_identity(&m)==info_id)
+        || !fs::symlink_metadata(info_path).is_ok_and(|m|browse_identity(&m)==info_id){return None;}
+    let mut original=None;
+    let mut date="";
+    for line in info.lines(){
+        if let Some(p)=line.strip_prefix("Path="){original=decode(p);}
+        if let Some(d)=line.strip_prefix("DeletionDate="){date=d;}
+    }
+    let mut original=original?;
+    if !original.is_absolute(){
+        let m=mount?;
+        if original.components().any(|c|matches!(c,std::path::Component::ParentDir)){return None;}
+        original=m.join(original);
+    }
+    if original.to_str().is_none()||file.to_str().is_none(){return None;}
+    Some(json!({"name":original.file_name().unwrap_or_default().to_string_lossy(),"original":original,"date":date,
+        "file":file,"info":info_path,"size":meta.size(),"dir":meta.is_dir(),"symlink":meta.file_type().is_symlink(),
+        "identity":browse_identity(meta),"info_identity":info_id}))
+}
 fn items() -> Vec<Value> {
-    let mut out = Vec::new();
-    for (root, mount) in roots() {
-        if !["files", "info"].iter().all(|n| {
-            fs::symlink_metadata(root.join(n))
-                .is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::geteuid() })
-        }) {
-            continue;
-        }
-        let Ok(dir) = fs::read_dir(root.join("info")) else {
-            continue;
-        };
-        for entry in dir.flatten() {
-            let n = entry.file_name();
-            let Some(n) = n.to_str().and_then(|s| s.strip_suffix(".trashinfo")) else {
-                continue;
-            };
-            let file = root.join("files").join(n);
-            let Ok(meta) = fs::symlink_metadata(&file) else {
-                continue;
-            };
-            if !entry.file_type().is_ok_and(|t| t.is_file()) {
-                continue;
-            }
-            let Ok(info_meta) = fs::symlink_metadata(entry.path()) else { continue; };
-            if !info_meta.is_file() || info_meta.len() > 65536 { continue; }
-            let info_id = browse_identity(&info_meta);
-            use std::io::Read;
-            use std::os::unix::fs::OpenOptionsExt;
-            let Ok(mut handle)=fs::OpenOptions::new().read(true)
-                .custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK|libc::O_CLOEXEC)
-                .open(entry.path()) else {continue;};
-            if !handle.metadata().is_ok_and(|m|m.is_file()&&browse_identity(&m)==info_id){continue;}
-            let mut info=String::new();
-            if (&mut handle).take(65537).read_to_string(&mut info).is_err()||info.len()>65536 {continue;}
-            if !handle.metadata().is_ok_and(|m|browse_identity(&m)==info_id)
-                || !fs::symlink_metadata(entry.path()).is_ok_and(|m| browse_identity(&m)==info_id) { continue; }
-            let mut original = None;
-            let mut date = "";
-            for line in info.lines() {
-                if let Some(p) = line.strip_prefix("Path=") {
-                    original = decode(p);
-                }
-                if let Some(d) = line.strip_prefix("DeletionDate=") {
-                    date = d;
-                }
-            }
-            let Some(mut original) = original else {
-                continue;
-            };
-            if !original.is_absolute() {
-                let Some(m) = &mount else { continue };
-                if original
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
-                    continue;
-                }
-                original = m.join(original);
-            }
-            if original.to_str().is_none() || file.to_str().is_none() {
-                continue;
-            }
-            out.push(json!({"name":original.file_name().unwrap_or_default().to_string_lossy(),"original":original,"date":date,"file":file,"info":entry.path(),"size":meta.size(),"dir":meta.is_dir(),"symlink":meta.file_type().is_symlink(),"identity":browse_identity(&meta),"info_identity":info_id}));
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut out=Vec::new();
+    for (root,mount) in roots(){
+        if !["files","info"].iter().all(|n|fs::symlink_metadata(root.join(n))
+            .is_ok_and(|m|m.is_dir()&&m.uid()==unsafe{libc::geteuid()})){continue;}
+        let Ok(dir)=fs::read_dir(root.join("info")) else {continue;};
+        for entry in dir.flatten(){
+            let n=entry.file_name();
+            let Some(n)=n.to_str().and_then(|s|s.strip_suffix(".trashinfo")) else {continue;};
+            let file=root.join("files").join(n);
+            let Ok(meta)=fs::symlink_metadata(&file) else {continue;};
+            if !entry.file_type().is_ok_and(|t|t.is_file()){continue;}
+            let info_path=entry.path();
+            let Ok(info_meta)=fs::symlink_metadata(&info_path) else {continue;};
+            if !info_meta.is_file()||info_meta.len()>65536{continue;}
+            let Ok(handle)=fs::OpenOptions::new().read(true)
+                .custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK|libc::O_CLOEXEC).open(&info_path) else {continue;};
+            if let Some(row)=read_trash_row(&file,&info_path,mount.as_deref(),&meta,&info_meta,handle){out.push(row);}
         }
     }
     out
+}
+// Path::strip_prefix treats repeated separators and dot components as
+// equivalent. Require the reconstructed canonical lexical form as well:
+// only one literal basename below this admitted root's files directory.
+fn exact_trash_name<'a>(root:&Path,stored:&'a str)->Option<&'a str>{
+    let files=root.join("files");
+    let relative=Path::new(stored).strip_prefix(&files).ok()?;
+    let mut components=relative.components();
+    let std::path::Component::Normal(name)=components.next()? else {return None;};
+    if components.next().is_some(){return None;}
+    let name=name.to_str()?;
+    if name.is_empty()||name.contains('\0')||files.join(name).to_str()!=Some(stored){return None;}
+    Some(name)
+}
+fn exact_trash_row(root:&Path,mount:Option<&Path>,stored:&str,expected:&str)->Option<Value>{
+    use std::os::{fd::AsRawFd,unix::fs::OpenOptionsExt};
+    let name=exact_trash_name(root,stored)?;
+    let files=browse_open(libc::AT_FDCWD,&root.join("files"),true,false).ok()?;
+    let infos=browse_open(libc::AT_FDCWD,&root.join("info"),true,false).ok()?;
+    let owned=|dir:&fs::File|dir.metadata().is_ok_and(|m|m.is_dir()&&m.uid()==unsafe{libc::geteuid()});
+    if !owned(&files)||!owned(&infos){return None;}
+    let object=browse_open(files.as_raw_fd(),Path::new(name),false,true).ok()?;
+    let meta=object.metadata().ok()?;
+    if browse_identity(&meta)!=expected{return None;}
+    let info_name=format!("{name}.trashinfo");
+    let info_path=root.join("info").join(&info_name);
+    let pin=browse_open(infos.as_raw_fd(),Path::new(&info_name),false,true).ok()?;
+    let info_meta=pin.metadata().ok()?;
+    if !info_meta.is_file()||info_meta.len()>65536{return None;}
+    let handle=fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NONBLOCK|libc::O_CLOEXEC)
+        .open(format!("/proc/self/fd/{}",pin.as_raw_fd())).ok()?;
+    let row=read_trash_row(Path::new(stored),&info_path,mount,&meta,&info_meta,handle)?;
+    // The pinned object must still be the exact listed path after reading
+    // its metadata; no unrelated entries or mutable directory walk.
+    if !object.metadata().is_ok_and(|m|browse_identity(&m)==expected)
+        || !fs::symlink_metadata(stored).is_ok_and(|m|browse_identity(&m)==expected){return None;}
+    Some(row)
 }
 pub fn list() {
     println!("{}", json!(items()));
@@ -525,7 +547,7 @@ fn browse_identity(m: &fs::Metadata) -> String {
     format!("{}:{}:{}:{}:{}:{}", m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.size(), m.mode())
 }
 fn browse_entry(stored: &str, expected: &str) -> Result<Value, String> {
-    items().into_iter().find(|e| e["file"].as_str()==Some(stored) && e["identity"].as_str()==Some(expected))
+    roots().into_iter().find_map(|(root,mount)|exact_trash_row(&root,mount.as_deref(),stored,expected))
         .ok_or_else(|| "Trash item no longer exists or changed".into())
 }
 fn still_listed(entry: &Value, expected: &str) -> Result<(), String> {
@@ -559,9 +581,15 @@ fn checked_relative(relative:&str)->Result<&Path,String>{
     Ok(Path::new(relative))
 }
 fn open_browse(stored:&str,expected:&str,relative:&str,directory:bool)->Result<(Value,fs::File),String>{
-    use std::os::fd::AsRawFd;
-    let child=checked_relative(relative)?;
+    checked_relative(relative)?;
     let entry=browse_entry(stored,expected)?;
+    let handle=open_browse_entry(&entry,expected,relative,directory)?;
+    Ok((entry,handle))
+}
+fn open_browse_entry(entry:&Value,expected:&str,relative:&str,directory:bool)->Result<fs::File,String>{
+    use std::os::fd::AsRawFd;
+    let stored=entry["file"].as_str().ok_or("Invalid Trash item")?;
+    let child=checked_relative(relative)?;
     let root_dir=entry["dir"].as_bool().unwrap_or(false);
     if (!relative.is_empty()||directory)&&!root_dir{return Err("Trash item is not a directory".into());}
     let root=browse_open(libc::AT_FDCWD,Path::new(stored),root_dir,false)?;
@@ -569,12 +597,12 @@ fn open_browse(stored:&str,expected:&str,relative:&str,directory:bool)->Result<(
     if browse_identity(&metadata)!=expected{return Err("Trash item no longer exists or changed".into());}
     if relative.is_empty(){
         if directory&&!metadata.is_dir()||!directory&&!metadata.is_file(){return Err("No safe preview available".into());}
-        return Ok((entry,root));
+        return Ok(root);
     }
     let leaf=browse_open(root.as_raw_fd(),child,directory,true)?;
     let meta=leaf.metadata().map_err(|e|e.to_string())?;
     if directory&&!meta.is_dir()||!directory&&!meta.is_file(){return Err("No safe preview available".into());}
-    Ok((entry,leaf))
+    Ok(leaf)
 }
 pub fn browse(stored:&str, expected:&str, relative:&str)->Result<(),String>{
     use std::os::fd::AsRawFd;
@@ -596,6 +624,101 @@ pub fn browse(stored:&str, expected:&str, relative:&str)->Result<(),String>{
     }
     still_listed(&entry,expected)?;
     super::write_entries(entries,names).map_err(|e|e.to_string())
+}
+// Read-only scalar Properties walk, separate from ordinary LDU path scans.
+// No symlink or mount traversal, including same-device bind mounts. One
+// temporary directory iterator per depth, bounded attempts and hardlink set.
+const TRASH_SUMMARY_ENTRIES: usize = 100_000;
+const TRASH_SUMMARY_DEPTH: usize = 128;
+#[derive(Default)]
+struct TrashSummary {
+    attempted: usize,
+    items: usize,
+    errors: usize,
+    apparent: u64,
+    allocated: u64,
+    links: HashSet<(u64,u64)>,
+}
+impl TrashSummary {
+    fn attempt(&mut self) -> Result<(),String> {
+        if self.attempted>=TRASH_SUMMARY_ENTRIES {
+            return Err("Incomplete Trash contents: item limit reached".into());
+        }
+        self.attempted+=1;
+        Ok(())
+    }
+    fn add(&mut self,m:&fs::Metadata) -> Result<(),String> {
+        self.items+=1;
+        // Match LDU scope: directory metadata and symlink inode bytes
+        // count; hardlinked non-directory inodes are counted once.
+        if !m.is_dir()&&m.nlink()>1&&!self.links.insert((m.dev(),m.ino())) {return Ok(());}
+        self.apparent=self.apparent.checked_add(m.size()).ok_or("Trash contents size overflow")?;
+        let blocks=m.blocks().checked_mul(512).ok_or("Trash contents allocation overflow")?;
+        self.allocated=self.allocated.checked_add(blocks).ok_or("Trash contents allocation overflow")?;
+        Ok(())
+    }
+    fn walk(&mut self,folder:&fs::File,device:u64,depth:usize) -> Result<(),String> {
+        use std::os::fd::AsRawFd;
+        if depth>TRASH_SUMMARY_DEPTH{return Err("Incomplete Trash contents: nesting limit reached".into());}
+        let before=folder.metadata().map_err(|e|e.to_string())?;
+        if !before.is_dir()||before.dev()!=device{return Err("Trash contents crossed a filesystem boundary".into());}
+        let Ok(entries)=fs::read_dir(format!("/proc/self/fd/{}",folder.as_raw_fd())) else {
+            self.errors+=1;return Ok(());
+        };
+        for entry in entries {
+            self.attempt()?;
+            let Ok(entry)=entry else {self.errors+=1;continue;};
+            // Re-resolve every child under the held parent with openat2.
+            // DirEntry metadata alone could follow a foreign bind mount.
+            let name=entry.file_name();
+            let Ok(child)=browse_open(folder.as_raw_fd(),Path::new(&name),false,true) else {self.errors+=1;continue;};
+            let Ok(m)=child.metadata() else {self.errors+=1;continue;};
+            if m.dev()!=device {self.errors+=1;continue;}
+            self.add(&m)?;
+            if m.is_dir(){self.walk(&child,device,depth+1)?;}
+        }
+        // A rename/add/remove while enumerating can mix different trees.
+        // Refuse the result instead of labeling such a scan complete.
+        if !folder.metadata().is_ok_and(|m|browse_identity(&m)==browse_identity(&before)){
+            return Err("Trash folder changed during contents scan".into());
+        }
+        Ok(())
+    }
+}
+fn verify_summary_receipt(entry:&Value,root:&str,leaf:&str,info:&str,folder:&fs::File)->Result<(),String>{
+    still_listed(entry,root)?;
+    let metadata=Path::new(entry["info"].as_str().ok_or("Invalid Trash metadata")?);
+    let pinned=browse_open(libc::AT_FDCWD,metadata,false,false)?;
+    if entry["info_identity"].as_str()!=Some(info)||
+        !pinned.metadata().is_ok_and(|m|m.is_file()&&browse_identity(&m)==info)||
+        !fs::symlink_metadata(metadata).is_ok_and(|m|m.is_file()&&browse_identity(&m)==info)||
+        !folder.metadata().is_ok_and(|m|m.is_dir()&&browse_identity(&m)==leaf){
+        return Err("Trash item or metadata changed; reopen Properties".into());
+    }
+    Ok(())
+}
+fn summarize_opened_folder(entry:&Value,folder:&fs::File,root:&str,relative:&str,leaf:&str,info:&str)->Result<Value,String>{
+    verify_summary_receipt(entry,root,leaf,info,folder)?;
+    let mut summary=TrashSummary::default();
+    summary.walk(folder,folder.metadata().map_err(|e|e.to_string())?.dev(),0)?;
+    // The held descriptor alone could refer to a moved-away child. Reopen
+    // the exact selected route under the admitted root and compare both.
+    let current=open_browse_entry(entry,root,relative,true)?;
+    verify_summary_receipt(entry,root,leaf,info,folder)?;
+    verify_summary_receipt(entry,root,leaf,info,&current)?;
+    Ok(json!({"version":1,"apparent":summary.apparent.to_string(),
+        "allocated":summary.allocated.to_string(),"items":summary.items,
+        "errors":summary.errors,"complete":summary.errors==0}))
+}
+pub fn summarize_folder(stored:&str,root:&str,relative:&str,leaf:&str,info:&str)->Result<(),String>{
+    // The caller must already hold the exact read-only describe receipt
+    // (root, relative, leaf and .trashinfo identity). Do not substitute a
+    // fresh path receipt when a selected object has changed.
+    // This process performs no writes; default SIGTERM/SIGKILL cancellation
+    // is safe and does not require waiting for an unrelated shared worker.
+    let (entry,folder)=open_browse(stored,root,relative,true)?;
+    let result=summarize_opened_folder(&entry,&folder,root,relative,leaf,info)?;
+    serde_json::to_writer(io::stdout().lock(),&result).map_err(|e|e.to_string())
 }
 pub fn browse_preview(stored:&str,expected:&str,relative:&str,full:bool)->Result<(),String>{
     use std::{io::{Read,Write},os::{fd::AsRawFd,unix::fs::OpenOptionsExt}};
@@ -962,6 +1085,122 @@ mod transfer_receipt_tests {
         assert_eq!(detached_stamp(&fs::symlink_metadata(&renamed).unwrap()),before);
         fs::write(&renamed,b"changed length").unwrap();
         assert_ne!(detached_stamp(&fs::symlink_metadata(&renamed).unwrap()),before);
+    }
+}
+
+#[cfg(test)]
+mod trash_summary_tests {
+    use super::*;
+    #[test]
+    fn exact_trash_lookup_needs_no_directory_enumeration_and_rejects_aliases(){
+        let tmp=std::env::current_dir().unwrap().join(".tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        let fixture=TransferStage::new(&tmp).unwrap();
+        let root=fixture.path.join("Trash");
+        let files=root.join("files");let infos=root.join("info");
+        fs::create_dir_all(&files).unwrap();fs::create_dir(&infos).unwrap();
+        let stored=files.join("chosen name");
+        fs::write(&stored,b"payload").unwrap();
+        let info_path=infos.join("chosen name.trashinfo");
+        fs::write(&info_path,b"[Trash Info]\nPath=/original%20name\nDeletionDate=2026-01-01T00:00:00\n").unwrap();
+        fs::write(infos.join("unrelated.trashinfo"),b"not a valid record").unwrap();
+        let expected=browse_identity(&stored.symlink_metadata().unwrap());
+        let selected=stored.to_str().unwrap();
+        assert_eq!(exact_trash_name(&root,selected),Some("chosen name"));
+        for bad in [format!("{}/./chosen name",files.display()),
+            format!("{}//chosen name",files.display()),
+            format!("{}/chosen name/",files.display()),
+            format!("{}/../files/chosen name",files.display()),
+            format!("{}/child/item",files.display()),
+            files.display().to_string(),
+            format!("{}/chosen name",infos.display())]{
+            assert!(exact_trash_name(&root,&bad).is_none(),"{bad}");
+        }
+        // Direct known-name access needs only search permission. Under the
+        // ordinary UID the old read_dir implementation would fail here.
+        fs::set_permissions(&infos,fs::Permissions::from_mode(0o300)).unwrap();
+        let enumerated=fs::read_dir(&infos).is_ok();
+        let row=exact_trash_row(&root,None,selected,&expected);
+        fs::set_permissions(&infos,fs::Permissions::from_mode(0o700)).unwrap();
+        if unsafe{libc::geteuid()}!=0{assert!(!enumerated);}
+        let row=row.unwrap();
+        assert_eq!(row["original"],"/original name");
+        assert_eq!(row["file"],selected);
+        assert_eq!(row["identity"],expected);
+        assert!(exact_trash_row(&root,None,selected,"stale").is_none());
+        fs::rename(&info_path,infos.join("retired")).unwrap();
+        std::os::unix::fs::symlink(infos.join("retired"),&info_path).unwrap();
+        assert!(exact_trash_row(&root,None,selected,&expected).is_none());
+        fs::remove_file(&info_path).unwrap();
+        fs::write(&info_path,b"[Trash Info]\nPath=../escape\n").unwrap();
+        assert!(exact_trash_row(&root,Some(fixture.path.as_path()),selected,&expected).is_none());
+        fs::write(&info_path,b"[Trash Info]\nPath=/valid\n").unwrap();
+        fs::rename(&stored,files.join("retired")).unwrap();
+        fs::write(&stored,b"replacement").unwrap();
+        assert!(exact_trash_row(&root,None,selected,&expected).is_none());
+    }
+
+    #[test]
+    fn descriptor_summary_counts_hardlinks_without_following_symlinks_and_rechecks_receipts(){
+        let tmp=std::env::current_dir().unwrap().join(".tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        let fixture=TransferStage::new(&tmp).unwrap();
+        let stored=fixture.path.join("stored");
+        let selected=stored.join("selected");
+        let sub=selected.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let original=selected.join("data");
+        fs::write(&original,b"contents").unwrap();
+        fs::hard_link(&original,sub.join("hardlink")).unwrap();
+        let outside=fixture.path.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("not-in-summary"),b"must not follow").unwrap();
+        let link=sub.join("link");
+        std::os::unix::fs::symlink(&outside,&link).unwrap();
+        let info_path=fixture.path.join("entry.trashinfo");
+        fs::write(&info_path,b"[Trash Info]\nPath=/synthetic\n").unwrap();
+        let root=browse_identity(&stored.symlink_metadata().unwrap());
+        let leaf=browse_identity(&selected.symlink_metadata().unwrap());
+        let info=browse_identity(&info_path.symlink_metadata().unwrap());
+        // Inject only a synthetic previously listed receipt, without
+        // touching environment variables or discovering real Trash roots.
+        let entry=json!({"file":stored,"info":info_path,"identity":root,
+            "info_identity":info,"dir":true});
+        let folder=open_browse_entry(&entry,&root,"selected",true).unwrap();
+        let result=summarize_opened_folder(&entry,&folder,&root,"selected",&leaf,&info).unwrap();
+        let observed=[sub,original,link].map(|p|p.symlink_metadata().unwrap());
+        let apparent:u64=observed.iter().map(|m|m.size()).sum();
+        let allocated:u64=observed.iter().map(|m|m.blocks()*512).sum();
+        assert_eq!(result["items"],4);assert_eq!(result["errors"],0);
+        assert_eq!(result["apparent"],apparent.to_string());
+        assert_eq!(result["allocated"],allocated.to_string());
+        assert_eq!(result["complete"],true);
+        assert!(open_browse_entry(&entry,&root,"selected/sub/link",true).is_err());
+        assert!(open_browse_entry(&entry,&root,"selected/../outside",true).is_err());
+        assert!(summarize_opened_folder(&entry,&folder,&root,"selected","bad-leaf",&info).is_err());
+        assert!(summarize_opened_folder(&entry,&folder,&root,"selected",&leaf,"bad-info").is_err());
+        fs::rename(&info_path,fixture.path.join("old-info")).unwrap();
+        fs::write(&info_path,b"[Trash Info]\nPath=/replacement\n").unwrap();
+        assert!(summarize_opened_folder(&entry,&folder,&root,"selected",&leaf,&info).is_err());
+    }
+    #[test]
+    fn descriptor_summary_rejects_nested_leaf_replacement_without_root_change(){
+        let tmp=std::env::current_dir().unwrap().join(".tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        let fixture=TransferStage::new(&tmp).unwrap();
+        let stored=fixture.path.join("stored");let parent=stored.join("parent");
+        let selected=parent.join("selected");fs::create_dir_all(&selected).unwrap();
+        let info_path=fixture.path.join("entry.trashinfo");fs::write(&info_path,b"metadata").unwrap();
+        let root=browse_identity(&stored.symlink_metadata().unwrap());
+        let leaf=browse_identity(&selected.symlink_metadata().unwrap());
+        let info=browse_identity(&info_path.symlink_metadata().unwrap());
+        let entry=json!({"file":stored,"info":info_path,"identity":root,"info_identity":info,"dir":true});
+        let folder=open_browse_entry(&entry,&root,"parent/selected",true).unwrap();
+        fs::rename(&selected,parent.join("old")).unwrap();fs::create_dir(&selected).unwrap();
+        assert_eq!(browse_identity(&stored.symlink_metadata().unwrap()),root);
+        assert!(summarize_opened_folder(&entry,&folder,&root,"parent/selected",&leaf,&info).is_err());
+        let mut bounded=TrashSummary{attempted:TRASH_SUMMARY_ENTRIES,..Default::default()};
+        assert!(bounded.attempt().is_err());
     }
 }
 

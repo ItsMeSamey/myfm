@@ -188,6 +188,7 @@ struct Reader {
     skipped: usize,
     seen: usize,
     require_stream_metadata: bool,
+    summary_name_limit: Option<usize>,
 }
 struct Nested {
     parent: Reader,
@@ -232,6 +233,7 @@ struct Header {
     dir: bool,
     regular: bool,
     size: u64,
+    size_known: bool,
     time: i64,
 }
 impl Reader {
@@ -249,6 +251,7 @@ impl Reader {
             skipped: 0,
             seen: 0,
             require_stream_metadata: false,
+            summary_name_limit: None,
         };
         if unsafe { archive_read_support_filter_all(a) } < WARN
             || unsafe { archive_read_support_format_all(a) } < WARN
@@ -299,6 +302,7 @@ impl Reader {
     fn nested(mut self, member: &str) -> Result<Self, String> {
         self.find(member)?;
         let mut r = Self::new(member.rsplit('/').next().unwrap_or(member))?;
+        r.summary_name_limit = self.summary_name_limit;
         let mut source = Box::new(Nested {
             parent: self,
             buf: vec![0; BLOCK].into_boxed_slice(),
@@ -354,6 +358,11 @@ impl Reader {
                 self.skipped += 1;
                 continue;
             };
+            // The Properties name budget also bounds temporary normalization
+            // of a single untrusted header, not just the retained map.
+            if self.summary_name_limit.is_some_and(|limit| raw.len() > limit) {
+                return Err("Incomplete archive contents: filename memory limit reached".into());
+            }
             // Tar created from "." commonly contains an explicit root
             // directory. It is metadata, not an unsafe child or a payload.
             if unsafe { archive_entry_filetype(e) == libc::S_IFDIR
@@ -382,7 +391,9 @@ impl Reader {
                 && unsafe {
                     archive_entry_hardlink(e).is_null() && archive_entry_symlink(e).is_null()
                 };
-            if !dir && !regular {
+            if (!dir && !regular) || (self.summary_name_limit.is_some() && dir && unsafe {
+                !archive_entry_hardlink(e).is_null() || !archive_entry_symlink(e).is_null()
+            }) {
                 self.skipped += 1;
                 continue;
             }
@@ -396,6 +407,9 @@ impl Reader {
                 dir,
                 regular,
                 size: unsafe { archive_entry_size(e) }.max(0) as u64,
+                size_known: self.summary_name_limit.is_none() || !regular || unsafe {
+                    archive_entry_size_is_set(e) != 0 && archive_entry_size(e) >= 0
+                },
                 time: unsafe { archive_entry_mtime(e) } as i64,
             }));
         }
@@ -644,6 +658,109 @@ pub fn scan(uri: &str, expected:Option<&str>) -> Result<(), String> {
         });
     }
     write_entries(packed, names).map_err(|e| e.to_string())
+}
+// Scalar, bounded metadata-only Properties scan. No extracted files or
+// durable archive index; the temporary name map only detects ambiguity
+// and counts implicit directories once for the exact selected subtree.
+const SUMMARY_NODES: usize = 100_000;
+const SUMMARY_NAMES: usize = 8 * 1024 * 1024;
+#[derive(Clone, Copy)]
+struct SummaryNode { dir: bool, explicit: bool }
+#[derive(Default)]
+struct FolderSummary {
+    nodes: BTreeMap<String, SummaryNode>,
+    names: usize,
+    bytes: u64,
+    unknown: usize,
+}
+impl FolderSummary {
+    fn insert(&mut self, path: &str, dir: bool, explicit: bool) -> Result<(), String> {
+        if let Some(old) = self.nodes.get_mut(path) {
+            if old.dir != dir || (old.explicit && explicit) {
+                return Err("Incomplete archive contents: duplicate member or file/directory conflict".into());
+            }
+            old.explicit |= explicit;
+            return Ok(());
+        }
+        let names = self.names.checked_add(path.len()).filter(|n| *n <= SUMMARY_NAMES)
+            .ok_or("Incomplete archive contents: filename memory limit reached")?;
+        if self.nodes.len() >= SUMMARY_NODES {
+            return Err("Incomplete archive contents: item limit reached".into());
+        }
+        self.nodes.insert(path.to_owned(), SummaryNode { dir, explicit });
+        self.names = names;
+        Ok(())
+    }
+    fn add(&mut self, relative: &str, h: &Header) -> Result<(), String> {
+        for (i, _) in relative.match_indices('/') {
+            check_cancel()?;
+            self.insert(&relative[..i], true, false)?;
+        }
+        self.insert(relative, h.dir, true)?;
+        if h.regular {
+            if h.size_known {
+                self.bytes = self.bytes.checked_add(h.size)
+                    .ok_or("Incomplete archive contents: logical size overflow")?;
+            } else {
+                self.unknown += 1; // bounded by SUMMARY_NODES
+            }
+        }
+        Ok(())
+    }
+}
+fn summary_source(l: &Location, expected: &str, f: &File) -> Result<(), String> {
+    check_transfer_source(l, expected, f)
+        .map_err(|_| "Archive changed since listing; reopen it".into())
+}
+fn folder_summary(uri: &str, expected: &str) -> Result<serde_json::Value, String> {
+    let loc = parse(uri)?;
+    // Check the admitted version before opening bytes, then retain the exact
+    // descriptor over nested readers, header traversal and final verification.
+    let pinned = OpenOptions::new().read(true)
+        .custom_flags(libc::O_PATH | libc::O_CLOEXEC).open(&loc.outer)
+        .map_err(|e| e.to_string())?;
+    summary_source(&loc, expected, &pinned)?;
+    let mut r = Reader::pinned(&pinned, loc.outer.file_name().and_then(|s| s.to_str()).unwrap_or("archive"))?;
+    r.summary_name_limit = Some(SUMMARY_NAMES);
+    for item in &loc.nested { r = r.nested(item)?; }
+    let prefix = if loc.member.is_empty() { String::new() } else { format!("{}/", loc.member) };
+    let mut exists = prefix.is_empty();
+    let mut explicit_dir = false;
+    let mut summary = FolderSummary::default();
+    while let Some(h) = r.next()? {
+        if h.regular && (h.path == loc.member || below(&loc.member, &h.path)) {
+            return Err("Incomplete archive contents: file/directory conflict".into());
+        }
+        if h.dir && h.path == loc.member {
+            if explicit_dir { return Err("Incomplete archive contents: duplicate directory".into()); }
+            explicit_dir = true;
+            exists = true;
+            continue;
+        }
+        let Some(relative) = h.path.strip_prefix(&prefix) else { continue; };
+        if relative.is_empty() { continue; }
+        exists = true;
+        summary.add(relative, &h)?;
+    }
+    // Skipped unsafe/unrepresentable names and special entries cannot
+    // reliably be attributed to this subtree. Mark the result conservative.
+    let skipped = r.skipped;
+    r.finish()?;
+    check_cancel()?;
+    summary_source(&loc, expected, &pinned)?;
+    if !exists { return Err("Archive directory not found".into()); }
+    Ok(serde_json::json!({
+        "version": 1,
+        "apparent": summary.bytes.to_string(),
+        "items": summary.nodes.len(),
+        "unknown": summary.unknown,
+        "skipped": skipped,
+        "complete": summary.unknown == 0 && skipped == 0,
+    }))
+}
+pub fn summarize_folder(uri: &str, expected: &str) -> Result<(), String> {
+    let result = folder_summary(uri, expected)?;
+    serde_json::to_writer(io::stdout().lock(), &result).map_err(|e| e.to_string())
 }
 fn create_file(path: &Path) -> io::Result<File> {
     OpenOptions::new()
@@ -1218,6 +1335,100 @@ pub fn export(uri: &str, dest: &Path, kind: &str, bytes: u64, nodes: usize, expe
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn summary_header(dir: bool, size: u64, known: bool) -> Header {
+        Header { path: String::new(), dir, regular: !dir, size, size_known: known, time: 0 }
+    }
+    #[test]
+    fn summary_counts_implicit_dirs_unknown_and_rejects_ambiguity() {
+        let mut s = FolderSummary::default();
+        s.add("a/b/c", &summary_header(false, 7, true)).unwrap();
+        s.add("a", &summary_header(true, 0, true)).unwrap();
+        s.add("a/b/unknown", &summary_header(false, 0, false)).unwrap();
+        assert_eq!((s.nodes.len(), s.bytes, s.unknown), (4, 7, 1));
+        assert!(s.add("a/b/c", &summary_header(false, 7, true)).is_err());
+        assert!(s.add("a/b", &summary_header(false, 0, true)).is_err());
+        assert!(s.add("a", &summary_header(true, 0, true)).is_err());
+        assert!(s.add("a/b/c/child", &summary_header(false, 1, true)).is_err());
+        let mut capped = FolderSummary { names: SUMMARY_NAMES, ..Default::default() };
+        assert!(capped.add("x", &summary_header(false, 1, true)).is_err());
+        let mut overflow = FolderSummary { bytes: u64::MAX, ..Default::default() };
+        assert!(overflow.add("x", &summary_header(false, 1, true)).is_err());
+    }
+    fn summary_tar(entries: &[(&str, &[u8], u8)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for &(name, payload, kind) in entries {
+            let mut h = [0u8; 512];
+            h[..name.len()].copy_from_slice(name.as_bytes());
+            h[100..108].copy_from_slice(b"0000600\0");
+            h[108..116].copy_from_slice(b"0000000\0");
+            h[116..124].copy_from_slice(b"0000000\0");
+            h[124..136].copy_from_slice(format!("{:011o}\0", payload.len()).as_bytes());
+            h[136..148].copy_from_slice(b"00000000000\0");
+            h[148..156].fill(b' ');
+            h[156] = kind;
+            h[257..263].copy_from_slice(b"ustar\0");
+            h[263..265].copy_from_slice(b"00");
+            let checksum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+            h[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+            bytes.extend_from_slice(&h);
+            bytes.extend_from_slice(payload);
+            bytes.resize(bytes.len().next_multiple_of(512), 0);
+        }
+        bytes.extend_from_slice(&[0; 1024]);
+        bytes
+    }
+    #[test]
+    fn summary_name_budget_inherits_through_nested_find_and_finish() {
+        fs::create_dir_all(".tmp").unwrap();
+        let stage = staging(Path::new(".tmp/archive-summary-names")).unwrap();
+        let outer = stage.0.join("outer.tar");
+        let inner = summary_tar(&[("entry", b"x", b'0')]);
+        let long = "longer-than-the-budget";
+        // Exercise the real cap gate with a deliberately tiny test limit;
+        // no huge allocation or archive is required. Both parent find()
+        // and finish()->unique_remaining() must honor the same scope.
+        fs::write(&outer, summary_tar(&[(long, b"", b'0'), ("inner.tar", &inner, b'0')])).unwrap();
+        let mut r = Reader::local(&outer).unwrap();
+        r.summary_name_limit = Some(16);
+        assert!(r.nested("inner.tar").err().unwrap().contains("filename memory limit"));
+        fs::write(&outer, summary_tar(&[("inner.tar", &inner, b'0'), (long, b"", b'0')])).unwrap();
+        let mut r = Reader::local(&outer).unwrap();
+        r.summary_name_limit = Some(16);
+        let mut r = r.nested("inner.tar").unwrap();
+        assert_eq!(r.summary_name_limit, Some(16));
+        assert!(r.next().unwrap().is_some());
+        assert!(r.next().unwrap().is_none());
+        assert!(r.finish().unwrap_err().contains("filename memory limit"));
+        // Ordinary browsing still has no Properties-specific cap.
+        let mut normal = Reader::local(&outer).unwrap().nested("inner.tar").unwrap();
+        assert_eq!(normal.summary_name_limit, None);
+        assert!(normal.next().unwrap().is_some());
+        assert!(normal.next().unwrap().is_none());
+        normal.finish().unwrap();
+    }
+    #[test]
+    fn summary_nested_declared_size_exact_identity_and_skipped_metadata() {
+        fs::create_dir_all(".tmp").unwrap();
+        let stage = staging(Path::new(".tmp/archive-summary-fixture")).unwrap();
+        let outer = stage.0.join("outer.tar");
+        let inner = summary_tar(&[("folder/a", b"abc", b'0'),
+            ("folder/sub/b", b"12345", b'0'), ("folder/sub", b"", b'5'),
+            ("elsewhere", b"outside", b'0'), ("../unsafe", b"x", b'0')]);
+        fs::write(&outer, summary_tar(&[("inner.tar", &inner, b'0')])).unwrap();
+        let outer = outer.canonicalize().unwrap();
+        let id = transfer_identity(&outer.metadata().unwrap());
+        let uri = format!("archive:/{}!/inner.tar!/folder", outer.display());
+        let result = folder_summary(&uri, &id).unwrap();
+        assert_eq!(result["apparent"], "8");
+        assert_eq!(result["items"], 3);
+        assert_eq!(result["unknown"], 0);
+        assert_eq!(result["skipped"], 1);
+        assert_eq!(result["complete"], false);
+        assert!(folder_summary(&format!("{uri}/a"), &id).is_err());
+        assert!(folder_summary(&format!("{uri}/missing"), &id).is_err());
+        fs::write(&outer, summary_tar(&[("changed", b"new", b'0')])).unwrap();
+        assert!(folder_summary(&uri, &id).unwrap_err().contains("changed"));
+    }
     #[test]
     fn stage_cleanup_preserves_replacement_inode(){
         fs::create_dir_all(".tmp").unwrap();

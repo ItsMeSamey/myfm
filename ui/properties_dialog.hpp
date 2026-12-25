@@ -173,6 +173,30 @@ public:
         summaryId=session->attach([guard](QJsonObject message){if(guard)guard->acceptContents(message);});
         session->subscribeSummary(summaryId,++summaryRequest,path,dev,ino);
     }
+    void archiveContentsLoading(){
+        if(closed||!virtualItem()||!folderItem())return;
+        setField("size","Calculating…");setField("allocated","Unavailable");
+        setField("contentsStatus","Calculating contents…");
+        fields.value("contentsStatus")->setToolTip(QStringLiteral("Declared uncompressed archive sizes only. No files are extracted."));
+        setProperty("contentsState","scanning");
+    }
+    void archiveContentsResult(const QJsonObject&msg,const QString&error){
+        if(closed||!virtualItem()||!folderItem())return;
+        bool ok=false;const auto bytes=msg["apparent"].toString().toULongLong(&ok);
+        const auto items=msg["items"].toInteger(-1),unknown=msg["unknown"].toInteger(-1),skipped=msg["skipped"].toInteger(-1);
+        if(!error.isEmpty()||msg["version"].toInt()!=1||!ok||items<0||unknown<0||unknown>items||skipped<0||!msg["complete"].isBool()||msg["complete"].toBool()!=(unknown==0&&skipped==0)){
+            contentsUnavailable(error.isEmpty()?QStringLiteral("Invalid archive contents response"):error.left(512));return;
+        }
+        const bool complete=msg["complete"].toBool();
+        setField("size",complete?sizeText(QString::number(bytes)):QStringLiteral("Known: %1").arg(sizeText(QString::number(bytes))));
+        setField("allocated","Unavailable");
+        auto text=QStringLiteral("%1 items").arg(QLocale().toString(items));
+        if(!complete)text+=QStringLiteral(" · incomplete");
+        if(unknown)text+=QStringLiteral(" · %1 unknown sizes").arg(QLocale().toString(unknown));
+        if(skipped)text+=QStringLiteral(" · %1 skipped archive entries").arg(QLocale().toString(skipped));
+        setField("contentsStatus",text);setProperty("contentsState",complete?"complete":"incomplete");
+        setProperty("contentsApparent",QString::number(bytes));setProperty("contentsItems",items);
+    }
     void associationLoading(){
         associationType.clear();defaultAppName->setText("Checking…");defaultAppName->setToolTip({});changeApp->setEnabled(false);
     }
