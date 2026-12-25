@@ -29,7 +29,7 @@ class SelectionBandTree final : public QTreeView {
             :QRect();
         if(old!=band)viewport()->update(old.united(band));
     }
-    void cancelBand(){if(tracking){bandCancelled=true;setState(QAbstractItemView::NoState);}clearBand();}
+    void cancelBand(){if(tracking){bandCancelled=true;stopAutoScroll();setState(QAbstractItemView::NoState);}clearBand();}
     void clearBand(){
         tracking=moved=false;
         if(!band.isEmpty()){const auto old=band;band={};viewport()->update(old);}
@@ -69,7 +69,7 @@ protected:
             }
         }
         if(tracking){
-            if(!event->buttons().testFlag(Qt::LeftButton))clearBand();
+            if(!event->buttons().testFlag(Qt::LeftButton)){stopAutoScroll();clearBand();}
             else{
                 cursor=event->position().toPoint();
                 moved|=(cursor-(anchor-contentOffset())).manhattanLength()>=QApplication::startDragDistance();
@@ -82,9 +82,9 @@ protected:
         if(event->button()==Qt::LeftButton){
             clearBand();const bool cancelled=std::exchange(bandCancelled,false);if(beginFileDrag){
                 advanceDragGesture();dragPressed=dragRevoked=false;clearDragTracking();
-                if(dragConsumed){dragConsumed=false;setState(QAbstractItemView::NoState);event->accept();return;}
+                if(dragConsumed){dragConsumed=false;stopAutoScroll();setState(QAbstractItemView::NoState);event->accept();return;}
             }
-            if(cancelled){setState(QAbstractItemView::NoState);event->accept();return;}
+            if(cancelled){stopAutoScroll();setState(QAbstractItemView::NoState);event->accept();return;}
         }
         QTreeView::mouseReleaseEvent(event);
     }

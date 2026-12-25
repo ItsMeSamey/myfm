@@ -59,7 +59,7 @@ public:
         advanceDragGesture();clearBand();
         if(!leftPress&&!tracking&&!consumed&&state()!=QAbstractItemView::DragSelectingState){forgetClick();return;}
         tracking=false;anchor=QPersistentModelIndex();previous.clear();forgetClick();
-        revoked=true;consumed=leftPress||consumed;setState(QAbstractItemView::NoState);
+        revoked=true;consumed=leftPress||consumed;stopAutoScroll();setState(QAbstractItemView::NoState);
         viewport()->update();
     }
     void archiveCopiedDirectly(){directArchiveDrop=true;}
@@ -151,7 +151,7 @@ protected:
             return;
         }
         if(bandTracking){
-            if(!(event->buttons()&Qt::LeftButton))clearBand();
+            if(!(event->buttons()&Qt::LeftButton)){stopAutoScroll();clearBand();}
             else{bandCursor=event->position().toPoint();bandMoved|=(bandCursor-(bandAnchor-bandOffset())).manhattanLength()>=QApplication::startDragDistance();}
         }
         QListView::mouseMoveEvent(event);updateBand();
@@ -171,7 +171,7 @@ protected:
             if(std::exchange(consumed,false)){
                 forgetClick();
                 if(cancelPreparation)cancelPreparation();
-                setState(QAbstractItemView::NoState);
+                stopAutoScroll();setState(QAbstractItemView::NoState);
                 event->accept();return;
             }
             const auto point=event->position().toPoint();const QPersistentModelIndex hit(indexAt(point));

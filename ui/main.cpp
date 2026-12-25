@@ -20,6 +20,7 @@
 #include "inline_rename.hpp"
 #include "operation_tasks.hpp"
 #include "operation_task_panel.hpp"
+#include <QAbstractEventDispatcher>
 #include <QImageReader>
 #include <QFileSystemModel>
 #include <QCryptographicHash>
@@ -3661,7 +3662,36 @@ static int gridGestureFixture(QApplication&app){
  if(usage.selectionModel()->hasSelection()||usagePixel()!=usageBefore)return 97;
  sendUsage(QEvent::MouseButtonPress,us,Qt::LeftButton,Qt::LeftButton);sendUsage(QEvent::MouseMove,uh,Qt::NoButton,Qt::LeftButton);sendUsage(QEvent::MouseButtonRelease,uh,Qt::LeftButton,Qt::NoButton);
  if(!usage.selectionModel()->hasSelection()||usagePixel()!=usageBefore)return 98;
- fprintf(stderr,"GRID_GESTURE PASS native palette band, blank/intersect/leave, Escape, callback-free tree cancellation/recovery, modifier selection not drag, admitted drag and stale route cancellation\n");return 0;
+ // Real native edge selection must register Qt's autoscroll timer. Inspect
+ // the dispatcher synchronously rather than racing a 50 ms timer or sleeping.
+ auto edgeCancellation=[&](QAbstractItemView&edgeView){
+  auto*bar=edgeView.verticalScrollBar();bar->setValue(0);app.processEvents();
+  if(bar->maximum()<=0)return false;
+  auto*vp=edgeView.viewport();
+  const QPoint first=edgeView.visualRect(edgeView.model()->index(0,0)).center();
+  const QPoint edge(first.x(),vp->height()-1);
+  if(!vp->rect().contains(first)||!edgeView.indexAt(first).isValid())return false;
+  auto timers=[&]{QSet<int> ids;for(const auto&t:QAbstractEventDispatcher::instance()->registeredTimers(&edgeView))ids.insert(t.timerId);return ids;};
+  auto mouse=[&](QEvent::Type type,QPoint pt,Qt::MouseButton button,Qt::MouseButtons buttons){
+   QMouseEvent e(type,pt,vp->mapToGlobal(pt),button,buttons,Qt::ControlModifier);QApplication::sendEvent(vp,&e);
+  };
+  mouse(QEvent::MouseButtonPress,first,Qt::LeftButton,Qt::LeftButton);
+  const auto prior=timers();
+  mouse(QEvent::MouseMove,edge,Qt::NoButton,Qt::LeftButton);
+  const auto active=timers()-prior;if(active.isEmpty())return false;
+  const int beforeCancel=bar->value();
+  QKeyEvent cancel(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);QApplication::sendEvent(&edgeView,&cancel);
+  if(!(timers()&active).isEmpty())return false;
+  mouse(QEvent::MouseMove,edge,Qt::NoButton,Qt::LeftButton);
+  mouse(QEvent::MouseButtonRelease,edge,Qt::LeftButton,Qt::NoButton);
+  if(!(timers()&active).isEmpty()||bar->value()!=beforeCancel)return false;
+  return true;
+ };
+ for(int i=4;i<100;++i)model.appendRow(new QStandardItem(QString("Edge %1").arg(i)));
+ grid.show();app.processEvents();if(!edgeCancellation(grid))return 99;
+ for(int i=3;i<100;++i)usageModel.appendRow(new QStandardItem(QString("Edge %1").arg(i)));
+ usage.show();app.processEvents();if(!edgeCancellation(usage))return 100;
+ fprintf(stderr,"GRID_GESTURE PASS native palette band, blank/intersect/leave, Escape, callback-free tree cancellation/recovery, native edge autoscroll timer cancellation, modifier selection not drag, admitted drag and stale route cancellation\n");return 0;
 }
 static int propertiesDraftFixture(QApplication&app){
  // No filesystem mutation/elevation: simulate backend receipts while testing
