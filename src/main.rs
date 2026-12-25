@@ -331,13 +331,33 @@ fn devices() -> Result<(), String> {
     println!("{}", json!(device_list()?));
     Ok(())
 }
+// Byte tracking is optional presentation work, not a second unbounded
+// filesystem traversal. Share this budget among all selected sources so
+// empty directory trees, deep trees and many folders cannot delay the
+// actual operation or retain arbitrarily many paths.
+const PROGRESS_SCAN_ENTRIES:usize=8192;
+const PROGRESS_SCAN_NAMES:usize=8*1024*1024;
+const PROGRESS_SCAN_DEPTH:usize=128;
+const PROGRESS_CHECKPOINT:usize=256;
+#[derive(Default)]
+struct ProgressBudget { entries:usize, names:usize }
+impl ProgressBudget {
+    fn charge(&mut self,relative:&Path,checkpoint:&mut impl FnMut()->bool)->bool {
+        if self.entries>=PROGRESS_SCAN_ENTRIES {return false;}
+        let Some(names)=self.names.checked_add(relative.as_os_str().as_bytes().len())
+            .filter(|n|*n<=PROGRESS_SCAN_NAMES) else{return false;};
+        self.entries+=1;
+        self.names=names;
+        self.entries%PROGRESS_CHECKPOINT!=0||checkpoint()
+    }
+}
 struct ProgressTracker {
     files: Vec<(PathBuf, u64)>,
     regular: bool,
     total: u64,
 }
 impl ProgressTracker {
-    fn new(src: &Path) -> Option<Self> {
+    fn new(src: &Path,budget:&mut ProgressBudget,checkpoint:&mut impl FnMut()->bool) -> Option<Self> {
         let meta = fs::symlink_metadata(src).ok()?;
         if meta.is_file() {
             return Some(Self { files: vec![], regular: true, total: meta.len() });
@@ -345,21 +365,22 @@ impl ProgressTracker {
         if !meta.is_dir() {
             return Some(Self { files: vec![], regular: false, total: 0 });
         }
-        let mut stack = vec![(src.to_path_buf(), PathBuf::new())];
+        let mut stack = vec![(PathBuf::new(),0usize)];
         let mut files = Vec::new();
         let mut total = 0u64;
-        while let Some((dir, relative)) = stack.pop() {
-            for entry in fs::read_dir(&dir).ok()? {
+        while let Some((relative,depth)) = stack.pop() {
+            for entry in fs::read_dir(src.join(&relative)).ok()? {
                 let entry = entry.ok()?;
-                let kind = entry.file_type().ok()?;
                 let child = relative.join(entry.file_name());
+                if !budget.charge(&child,checkpoint){return None;}
+                let kind = entry.file_type().ok()?;
                 if kind.is_dir() {
-                    stack.push((entry.path(), child));
+                    if depth>=PROGRESS_SCAN_DEPTH{return None;}
+                    stack.push((child,depth+1));
                 } else if kind.is_file() {
                     let size = entry.metadata().ok()?.len();
-                    total = total.saturating_add(size);
+                    total = total.checked_add(size)?;
                     files.push((child, size));
-                    if files.len() > 8192 { return None; }
                 }
             }
         }
@@ -453,18 +474,31 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
         if ids.len()!=paths.len() || ids.iter().any(String::is_empty) {return Err("Invalid deletion identities".into());}
         Some(ids)
     } else {None};
-    let trackers:Vec<Option<ProgressTracker>>=if bytes&&(op=="copy"||op=="move"){
+    let mut trackers=Vec::new();
+    let mut total=0u64;
+    if bytes&&(op=="copy"||op=="move"){
         let target_dev=fs::metadata(dest).ok().map(|m|m.dev());
-        paths.iter().map(|p|{
-            if op=="move"&&target_dev.is_some()&&fs::symlink_metadata(p).ok().map(|m|m.dev())==target_dev {
-                None // Same-filesystem rename is normally instantaneous.
-            } else {
-                ProgressTracker::new(Path::new(p))
-            }
-        }).collect()
-    }else{Vec::new()};
-    let sizes:Vec<u64>=trackers.iter().map(|t|t.as_ref().map_or(0,|t|t.total)).collect();
-    let total:u64=if trackers.iter().all(Option::is_some){sizes.iter().sum()}else{0};
+        let mut budget=ProgressBudget::default();
+        let mut cancelled=false;
+        let mut checkpoint=||{
+            let run=control.is_none_or(|c|c.boundary());
+            cancelled|=!run;
+            run
+        };
+        for p in paths {
+            if !checkpoint(){break;}
+            // A same-filesystem move is normally instantaneous; an unknown
+            // byte total means use item progress for the entire batch.
+            let tracker=if op=="move"&&target_dev.is_some()&&fs::symlink_metadata(p).ok().map(|m|m.dev())==target_dev {
+                None
+            }else{ProgressTracker::new(Path::new(p),&mut budget,&mut checkpoint)};
+            let Some(t)=tracker else{trackers.clear();total=0;break;};
+            let Some(sum)=total.checked_add(t.total) else{trackers.clear();total=0;break;};
+            total=sum;
+            trackers.push(t);
+        }
+        if cancelled{return Ok(());} // no source has started
+    }
     let mut done=0u64;
     let mut errors = Vec::new();
     for (i, p) in paths.iter().enumerate() {
@@ -479,7 +513,7 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
                 let src = Path::new(p);
                 match src.file_name() {
                     Some(n) => {
-                        let tracker=trackers.get(i).and_then(Option::as_ref);
+                        let tracker=trackers.get(i);
                         let interval=tracker.filter(|_|total>0).map(ProgressTracker::interval);
                         let mut last_report=None;
                         transfer_progress(src,&Path::new(dest).join(n),op=="move",interval,|target|{
@@ -516,7 +550,7 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
         if let Err(e) = result {
             errors.push(format!("{p}: {e}"));
         }
-        if success{done+=sizes.get(i).copied().unwrap_or(0);}
+        if success{done+=trackers.get(i).map_or(0,|t|t.total);}
         if success && bytes && op == "move" {
             // Clipboard consumption is independent of whether obtaining an
             // undo identity succeeds after the move.
@@ -789,6 +823,57 @@ fn main() -> ExitCode {
             eprintln!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod progress_planning_tests {
+    use super::*;
+    // Synthetic project-local trees only; caller runs these under private
+    // cwd/HOME. Individual budget failures avoid a large fixture.
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new()->Self {
+            let parent=std::env::current_dir().unwrap().join(".tmp");
+            fs::create_dir_all(&parent).unwrap();
+            let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let root=parent.join(format!("progress-plan-{}-{nonce}",std::process::id()));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}
+    }
+    #[test]
+    fn progress_planning_bounds_empty_dirs_depth_and_names() {
+        let fixture=Fixture::new();
+        let root=&fixture.0;
+        for i in 0..3{fs::create_dir(root.join(format!("empty-{i}"))).unwrap();}
+        let mut budget=ProgressBudget{entries:PROGRESS_SCAN_ENTRIES-2,names:0};
+        assert!(ProgressTracker::new(root,&mut budget,&mut ||true).is_none());
+        assert_eq!(budget.entries,PROGRESS_SCAN_ENTRIES);
+        let mut budget=ProgressBudget{entries:0,names:PROGRESS_SCAN_NAMES};
+        assert!(ProgressTracker::new(root,&mut budget,&mut ||true).is_none());
+        assert_eq!(budget.entries,0);
+        let mut deep=root.join("deep");
+        fs::create_dir(&deep).unwrap();
+        for _ in 0..=PROGRESS_SCAN_DEPTH {
+            deep.push("d");
+            fs::create_dir(&deep).unwrap();
+        }
+        assert!(ProgressTracker::new(root,&mut ProgressBudget::default(),&mut ||true).is_none());
+    }
+    #[test]
+    fn progress_planning_checkpoint_stops_before_more_entries() {
+        let fixture=Fixture::new();
+        for i in 0..3{fs::create_dir(fixture.0.join(format!("empty-{i}"))).unwrap();}
+        let mut budget=ProgressBudget{entries:PROGRESS_CHECKPOINT-1,names:0};
+        let mut calls=0;
+        assert!(ProgressTracker::new(&fixture.0,&mut budget,&mut ||{calls+=1;false}).is_none());
+        assert_eq!(calls,1);
+        assert_eq!(budget.entries,PROGRESS_CHECKPOINT);
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(),3);
     }
 }
 
