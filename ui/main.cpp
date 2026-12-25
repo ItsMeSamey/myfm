@@ -1818,9 +1818,15 @@ class Window:public QMainWindow{
   while(cacheBytes>32*1024*1024||cacheLru.size()>12)invalidate(cacheLru.first());
   reconcileDirectoryWatches();
  }
- void commitDirectory(QString p,bool record,int cursor,QString departedOverride={}){const auto departed=departedOverride.isEmpty()?path:departedOverride;const bool sourceChanged=path!=p||restoringTab;const int oldPos=pos;const auto oldCount=history.size();hideHover();gridDelegate->setDirectory(p);if(path!=p)grid->selectionModel()->clear();path=p;pending=p;unavailableDirectory.clear();const bool identityLost=pendingDirectoryWatch==p&&(pendingDirectoryIdentityLost||(pendingDirectorySelfReceipt&&selfWatch.receipt(p)!=pendingDirectorySelfReceipt));
+ void commitDirectory(QString p,bool record,int cursor,QString departedOverride={}){const auto departed=departedOverride.isEmpty()?path:departedOverride;const bool sourceChanged=path!=p||restoringTab;const int oldPos=pos;const auto oldCount=history.size();hideHover();gridDelegate->setDirectory(p);if(path!=p)grid->selectionModel()->clear();path=p;pending=p;unavailableDirectory.clear();const auto scanReceipt=pendingDirectoryWatch==p?pendingDirectorySelfReceipt:0;
+  bool identityLost=pendingDirectoryWatch==p&&(pendingDirectoryIdentityLost||(scanReceipt&&selfWatch.receipt(p)!=scanReceipt));
   const bool changed=pendingDirectoryWatch==p&&(identityLost||pendingDirectoryChanged||
-   ((!pendingDirectoryWatchAdmitted||!watcher.directories().contains(p))&&ensureDirectoryWatch(p)));endDirectoryWatch();if(changed)markDirectoryDirty();clearNavigationIntent();model.setBase(p);recordMtpListing(p);staleDirectoryIdentity=identityLost?p:QString();model.setMutationAllowed(!identityLost);view=grid;views->setCurrentWidget(grid);commitHistory(p,record,cursor);updateLocation(p,sourceChanged||pos!=oldPos||history.size()!=oldCount);restoreHistoryView(cursor,departed);status->setText(QString("%1 items").arg(model.rowCount()));refreshDeferredDirectory();}
+   ((!pendingDirectoryWatchAdmitted||!watcher.directories().contains(p))&&ensureDirectoryWatch(p)));
+  endDirectoryWatch();
+  // Reconciliation can itself detect a replacement and rebind after the
+  // first receipt comparison. Never clear that newly established fence.
+  identityLost|=scanReceipt&&selfWatch.receipt(p)!=scanReceipt;
+  if(changed||identityLost)markDirectoryDirty();clearNavigationIntent();model.setBase(p);recordMtpListing(p);staleDirectoryIdentity=identityLost?p:QString();model.setMutationAllowed(!identityLost);view=grid;views->setCurrentWidget(grid);commitHistory(p,record,cursor);updateLocation(p,sourceChanged||pos!=oldPos||history.size()!=oldCount);restoreHistoryView(cursor,departed);status->setText(QString("%1 items").arg(model.rowCount()));refreshDeferredDirectory();}
  bool displayingMtp(const std::shared_ptr<MtpNavigation>&nav)const{return nav&&!shuttingDown&&activeTab>=0&&activeTab<tabStates.size()&&tabStates[activeTab].mtpNav==nav&&path==nav->uri&&!activeUsage();}
  void rememberMtpLabel(const QString&route,const QString&label,bool essential=false){
   if(route.isEmpty()||label.isEmpty())return;
