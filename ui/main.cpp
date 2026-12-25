@@ -3643,7 +3643,25 @@ static int gridGestureFixture(QApplication&app){
  if(grid.viewport()->grab().toImage().pixelColor(sample*grid.devicePixelRatioF())!=before)return 92;
  send(QEvent::MouseMove,end,Qt::NoButton,Qt::LeftButton);send(QEvent::MouseButtonRelease,end,Qt::LeftButton,Qt::NoButton);
  if(grid.viewport()->grab().toImage().pixelColor(sample*grid.devicePixelRatioF())!=before||drags!=1)return 93;
- fprintf(stderr,"GRID_GESTURE PASS native palette band, blank/intersect/leave, Escape, modifier selection not drag, admitted drag and stale route cancellation\n");return 0;
+ // The usage tree has no outbound-file callback. Cancellation must still
+ // suppress the rest of the physical press, not just the rectangle paint.
+ QStandardItemModel usageModel;for(int i=0;i<3;++i)usageModel.appendRow(new QStandardItem(QString("Usage %1").arg(i)));
+ SelectionBandTree usage;usage.setModel(&usageModel);usage.setSelectionMode(QAbstractItemView::ExtendedSelection);usage.setSelectionBehavior(QAbstractItemView::SelectRows);usage.resize(400,300);usage.show();app.processEvents();
+ auto*uv=usage.viewport();const auto ur=usage.visualRect(usageModel.index(0,0));
+ const QPoint us(uv->width()-12,uv->height()-8),ue(12,uv->height()-50),ux(40,uv->height()-30),uh=ur.center();
+ if(usage.indexAt(us).isValid()||usage.indexAt(ue).isValid()||!usage.indexAt(uh).isValid())return 94;
+ auto sendUsage=[&](QEvent::Type type,QPoint pt,Qt::MouseButton button,Qt::MouseButtons buttons){QMouseEvent e(type,pt,uv->mapToGlobal(pt),button,buttons,Qt::NoModifier);QApplication::sendEvent(uv,&e);app.processEvents();};
+ auto usagePixel=[&]{const auto pix=uv->grab();return pix.toImage().pixelColor(qRound(ux.x()*pix.devicePixelRatio()),qRound(ux.y()*pix.devicePixelRatio()));};
+ const auto usageBefore=usagePixel();
+ sendUsage(QEvent::MouseButtonPress,us,Qt::LeftButton,Qt::LeftButton);sendUsage(QEvent::MouseMove,ue,Qt::NoButton,Qt::LeftButton);
+ if(usage.selectionModel()->hasSelection()||usagePixel()==usageBefore)return 95;
+ QKeyEvent usageEscape(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);QApplication::sendEvent(&usage,&usageEscape);app.processEvents();
+ if(usagePixel()!=usageBefore)return 96;
+ sendUsage(QEvent::MouseMove,uh,Qt::NoButton,Qt::LeftButton);sendUsage(QEvent::MouseButtonRelease,uh,Qt::LeftButton,Qt::NoButton);
+ if(usage.selectionModel()->hasSelection()||usagePixel()!=usageBefore)return 97;
+ sendUsage(QEvent::MouseButtonPress,us,Qt::LeftButton,Qt::LeftButton);sendUsage(QEvent::MouseMove,uh,Qt::NoButton,Qt::LeftButton);sendUsage(QEvent::MouseButtonRelease,uh,Qt::LeftButton,Qt::NoButton);
+ if(!usage.selectionModel()->hasSelection()||usagePixel()!=usageBefore)return 98;
+ fprintf(stderr,"GRID_GESTURE PASS native palette band, blank/intersect/leave, Escape, callback-free tree cancellation/recovery, modifier selection not drag, admitted drag and stale route cancellation\n");return 0;
 }
 static int propertiesDraftFixture(QApplication&app){
  // No filesystem mutation/elevation: simulate backend receipts while testing

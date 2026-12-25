@@ -1,6 +1,7 @@
 #pragma once
 #include <QtWidgets>
 #include <functional>
+#include <utility>
 
 // QTreeView supports native extended drag selection but (unlike QListView)
 // has no selectionRectVisible property. Paint only the selection gesture's
@@ -10,7 +11,7 @@
 class SelectionBandTree final : public QTreeView {
     QPoint anchor, cursor;
     QRect band;
-    bool tracking=false, moved=false;
+    bool tracking=false, moved=false, bandCancelled=false;
     // The optional Trash file-drag path is separate from native selection
     // rubber-band behavior. Usage/ordinary trees leave the callback empty.
     QPersistentModelIndex dragAnchor;
@@ -28,6 +29,7 @@ class SelectionBandTree final : public QTreeView {
             :QRect();
         if(old!=band)viewport()->update(old.united(band));
     }
+    void cancelBand(){if(tracking){bandCancelled=true;setState(QAbstractItemView::NoState);}clearBand();}
     void clearBand(){
         tracking=moved=false;
         if(!band.isEmpty()){const auto old=band;band={};viewport()->update(old);}
@@ -35,7 +37,7 @@ class SelectionBandTree final : public QTreeView {
 protected:
     void mousePressEvent(QMouseEvent*event)override{
         if(event->button()==Qt::LeftButton){
-            clearBand();tracking=selectionMode()==ExtendedSelection||selectionMode()==MultiSelection||selectionMode()==ContiguousSelection;cursor=event->position().toPoint();anchor=cursor+contentOffset();
+            clearBand();bandCancelled=false;tracking=selectionMode()==ExtendedSelection||selectionMode()==MultiSelection||selectionMode()==ContiguousSelection;cursor=event->position().toPoint();anchor=cursor+contentOffset();
             if(beginFileDrag){
                 advanceDragGesture();clearDragTracking();dragPressed=true;dragConsumed=dragRevoked=false;
                 const auto index=indexAt(cursor);const auto row=index.siblingAtColumn(0);
@@ -48,6 +50,10 @@ protected:
         QTreeView::mousePressEvent(event);
     }
     void mouseMoveEvent(QMouseEvent*event)override{
+        if(bandCancelled){
+            if(event->buttons().testFlag(Qt::LeftButton)){event->accept();return;}
+            bandCancelled=false;
+        }
         if(beginFileDrag){
             const bool left=event->buttons().testFlag(Qt::LeftButton);
             if(!left&&dragPressed){advanceDragGesture();dragPressed=dragConsumed=dragRevoked=false;clearDragTracking();}
@@ -74,10 +80,11 @@ protected:
     }
     void mouseReleaseEvent(QMouseEvent*event)override{
         if(event->button()==Qt::LeftButton){
-            clearBand();if(beginFileDrag){
+            clearBand();const bool cancelled=std::exchange(bandCancelled,false);if(beginFileDrag){
                 advanceDragGesture();dragPressed=dragRevoked=false;clearDragTracking();
                 if(dragConsumed){dragConsumed=false;setState(QAbstractItemView::NoState);event->accept();return;}
             }
+            if(cancelled){setState(QAbstractItemView::NoState);event->accept();return;}
         }
         QTreeView::mouseReleaseEvent(event);
     }
@@ -98,22 +105,22 @@ protected:
         if(painting)viewport()->update();
     }
     bool viewportEvent(QEvent*event)override{
-        if(event->type()==QEvent::UngrabMouse||event->type()==QEvent::Hide||event->type()==QEvent::WindowDeactivate)clearBand();
+        if(event->type()==QEvent::UngrabMouse||event->type()==QEvent::Hide||event->type()==QEvent::WindowDeactivate)cancelBand();
         if(beginFileDrag&&(event->type()==QEvent::Hide||(!dragConsumed&&(event->type()==QEvent::UngrabMouse||event->type()==QEvent::WindowDeactivate))))cancelDragGesture();
         return QTreeView::viewportEvent(event);
     }
-    void focusOutEvent(QFocusEvent*event)override{clearBand();if(beginFileDrag&&!dragConsumed)cancelDragGesture();QTreeView::focusOutEvent(event);}
+    void focusOutEvent(QFocusEvent*event)override{cancelBand();if(beginFileDrag&&!dragConsumed)cancelDragGesture();QTreeView::focusOutEvent(event);}
     void keyPressEvent(QKeyEvent*event)override{if(event->key()==Qt::Key_Escape&&(tracking||(beginFileDrag&&dragConsumed))){cancelDragGesture();event->accept();return;}QTreeView::keyPressEvent(event);}
 public:
     explicit SelectionBandTree(QWidget*parent=nullptr):QTreeView(parent){}
     std::function<void()> beginFileDrag;
     quint64 dragGesture()const{return dragGesture_;}
     bool heldDrag(quint64 expected)const{return expected==dragGesture_&&dragPressed&&dragConsumed&&!dragRevoked&&(QApplication::mouseButtons()&Qt::LeftButton);}
-    void cancelDragGesture(){clearBand();advanceDragGesture();clearDragTracking();dragRevoked=true;dragConsumed=dragPressed||dragConsumed;setState(QAbstractItemView::NoState);}
+    void cancelDragGesture(){cancelBand();advanceDragGesture();clearDragTracking();dragRevoked=true;dragConsumed=dragPressed||dragConsumed;setState(QAbstractItemView::NoState);}
     Qt::DropAction exportVirtualItems(const char*type,const QByteArray&payload,const QList<QUrl>&urls={}){
         if(payload.isEmpty()||!heldDrag(dragGesture_))return Qt::IgnoreAction;
         auto*drag=new QDrag(this);auto*mime=new QMimeData;mime->setData(type,payload);if(!urls.isEmpty())mime->setUrls(urls);drag->setMimeData(mime);
         setState(QAbstractItemView::NoState);return drag->exec(Qt::CopyAction,Qt::CopyAction);
     }
-    void reset()override{clearBand();if(beginFileDrag)cancelDragGesture();QTreeView::reset();}
+    void reset()override{cancelBand();if(beginFileDrag)cancelDragGesture();QTreeView::reset();}
 };
