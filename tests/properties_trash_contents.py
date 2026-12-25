@@ -3,6 +3,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import struct
 import tempfile
 from urllib.parse import quote
 
@@ -21,9 +22,15 @@ if args and args[0].startswith("mtp-"):
 if args and args[0] == "trash-folder-summary-progress":
     root = Path(os.environ["MYFM_TRASH_SUMMARY_PRIVATE"]).resolve()
     assert len(args) == 6 and args[1] == str(root / "data/Trash/files/folder")
-    assert args[2] and args[3] == "" and args[2] == args[4] and args[5]
-    with open(os.environ["MYFM_TRASH_SUMMARY_LOG"], "a") as log: log.write("summary\n")
     mode = os.environ["MYFM_TRASH_SUMMARY_MODE"]
+    nested = mode.startswith("nested-")
+    assert args[2] and args[5] and args[4]
+    if nested:
+        assert args[3] == "sub/selected" and args[2] != args[4]
+    else:
+        assert args[3] == "" and args[2] == args[4]
+    with open(os.environ["MYFM_TRASH_SUMMARY_LOG"], "a") as log: log.write("summary\n")
+    mode = mode.removeprefix("nested-")
     if mode == "cancel":
         print(json.dumps(dict(type="progress",version=1,apparent="3",allocated="4096",
                               items=1,errors=0,limited=False,complete=False)), flush=True)
@@ -45,12 +52,17 @@ if args and args[0] == "trash-folder-summary-progress":
             allocated=os.environ["MYFM_TRASH_SUMMARY_ALLOCATED"],items=int(os.environ["MYFM_TRASH_SUMMARY_ITEMS"]),
             errors=0,limited=True,complete=False)),flush=True)
         sys.exit(0)
-    if mode == "stale":
+    if mode in ("stale", "stale-info"):
         metadata = root / "data/Trash/info/folder.trashinfo"
         assert metadata.is_file() and not metadata.is_symlink()
         replacement = metadata.with_suffix(".replacement")
         replacement.write_bytes(metadata.read_bytes())
         replacement.replace(metadata)
+    if mode == "stale-leaf":
+        selected = root / "data/Trash/files/folder/sub/selected"
+        selected.rename(selected.with_name("retired"))
+        selected.mkdir()
+        (selected / "replacement").write_bytes(b"new object")
 real = os.environ["MYFM_TRASH_REAL_CORE"]
 os.execv(real, [real, *args])
 """
@@ -90,6 +102,13 @@ def run(work, mode):
         blocked.chmod(0)
         entries.append(blocked)
 
+    if mode.startswith("nested-"):
+        selected = folder / "sub/selected"
+        selected.mkdir()
+        (selected / "c").write_bytes(b"nested exact")
+        (selected / "alias").hardlink_to(selected / "c")
+        (selected / "link").symlink_to(outside)
+        entries = [selected / name for name in ("c", "alias", "link")]
     if mode == "limited":
         entries = [folder / "a"]
     seen = set()
@@ -113,6 +132,33 @@ def run(work, mode):
     for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DBUS_SESSION_BUS_ADDRESS",
                 "QT_QPA_PLATFORMTHEME", "QT_STYLE_OVERRIDE"):
         env.pop(key, None)
+    if mode == "nested-real":
+        def identity(path):
+            m = path.lstat()
+            return f"{m.st_dev}:{m.st_ino}:{m.st_ctime_ns // 1000000000}:{m.st_ctime_ns % 1000000000}:{m.st_size}:{m.st_mode}"
+        args = [str(folder), identity(folder), "sub", identity(metadata)]
+        output = subprocess.check_output([CORE, "trash-browse-receipts", *args], env=env, timeout=5)
+        assert output[:4] == b"MTR1"
+        count = struct.unpack_from("<I", output, 4)[0]
+        assert 0 < count <= 8 * 1024 * 1024
+        side, packet = output[8:8+count], output[8+count:]
+        rows = struct.unpack_from("<I", packet)[0]
+        arena = packet[4+32*rows:]
+        receipts = {}
+        for i in range(rows):
+            size, mtime, start, length, flags, offset = struct.unpack_from("<QqIIII", packet, 4+32*i)
+            name = arena[start:start+length].decode()
+            if offset:
+                n = struct.unpack_from("<H", side, offset-1)[0]
+                receipts[name] = side[offset+1:offset+1+n].decode()
+        assert receipts == {"selected": identity(folder / "sub/selected")}
+        for bad in ([args[0], args[1], "sub/../escape", args[3]],
+                    [args[0], args[1], "sub", "stale"],
+                    [str(outside), identity(outside), "", args[3]]):
+            rejected = subprocess.run([CORE, "trash-browse-receipts", *bad], env=env,
+                                      capture_output=True, timeout=5)
+            assert rejected.returncode != 0 and not rejected.stdout
+        print("TRASH_NESTED_RECEIPT exact header/leaf and escape rejection PASS")
     try:
         result = subprocess.run([work / "build/myfm", "trash:/", "--properties-trash-contents-test"],
                                 env=env, capture_output=True, text=True, timeout=15)
@@ -126,11 +172,17 @@ def run(work, mode):
     assert (folder / "a").read_bytes() == (folder / "alias").read_bytes() == b"abc"
     assert (folder / "sub/b").read_bytes() == b"12345" and outside.read_bytes() == b"do not include"
     assert (folder / "link").is_symlink() and metadata.exists() and not origin.exists()
+    if mode == "nested-stale-leaf":
+        assert (folder / "sub/retired/c").read_bytes() == b"nested exact"
+        assert (folder / "sub/selected/replacement").read_bytes() == b"new object"
+    elif mode.startswith("nested-"):
+        assert (folder / "sub/selected/c").read_bytes() == b"nested exact"
     print(result.stderr.strip())
 
 
 if __name__ == "__main__":
     (ROOT / ".tmp").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / ".tmp", prefix="trash-contents-") as directory:
-        for mode in ("real", "partial", "cancel", "stale", "limited", "regress"):
+        for mode in ("real", "partial", "cancel", "stale", "limited", "regress",
+                     "nested-real", "nested-cancel", "nested-stale-info", "nested-stale-leaf"):
             run(pathlib.Path(directory) / mode, mode)

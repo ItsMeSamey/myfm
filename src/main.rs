@@ -211,6 +211,9 @@ fn scan(path: &Path) -> io::Result<()> {
 }
 fn write_entries(entries: Vec<Entry>, names: Vec<u8>) -> io::Result<()> {
     let mut out = io::BufWriter::new(io::stdout().lock());
+    write_entries_to(&mut out, entries, names)
+}
+fn write_entries_to(out: &mut impl io::Write, entries: Vec<Entry>, names: Vec<u8>) -> io::Result<()> {
     out.write_all(&(entries.len() as u32).to_le_bytes())?;
     for e in entries {
         out.write_all(&e.size.to_le_bytes())?;
@@ -718,6 +721,7 @@ fn main() -> ExitCode {
             "trash-transfer-paste" => trash::transfer_paste(arg(2)?, arg(3)?, &a[4..]),
             "trash-folder-summary" | "trash-folder-summary-progress" => trash::summarize_folder(arg(2)?,arg(3)?,arg(4)?,arg(5)?,arg(6)?,arg(1)?.ends_with("-progress")),
             "trash-browse" => trash::browse(arg(2)?, arg(3)?, arg(4)?),
+            "trash-browse-receipts" => trash::browse_receipts(arg(2)?, arg(3)?, arg(4)?, arg(5)?),
             "trash-browse-preview" => {let mode=arg(5)?;if mode!="prefix"&&mode!="full"{return Err("Invalid Trash preview mode".into());}trash::browse_preview(arg(2)?,arg(3)?,arg(4)?,mode=="full")},
             "restore" | "trash-delete" => trash::change(arg(1)?, arg(2)?),
             "trash-empty" => trash::empty(),

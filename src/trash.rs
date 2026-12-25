@@ -605,11 +605,21 @@ fn open_browse_entry(entry:&Value,expected:&str,relative:&str,directory:bool)->R
     Ok(leaf)
 }
 pub fn browse(stored:&str, expected:&str, relative:&str)->Result<(),String>{
-    use std::os::fd::AsRawFd;
     let (entry,folder)=open_browse(stored,expected,relative,true)?;
+    let (entries,names,_)=browse_rows(&folder,false)?;
+    still_listed(&entry,expected)?;
+    super::write_entries(entries,names).map_err(|e|e.to_string())
+}
+// Versioned sidecar for the Properties-capable virtual listing only. Old
+// trash-browse byte format remains unchanged. Each folder row's reserved
+// field is an offset+1 into a bounded receipt table. Zero means unavailable;
+// no fresh path lookup is allowed later to manufacture a selected receipt.
+const BROWSE_RECEIPT_BYTES:usize=8*1024*1024;
+fn browse_rows(folder:&fs::File,receipts:bool)->Result<(Vec<super::Entry>,Vec<u8>,Vec<u8>),String>{
+    use std::os::fd::AsRawFd;
     // Enumerate the already opened directory, not the original user-controlled
     // string. Metadata is lstat/no-follow; symlink-to-directory is never a dir.
-    let mut names=Vec::new();let mut entries=Vec::new();
+    let mut names=Vec::new();let mut entries=Vec::new();let mut sidecar=Vec::new();
     for next in fs::read_dir(format!("/proc/self/fd/{}",folder.as_raw_fd())).map_err(|e|e.to_string())? {
         let next=next.map_err(|e|e.to_string())?;
         let name=next.file_name();let bytes=name.as_bytes();
@@ -620,10 +630,35 @@ pub fn browse(stored:&str, expected:&str, relative:&str)->Result<(),String>{
         names.try_reserve(bytes.len()).map_err(|_|"Trash listing allocation failed")?;
         entries.try_reserve(1).map_err(|_|"Trash listing allocation failed")?;
         names.extend_from_slice(bytes);
-        entries.push(super::Entry{size:meta.size(),mtime:meta.mtime(),offset,len,flags:u32::from(meta.is_dir())|(u32::from(meta.file_type().is_symlink())<<1),reserved:0});
+        let mut reserved=0;
+        if receipts&&meta.is_dir()&&sidecar.len()<BROWSE_RECEIPT_BYTES {
+            let identity=browse_identity(&meta);
+            let n=identity.len();
+            if n<=u16::MAX as usize&&n+2<=BROWSE_RECEIPT_BYTES-sidecar.len(){
+                sidecar.try_reserve(n+2).map_err(|_|"Trash receipt allocation failed")?;
+                reserved=sidecar.len() as u32+1;
+                sidecar.extend_from_slice(&(n as u16).to_le_bytes());
+                sidecar.extend_from_slice(identity.as_bytes());
+            }
+        }
+        entries.push(super::Entry{size:meta.size(),mtime:meta.mtime(),offset,len,flags:u32::from(meta.is_dir())|(u32::from(meta.file_type().is_symlink())<<1),reserved});
     }
-    still_listed(&entry,expected)?;
-    super::write_entries(entries,names).map_err(|e|e.to_string())
+    Ok((entries,names,sidecar))
+}
+pub fn browse_receipts(stored:&str,root:&str,relative:&str,info:&str)->Result<(),String>{
+    use std::io::Write;
+    let (entry,folder)=open_browse(stored,root,relative,true)?;
+    let leaf=browse_identity(&folder.metadata().map_err(|e|e.to_string())?);
+    verify_summary_receipt(&entry,root,&leaf,info,&folder)?;
+    let (entries,names,sidecar)=browse_rows(&folder,true)?;
+    let current=open_browse_entry(&entry,root,relative,true)?;
+    verify_summary_receipt(&entry,root,&leaf,info,&folder)?;
+    verify_summary_receipt(&entry,root,&leaf,info,&current)?;
+    let mut out=io::BufWriter::new(io::stdout().lock());
+    out.write_all(b"MTR1").map_err(|e|e.to_string())?;
+    out.write_all(&(sidecar.len() as u32).to_le_bytes()).map_err(|e|e.to_string())?;
+    out.write_all(&sidecar).map_err(|e|e.to_string())?;
+    super::write_entries_to(&mut out,entries,names).map_err(|e|e.to_string())
 }
 // Read-only scalar Properties walk, separate from ordinary LDU path scans.
 // No symlink or mount traversal, including same-device bind mounts. One
@@ -1151,6 +1186,39 @@ mod trash_summary_tests {
         fs::rename(&stored,files.join("retired")).unwrap();
         fs::write(&stored,b"replacement").unwrap();
         assert!(exact_trash_row(&root,None,selected,&expected).is_none());
+    }
+
+    #[test]
+    fn browse_receipts_bind_each_visible_folder_without_changing_legacy_rows(){
+        let tmp=std::env::current_dir().unwrap().join(".tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        let fixture=TransferStage::new(&tmp).unwrap();
+        let folder=fixture.path.join("parent");
+        fs::create_dir(&folder).unwrap();
+        let first=folder.join("first");let second=folder.join("second");
+        fs::create_dir(&first).unwrap();fs::create_dir(&second).unwrap();
+        fs::write(folder.join("file"),b"bytes").unwrap();
+        std::os::unix::fs::symlink(&first,folder.join("link")).unwrap();
+        let opened=fs::File::open(&folder).unwrap();
+        let (rows,names,side)=browse_rows(&opened,true).unwrap();
+        let (legacy,old_names,empty)=browse_rows(&opened,false).unwrap();
+        assert_eq!(rows.len(),4);assert_eq!(legacy.len(),4);assert!(empty.is_empty());
+        let mut found=std::collections::HashSet::new();
+        for row in &rows{
+            let name=&names[row.offset as usize..(row.offset+row.len) as usize];
+            let old=legacy.iter().find(|e|&old_names[e.offset as usize..(e.offset+e.len) as usize]==name).unwrap();
+            assert_eq!((row.size,row.mtime,row.flags),(old.size,old.mtime,old.flags));assert_eq!(old.reserved,0);
+            if row.flags&1==0{assert_eq!(row.reserved,0);continue;}
+            let offset=row.reserved.checked_sub(1).unwrap() as usize;
+            let n=u16::from_le_bytes(side[offset..offset+2].try_into().unwrap()) as usize;
+            let receipt=std::str::from_utf8(&side[offset+2..offset+2+n]).unwrap();
+            let child=folder.join(std::ffi::OsStr::from_bytes(name));
+            assert_eq!(receipt,browse_identity(&child.symlink_metadata().unwrap()));
+            found.insert(receipt);
+        }
+        assert_eq!(found.len(),2);
+        assert!(checked_relative("child/../escape").is_err());
+        assert!(checked_relative("/absolute").is_err());
     }
 
     #[test]
