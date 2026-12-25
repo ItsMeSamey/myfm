@@ -654,13 +654,21 @@ static int largeGridLayoutFixture(QApplication&app,int count){
   const int start=index/columns*columns,end=qMin(count,start+columns);
   const auto firstIndex=model.index(start,0),lastIndex=model.index(end-1,0);
   // Batched QListView retains valid rectangles from the preceding layout
-  // until its queued batch runs. A valid old-width rect is not admission
-  // of the new geometry: wait for the expected native width before scroll.
-  auto laidOut=[&]{const auto first=view.visualRect(firstIndex),last=view.visualRect(lastIndex);return first.isValid()&&last.isValid()&&first.width()==width&&last.width()==width;};
+  // until its queued batch runs. A column-count change can even retain
+  // the same cell width while the endpoints still span two old rows.
+  // Wait for their new native row topology before scrolling, then check
+  // every cell and hit identity below as before.
+  auto laidOut=[&]{
+   const auto first=view.visualRect(firstIndex),last=view.visualRect(lastIndex);
+   return first.isValid()&&last.isValid()&&first.width()==width&&last.width()==width&&
+    first.y()==last.y()&&first.height()==last.height()&&last.x()-first.x()==(end-start-1)*width;
+  };
   elapsed.restart();
   while(!laidOut()&&elapsed.elapsed()<20000){app.processEvents(QEventLoop::AllEvents,10);QThread::msleep(1);}
   if(!laidOut()){
-   fprintf(stderr,"LARGE_GRID_LAYOUT native readiness timeout row=%d expected=%d first=%d last=%d\n",start,width,view.visualRect(firstIndex).width(),view.visualRect(lastIndex).width());
+   const auto first=view.visualRect(firstIndex),last=view.visualRect(lastIndex);
+   fprintf(stderr,"LARGE_GRID_LAYOUT native readiness timeout row=%d expected=%d first=(%d,%d,%d,%d) last=(%d,%d,%d,%d)\n",
+    start,width,first.x(),first.y(),first.width(),first.height(),last.x(),last.y(),last.width(),last.height());
    return false;
   }
   view.scrollTo(firstIndex,QAbstractItemView::PositionAtCenter);
