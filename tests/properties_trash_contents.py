@@ -145,13 +145,25 @@ def run(work, mode):
         rows = struct.unpack_from("<I", packet)[0]
         arena = packet[4+32*rows:]
         receipts = {}
+        ordinary = {}
         for i in range(rows):
             size, mtime, start, length, flags, offset = struct.unpack_from("<QqIIII", packet, 4+32*i)
             name = arena[start:start+length].decode()
+            ordinary[name] = (size, mtime, flags)
             if offset:
                 n = struct.unpack_from("<H", side, offset-1)[0]
                 receipts[name] = side[offset+1:offset+1+n].decode()
         assert receipts == {"selected": identity(folder / "sub/selected")}
+        legacy = subprocess.check_output([CORE, "trash-browse", *args[:3]], env=env, timeout=5)
+        old_rows = struct.unpack_from("<I", legacy)[0]
+        old_arena = legacy[4+32*old_rows:]
+        old = {}
+        for i in range(old_rows):
+            size, mtime, start, length, flags, offset = struct.unpack_from("<QqIIII", legacy, 4+32*i)
+            assert offset == 0
+            old[old_arena[start:start+length].decode()] = (size, mtime, flags)
+        assert old == ordinary
+        print("TRASH_NESTED_RECEIPT legacy packed listing unchanged PASS")
         for bad in ([args[0], args[1], "sub/../escape", args[3]],
                     [args[0], args[1], "sub", "stale"],
                     [str(outside), identity(outside), "", args[3]]):
@@ -183,6 +195,10 @@ def run(work, mode):
 if __name__ == "__main__":
     (ROOT / ".tmp").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / ".tmp", prefix="trash-contents-") as directory:
-        for mode in ("real", "partial", "cancel", "stale", "limited", "regress",
-                     "nested-real", "nested-cancel", "nested-stale-info", "nested-stale-leaf"):
+        all_modes = ("real", "partial", "cancel", "stale", "limited", "regress",
+                     "nested-real", "nested-cancel", "nested-stale-info", "nested-stale-leaf")
+        cases = os.environ.get("MYFM_TRASH_SUMMARY_CASES")
+        modes = tuple(cases.split(",")) if cases is not None else all_modes
+        assert modes and len(set(modes)) == len(modes) and all(mode in all_modes for mode in modes)
+        for mode in modes:
             run(pathlib.Path(directory) / mode, mode)
