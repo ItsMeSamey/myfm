@@ -1356,6 +1356,66 @@ impl Engine {
             }
         }
     }
+    // A forced Properties summary needs a fresh view of uncovered cache,
+    // but must not repeat completed work within another current traversal.
+    // Collect only the bounded set of overlapping scan roots. Propagate
+    // partition-only coverage over same-device edges, rather than testing
+    // every cached node against every subscription or a device ID alone.
+    fn force_summary(&mut self, view: u64, root: Id, cross: bool) {
+        let mut inherited = false;
+        let mut protected = HashMap::<Id, bool>::new();
+        for (&other, sub) in &self.subs {
+            if other == view || sub.mode != Mode::Active {
+                continue;
+            }
+            let Some(scan_root) = self.root(sub) else { continue };
+            let d = self.arena.directory(scan_root);
+            // Status is emitted on publish; use actual pending work rather
+            // than a possibly stale "scanning" string after completion.
+            if (if sub.cross { d.all() } else { d.same }).pending == 0 {
+                continue;
+            }
+            if self.arena.contains(scan_root, root, sub.cross) {
+                if sub.cross || !cross {
+                    return; // this whole requested traversal is covered
+                }
+                inherited = true;
+            } else if self.arena.contains(root, scan_root, cross) {
+                protected.entry(scan_root).and_modify(|c| *c |= sub.cross).or_insert(sub.cross);
+            }
+        }
+        if !inherited && protected.is_empty() {
+            self.force(root, cross, false);
+            return;
+        }
+        let mut stack = vec![(root, inherited)];
+        while let Some((id, mut same_covered)) = stack.pop() {
+            if let Some(&covers_mounts) = protected.get(&id) {
+                if covers_mounts {
+                    continue; // all descendants share that scan
+                }
+                same_covered = true;
+            }
+            if same_covered && !cross {
+                continue;
+            }
+            let d = self.arena.directory(id);
+            for &child in &d.children {
+                if !self.arena.node(child).dir() {
+                    continue;
+                }
+                let same_device = self.arena.key(child).dev == d.key.dev;
+                if cross || same_device {
+                    stack.push((child, same_covered && same_device));
+                }
+            }
+            if !same_covered && matches!(d.state, Listing::Done | Listing::Error) {
+                self.arena.reset_listing(id);
+                self.work.remove(&self.arena.token(id));
+                self.queue(id);
+            }
+        }
+    }
     fn claim(&mut self, tx: &mpsc::SyncSender<Job>) {
         while self.inflight < self.workers {
             if let Some(job) = self.resolves.pop_front() {
@@ -1671,11 +1731,16 @@ impl Engine {
                     s.status = "scanning";
                     let root = s.root.and_then(|t| self.arena.live(t));
                     let cross = s.cross;
+                    let summary_only = s.summary_only;
                     if let Some(root) = root {
                         let force = std::mem::take(&mut s.force_pending);
                         self.arena.touch(root);
                         if force {
-                            self.force(root, cross, false);
+                            if summary_only {
+                                self.force_summary(view, root, cross);
+                            } else {
+                                self.force(root, cross, false);
+                            }
                         }
                         self.seed(root, cross);
                     } else if !self.subs[&view].resolving {
@@ -1866,25 +1931,21 @@ impl Engine {
         }
         match result.and_then(|(path, parts)| self.ensure(parts).map(|id| (path, id))) {
             Ok((path, id)) => {
-                // A newly opened Properties dialog wants current contents,
-                // not an arbitrarily old completed cache. If an active scan
-                // already covers this directory, join it without resetting
-                // completed portions of the current traversal.
-                let covered_scan = self.subs[&view].summary_only
-                    && self.subs.iter().any(|(&other, sub)| {
-                        other != view && sub.mode == Mode::Active && sub.status == "scanning"
-                            && self.root(sub).is_some_and(|root| self.arena.contains(root,id,sub.cross))
-                    });
                 let s = self.subs.get_mut(&view).unwrap();
                 s.path = path;
                 s.root = Some(self.arena.token(id));
                 let cross = s.cross;
+                let summary_only = s.summary_only;
                 let active = s.mode == Mode::Active;
                 self.arena.touch(id);
                 if active {
                     let force = std::mem::take(&mut s.force_pending);
-                    if force && !covered_scan {
-                        self.force(id, cross, false);
+                    if force {
+                        if summary_only {
+                            self.force_summary(view, id, cross);
+                        } else {
+                            self.force(id, cross, false);
+                        }
                     }
                     self.seed(id, cross);
                 }
@@ -3155,6 +3216,63 @@ mod tests {
     }
 
     #[test]
+    fn parent_properties_refresh_preserves_partially_completed_child_scan() {
+        let fixture = Fixture::new();
+        let root = fs::canonicalize(&fixture.0).unwrap();
+        let child = root.join("child");
+        let a = child.join("a");
+        let b = child.join("b");
+        let stale = root.join("stale");
+        for path in [&a, &b, &stale] {
+            fs::create_dir_all(path).unwrap();
+            fs::write(path.join("file"), b"x").unwrap();
+        }
+        let mut h = Harness::new(MAX_CACHE);
+        // Cache a separate, now stale subtree with no active subscriber.
+        h.subscribe(1, &stale, true, 1);
+        h.drain();
+        h.command(json!({"op":"unsubscribe","id":1,"request":1}));
+        fs::write(stale.join("file"), b"fresh payload").unwrap();
+        h.subscribe(2, &child, true, 2);
+        assert!(h.step()); // resolver
+        assert!(h.step()); // child listing admits both subdirectories
+        assert!(h.step()); // one complete child, other remains in flight
+        assert_eq!(h.state(2), "scanning");
+        let finished = [&a,&b].into_iter().find(|path| {
+            h.e.arena.lookup(path).is_some_and(|id| h.e.arena.directory(id).state == Listing::Done)
+        }).unwrap();
+        assert_eq!(h.opened.get(finished), Some(&1));
+        let root_meta = fs::symlink_metadata(&root).unwrap();
+        h.command(json!({"op":"subscribe","version":PROTOCOL,"id":3,"request":3,
+            "path":root,"cross_mounts":true,"force":true,"summary_only":true,
+            "expected_dev":root_meta.dev().to_string(),"expected_ino":root_meta.ino().to_string()}));
+        // Resolve the new parent before the other in-flight child returns.
+        // This deliberately chooses a valid worker completion order instead
+        // of relying on filesystem enumeration order or thread timing.
+        let Job::Resolve { id, epoch, path, expected } = h.e.resolves.pop_front().unwrap()
+            else { panic!("expected parent resolver") };
+        h.e.resolved(id, epoch, resolve(path, expected), &mut h.out).unwrap();
+        assert_eq!(h.e.arena.directory(h.e.arena.lookup(finished).unwrap()).state, Listing::Done);
+        h.drain();
+        assert_eq!(h.state(2), "complete");
+        for path in [&root,&child,&a,&b] {
+            assert_eq!(h.opened.get(path), Some(&1), "{path:?}");
+        }
+        assert_eq!(h.opened.get(&stale), Some(&2));
+        let paths = [&child,&a,&b,&stale].into_iter().map(|p|p.to_path_buf())
+            .chain([a.join("file"),b.join("file"),stale.join("file")]);
+        let amounts = paths.map(|p| { let m=fs::symlink_metadata(p).unwrap();(m.len(),m.blocks()*512) })
+            .fold((0u64,0u64),|(a,b),(x,y)|(a+x,b+y));
+        let events=h.events();
+        let total=events.iter().filter(|v|v["id"]==3&&v["type"]=="summary").last().unwrap();
+        assert_eq!(total["status"],"complete");
+        assert_eq!(total["apparent"],amounts.0.to_string());
+        assert_eq!(total["allocated"],amounts.1.to_string());
+        assert_eq!(total["items"],7);
+        assert_eq!(total["errors"],0);
+    }
+
+    #[test]
     fn checked_native_navigation_rejects_symlink_or_replacement_before_scan() {
         let fixture = Fixture::new();
         let root = fs::canonicalize(&fixture.0).unwrap();
@@ -3634,6 +3752,89 @@ mod tests {
         assert_eq!(row(2)["allocated"], 22);
         assert_eq!(row(2)["excluded"], false);
     }
+    #[test]
+    fn cross_mount_properties_refresh_only_uncovered_completed_cache() {
+        let mut e=Engine::new(MAX_CACHE,2);
+        let root=e.arena.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();
+        e.arena.root=Some(root);
+        let local=e.arena.allocate(root,b"local",fake_meta(1,2,true,false,2)).unwrap();
+        e.arena.add_child(root,local,false);
+        let local_file=e.arena.allocate(local,b"leaf",fake_meta(1,3,false,false,10)).unwrap();
+        e.arena.add_child(local,local_file,false);
+        let pending=e.arena.allocate(root,b"pending",fake_meta(1,4,true,false,3)).unwrap();
+        e.arena.add_child(root,pending,false);
+        let mount=e.arena.allocate(root,b"mount",fake_meta(2,1,true,false,4)).unwrap();
+        e.arena.add_child(root,mount,false);
+        let mount_leaf=e.arena.allocate(mount,b"leaf",fake_meta(2,2,false,false,20)).unwrap();
+        e.arena.add_child(mount,mount_leaf,false);
+        // Returning to the original device below a different-device
+        // ancestor does NOT make this subtree part of a partition scan.
+        let nested=e.arena.allocate(mount,b"nested",fake_meta(1,5,true,false,5)).unwrap();
+        e.arena.add_child(mount,nested,false);
+        let nested_leaf=e.arena.allocate(nested,b"leaf",fake_meta(1,6,false,false,30)).unwrap();
+        e.arena.add_child(nested,nested_leaf,false);
+        for id in [root,local,mount,nested] {e.arena.set_state(id,Listing::Done,0);}
+        assert!(e.arena.directory(root).same.pending>0);
+        assert!(!e.arena.contains(root,nested,false));
+        for (view,cross,summary_only) in [(1,false,false),(2,true,true)] {
+            e.subs.insert(view,Subscription {
+                epoch:view,request:view,resolving:false,path:e.arena.path(root),
+                root:Some(e.arena.token(root)),expected:None,cross,summary_only,
+                force_pending:false,mode:Mode::Active,revision:0,status:"scanning",reset:true,
+            });
+        }
+        e.force_summary(2,root,true);
+        e.seed(root,true);
+        for id in [root,local] {
+            assert_eq!(e.arena.directory(id).state,Listing::Done);
+            assert!(!e.arena.directory(id).queued);
+        }
+        for id in [pending,mount,nested] {
+            assert_eq!(e.arena.directory(id).state,Listing::Unknown);
+            assert!(e.arena.directory(id).queued);
+        }
+        // Count the actual scheduler's initial Scan jobs. Feed synthetic
+        // worker results, with changed mounted leaves, rather than touching
+        // a real mount or relying on privilege to create one.
+        let (tx,rx)=mpsc::sync_channel(2);
+        let mut opened=HashMap::<Id,usize>::new();
+        let mut out=Vec::new();
+        for _ in 0..8 {
+            e.claim(&tx);
+            let Ok(Job::Scan { token,generation,cursor,.. })=rx.try_recv() else {break};
+            e.inflight-=1;
+            assert!(cursor.is_none());
+            let id=e.arena.live(token).unwrap();
+            *opened.entry(id).or_default()+=1;
+            let entries:Vec<(&[u8],Meta)>=if id==pending {
+                vec![(b"leaf",fake_meta(1,7,false,false,7))]
+            }else if id==mount {
+                vec![(b"leaf",fake_meta(2,2,false,false,50)),(b"nested",fake_meta(1,5,true,false,5))]
+            }else if id==nested {
+                vec![(b"leaf",fake_meta(1,6,false,false,60))]
+            }else {panic!("unexpected repeated scan")};
+            let mut names=Vec::new();
+            let mut batch=Vec::new();
+            for (name,meta) in entries {
+                batch.push(Entry{offset:names.len() as u32,len:name.len() as u16,meta});
+                names.extend_from_slice(name);
+            }
+            e.merge(token,generation,ListingChunk{names,entries:batch,errors:0,cursor:None,finished:true,
+                fatal:None,directory_meta:None,opened_membership:None});
+            e.publish(&mut out).unwrap();
+        }
+        assert_eq!(opened,HashMap::from([(pending,1),(mount,1),(nested,1)]));
+        assert_eq!(e.subs[&1].status,"complete");
+        assert_eq!(e.subs[&2].status,"complete");
+        let events=expand_events(&out);
+        let total=events.iter().filter(|v|v["id"]==2&&v["type"]=="summary").last().unwrap();
+        assert_eq!(total["status"],"complete");
+        assert_eq!(total["allocated"],"141");
+        assert_eq!(total["apparent"],"141");
+        assert_eq!(total["items"],8);
+        assert_eq!(total["errors"],0);
+    }
+
     #[test]
     fn filesystem_refresh_preserves_cached_other_mount_and_its_view() {
         let mut e = Engine::new(MAX_CACHE, 2);
