@@ -1994,7 +1994,15 @@ class Window:public QMainWindow{
   while(cacheBytes>32*1024*1024||cacheLru.size()>12)invalidate(cacheLru.first());
   reconcileDirectoryWatches();
  }
- void commitDirectory(QString p,bool record,int cursor,QString departedOverride={}){const auto departed=departedOverride.isEmpty()?path:departedOverride;const bool sourceChanged=path!=p||restoringTab;const int oldPos=pos;const auto oldCount=history.size();hideHover();gridDelegate->setDirectory(p);if(path!=p)grid->selectionModel()->clear();path=p;pending=p;unavailableDirectory.clear();const auto scanReceipt=pendingDirectoryWatch==p?pendingDirectorySelfReceipt:0;
+ void commitDirectory(QString p,bool record,int cursor,QString departedOverride={}){auto departed=departedOverride.isEmpty()?path:departedOverride;
+  // A resumed pending parent request has no Window path until it commits.
+  // Recover only the previous committed local child of this exact intent;
+  // never infer departed identity from another tab or a virtual route.
+  if(departed.isEmpty()&&restoringTab&&record&&cursor<0&&p.startsWith('/')&&activeTab>=0&&activeTab<tabStates.size()){
+   const auto&t=tabStates[activeTab];
+   if(t.intent.path==p&&t.intent.record==record&&t.intent.cursor==cursor&&t.path.startsWith('/')&&QFileInfo(t.path).absolutePath()==p&&t.path!=p)departed=t.path;
+  }
+  const bool sourceChanged=path!=p||restoringTab;const int oldPos=pos;const auto oldCount=history.size();hideHover();gridDelegate->setDirectory(p);if(path!=p)grid->selectionModel()->clear();path=p;pending=p;unavailableDirectory.clear();const auto scanReceipt=pendingDirectoryWatch==p?pendingDirectorySelfReceipt:0;
   bool identityLost=pendingDirectoryWatch==p&&(pendingDirectoryIdentityLost||(scanReceipt&&selfWatch.receipt(p)!=scanReceipt));
   const bool changed=pendingDirectoryWatch==p&&(identityLost||pendingDirectoryChanged||
    ((!pendingDirectoryWatchAdmitted||!watcher.directories().contains(p))&&ensureDirectoryWatch(p)));
@@ -4182,6 +4190,31 @@ public:
   fprintf(stderr,"TRASH_CONTENTS %s PASS\n",qPrintable(mode));return 0;
  }
 
+ int pendingParentSelectionFixture(){
+  const auto root=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath(),fixture=QDir(qEnvironmentVariable("MYFM_PENDING_PARENT_FIXTURE")).canonicalPath();
+  if(root.isEmpty()||fixture.isEmpty()||!fixture.startsWith(root+"/.tmp/")||QFileInfo(core).canonicalFilePath()!=root+"/target/release/myfm-core")return 543;
+  const auto parent=QDir(fixture).filePath("parent"),child=QDir(parent).filePath("child"),other=QDir(fixture).filePath("other");
+  if(QCoreApplication::arguments().value(1)!=child)return 544;
+  auto until=[&](auto pred){QElapsedTimer e;e.start();while(!pred()&&e.elapsed()<6000){QEventLoop wait;QTimer::singleShot(10,&wait,&QEventLoop::quit);wait.exec();}return pred();};
+  auto at=[&](const QString&p){return path==p&&stableRows();};
+  auto picked=[&](const QString&name){const auto i=grid->currentIndex();return i.isValid()&&grid->selectionModel()->isSelected(i)&&i.data().toString()==name;};
+  if(!until([&]{return at(child);}))return 545;
+  const auto source=activeTabIdentity();addTab(other);if(!until([&]{return at(other);})||activeTabIdentity()==source)return 546;
+  switchTab(0);if(!until([&]{return at(child);})||activeTabIdentity()!=source)return 547;
+  QAction*up=nullptr;for(auto*a:navigationToolbar->actions())if(a->shortcut()==QKeySequence("Alt+Up"))up=a;
+  if(!up)return 548;
+  // Hold a private fake worker after command admission, not merely a
+  // slow event loop. The second scan is independently admitted on return.
+  invalidate(parent);up->trigger();
+  if(!until([&]{return pending==parent&&scan&&QFileInfo::exists(QDir(fixture).filePath("parent-started"));})||path!=child)return 549;
+  switchTab(1);if(!until([&]{return at(other);})||tabStates[0].path!=child||tabStates[0].intent.path!=parent)return 550;
+  switchTab(0);if(!until([&]{return path.isEmpty()&&pending==parent&&scan&&QFileInfo::exists(QDir(fixture).filePath("parent-resumed"));})||activeTabIdentity()!=source)return 551;
+  QFile release(QDir(fixture).filePath("parent-release"));if(!release.open(QIODevice::WriteOnly|QIODevice::NewOnly))return 552;release.close();
+  if(!until([&]{return at(parent)&&picked("child");})||pos!=1||history!=QStringList{child,parent}||!backAction->isEnabled()||forwardAction->isEnabled())return 553;
+  backAction->trigger();if(!until([&]{return at(child);})||pos!=0||!forwardAction->isEnabled())return 554;
+  forwardAction->trigger();if(!until([&]{return at(parent)&&picked("child");})||pos!=1)return 555;
+  fprintf(stderr,"PENDING_PARENT_SELECTION PASS delayed Up across tab switch restores exact previous child and Back/Forward\n");return 0;
+ }
  void historySelectionFixture(const QString&directory){
   const QString targetName="folder-180",child=QDir(directory).filePath(targetName),leaf="leaf-095.txt";
   auto until=[&](auto predicate){QElapsedTimer elapsed;elapsed.start();while(!predicate()&&elapsed.elapsed()<6000){QEventLoop wait;QTimer::singleShot(15,&wait,&QEventLoop::quit);wait.exec();}return predicate();};
@@ -6030,6 +6063,7 @@ if(app.arguments().contains("--surface-palette-test"))QTimer::singleShot(900,&w,
 });
 if(app.arguments().contains("--read-worker-retire-test"))QTimer::singleShot(1000,&w,[&]{w.readWorkerFixture(app.arguments().value(1));});
 if(app.arguments().contains("--tab-identity-test"))QTimer::singleShot(1000,&w,[&]{w.tabIdentityFixture(app.arguments().value(1));});
+if(app.arguments().contains("--pending-parent-selection-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.pendingParentSelectionFixture());});
 if(app.arguments().contains("--history-selection-test"))QTimer::singleShot(1200,&w,[&]{w.historySelectionFixture(app.arguments().value(1));});
 if(app.arguments().contains("--bulk-preview-test")||app.arguments().contains("--bulk-preview-missing-test"))QTimer::singleShot(850,&w,[&]{
  const bool missing=app.arguments().contains("--bulk-preview-missing-test");
