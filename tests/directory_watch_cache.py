@@ -35,6 +35,12 @@ if len(sys.argv)==3 and sys.argv[1]=="scan" and pathlib.Path(sys.argv[2]).parent
    sys.stderr.write("Synthetic failed refresh\\n");sys.exit(1)
   data=subprocess.check_output([real,*sys.argv[1:]])
   if name=="large":data+=b"\\0"*(8*1024*1024)
+  if name=="slow" and (root/"slow"/"identity-hold.txt").exists() and not (root/"identity.captured").exists():
+   (root/"identity.captured").touch()
+   deadline=time.monotonic()+6
+   while not (root/"identity.release").exists():
+    if time.monotonic()>deadline:sys.exit(2)
+    time.sleep(.02)
   if name=="slow" and not (root/"slow.captured").exists():
    (root/"slow.captured").touch()
    deadline=time.monotonic()+6

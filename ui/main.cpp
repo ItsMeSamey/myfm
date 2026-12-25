@@ -1026,7 +1026,7 @@ class Window:public QMainWindow{
  std::optional<ViewRestore> pendingViewRestore;
  struct GestureSettings{int sidebar=185,icon=64;friend bool operator==(const GestureSettings&,const GestureSettings&)=default;};
  GestureSettings gestureCurrent,gestureStored;QTimer gestureTimer,gridLayoutTimer; QLabel *status; QLabel *hoverInfo=nullptr; bool layoutDirty=false,gridLayoutForce=false,visualExposed=true,devicesDirty=false,detectDevicesDirty=false,trashIconDirty=false,themeDirty=false;
- QPointer<QWindow> exposureWindow;bool nativeDestinationGesture=false;quint64 exposureEpoch=0;QString deferredDirectory,deferredError;int deviceQueries=0,trashQueries=0; std::shared_ptr<QTemporaryDir> archiveFiles; QHash<QString,QString> archiveOrigins; QFileSystemWatcher watcher,themeWatcher,trashWatcher; DirectorySelfWatch selfWatch{[this](const QString&p){directorySelfChanged(p);}}; QTimer themeDelay; QTimer debounce,deviceDelay,usageDelay,trashIconDelay; bool trashFull=false;quint64 trashIconGeneration=0; QString path; QString pending;bool pendingRecord=false;int pendingCursor=-1; QHash<QString,QByteArray> directoryCache; QStringList cacheLru; qsizetype cacheBytes=0;QString pendingDirectoryWatch,unavailableDirectory,staleDirectoryIdentity;bool pendingDirectoryChanged=false,pendingDirectoryWatchAdmitted=false,pendingDirectoryIdentityLost=false; QStringList history; int pos=-1; quint64 generation=0; QProcess *scan=nullptr; QProcess *deviceMonitor=nullptr; MtpSession*mtp=nullptr;QPointer<QProcess>mtpProbe;UsageSession*usageSession=nullptr;QString core;  QString copied; QStringList clipboardPaths; bool cut=false; bool batchActive=false;bool shuttingDown=false;
+ QPointer<QWindow> exposureWindow;bool nativeDestinationGesture=false;quint64 exposureEpoch=0;QString deferredDirectory,deferredError;int deviceQueries=0,trashQueries=0; std::shared_ptr<QTemporaryDir> archiveFiles; QHash<QString,QString> archiveOrigins; QFileSystemWatcher watcher,themeWatcher,trashWatcher; DirectorySelfWatch selfWatch{[this](const QString&p){directorySelfChanged(p);}}; QTimer themeDelay; QTimer debounce,deviceDelay,usageDelay,trashIconDelay; bool trashFull=false;quint64 trashIconGeneration=0; QString path; QString pending;bool pendingRecord=false;int pendingCursor=-1; QHash<QString,QByteArray> directoryCache; QStringList cacheLru; qsizetype cacheBytes=0;QString pendingDirectoryWatch,unavailableDirectory,staleDirectoryIdentity;bool pendingDirectoryChanged=false,pendingDirectoryWatchAdmitted=false,pendingDirectoryIdentityLost=false;quint64 pendingDirectorySelfReceipt=0; QStringList history; int pos=-1; quint64 generation=0; QProcess *scan=nullptr; QProcess *deviceMonitor=nullptr; MtpSession*mtp=nullptr;QPointer<QProcess>mtpProbe;UsageSession*usageSession=nullptr;QString core;  QString copied; QStringList clipboardPaths; bool cut=false; bool batchActive=false;bool shuttingDown=false;
  using Callback=std::function<void(QByteArray)>;
  void cancelInlineRename(){if(!grid||!gridDelegate)return;if(auto*editor=grid->findChild<QWidget*>("myfmInlineRenameEditor"))gridDelegate->cancelRename(editor);}
  QString archiveOuterDisplay(const QString&outer)const{auto it=archiveOrigins.constFind(outer);return it==archiveOrigins.cend()?outer:*it+"/"+QFileInfo(outer).fileName();}
@@ -1752,6 +1752,11 @@ class Window:public QMainWindow{
   if(!p.startsWith('/'))return false;
   // A stale lexical path can still be present in Qt after MOVE_SELF.
   if(!selfWatch.matches(p)){
+   // A manual refresh can race the queued MOVE_SELF. Retiring the old
+   // native wd must not silently re-enable the still-displayed old rows.
+   if(selfWatch.contains(p)&&!activeUsage()&&p==path){
+    staleDirectoryIdentity=p;model.setMutationAllowed(false);cancelInlineRename();
+   }
    invalidate(p);if(watcher.directories().contains(p))watcher.removePath(p);
   }
   const bool self=selfWatch.ensure(p);
@@ -1781,17 +1786,18 @@ class Window:public QMainWindow{
  }
  void beginDirectoryWatch(const QString&p){
   if(p!=path&&debounce.isActive())markDirectoryDirty(); // preserve a cancelled refresh if navigation fails
-  pendingDirectoryWatch=p.startsWith('/')?p:QString();pendingDirectoryChanged=false;pendingDirectoryWatchAdmitted=false;pendingDirectoryIdentityLost=false;
+  pendingDirectoryWatch=p.startsWith('/')?p:QString();pendingDirectoryChanged=false;pendingDirectoryWatchAdmitted=false;pendingDirectoryIdentityLost=false;pendingDirectorySelfReceipt=0;
   if(!pendingDirectoryWatch.isEmpty()){
    // A watch removed by Qt because its inode vanished cannot validate the
    // old cached listing even when a replacement path now accepts a watch.
    if(!watcher.directories().contains(p)||!selfWatch.matches(p))invalidate(p);
    pendingDirectoryWatchAdmitted=ensureDirectoryWatch(p);
+   pendingDirectorySelfReceipt=selfWatch.receipt(p);
   }
   reconcileDirectoryWatches();
  }
  void endDirectoryWatch(){
-  pendingDirectoryWatch.clear();pendingDirectoryChanged=false;pendingDirectoryWatchAdmitted=false;pendingDirectoryIdentityLost=false;
+  pendingDirectoryWatch.clear();pendingDirectoryChanged=false;pendingDirectoryWatchAdmitted=false;pendingDirectoryIdentityLost=false;pendingDirectorySelfReceipt=0;
   if(!activeUsage()&&path.startsWith('/'))ensureDirectoryWatch(path);
   reconcileDirectoryWatches();
  }
@@ -1807,12 +1813,12 @@ class Window:public QMainWindow{
  }
  void rememberDirectory(QString p,QByteArray data){
   if(!p.startsWith('/'))return;invalidate(p);
-  if(data.size()>8*1024*1024||pendingDirectoryChanged||!pendingDirectoryWatchAdmitted||!watcher.directories().contains(p)||!selfWatch.matches(p))return;
+  if(data.size()>8*1024*1024||pendingDirectoryChanged||!pendingDirectoryWatchAdmitted||!watcher.directories().contains(p)||!pendingDirectorySelfReceipt||selfWatch.receipt(p)!=pendingDirectorySelfReceipt)return;
   cacheBytes+=data.size();directoryCache.insert(p,std::move(data));cacheLru.append(p);
   while(cacheBytes>32*1024*1024||cacheLru.size()>12)invalidate(cacheLru.first());
   reconcileDirectoryWatches();
  }
- void commitDirectory(QString p,bool record,int cursor,QString departedOverride={}){const auto departed=departedOverride.isEmpty()?path:departedOverride;const bool sourceChanged=path!=p||restoringTab;const int oldPos=pos;const auto oldCount=history.size();hideHover();gridDelegate->setDirectory(p);if(path!=p)grid->selectionModel()->clear();path=p;pending=p;unavailableDirectory.clear();const bool identityLost=pendingDirectoryWatch==p&&(pendingDirectoryIdentityLost||(pendingDirectoryWatchAdmitted&&!selfWatch.matches(p)));
+ void commitDirectory(QString p,bool record,int cursor,QString departedOverride={}){const auto departed=departedOverride.isEmpty()?path:departedOverride;const bool sourceChanged=path!=p||restoringTab;const int oldPos=pos;const auto oldCount=history.size();hideHover();gridDelegate->setDirectory(p);if(path!=p)grid->selectionModel()->clear();path=p;pending=p;unavailableDirectory.clear();const bool identityLost=pendingDirectoryWatch==p&&(pendingDirectoryIdentityLost||(pendingDirectorySelfReceipt&&selfWatch.receipt(p)!=pendingDirectorySelfReceipt));
   const bool changed=pendingDirectoryWatch==p&&(identityLost||pendingDirectoryChanged||
    ((!pendingDirectoryWatchAdmitted||!watcher.directories().contains(p))&&ensureDirectoryWatch(p)));endDirectoryWatch();if(changed)markDirectoryDirty();clearNavigationIntent();model.setBase(p);recordMtpListing(p);staleDirectoryIdentity=identityLost?p:QString();model.setMutationAllowed(!identityLost);view=grid;views->setCurrentWidget(grid);commitHistory(p,record,cursor);updateLocation(p,sourceChanged||pos!=oldPos||history.size()!=oldCount);restoreHistoryView(cursor,departed);status->setText(QString("%1 items").arg(model.rowCount()));refreshDeferredDirectory();}
  bool displayingMtp(const std::shared_ptr<MtpNavigation>&nav)const{return nav&&!shuttingDown&&activeTab>=0&&activeTab<tabStates.size()&&tabStates[activeTab].mtpNav==nav&&path==nav->uri&&!activeUsage();}
@@ -2933,9 +2939,24 @@ public:
    case 18:
     if(count("slow")!=8||!touch(slow+"/new-inode.txt")){fail("replacement watch fixture");return;}++*phase;break;
    case 19:if(path==slow&&stableRows()&&has("new-inode.txt")&&pendingDirectoryWatch.isEmpty()){
-    if(count("slow")!=9||!selfWatch.matches(slow)){fail("replacement content watch did not rebind");return;}
-    timer->stop();fprintf(stderr,"DIRECTORY_WATCH_CACHE PASS oversized active, pending mutation, inactive invalidation, bounded watches, failed refresh, deletion/reopen, immediate replacement/rebind\n");qApp->exit(0);
+    if(count("slow")!=9||!selfWatch.matches(slow)||!touch(slow+"/identity-hold.txt")){fail("replacement content watch did not rebind");return;}++*phase;
    }break;
+   case 20:if(QFileInfo::exists(root+"/identity.captured")){
+    const auto receipt=pendingDirectorySelfReceipt;
+    if(!receipt||pendingDirectoryWatch!=slow||count("slow")!=10){fail("pending identity receipt");return;}
+    // Model a missing Qt content-watch admission independently from the
+    // actual native inode receipt. Rebind synchronously before queued
+    // MOVE_SELF, while the previous worker packet is still held.
+    watcher.removePath(slow);pendingDirectoryWatchAdmitted=false;
+    if(!QDir().rename(slow,root+"/held-inode")||!QDir().mkdir(slow)||!touch(slow+"/after-hold.txt")||!ensureDirectoryWatch(slow)||
+       selfWatch.receipt(slow)==receipt||stableRows()||!touch(root+"/identity.release")){fail("pending receipt lost or stale action enabled");return;}++*phase;
+   }break;
+   case 21:
+    if(stableRows()&&has("identity-hold.txt")){fail("stale pending packet became actionable");return;}
+    if(path==slow&&stableRows()&&has("after-hold.txt")&&pendingDirectoryWatch.isEmpty()){
+     if(count("slow")!=11||!selfWatch.matches(slow)||has("identity-hold.txt")){fail("pending receipt recovery");return;}
+     timer->stop();fprintf(stderr,"DIRECTORY_WATCH_CACHE PASS oversized active, pending mutation, inactive invalidation, bounded watches, failed refresh, deletion/reopen, immediate replacement/rebind, independent pending inode receipt\n");qApp->exit(0);
+    }break;
    }
   });timer->start();
  }

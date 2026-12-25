@@ -3,6 +3,7 @@
 #include <QHash>
 #include <QSet>
 #include <QSocketNotifier>
+#include <QTimer>
 #include <QStringList>
 #include <functional>
 #include <memory>
@@ -18,7 +19,7 @@
 // notifier/FD per Window, with no polling or worker.
 class DirectorySelfWatch {
  struct Identity { dev_t dev; ino_t ino; bool operator==(const Identity&) const = default; };
- struct Route { Identity identity; int wd; };
+ struct Route { Identity identity; int wd; quint64 receipt; };
  int fd=-1;
  std::unique_ptr<QSocketNotifier> notifier;
  QHash<QString,Route> routes;
@@ -26,6 +27,8 @@ class DirectorySelfWatch {
  // rm_watch queues IN_IGNORED. An old queued event must not revoke a
  // replacement descriptor, even if the kernel eventually recycles its wd.
  QHash<int,int> retired;
+ int retiredCount=0;quint64 nextReceipt=0;
+ QObject callbackContext;
  std::function<void(const QString&)> changed;
  static std::optional<Identity> identity(const QString&path){
   struct stat st{};
@@ -33,14 +36,20 @@ class DirectorySelfWatch {
   return Identity{st.st_dev,st.st_ino};
  }
  void retire(int wd){
-  if(::inotify_rm_watch(fd,wd)==0||errno==EINVAL)++retired[wd];
+  if(::inotify_rm_watch(fd,wd)==0||errno==EINVAL){++retired[wd];++retiredCount;}
  }
  QStringList reset(){
-  auto lost=routes.keys();routes.clear();aliases.clear();retired.clear();
+  auto lost=routes.keys();routes.clear();aliases.clear();retired.clear();retiredCount=0;
   // Do not destroy a notifier while it emits activated.
   if(notifier){notifier->setEnabled(false);notifier->disconnect();notifier.release()->deleteLater();}
   if(fd>=0)::close(fd);
   fd=-1;return lost;
+ }
+ // Admission can reset the descriptor's entire generation, but must not
+ // re-enter Window navigation while it is reconciling a pending receipt.
+ void resetDeferred(){
+  const auto lost=reset();
+  if(!lost.isEmpty())QTimer::singleShot(0,&callbackContext,[this,lost]{for(const auto&p:lost)changed(p);});
  }
  bool start(){
   if(fd>=0)return true;
@@ -64,7 +73,7 @@ class DirectorySelfWatch {
     offset+=sizeof(inotify_event)+e->len;
     if(e->mask&IN_Q_OVERFLOW){overflow=true;break;}
     if(auto i=retired.find(e->wd);i!=retired.end()){
-     if(e->mask&IN_IGNORED){if(--i.value()==0)retired.erase(i);}
+     if(e->mask&IN_IGNORED){--retiredCount;if(--i.value()==0)retired.erase(i);}
      continue;
     }
     if(!aliases.contains(e->wd))continue;
@@ -93,6 +102,11 @@ public:
  DirectorySelfWatch(const DirectorySelfWatch&)=delete;
  DirectorySelfWatch& operator=(const DirectorySelfWatch&)=delete;
  QStringList paths()const{return routes.keys();}
+ bool contains(const QString&p)const{return routes.contains(p);}
+ quint64 receipt(const QString&p)const{
+  const auto i=routes.constFind(p);
+  return i!=routes.cend()&&matches(p)?i->receipt:0;
+ }
  bool matches(const QString&p)const{
   auto i=routes.constFind(p);if(i==routes.cend())return false;
   const auto current=identity(p);return current&&*current==i->identity;
@@ -105,7 +119,11 @@ public:
  }
  bool ensure(const QString&p){
   if(matches(p))return true;
-  forget(p);if(!start())return false;
+  forget(p);
+  // At most the retained routes can retire between admissions. Bound
+  // undrained tombstones even if a kernel error loses an IGNORE event.
+  if(retiredCount>=128)resetDeferred();
+  if(!start())return false;
   // Open the exact inode, then add via its proc fd so a concurrent rename
   // cannot bind the new route to an unrelated inode between stat and watch.
   const int dir=::open(QFile::encodeName(p).constData(),O_PATH|O_DIRECTORY|O_CLOEXEC);
@@ -120,8 +138,16 @@ public:
   }
   ::close(dir);
   if(wd<0)return false;
+  // A descriptor can wrap while old automatic-removal events remain
+  // queued. Never alias an unrelated inode to an existing wd or admit
+  // a live route behind a tombstone whose event may have been lost.
+  if(retired.contains(wd)||(aliases.contains(wd)&&
+      routes.value(*aliases.value(wd).cbegin()).identity!=expected)){
+   resetDeferred();return false;
+  }
   const auto current=identity(p);
   if(!current||*current!=expected){if(!aliases.contains(wd))retire(wd);return false;}
-  routes.insert(p,{expected,wd});aliases[wd].insert(p);return true;
+  if(++nextReceipt==0)++nextReceipt;
+  routes.insert(p,{expected,wd,nextReceipt});aliases[wd].insert(p);return true;
  }
 };
