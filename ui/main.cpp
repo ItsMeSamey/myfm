@@ -4,6 +4,7 @@
 #include <QtConcurrent>
 #include <QtEndian>
 #include "directory_model_abi.hpp"
+#include "directory_self_watch.hpp"
 #include "mtp_session.hpp"
 #include "sharp_style.hpp"
 #include "thin_scroll.hpp"
@@ -1025,7 +1026,7 @@ class Window:public QMainWindow{
  std::optional<ViewRestore> pendingViewRestore;
  struct GestureSettings{int sidebar=185,icon=64;friend bool operator==(const GestureSettings&,const GestureSettings&)=default;};
  GestureSettings gestureCurrent,gestureStored;QTimer gestureTimer,gridLayoutTimer; QLabel *status; QLabel *hoverInfo=nullptr; bool layoutDirty=false,gridLayoutForce=false,visualExposed=true,devicesDirty=false,detectDevicesDirty=false,trashIconDirty=false,themeDirty=false;
- QPointer<QWindow> exposureWindow;bool nativeDestinationGesture=false;quint64 exposureEpoch=0;QString deferredDirectory,deferredError;int deviceQueries=0,trashQueries=0; std::shared_ptr<QTemporaryDir> archiveFiles; QHash<QString,QString> archiveOrigins; QFileSystemWatcher watcher,themeWatcher,trashWatcher; QTimer themeDelay; QTimer debounce,deviceDelay,usageDelay,trashIconDelay; bool trashFull=false;quint64 trashIconGeneration=0; QString path; QString pending;bool pendingRecord=false;int pendingCursor=-1; QHash<QString,QByteArray> directoryCache; QStringList cacheLru; qsizetype cacheBytes=0;QString pendingDirectoryWatch,unavailableDirectory;bool pendingDirectoryChanged=false,pendingDirectoryWatchAdmitted=false; QStringList history; int pos=-1; quint64 generation=0; QProcess *scan=nullptr; QProcess *deviceMonitor=nullptr; MtpSession*mtp=nullptr;QPointer<QProcess>mtpProbe;UsageSession*usageSession=nullptr;QString core;  QString copied; QStringList clipboardPaths; bool cut=false; bool batchActive=false;bool shuttingDown=false;
+ QPointer<QWindow> exposureWindow;bool nativeDestinationGesture=false;quint64 exposureEpoch=0;QString deferredDirectory,deferredError;int deviceQueries=0,trashQueries=0; std::shared_ptr<QTemporaryDir> archiveFiles; QHash<QString,QString> archiveOrigins; QFileSystemWatcher watcher,themeWatcher,trashWatcher; DirectorySelfWatch selfWatch{[this](const QString&p){directorySelfChanged(p);}}; QTimer themeDelay; QTimer debounce,deviceDelay,usageDelay,trashIconDelay; bool trashFull=false;quint64 trashIconGeneration=0; QString path; QString pending;bool pendingRecord=false;int pendingCursor=-1; QHash<QString,QByteArray> directoryCache; QStringList cacheLru; qsizetype cacheBytes=0;QString pendingDirectoryWatch,unavailableDirectory,staleDirectoryIdentity;bool pendingDirectoryChanged=false,pendingDirectoryWatchAdmitted=false,pendingDirectoryIdentityLost=false; QStringList history; int pos=-1; quint64 generation=0; QProcess *scan=nullptr; QProcess *deviceMonitor=nullptr; MtpSession*mtp=nullptr;QPointer<QProcess>mtpProbe;UsageSession*usageSession=nullptr;QString core;  QString copied; QStringList clipboardPaths; bool cut=false; bool batchActive=false;bool shuttingDown=false;
  using Callback=std::function<void(QByteArray)>;
  void cancelInlineRename(){if(!grid||!gridDelegate)return;if(auto*editor=grid->findChild<QWidget*>("myfmInlineRenameEditor"))gridDelegate->cancelRename(editor);}
  QString archiveOuterDisplay(const QString&outer)const{auto it=archiveOrigins.constFind(outer);return it==archiveOrigins.cend()?outer:*it+"/"+QFileInfo(outer).fileName();}
@@ -1473,7 +1474,7 @@ class Window:public QMainWindow{
  }
  bool stableRows()const{
   if(shuttingDown)return false;if(activeUsage())return true;
-  if(!unavailableDirectory.isEmpty()&&path==unavailableDirectory)return false;
+  if((!unavailableDirectory.isEmpty()&&path==unavailableDirectory)||(!staleDirectoryIdentity.isEmpty()&&path==staleDirectoryIdentity))return false;
   const auto nav=activeTab>=0&&activeTab<tabStates.size()?tabStates[activeTab].mtpNav:nullptr;
   if(path.startsWith("mtp:/")&&nav&&nav->uri==path&&!nav->presented)return false;
   return !path.isEmpty()&&(pending.isEmpty()||pending==path);
@@ -1650,7 +1651,10 @@ class Window:public QMainWindow{
   pending=path;
   // A failed local scan may indicate that the watched inode was removed
   // or moved; never trust a stale path in QFileSystemWatcher's listing.
-  if(failedCurrentLocal&&watcher.directories().contains(path))watcher.removePath(path);
+  if(failedCurrentLocal){
+   if(watcher.directories().contains(path))watcher.removePath(path);
+   selfWatch.forget(path);
+  }
   endDirectoryWatch();clearNavigationIntent();if(!error.isEmpty())showOperationError(error);
   if(failedCurrentLocal){
    // A failed refresh must not leave old filesystem rows actionable.
@@ -1674,7 +1678,7 @@ class Window:public QMainWindow{
    if((failed.startsWith('/')||archivePath(failed))&&!home.isEmpty()&&failed!=home){navigate(home,true,true);return;}
    pendingViewRestore.reset();model.clear();model.setMutationAllowed(false);model.setBase(QString());gridDelegate->setDirectory(QString());grid->selectionModel()->clear();view=grid;views->setCurrentWidget(grid);
    if(!failed.startsWith("mtp:/")){side->clearSelection();address->clear();while(auto*i=crumbLayout->takeAt(0)){if(i->widget())i->widget()->deleteLater();delete i;}crumbLayout->addWidget(new QLabel("Location unavailable",crumbs));crumbLayout->addStretch();location->setCurrentWidget(crumbs);tabs->setTabText(activeTab,"Unavailable");tabs->setTabToolTip(activeTab,failed);backAction->setEnabled(pos>0);forwardAction->setEnabled(pos+1<history.size());}
-  }else model.setMutationAllowed(path!=unavailableDirectory);refreshDeferredDirectory();
+  }else model.setMutationAllowed(path!=unavailableDirectory&&path!=staleDirectoryIdentity);refreshDeferredDirectory();
  }
  void showEmptyUsage(UsagePanel*panel){if(model.isPreviewing())model.clear();refreshTrashTool();model.cancelPendingLoad();cancelInlineRename();if(hiddenAction){hiddenAction->setVisible(false);hiddenAction->setEnabled(false);}if(mtp&&!mtpBusy)mtp->leave();++generation;pending.clear();clearNavigationIntent();path.clear();endDirectoryWatch();refreshUsageTool();hideHover();debounce.stop();cancelScan();view=panel->view();views->setCurrentWidget(panel);if(side)side->clearSelection();address->clear();while(auto*i=crumbLayout->takeAt(0)){if(i->widget())i->widget()->deleteLater();delete i;}auto*label=new QLabel("Disk usage",crumbs);crumbLayout->addWidget(label);crumbLayout->addStretch();location->setCurrentWidget(crumbs);backAction->setEnabled(false);forwardAction->setEnabled(false);tabs->setTabText(activeTab,"Disk Usage");tabs->setTabIcon(activeTab,themed("view-statistics"));tabs->setTabToolTip(activeTab,"Choose a folder or drive");status->setText("Choose a folder or drive");}
  void updateUsageTab(){auto label=path=="/"?QStringLiteral("/"):QFileInfo(path).fileName();tabs->setTabText(activeTab,label.isEmpty()?QStringLiteral("Disk Usage"):QStringLiteral("Usage · ")+label);tabs->setTabIcon(activeTab,themed("view-statistics"));tabs->setTabToolTip(activeTab,path);}
@@ -1744,25 +1748,50 @@ class Window:public QMainWindow{
   for(int level=1;level<parts.size();++level){auto decoded=archiveDecode(parts[level]);QString current;auto names=decoded.split('/',Qt::SkipEmptyParts);for(int n=0;n<names.size();++n){current=current.isEmpty()?names[n]:current+"/"+names[n];auto target=prefix+archiveEncode(current);if(n==names.size()-1&&level+1<parts.size())target+="!/";separator();add(names[n],target);}if(level+1<parts.size())prefix+=parts[level]+"!/";}
  }else if(p.startsWith("mtp:/")){bool first=true;for(const auto&route:mtpPrefixes(p)){if(!first)separator();first=false;add(mtpDisplayLabel(route),route);}}else if(p==trashPath)add("Trash",p);else{const auto home=QDir::homePath();const bool inHome=p==home||p.startsWith(home+"/");QString current=inHome?home:QStringLiteral("/");add(inHome?QStringLiteral("Home"):QStringLiteral("Root"),current);auto parts=(inHome?p.mid(home.size()):p).split('/',Qt::SkipEmptyParts);for(const auto&part:parts){separator();current=QDir(current).filePath(part);add(part,current);}}crumbLayout->addStretch();location->setCurrentWidget(crumbs);backAction->setEnabled(pos>0);forwardAction->setEnabled(pos+1<history.size());}
  void invalidate(QString p){if(directoryCache.contains(p)){cacheBytes-=directoryCache.take(p).size();cacheLru.removeAll(p);}}
- bool ensureDirectoryWatch(const QString&p){return p.startsWith('/')&&(watcher.directories().contains(p)||watcher.addPath(p));}
+ bool ensureDirectoryWatch(const QString&p){
+  if(!p.startsWith('/'))return false;
+  // A stale lexical path can still be present in Qt after MOVE_SELF.
+  if(!selfWatch.matches(p)){
+   invalidate(p);if(watcher.directories().contains(p))watcher.removePath(p);
+  }
+  const bool self=selfWatch.ensure(p);
+  const bool direct=watcher.directories().contains(p)||watcher.addPath(p);
+  if(self&&!selfWatch.matches(p)){
+   if(direct)watcher.removePath(p);selfWatch.forget(p);return false;
+  }
+  return self&&direct; // cache requires both identity and content watches
+ }
+ void directorySelfChanged(const QString&p){
+  if(shuttingDown)return;
+  if(watcher.directories().contains(p))watcher.removePath(p);
+  if(p==pendingDirectoryWatch)pendingDirectoryIdentityLost=true;
+  if(!activeUsage()&&p==path){
+   // A stale row must not become a mutation target while the usual
+   // debounced refresh is still waiting or rendering is hidden.
+   staleDirectoryIdentity=p;model.setMutationAllowed(false);cancelInlineRename();
+  }
+  directoryChanged(p);
+ }
  void reconcileDirectoryWatches(){
   // At most the 12 cached directories plus the committed and pending local
   // routes. An uncached oversized directory still gets a live watch.
-  for(const auto&p:watcher.directories())if(!directoryCache.contains(p)&&p!=pendingDirectoryWatch&&(activeUsage()||p!=path))watcher.removePath(p);
+  const auto retained=[this](const QString&p){return directoryCache.contains(p)||p==pendingDirectoryWatch||(!activeUsage()&&p==path);};
+  for(const auto&p:watcher.directories())if(!retained(p))watcher.removePath(p);
+  for(const auto&p:selfWatch.paths())if(!retained(p))selfWatch.forget(p);
  }
  void beginDirectoryWatch(const QString&p){
   if(p!=path&&debounce.isActive())markDirectoryDirty(); // preserve a cancelled refresh if navigation fails
-  pendingDirectoryWatch=p.startsWith('/')?p:QString();pendingDirectoryChanged=false;pendingDirectoryWatchAdmitted=false;
+  pendingDirectoryWatch=p.startsWith('/')?p:QString();pendingDirectoryChanged=false;pendingDirectoryWatchAdmitted=false;pendingDirectoryIdentityLost=false;
   if(!pendingDirectoryWatch.isEmpty()){
    // A watch removed by Qt because its inode vanished cannot validate the
    // old cached listing even when a replacement path now accepts a watch.
-   if(!watcher.directories().contains(p))invalidate(p);
+   if(!watcher.directories().contains(p)||!selfWatch.matches(p))invalidate(p);
    pendingDirectoryWatchAdmitted=ensureDirectoryWatch(p);
   }
   reconcileDirectoryWatches();
  }
  void endDirectoryWatch(){
-  pendingDirectoryWatch.clear();pendingDirectoryChanged=false;pendingDirectoryWatchAdmitted=false;
+  pendingDirectoryWatch.clear();pendingDirectoryChanged=false;pendingDirectoryWatchAdmitted=false;pendingDirectoryIdentityLost=false;
   if(!activeUsage()&&path.startsWith('/'))ensureDirectoryWatch(path);
   reconcileDirectoryWatches();
  }
@@ -1778,13 +1807,14 @@ class Window:public QMainWindow{
  }
  void rememberDirectory(QString p,QByteArray data){
   if(!p.startsWith('/'))return;invalidate(p);
-  if(data.size()>8*1024*1024||pendingDirectoryChanged||!pendingDirectoryWatchAdmitted||!watcher.directories().contains(p))return;
+  if(data.size()>8*1024*1024||pendingDirectoryChanged||!pendingDirectoryWatchAdmitted||!watcher.directories().contains(p)||!selfWatch.matches(p))return;
   cacheBytes+=data.size();directoryCache.insert(p,std::move(data));cacheLru.append(p);
   while(cacheBytes>32*1024*1024||cacheLru.size()>12)invalidate(cacheLru.first());
   reconcileDirectoryWatches();
  }
- void commitDirectory(QString p,bool record,int cursor,QString departedOverride={}){const auto departed=departedOverride.isEmpty()?path:departedOverride;const bool sourceChanged=path!=p||restoringTab;const int oldPos=pos;const auto oldCount=history.size();hideHover();gridDelegate->setDirectory(p);if(path!=p)grid->selectionModel()->clear();path=p;pending=p;unavailableDirectory.clear();const bool changed=pendingDirectoryWatch==p&&(pendingDirectoryChanged||
-   ((!pendingDirectoryWatchAdmitted||!watcher.directories().contains(p))&&ensureDirectoryWatch(p)));endDirectoryWatch();if(changed)markDirectoryDirty();clearNavigationIntent();model.setBase(p);recordMtpListing(p);model.setMutationAllowed(true);view=grid;views->setCurrentWidget(grid);commitHistory(p,record,cursor);updateLocation(p,sourceChanged||pos!=oldPos||history.size()!=oldCount);restoreHistoryView(cursor,departed);status->setText(QString("%1 items").arg(model.rowCount()));refreshDeferredDirectory();}
+ void commitDirectory(QString p,bool record,int cursor,QString departedOverride={}){const auto departed=departedOverride.isEmpty()?path:departedOverride;const bool sourceChanged=path!=p||restoringTab;const int oldPos=pos;const auto oldCount=history.size();hideHover();gridDelegate->setDirectory(p);if(path!=p)grid->selectionModel()->clear();path=p;pending=p;unavailableDirectory.clear();const bool identityLost=pendingDirectoryWatch==p&&(pendingDirectoryIdentityLost||(pendingDirectoryWatchAdmitted&&!selfWatch.matches(p)));
+  const bool changed=pendingDirectoryWatch==p&&(identityLost||pendingDirectoryChanged||
+   ((!pendingDirectoryWatchAdmitted||!watcher.directories().contains(p))&&ensureDirectoryWatch(p)));endDirectoryWatch();if(changed)markDirectoryDirty();clearNavigationIntent();model.setBase(p);recordMtpListing(p);staleDirectoryIdentity=identityLost?p:QString();model.setMutationAllowed(!identityLost);view=grid;views->setCurrentWidget(grid);commitHistory(p,record,cursor);updateLocation(p,sourceChanged||pos!=oldPos||history.size()!=oldCount);restoreHistoryView(cursor,departed);status->setText(QString("%1 items").arg(model.rowCount()));refreshDeferredDirectory();}
  bool displayingMtp(const std::shared_ptr<MtpNavigation>&nav)const{return nav&&!shuttingDown&&activeTab>=0&&activeTab<tabStates.size()&&tabStates[activeTab].mtpNav==nav&&path==nav->uri&&!activeUsage();}
  void rememberMtpLabel(const QString&route,const QString&label,bool essential=false){
   if(route.isEmpty()||label.isEmpty())return;
@@ -1882,8 +1912,8 @@ class Window:public QMainWindow{
   };
   if(mtpProbe&&mtpProbe->state()!=QProcess::NotRunning){auto probe=mtpProbe;connect(probe,&QProcess::finished,this,[launch](int,QProcess::ExitStatus){launch();},Qt::SingleShotConnection);connect(probe,&QProcess::errorOccurred,this,[launch](QProcess::ProcessError e){if(e==QProcess::FailedToStart)launch();},Qt::SingleShotConnection);probe->terminate();QTimer::singleShot(500,probe,[probe]{if(probe&&probe->state()!=QProcess::NotRunning)probe->kill();});}else launch();
  }
- void navigate(QString p,bool record=true,bool force=false,int cursor=-1){clearDestinationDropFeedback();cancelArchiveDrag();++locationRequest;cancelArchiveLocation();if(activeUsage()){navigateUsage(p,record,force,cursor);return;}refreshUsageTool();if(grid)if(auto*old=grid->viewport()->findChild<QWidget*>("inlineFolderCreator")){old->hide();old->deleteLater();}if(p=="trash:"||p=="trash:/"||p=="trash:///")p=trashPath;else if(!archivePath(p)&&!trashBrowsePath(p))p=QDir::cleanPath(p);if(!p.startsWith('/')&&!p.startsWith("mtp:/")&&!archivePath(p)&&!trashBrowsePath(p)&&p!=trashPath)p=QDir(path).absoluteFilePath(p);rememberHistoryView(p);if(p.startsWith("mtp:/")&&mtp){const auto mount=MtpSession::endpoint(p);if(mount.isEmpty()){showOperationError("Invalid MTP location");return;}if(!mtp->matches(mount)&&p!=mount){p=mount;record=true;force=true;cursor=-1;}}else{if(mtp&&!mtpBusy)mtp->leave();if(model.isPreviewing())model.clear();if(activeTab>=0&&activeTab<tabStates.size())tabStates[activeTab].mtpNav.reset();}if(!force&&p==path&&pending==path&&p!=unavailableDirectory){if(cursor>=0){commitHistory(p,record,cursor);updateLocation(p);}return;}const auto departedMtpToken=mtpListed()?mtp->token():QString();mtpListingToken.clear();mtpListingPath.clear();cancelScan();model.cancelPendingLoad();pendingRecord=record;pendingCursor=cursor;beginDirectoryWatch(p);if(p!=path){if(grid)grid->cancelRouteGesture();model.setMutationAllowed(false);cancelInlineRename();}
- if(p==trashPath){auto id=++generation;pending=p;model.setMutationAllowed(p==path&&p!=unavailableDirectory);debounce.stop();cancelScan();job({"trash-list"},[=,this](QByteArray b){if(id!=generation)return;const int sortColumn=list->header()->sortIndicatorSection();const auto sortOrder=list->header()->sortIndicatorOrder();list->setSortingEnabled(false);
+ void navigate(QString p,bool record=true,bool force=false,int cursor=-1){clearDestinationDropFeedback();cancelArchiveDrag();++locationRequest;cancelArchiveLocation();if(activeUsage()){navigateUsage(p,record,force,cursor);return;}refreshUsageTool();if(grid)if(auto*old=grid->viewport()->findChild<QWidget*>("inlineFolderCreator")){old->hide();old->deleteLater();}if(p=="trash:"||p=="trash:/"||p=="trash:///")p=trashPath;else if(!archivePath(p)&&!trashBrowsePath(p))p=QDir::cleanPath(p);if(!p.startsWith('/')&&!p.startsWith("mtp:/")&&!archivePath(p)&&!trashBrowsePath(p)&&p!=trashPath)p=QDir(path).absoluteFilePath(p);rememberHistoryView(p);if(p.startsWith("mtp:/")&&mtp){const auto mount=MtpSession::endpoint(p);if(mount.isEmpty()){showOperationError("Invalid MTP location");return;}if(!mtp->matches(mount)&&p!=mount){p=mount;record=true;force=true;cursor=-1;}}else{if(mtp&&!mtpBusy)mtp->leave();if(model.isPreviewing())model.clear();if(activeTab>=0&&activeTab<tabStates.size())tabStates[activeTab].mtpNav.reset();}if(!force&&p==path&&pending==path&&p!=unavailableDirectory&&p!=staleDirectoryIdentity){if(cursor>=0){commitHistory(p,record,cursor);updateLocation(p);}return;}const auto departedMtpToken=mtpListed()?mtp->token():QString();mtpListingToken.clear();mtpListingPath.clear();cancelScan();model.cancelPendingLoad();pendingRecord=record;pendingCursor=cursor;beginDirectoryWatch(p);if(p!=path){if(grid)grid->cancelRouteGesture();model.setMutationAllowed(false);cancelInlineRename();}
+ if(p==trashPath){auto id=++generation;pending=p;model.setMutationAllowed(p==path&&p!=unavailableDirectory&&p!=staleDirectoryIdentity);debounce.stop();cancelScan();job({"trash-list"},[=,this](QByteArray b){if(id!=generation)return;const int sortColumn=list->header()->sortIndicatorSection();const auto sortOrder=list->header()->sortIndicatorOrder();list->setSortingEnabled(false);
  trashModel.removeRows(0,trashModel.rowCount());static QMimeDatabase mime;
  for(auto v:QJsonDocument::fromJson(b).array()){
   auto o=v.toObject();const bool folder=o["dir"].toBool();const auto name=o["name"].toString(),stored=o["file"].toString(),original=o["original"].toString();
@@ -1897,7 +1927,7 @@ class Window:public QMainWindow{
   auto*size=new TrashItem(folder?QString():QLocale().formattedDataSize(bytes));size->setData(QVariant::fromValue(bytes),TrashSortRole);size->setTextAlignment(Qt::AlignRight|Qt::AlignVCenter);
   QList<QStandardItem*> row{n,location,deleted,size};for(int col=0;col<row.size();++col){auto*i=row[col];i->setEditable(false);i->setDragEnabled(!stored.isEmpty()&&!o["identity"].toString().isEmpty());i->setData(folder,TrashFolderRole);if(col)i->setForeground(palette().brush(QPalette::PlaceholderText));}trashModel.appendRow(row);
  }
- list->setSortingEnabled(true);list->sortByColumn(qMax(0,sortColumn),sortOrder);const auto departed=path;const bool sourceChanged=path!=p||restoringTab;const int oldPos=pos;const auto oldCount=history.size();if(path!=p)list->selectionModel()->clear();path=p;pending=p;endDirectoryWatch();clearNavigationIntent();view=list;views->setCurrentWidget(list);commitHistory(p,record,cursor);queueTrashIcon();updateLocation(p,sourceChanged||pos!=oldPos||history.size()!=oldCount);restoreHistoryView(cursor,departed);status->setText(QString("%1 items in Trash").arg(trashModel.rowCount()));refreshDeferredDirectory();},false,[=,this]{navigationFailed(id);});return;}auto id=++generation;pending=p;model.setMutationAllowed(p==path&&p!=unavailableDirectory);debounce.stop();cancelScan();status->setText(p==path?"Refreshing…":"Loading…");if(p.startsWith("mtp:/")&&mtp){enterMtp(p,record,force,cursor,departedMtpToken);return;}if(!force&&directoryCache.contains(p)){auto data=directoryCache.value(p);cacheLru.removeAll(p);cacheLru.append(p);model.load(data,[=,this](bool ok){if(id==generation){if(ok)commitDirectory(p,record,cursor);else{invalidate(p);navigationFailed(id,"Invalid cached directory data");}}});return;}const auto listingStamp=archivePath(p)?archiveStamp(archiveOuter(p)):QString();
+ list->setSortingEnabled(true);list->sortByColumn(qMax(0,sortColumn),sortOrder);const auto departed=path;const bool sourceChanged=path!=p||restoringTab;const int oldPos=pos;const auto oldCount=history.size();if(path!=p)list->selectionModel()->clear();path=p;pending=p;endDirectoryWatch();clearNavigationIntent();view=list;views->setCurrentWidget(list);commitHistory(p,record,cursor);queueTrashIcon();updateLocation(p,sourceChanged||pos!=oldPos||history.size()!=oldCount);restoreHistoryView(cursor,departed);status->setText(QString("%1 items in Trash").arg(trashModel.rowCount()));refreshDeferredDirectory();},false,[=,this]{navigationFailed(id);});return;}auto id=++generation;pending=p;model.setMutationAllowed(p==path&&p!=unavailableDirectory&&p!=staleDirectoryIdentity);debounce.stop();cancelScan();status->setText(p==path?"Refreshing…":"Loading…");if(p.startsWith("mtp:/")&&mtp){enterMtp(p,record,force,cursor,departedMtpToken);return;}if(!force&&directoryCache.contains(p)){auto data=directoryCache.value(p);cacheLru.removeAll(p);cacheLru.append(p);model.load(data,[=,this](bool ok){if(id==generation){if(ok)commitDirectory(p,record,cursor);else{invalidate(p);navigationFailed(id,"Invalid cached directory data");}}});return;}const auto listingStamp=archivePath(p)?archiveStamp(archiveOuter(p)):QString();
  if(archivePath(p)&&listingStamp.isEmpty()){navigationFailed(id,"Archive no longer exists");return;}
  QStringList scanArgs{"scan",p};if(archivePath(p))scanArgs<<listingStamp;if(trashBrowsePath(p)){auto target=trashTarget(p);if(!target){failTrashNavigation(id,p,"Trash item no longer exists or changed");return;}scanArgs={"trash-browse",target->root.stored,target->root.identity,target->relative};}
  auto*proc=new QProcess(this);proc->setObjectName("directoryScanWorker");scan=proc;connect(proc,&QProcess::finished,this,[=,this](int code,QProcess::ExitStatus st){auto data=proc->readAllStandardOutput();auto err=proc->readAllStandardError();if(scan==proc)scan=nullptr;proc->deleteLater();if(id!=generation)return;if(code||st!=QProcess::NormalExit){if(trashBrowsePath(p))failTrashNavigation(id,p,QString::fromUtf8(err).trimmed());else navigationFailed(id,QString::fromUtf8(err));return;}rememberDirectory(p,data);model.load(std::move(data),[=,this](bool ok){if(id!=generation)return;if(!ok){invalidate(p);if(trashBrowsePath(p))failTrashNavigation(id,p,"Invalid Trash directory data");else navigationFailed(id,"Invalid directory data");return;}if(archivePath(p)){archiveListingPath=p;archiveListingIdentity=listingStamp;}commitDirectory(p,record,cursor);});});connect(proc,&QProcess::errorOccurred,this,[=,this](QProcess::ProcessError e){if(e==QProcess::FailedToStart){if(scan==proc)scan=nullptr;proc->deleteLater();if(id!=generation)return;if(trashBrowsePath(p))failTrashNavigation(id,p,proc->errorString());else navigationFailed(id,proc->errorString());}});proc->start(core,scanArgs);}
@@ -2843,7 +2873,7 @@ public:
    if(elapsed->elapsed()>16000){fail("timeout");return;}
    switch(*phase){
    case 0:if(path==large&&stableRows()&&has("before.txt")){
-    if(directoryCache.contains(large)||!watcher.directories().contains(large)){fail("oversized packet was cached or not watched");return;}
+    if(directoryCache.contains(large)||!watcher.directories().contains(large)||!selfWatch.matches(large)){fail("oversized packet was cached or not watched");return;}
     if(!touch(large+"/outside.txt")){fail("fixture create");return;}++*phase;
    }break;
    case 1:if(path==large&&has("outside.txt")&&pendingDirectoryWatch.isEmpty()){
@@ -2862,7 +2892,7 @@ public:
     if(!watcher.directories().contains(slow)||!touch(slow+"/inactive.txt")){fail("cached inactive route not watched");return;}++*phase;
    }break;
    case 6:if(!directoryCache.contains(slow)){
-    if(watcher.directories().contains(slow)||count("slow")!=2||watcher.directories().size()>14){fail("inactive watch or unsolicited rescan");return;}navigate(slow);++*phase;
+    if(watcher.directories().contains(slow)||selfWatch.paths().contains(slow)||count("slow")!=2||watcher.directories().size()>14||selfWatch.paths().size()>14){fail("inactive watch or unsolicited rescan");return;}navigate(slow);++*phase;
    }break;
    case 7:if(path==slow&&has("inactive.txt")&&pendingDirectoryWatch.isEmpty()){
     if(count("slow")!=3||!watcher.directories().contains(slow)||!directoryCache.contains(slow)){fail("inactive cache not refreshed on return");return;}
@@ -2890,8 +2920,21 @@ public:
     if(count("slow")!=6||stableRows()){fail("unwatchable path polled or stale rows");return;}
     navigate(slow,false);++*phase;break;
    case 15:if(path==slow&&stableRows()&&has("recreated.txt")&&pendingDirectoryWatch.isEmpty()){
-    if(count("slow")!=7||!watcher.directories().contains(slow)){fail("explicit reopen did not restore watch");return;}
-    timer->stop();fprintf(stderr,"DIRECTORY_WATCH_CACHE PASS oversized active, pending mutation, inactive invalidation, bounded watches, failed refresh, deletion/reopen\n");qApp->exit(0);
+    if(count("slow")!=7||!watcher.directories().contains(slow)||!selfWatch.matches(slow)){fail("explicit reopen did not restore watch");return;}
+    // Replace the lexical route before its queued MOVE_SELF arrives.
+    // The old inode survives, so the new listing must not inherit its watch.
+    if(!QDir().rename(slow,root+"/again")||!QDir().mkdir(slow)||!touch(slow+"/replacement.txt")){fail("fixture atomic replacement");return;}++*phase;
+   }break;
+   case 16:if(path==slow&&stableRows()&&has("replacement.txt")&&pendingDirectoryWatch.isEmpty()){
+    if(count("slow")!=8||has("recreated.txt")||!selfWatch.matches(slow)||!watcher.directories().contains(slow)||!touch(root+"/again/old-inode.txt")){fail("replacement retained stale inode");return;}
+    ++*phase;QTimer::singleShot(350,this,[phase]{if(*phase==17)++*phase;});
+   }break;
+   case 17:if(count("slow")!=8){fail("retired inode still triggers refresh");return;}break;
+   case 18:
+    if(count("slow")!=8||!touch(slow+"/new-inode.txt")){fail("replacement watch fixture");return;}++*phase;break;
+   case 19:if(path==slow&&stableRows()&&has("new-inode.txt")&&pendingDirectoryWatch.isEmpty()){
+    if(count("slow")!=9||!selfWatch.matches(slow)){fail("replacement content watch did not rebind");return;}
+    timer->stop();fprintf(stderr,"DIRECTORY_WATCH_CACHE PASS oversized active, pending mutation, inactive invalidation, bounded watches, failed refresh, deletion/reopen, immediate replacement/rebind\n");qApp->exit(0);
    }break;
    }
   });timer->start();
