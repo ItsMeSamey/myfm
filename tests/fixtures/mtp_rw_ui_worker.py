@@ -50,7 +50,23 @@ if args == ["mtp-detect"]:
         with (fixture/"delayed-probe-ready").open("x") as marker:
             marker.write("ready")
         time.sleep(3)
-    print(json.dumps([{"label": "Disposable writable MTP fixture", "mount": endpoint}]))
+    label = "Disposable writable MTP fixture"
+    if nav_mode and os.environ.get("MYFM_MTP_NAV_HOTPLUG_PROBE") == "1":
+        release = fixture/"hotplug-probe-release"
+        if not release.exists():
+            label = "Before synthetic hotplug"
+            with (fixture/"hotplug-probe-ready").open("x") as marker:
+                marker.write("snapshot already taken")
+            for _ in range(500):
+                if release.exists():
+                    break
+                time.sleep(.01)
+            else:
+                sys.exit(93)
+        else:
+            label = "After synthetic hotplug"
+        audit(op="hotplug-probe",label=label)
+    print(json.dumps([{"label": label, "mount": endpoint}]))
     sys.exit(0)
 if args != ["mtp-session", endpoint]:
     if args and args[0] in ("open","open-with"):
