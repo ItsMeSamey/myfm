@@ -77,10 +77,12 @@ public:
  }
  void leave(){wanted=false;armIdle();}
  void retire(){retired=true;idle.stop();unpins.clear();clipboardHeld=false;dragHeld=false;watch.blockSignals(true);if(queued)discard(*queued);queued.reset();if(active){hideProgress(*active);if(process)process->terminate();}else if(process)process->closeWriteChannel();}
- void request(QString op,QString uri,QString path,Done done,Failed failed,QString ticket={},bool confirm=false,bool cancellable=false,Done listingBatch={},quint64 listingOwner=0){
+ void request(QString op,QString uri,QString path,Done done,Failed failed,QString ticket={},bool confirm=false,bool cancellable=false,Done listingBatch={},quint64 listingOwner=0,QString routeToken={}){
   if(retired)return;const auto mount=endpoint(uri);if(mount.isEmpty()){if(failed)failed("Invalid MTP endpoint");return;}
   const bool transfer=op!="scan";if(transfer&&((active&&active->op!="unpin")||queued)){if(failed)failed("An MTP operation is already in progress");return;}
   Request r{++serial,std::move(op),std::move(uri),std::move(path),{},std::move(ticket),{},{},std::move(done),std::move(failed),{},false,confirm,cancellable,std::move(listingBatch),listingOwner};
+  r.routeToken=std::move(routeToken);
+  if(r.listingBatch&&r.uri!=mount&&(r.routeToken.isEmpty()||r.routeToken!=token())){fail(r,"MTP folder belongs to a previous session — open the device root");return;}
   if(r.op=="get"||r.op=="get-tree"){const QFileInfo dest(r.path);if(!dest.isAbsolute()||dest.fileName().isEmpty()){fail(r,"Invalid local destination");return;}if(r.op=="get-tree"){
     r.treeStage=std::make_unique<TreeStage>(dest.absolutePath()+"/.myfm-mtp-XXXXXX");
     if(!r.treeStage->valid()){fail(r,"Cannot pin private tree staging directory");return;}
@@ -124,7 +126,7 @@ private:
   }
   ~TreeStage(){if(root>=0)::close(root);}
  };
- struct Request{quint64 id;QString op,uri,path,stage,ticket;std::unique_ptr<TreeStage> stageDir;std::unique_ptr<TreeStage> treeStage;Done done;Failed failed;QPointer<QProgressDialog> progress;bool cancelled,confirm,cancellable;Done listingBatch;quint64 listingOwner=0;quint64 task=0;bool grouped=false;};
+ struct Request{quint64 id;QString op,uri,path,stage,ticket;std::unique_ptr<TreeStage> stageDir;std::unique_ptr<TreeStage> treeStage;Done done;Failed failed;QPointer<QProgressDialog> progress;bool cancelled,confirm,cancellable;Done listingBatch;quint64 listingOwner=0;quint64 task=0;bool grouped=false;QString routeToken;};
  QString core,currentMount,sessionToken,latestListingUri;quint64 latestListing=0;QWidget*window;QProcess*process=nullptr;QFileSystemWatcher watch;QTimer idle;QByteArray buffer,diagnostics;quint64 serial=0;bool ready=false,closing=false,broken=false,lostNotified=false,wanted=false,retired=false,clipboardHeld=false,dragHeld=false,readListingStopping=false;
  std::optional<Request> active,queued;QList<QPair<QString,QString>> unpins;
  static constexpr quint32 maxFrame=64u*1024u*1024u;
@@ -156,6 +158,9 @@ private:
    const auto item=unpins.takeFirst();queued.emplace(Request{++serial,"unpin",item.first,{},{},item.second,{},{},{},{},{},false,false,false});
   }
   if(!queued)return;
+  if(queued->listingBatch&&queued->uri!=endpoint(queued->uri)&&(queued->routeToken.isEmpty()||queued->routeToken!=token())){
+   auto old=std::move(*queued);queued.reset();fail(old,"MTP folder belongs to a previous session — open the device root");dispatch();armIdle();return;
+  }
   if(endpoint(queued->uri)!=currentMount){if(!dragHeld)closeGracefully();return;}
   active.emplace(std::move(*queued));queued.reset();auto&r=*active;
   if(r.op=="scan"||r.op=="put"||r.op=="put-tree"||r.op=="mkdir"||r.op=="rename"||r.op=="delete"||r.op=="delete-tree"){latestListing=0;latestListingUri.clear();}

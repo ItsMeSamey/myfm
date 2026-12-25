@@ -1024,14 +1024,14 @@ class Window:public QMainWindow{
  struct DeferredTrashPreview{TrashBrowseRoot root;QString relative,name,source;bool symlink=false;quint64 generation=0;};std::optional<DeferredTrashPreview> deferredTrashPreview;
  QTreeWidget *side=nullptr;QSet<QString> pendingSidebarMounts;DeviceDelegate*sidebarDelegate=nullptr;QTreeWidgetItem*devicesGroup=nullptr;QToolBar*navigationToolbar=nullptr;QWidget*tabStrip=nullptr;QToolButton*newTabButton=nullptr;QToolButton*navigationMenu=nullptr;OperationTaskPanel*operationTaskPanel=nullptr;QAction*emptyTrashAction=nullptr;QAction*diskUsageAction=nullptr;std::optional<ChromeMetrics> chromeMetrics;bool chromeUpdatePosted=false;QPalette polishedPalette=qApp->palette();QFont polishedFont=qApp->font();
  QLineEdit *address=nullptr; QStackedWidget *location; QWidget *crumbs=nullptr; QHBoxLayout *crumbLayout; QAction *backAction,*forwardAction,*hiddenAction=nullptr; QTabBar *tabs=nullptr; struct NavigationIntent{QString path;bool record=false;int cursor=-1;};
- struct MtpNavigation{QString uri,error,token,departed,departedToken;int historyCursor=-1;QList<QByteArray>batches;QByteArray finalData;qsizetype previewBytes=0;quint32 previewCount=0;quint64 receipt=0,owner=0;bool loading=true,presented=false,started=false,issued=false;};
+ struct MtpNavigation{QString uri,error,token,routeToken,departed,departedToken;int historyCursor=-1;QList<QByteArray>batches;QByteArray finalData;qsizetype previewBytes=0;quint32 previewCount=0;quint64 receipt=0,owner=0;bool loading=true,presented=false,started=false,issued=false;};
  struct HistorySelection{QString name,identity;quint32 object=0;bool directory=false,symlink=false;};
  struct HistoryViewState{int scroll=0;HistorySelection selected;QString legacyLabel;};
  struct TabState{QString path;QStringList history;int pos=-1;int scroll=0;QString selected;QPointer<UsagePanel> usage;NavigationIntent intent;std::shared_ptr<MtpNavigation> mtpNav;
   // GUI-thread identity remains stable across vector moves and copies.
   static quint64 nextIdentity(){static quint64 next=0;return ++next;}
   quint64 identity=nextIdentity();
-  QHash<int,HistoryViewState> historyViews;HistorySelection selectedReceipt;
+  QHash<int,HistoryViewState> historyViews;QHash<int,QString> mtpHistoryTokens;HistorySelection selectedReceipt;
  };
  QHash<QString,QString> mtpLabels;QHash<QString,QString> mtpLabelTokens;
  struct StoredTab{QString path;QStringList history;int pos,scroll;QString selected;friend bool operator==(const StoredTab&,const StoredTab&)=default;};
@@ -1048,7 +1048,8 @@ class Window:public QMainWindow{
  void cancelInlineRename(){if(!grid||!gridDelegate)return;if(auto*editor=grid->findChild<QWidget*>("myfmInlineRenameEditor"))gridDelegate->cancelRename(editor);}
  QString archiveOuterDisplay(const QString&outer)const{auto it=archiveOrigins.constFind(outer);return it==archiveOrigins.cend()?outer:*it+"/"+QFileInfo(outer).fileName();}
  QString mtpDisplayLabel(const QString&route)const{
-  auto found=mtpLabels.constFind(route);if(found!=mtpLabels.cend())return *found;
+  auto found=mtpLabels.constFind(route);const auto mount=MtpSession::endpoint(route);
+  if(found!=mtpLabels.cend()&&(route==mount||(mtp&&!mtp->token().isEmpty()&&mtpLabelTokens.value(mount)==mtp->token())))return *found;
   if(route==MtpSession::endpoint(route))return QStringLiteral("MTP Device");
   return (route.count('/')==3?QStringLiteral("Storage "):QStringLiteral("Folder "))+route.section('/',-1);
  }
@@ -1673,11 +1674,18 @@ class Window:public QMainWindow{
   else navigate(QDir::homePath(),true);
  }
  void switchTab(int index){if(index<0||index>=tabStates.size()||index==activeTab)return;clearDestinationDropFeedback();if(grid)grid->cancelRouteGesture();cancelArchiveDrag();const bool fromUsage=activeUsage()!=nullptr;saveTab();activeTab=index;auto state=tabStates[index];if(fromUsage&&!state.usage){view=grid;views->setCurrentWidget(grid);model.clear();}restoreTab(state);}
- void addTab(QString p){clearDestinationDropFeedback();if(grid)grid->cancelRouteGesture();if(p.isEmpty())p=QDir::homePath();const bool fromUsage=activeUsage()!=nullptr;saveTab();if(fromUsage){view=grid;views->setCurrentWidget(grid);model.clear();}tabStates.append(TabState{});QSignalBlocker block(tabs);auto index=tabs->addTab(themed(p==trashPath?"user-trash":"folder"),p==trashPath?"Trash":QFileInfo(p).fileName());tabs->setCurrentIndex(index);activeTab=index;history.clear();pos=-1;restoringTab=false;path.clear();pending.clear();navigate(p,true,true);}
+ void addTab(QString p){clearDestinationDropFeedback();if(grid)grid->cancelRouteGesture();if(p.isEmpty())p=QDir::homePath();const bool fromUsage=activeUsage()!=nullptr;const auto inheritedMtpToken=mtpRouteToken(p);saveTab();if(fromUsage){view=grid;views->setCurrentWidget(grid);model.clear();}tabStates.append(TabState{});QSignalBlocker block(tabs);auto index=tabs->addTab(themed(p==trashPath?"user-trash":"folder"),p==trashPath?"Trash":QFileInfo(p).fileName());tabs->setCurrentIndex(index);activeTab=index;history.clear();pos=-1;restoringTab=false;path.clear();pending.clear();navigate(p,true,true,-1,inheritedMtpToken);}
  void closeTab(int index){if(index<0||index>=tabStates.size())return;if(tabStates.size()==1){close();return;}clearDestinationDropFeedback();if(grid&&index==activeTab)grid->cancelRouteGesture();cancelArchiveDrag();sessionTimer.start();saveTab();QSignalBlocker block(tabs);bool current=index==activeTab;auto panel=tabStates[index].usage;if(panel){panel->retire();if(current){view=grid;views->setCurrentWidget(grid);model.clear();}views->removeWidget(panel);panel->deleteLater();}tabStates.removeAt(index);tabs->removeTab(index);if(index<activeTab)--activeTab;if(current){activeTab=qMin(index,int(tabStates.size()-1));auto state=tabStates[activeTab];tabs->setCurrentIndex(activeTab);restoreTab(state);}}
  void commitHistory(const QString&p,bool record,int cursor){if(cursor>=0&&cursor<history.size()&&history.at(cursor)==p)pos=cursor;else if(record&&(pos<0||history.value(pos)!=p)){while(history.size()>pos+1)history.removeLast();
   if(activeTab>=0&&activeTab<tabStates.size()){auto&saved=tabStates[activeTab].historyViews;for(auto i=saved.begin();i!=saved.end();)if(i.key()>pos)i=saved.erase(i);else ++i;}
-  history.append(p);pos=history.size()-1;}}
+  if(activeTab>=0&&activeTab<tabStates.size()){auto&tokens=tabStates[activeTab].mtpHistoryTokens;for(auto i=tokens.begin();i!=tokens.end();)if(i.key()>pos)i=tokens.erase(i);else ++i;}
+  history.append(p);pos=history.size()-1;}
+  if(activeTab>=0&&activeTab<tabStates.size()&&pos>=0&&history.value(pos)==p){
+   auto&t=tabStates[activeTab];const auto mount=MtpSession::endpoint(p);
+   if(!mount.isEmpty()&&p!=mount&&t.mtpNav&&t.mtpNav->uri==p&&!t.mtpNav->routeToken.isEmpty())t.mtpHistoryTokens.insert(pos,t.mtpNav->routeToken);
+   else t.mtpHistoryTokens.remove(pos);
+  }
+ }
  HistorySelection historySelection(const QModelIndex&index)const{
   if(!index.isValid()||!view)return {};
   const auto row=index.row();
@@ -2062,10 +2070,20 @@ class Window:public QMainWindow{
    commitDirectory(nav->uri,false,std::exchange(nav->historyCursor,-1),departed);
   });
  }
- void enterMtp(QString p,bool record,bool force,int cursor,const QString&departedToken){
+ // Numeric storage/object handles are owned by the issuing transport,
+ // not the USB bus/device endpoint. Keep that authority across tab copies.
+ QString mtpRouteToken(const QString&p)const{
+  const auto mount=MtpSession::endpoint(p);if(!mtp||mount.isEmpty()||p==mount)return {};
+  if(activeTab>=0&&activeTab<tabStates.size()){
+   const auto nav=tabStates[activeTab].mtpNav;
+   if(nav&&MtpSession::endpoint(nav->uri)==mount&&nav->uri!=mount)return nav->routeToken;
+  }
+  return mtp->matches(mount)?mtp->token():QString();
+ }
+ void enterMtp(QString p,bool record,bool force,int cursor,const QString&departedToken,const QString&routeToken){
   auto&state=tabStates[activeTab];auto nav=state.mtpNav;
-  const bool reuse=!force&&nav&&nav->uri==p&&(nav->loading||(!nav->finalData.isEmpty()&&nav->error.isEmpty()&&mtp->token()==nav->token&&mtp->listingReceipt(p)==nav->receipt));
-  if(!reuse){auto previous=nav;nav=std::make_shared<MtpNavigation>();nav->uri=p;nav->owner=generation;
+  const bool reuse=!force&&nav&&nav->uri==p&&nav->routeToken==routeToken&&(nav->loading||(!nav->finalData.isEmpty()&&nav->error.isEmpty()&&mtp->token()==nav->token&&mtp->listingReceipt(p)==nav->receipt));
+  if(!reuse){auto previous=nav;nav=std::make_shared<MtpNavigation>();nav->uri=p;nav->owner=generation;nav->routeToken=routeToken;
    if(!departedToken.isEmpty()&&path.startsWith(p+"/")){nav->departed=path;nav->departedToken=departedToken;}
    else if(restoringTab&&!force&&previous&&previous->uri==p&&!previous->departedToken.isEmpty()&&previous->departedToken==mtp->token()){
     // A background listing may have lost its receipt while another tab
@@ -2097,6 +2115,9 @@ class Window:public QMainWindow{
    // otherwise a later background callback can supersede its foreground
    // queue or invalidate its receipt while the async model is loading.
    if(mtpBusy||!displayingMtp(current)){current->started=false;return;}
+   if(p!=MtpSession::endpoint(p)&&(current->routeToken.isEmpty()||current->routeToken!=mtp->token())){
+    current->loading=false;current->error="MTP folder belongs to a previous session — open the device root";finishMtpView(current);return;
+   }
    current->issued=true;
    mtp->request("scan",p,{},[this,weak,p](QByteArray data){
     auto nav=weak.lock();if(!nav||shuttingDown)return;nav->loading=false;for(auto&t:tabStates)if(t.mtpNav&&t.mtpNav!=nav&&!t.mtpNav->loading)t.mtpNav->finalData.clear();nav->finalData=std::move(data);nav->token=mtp->token();nav->receipt=mtp->listingReceipt(p);nav->batches.clear();nav->previewBytes=0;
@@ -2109,11 +2130,11 @@ class Window:public QMainWindow{
     const auto count=qFromLittleEndian<quint32>(reinterpret_cast<const uchar*>(batch.constData()));if(count>128||count>16384-nav->previewCount)return;
     nav->previewCount+=count;nav->previewBytes+=batch.size();nav->batches.append(batch);
     if(displayingMtp(nav)&&model.appendPreview(batch))status->setText(QString("Loading device folder… %1 items").arg(model.rowCount()));
-   },owner);
+   },owner,current->routeToken);
   };
   if(mtpProbe&&mtpProbe->state()!=QProcess::NotRunning){auto probe=mtpProbe;connect(probe,&QProcess::finished,this,[launch](int,QProcess::ExitStatus){launch();},Qt::SingleShotConnection);connect(probe,&QProcess::errorOccurred,this,[launch](QProcess::ProcessError e){if(e==QProcess::FailedToStart)launch();},Qt::SingleShotConnection);probe->terminate();QTimer::singleShot(500,probe,[probe]{if(probe&&probe->state()!=QProcess::NotRunning)probe->kill();});}else launch();
  }
- void navigate(QString p,bool record=true,bool force=false,int cursor=-1){mtpReadRetry.reset();clearDestinationDropFeedback();cancelArchiveDrag();++locationRequest;cancelArchiveLocation();if(activeUsage()){navigateUsage(p,record,force,cursor);return;}refreshUsageTool();if(grid)if(auto*old=grid->viewport()->findChild<QWidget*>("inlineFolderCreator")){old->hide();old->deleteLater();}if(p=="trash:"||p=="trash:/"||p=="trash:///")p=trashPath;else if(!archivePath(p)&&!trashBrowsePath(p))p=QDir::cleanPath(p);if(!p.startsWith('/')&&!p.startsWith("mtp:/")&&!archivePath(p)&&!trashBrowsePath(p)&&p!=trashPath)p=QDir(path).absoluteFilePath(p);rememberHistoryView(p);if(p.startsWith("mtp:/")&&mtp){const auto mount=MtpSession::endpoint(p);if(mount.isEmpty()){showOperationError("Invalid MTP location");return;}if(mtp->stoppingReadMount()==mount){
+ void navigate(QString p,bool record=true,bool force=false,int cursor=-1,QString inheritedMtpToken={}){mtpReadRetry.reset();clearDestinationDropFeedback();cancelArchiveDrag();++locationRequest;cancelArchiveLocation();if(activeUsage()){navigateUsage(p,record,force,cursor);return;}refreshUsageTool();if(grid)if(auto*old=grid->viewport()->findChild<QWidget*>("inlineFolderCreator")){old->hide();old->deleteLater();}if(p=="trash:"||p=="trash:/"||p=="trash:///")p=trashPath;else if(!archivePath(p)&&!trashBrowsePath(p))p=QDir::cleanPath(p);if(!p.startsWith('/')&&!p.startsWith("mtp:/")&&!archivePath(p)&&!trashBrowsePath(p)&&p!=trashPath)p=QDir(path).absoluteFilePath(p);rememberHistoryView(p);QString admittedMtpRouteToken;if(p.startsWith("mtp:/")&&mtp){const auto mount=MtpSession::endpoint(p);if(mount.isEmpty()){showOperationError("Invalid MTP location");return;}if(mtp->stoppingReadMount()==mount){
   // Tab restoration/new-tab admission starts with an empty path. The
   // previous tab may still own a local scan, model load or visible rows.
   // Install an inert route before returning: the cancellation is scoped
@@ -2131,7 +2152,22 @@ class Window:public QMainWindow{
   if(p==mount){mtpReadRetry=MtpReadRetry{path,mount,activeTabIdentity(),locationRequest,exposureEpoch,record,cursor};status->setText("Finishing cancelled device listing — reconnecting at device root…");}
   else status->setText("Device listing is stopping — refresh or open the device root after it ends.");
   return;
- }if(!mtp->matches(mount)&&p!=mount){p=mount;record=true;force=true;cursor=-1;}}else{if(mtp&&!mtpBusy)mtp->leave();if(model.isPreviewing())model.clear();if(activeTab>=0&&activeTab<tabStates.size())tabStates[activeTab].mtpNav.reset();}if(!force&&p==path&&pending==path&&p!=unavailableDirectory&&p!=staleDirectoryIdentity){if(cursor>=0){commitHistory(p,record,cursor);updateLocation(p);}return;}const auto departedMtpToken=mtpListed()?mtp->token():QString();mtpListingToken.clear();mtpListingPath.clear();cancelScan();model.cancelPendingLoad();pendingRecord=record;pendingCursor=cursor;beginDirectoryWatch(p);if(p!=path){if(grid)grid->cancelRouteGesture();model.setMutationAllowed(false);cancelInlineRename();}
+ }if(p!=mount){
+  // History slots retain their own token even if another tab later sees
+  // the same numeric route in a replacement transport.
+  const auto&t=tabStates[activeTab];
+  if(cursor>=0)admittedMtpRouteToken=t.mtpHistoryTokens.value(cursor);
+  else if(restoringTab)admittedMtpRouteToken=t.mtpNav&&t.mtpNav->uri==p?t.mtpNav->routeToken:t.mtpHistoryTokens.value(pos);
+  else admittedMtpRouteToken=inheritedMtpToken.isEmpty()?mtpRouteToken(p):inheritedMtpToken;
+  if(!mtp->matches(mount)||admittedMtpRouteToken.isEmpty()||mtp->token()!=admittedMtpRouteToken){
+   // Replace only the stale slot being visited; unrelated history and
+   // fresh routes in other tabs must remain intact.
+   auto&state=tabStates[activeTab];const int stale=cursor>=0?cursor:restoringTab?pos:-1;
+   if(stale>=0&&stale<history.size()&&history.at(stale)==p){history[stale]=mount;state.mtpHistoryTokens.remove(stale);state.historyViews.remove(stale);cursor=stale;record=false;}
+   else{record=true;cursor=-1;}
+   p=mount;force=true;admittedMtpRouteToken.clear();
+  }
+ }}else{if(mtp&&!mtpBusy)mtp->leave();if(model.isPreviewing())model.clear();if(activeTab>=0&&activeTab<tabStates.size())tabStates[activeTab].mtpNav.reset();}if(!force&&p==path&&pending==path&&p!=unavailableDirectory&&p!=staleDirectoryIdentity){if(cursor>=0){commitHistory(p,record,cursor);updateLocation(p);}return;}const auto departedMtpToken=mtpListed()?mtp->token():QString();mtpListingToken.clear();mtpListingPath.clear();cancelScan();model.cancelPendingLoad();pendingRecord=record;pendingCursor=cursor;beginDirectoryWatch(p);if(p!=path){if(grid)grid->cancelRouteGesture();model.setMutationAllowed(false);cancelInlineRename();}
  if(p==trashPath){auto id=++generation;trashListingReceipts.clear();trashReceiptGeneration=0;trashReceiptPath.clear();pending=p;model.setMutationAllowed(p==path&&p!=unavailableDirectory&&p!=staleDirectoryIdentity);debounce.stop();cancelScan();job({"trash-list"},[=,this](QByteArray b){if(id!=generation)return;const int sortColumn=list->header()->sortIndicatorSection();const auto sortOrder=list->header()->sortIndicatorOrder();list->setSortingEnabled(false);
  trashModel.removeRows(0,trashModel.rowCount());static QMimeDatabase mime;
  for(auto v:QJsonDocument::fromJson(b).array()){
@@ -2146,7 +2182,7 @@ class Window:public QMainWindow{
   auto*size=new TrashItem(folder?QString():QLocale().formattedDataSize(bytes));size->setData(QVariant::fromValue(bytes),TrashSortRole);size->setTextAlignment(Qt::AlignRight|Qt::AlignVCenter);
   QList<QStandardItem*> row{n,location,deleted,size};for(int col=0;col<row.size();++col){auto*i=row[col];i->setEditable(false);i->setDragEnabled(!stored.isEmpty()&&!o["identity"].toString().isEmpty());i->setData(folder,TrashFolderRole);if(col)i->setForeground(palette().brush(QPalette::PlaceholderText));}trashModel.appendRow(row);
  }
- list->setSortingEnabled(true);list->sortByColumn(qMax(0,sortColumn),sortOrder);const auto departed=path;const bool sourceChanged=path!=p||restoringTab;const int oldPos=pos;const auto oldCount=history.size();if(path!=p)list->selectionModel()->clear();path=p;pending=p;endDirectoryWatch();clearNavigationIntent();view=list;views->setCurrentWidget(list);commitHistory(p,record,cursor);queueTrashIcon();updateLocation(p,sourceChanged||pos!=oldPos||history.size()!=oldCount);restoreHistoryView(cursor,departed);status->setText(QString("%1 items in Trash").arg(trashModel.rowCount()));refreshDeferredDirectory();},false,[=,this]{navigationFailed(id);});return;}auto id=++generation;trashListingReceipts.clear();trashReceiptGeneration=0;trashReceiptPath.clear();pending=p;model.setMutationAllowed(p==path&&p!=unavailableDirectory&&p!=staleDirectoryIdentity);debounce.stop();cancelScan();status->setText(p==path?"Refreshing…":"Loading…");if(p.startsWith("mtp:/")&&mtp){enterMtp(p,record,force,cursor,departedMtpToken);return;}if(!force&&directoryCache.contains(p)){auto data=directoryCache.value(p);cacheLru.removeAll(p);cacheLru.append(p);model.load(data,[=,this](bool ok){if(id==generation){if(ok)commitDirectory(p,record,cursor);else{invalidate(p);navigationFailed(id,"Invalid cached directory data");}}});return;}const auto listingStamp=archivePath(p)?archiveStamp(archiveOuter(p)):QString();
+ list->setSortingEnabled(true);list->sortByColumn(qMax(0,sortColumn),sortOrder);const auto departed=path;const bool sourceChanged=path!=p||restoringTab;const int oldPos=pos;const auto oldCount=history.size();if(path!=p)list->selectionModel()->clear();path=p;pending=p;endDirectoryWatch();clearNavigationIntent();view=list;views->setCurrentWidget(list);commitHistory(p,record,cursor);queueTrashIcon();updateLocation(p,sourceChanged||pos!=oldPos||history.size()!=oldCount);restoreHistoryView(cursor,departed);status->setText(QString("%1 items in Trash").arg(trashModel.rowCount()));refreshDeferredDirectory();},false,[=,this]{navigationFailed(id);});return;}auto id=++generation;trashListingReceipts.clear();trashReceiptGeneration=0;trashReceiptPath.clear();pending=p;model.setMutationAllowed(p==path&&p!=unavailableDirectory&&p!=staleDirectoryIdentity);debounce.stop();cancelScan();status->setText(p==path?"Refreshing…":"Loading…");if(p.startsWith("mtp:/")&&mtp){enterMtp(p,record,force,cursor,departedMtpToken,admittedMtpRouteToken);return;}if(!force&&directoryCache.contains(p)){auto data=directoryCache.value(p);cacheLru.removeAll(p);cacheLru.append(p);model.load(data,[=,this](bool ok){if(id==generation){if(ok)commitDirectory(p,record,cursor);else{invalidate(p);navigationFailed(id,"Invalid cached directory data");}}});return;}const auto listingStamp=archivePath(p)?archiveStamp(archiveOuter(p)):QString();
  if(archivePath(p)&&listingStamp.isEmpty()){navigationFailed(id,"Archive no longer exists");return;}
  QStringList scanArgs{"scan",p};if(archivePath(p))scanArgs<<listingStamp;if(trashBrowsePath(p)){auto target=trashTarget(p);if(!target){failTrashNavigation(id,p,"Trash item no longer exists or changed");return;}scanArgs={"trash-browse",target->root.stored,target->root.identity,target->relative};if(!target->root.infoIdentity.isEmpty()){scanArgs[0]="trash-browse-receipts";scanArgs<<target->root.infoIdentity;}}
  auto*proc=new QProcess(this);proc->setObjectName("directoryScanWorker");scan=proc;connect(proc,&QProcess::finished,this,[=,this](int code,QProcess::ExitStatus st){auto data=proc->readAllStandardOutput();auto err=proc->readAllStandardError();if(scan==proc)scan=nullptr;proc->deleteLater();if(id!=generation)return;if(code||st!=QProcess::NormalExit){if(trashBrowsePath(p))failTrashNavigation(id,p,QString::fromUtf8(err).trimmed());else navigationFailed(id,QString::fromUtf8(err));return;}QByteArray receiptSidecar;
@@ -3520,6 +3556,33 @@ public:
   }
   if(QFileInfo::exists(QDir(local).filePath("alpha.txt")))return 403;
   fprintf(stderr,"MTP_FAILED_NAV PASS transport loss, deferred %s mount, safe recovery and bounded labels\n",qPrintable(mode));return 0;
+ }
+ int mtpRouteSessionFixture(){
+  const auto root=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath();
+  const auto scratch=QDir(qEnvironmentVariable("MYFM_MTP_RW_TEST_DIR")).canonicalPath();
+  const auto mount=QStringLiteral("mtp:/99/1"),other=QStringLiteral("mtp:/99/2"),storage=mount+"/3",owned=storage+"/4";
+  if(root.isEmpty()||scratch.isEmpty()||!scratch.startsWith(root+"/")||QFileInfo(core).canonicalFilePath()!=root+"/target/release/myfm-core"||QCoreApplication::arguments().value(1)!=mount)return 556;
+  auto until=[&](auto pred){QElapsedTimer e;e.start();while(!pred()&&e.elapsed()<6000){QEventLoop wait;QTimer::singleShot(10,&wait,&QEventLoop::quit);wait.exec();}return pred();};
+  auto at=[&](const QString&uri){return path==uri&&stableRows()&&mtpListed();};
+  if(!until([&]{return at(mount);}))return 557;
+  navigate(storage);if(!until([&]{return at(storage);}))return 558;
+  navigate(owned);if(!until([&]{return at(owned);}))return 559;
+  const auto a=mtp->token();const auto oldTab=activeTab;
+  addTab(other);if(!until([&]{return at(other);}))return 560;
+  navigate(mount);if(!until([&]{return at(mount)&&mtp->token()!=a;}))return 561;
+  const auto b=mtp->token();const auto freshTab=activeTab;
+  // Re-use the exact same numeric handles in B: a global per-path receipt
+  // would now incorrectly authorize the stale tab A.
+  navigate(storage);if(!until([&]{return at(storage);}))return 562;
+  navigate(owned);if(!until([&]{return at(owned);}))return 563;
+  if(tabStates[oldTab].mtpHistoryTokens.value(2)!=a||tabStates[freshTab].mtpHistoryTokens.value(3)!=b)return 564;
+  switchTab(oldTab);if(!until([&]{return at(mount);})||mtp->token()!=b||pos!=2||history.value(2)!=mount||address->text().contains("Owned"))return 565;
+  backAction->trigger();if(!until([&]{return at(mount);})||pos!=1||history.value(1)!=mount||address->text().contains("Storage"))return 566;
+  forwardAction->trigger();if(!until([&]{return at(mount);})||pos!=2)return 567;
+  switchTab(freshTab);if(!until([&]{return at(owned);})||mtp->token()!=b)return 568;
+  backAction->trigger();if(!until([&]{return at(storage);})||mtp->token()!=b)return 569;
+  forwardAction->trigger();if(!until([&]{return at(owned);})||mtp->token()!=b)return 570;
+  fprintf(stderr,"MTP_ROUTE_SESSION PASS stale tab and Back/Forward root, fresh same handles usable\n");return 0;
  }
  int mtpNavigationFixture(){
   const auto root=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath();
@@ -5255,6 +5318,7 @@ if(app.arguments().contains("--archive-copy-cancel-ui-test"))QTimer::singleShot(
 if(app.arguments().contains("--archive-selected-version-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.archiveSelectedVersionFixture());});
 if(app.arguments().contains("--archive-partial-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.archivePartialFixture());});
 if(app.arguments().contains("--mtp-fail-nav-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpFailedNavigationFixture());});
+if(app.arguments().contains("--mtp-route-session-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpRouteSessionFixture());});
 if(app.arguments().contains("--mtp-nav-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpNavigationFixture());});
 if(app.arguments().contains("--mtp-rw-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpRwFixture());});
 if(app.arguments().contains("--mtp-read-retry-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpReadRetryFixture());});
