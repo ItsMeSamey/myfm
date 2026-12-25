@@ -42,6 +42,14 @@ def rows(entries):
 
 args = sys.argv[1:]
 if args == ["mtp-detect"]:
+    if nav_mode and os.environ.get("MYFM_MTP_NAV_DELAY_PROBE") == "1":
+        import signal
+        # This copied synthetic worker deliberately ignores cooperative
+        # stop so the UI can switch tabs before discovery's finished event.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        with (fixture/"delayed-probe-ready").open("x") as marker:
+            marker.write("ready")
+        time.sleep(3)
     print(json.dumps([{"label": "Disposable writable MTP fixture", "mount": endpoint}]))
     sys.exit(0)
 if args != ["mtp-session", endpoint]:
