@@ -846,6 +846,41 @@ fn member_file(base:&File,relative:&Path) -> Result<File,String> {
     let parent=directory_chain(base,relative.parent().unwrap_or(Path::new("")))?;
     create_file(&fd_path(&parent).join(name)).map_err(|e|e.to_string())
 }
+// O_PATH is the authority, but cannot itself be fsynced. Reopen only
+// the held directory, never its mutable display pathname.
+fn sync_archive_directory(dir:&File)->Result<(),String>{
+    let readable=OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY|libc::O_CLOEXEC)
+        .open(fd_path(dir)).map_err(|e|e.to_string())?;
+    if !same_inode(&readable.metadata().map_err(|e|e.to_string())?,&dir.metadata().map_err(|e|e.to_string())?){
+        return Err("Archive directory changed before synchronization".into());
+    }
+    readable.sync_all().map_err(|e|e.to_string())
+}
+// Postorder, one directory synchronization per staged directory. Only
+// private generated staging is walked; open_child refuses symlink descent
+// and mount crossings. No recursion, whole-filesystem sync or file copy.
+fn sync_archive_tree(root:&File)->Result<(),String>{
+    let mut stack=vec![(root.try_clone().map_err(|e|e.to_string())?,fs::read_dir(fd_path(root)).map_err(|e|e.to_string())?)];
+    while !stack.is_empty(){
+        check_cancel()?;
+        let entry=stack.last_mut().unwrap().1.next();
+        match entry {
+            Some(entry)=>{
+                let entry=entry.map_err(|e|e.to_string())?;
+                let child=crate::delete::open_child(&stack.last().unwrap().0,&entry.file_name())?;
+                let meta=child.metadata().map_err(|e|e.to_string())?;
+                if meta.is_dir(){
+                    // Keep only ancestor handles. A deeper tree that cannot
+                    // be synchronized within descriptor limits fails closed.
+                    let entries=fs::read_dir(fd_path(&child)).map_err(|e|e.to_string())?;
+                    stack.push((child,entries));
+                }else if !meta.is_file(){return Err("Unexpected staged archive entry; source not trashed".into());}
+            }
+            None=>{let(dir,_)=stack.pop().unwrap();sync_archive_directory(&dir)?;}
+        }
+    }
+    check_cancel()
+}
 fn rename_at(from:&File,name:&std::ffi::OsStr,to:&File,new:&std::ffi::OsStr) -> Result<(),String> {
     let a=CString::new(name.as_bytes()).map_err(|_|"Invalid staging member")?;
     let b=CString::new(new.as_bytes()).map_err(|_|"Invalid destination member")?;
@@ -1063,7 +1098,21 @@ pub fn extract_here(uri: &str, dest: &Path, trash: bool,expected:Option<&str>) -
     Ok(())
 }
 
+#[derive(Clone,Copy)]
+struct ArchiveDurability {
+    file:fn(&File)->Result<(),String>,
+    tree:fn(&File)->Result<(),String>,
+    parent:fn(&File)->Result<(),String>,
+}
+const ARCHIVE_DURABILITY:ArchiveDurability=ArchiveDurability{
+    file:|f|f.sync_all().map_err(|e|e.to_string()),
+    tree:sync_archive_tree,
+    parent:sync_archive_directory,
+};
 fn extract_impl(uri: &str, dest: &Path, budget: u64, node_budget: usize, smart: bool, trash: bool,expected:Option<&str>,export_expected:Option<&str>) -> Result<(u64, usize, PathBuf), String> {
+    extract_impl_with_sync(uri,dest,budget,node_budget,smart,trash,expected,export_expected,ARCHIVE_DURABILITY)
+}
+fn extract_impl_with_sync(uri: &str, dest: &Path, budget: u64, node_budget: usize, smart: bool, trash: bool,expected:Option<&str>,export_expected:Option<&str>,durability:ArchiveDurability) -> Result<(u64, usize, PathBuf), String> {
     let dest = if smart {dest.canonicalize().map_err(|e|e.to_string())?} else {resolved_dest(dest)?};
     let loc = parse(uri)?;
     // A destructive action is only meaningful for a real local archive,
@@ -1136,6 +1185,9 @@ fn extract_impl(uri: &str, dest: &Path, budget: u64, node_budget: usize, smart: 
             let mut out=member_file(&root,path)?;
             remaining -= r.copy(&mut out, &mut scratch, remaining)?;
             out.flush().map_err(|e|e.to_string())?;
+            // Keep/extract retains the existing fast path. A destructive
+            // Extract-and-Trash cannot rely on delayed writeback.
+            if trash_identity.is_some(){(durability.file)(&out).map_err(|e|format!("Cannot durably confirm archive member; source not trashed: {e}"))?;}
         }
         if !multiple_top {
             let name=path.components().next().and_then(|part|match part{std::path::Component::Normal(n)=>Some(n),_=>None}).ok_or("Invalid staged member")?;
@@ -1156,6 +1208,15 @@ fn extract_impl(uri: &str, dest: &Path, budget: u64, node_budget: usize, smart: 
             return Err("Archive changed during extraction".into());
         }
     }
+    if trash_identity.is_some(){
+        (durability.tree)(&root).map_err(|e|if e=="Archive operation cancelled"{e}else{format!("Cannot durably confirm extracted directories; source not trashed: {e}")})?;
+        check_cancel()?;
+        if let Some(expected)=source_signature {
+            if !fs::metadata(&loc.outer).is_ok_and(|m|file_signature(&m)==expected){
+                return Err("Archive changed while synchronizing extraction; source not trashed".into());
+            }
+        }
+    }
     let to=if smart {
         if !loc.member.is_empty(){dest.join(loc.member.rsplit('/').next().unwrap())}
         else {
@@ -1171,7 +1232,7 @@ fn extract_impl(uri: &str, dest: &Path, budget: u64, node_budget: usize, smart: 
                 if !same_inode(&current.metadata().map_err(|e|e.to_string())?,&root.metadata().map_err(|e|e.to_string())?){return Err("Staged archive contents changed".into());}
                 verify_export_source(&loc,export_expected,export_reader.as_ref())?;
                 let published=stage.publish_entry(&root,&name,child,&to)?;
-                return finish_extraction(initial-remaining,nodes,published,&loc,trash_identity.as_deref());
+                return finish_extraction(initial-remaining,nodes,published,&loc,trash_identity.as_deref(),durability.parent);
             }
             let name=loc.nested.last().map(|s|s.rsplit('/').next().unwrap())
                 .or_else(||loc.outer.file_name().and_then(|s|s.to_str())).unwrap_or("Archive");
@@ -1180,14 +1241,23 @@ fn extract_impl(uri: &str, dest: &Path, budget: u64, node_budget: usize, smart: 
     }else{dest};
     verify_export_source(&loc, export_expected, export_reader.as_ref())?;
     let published=stage.publish_entry(&stage.1,std::ffi::OsStr::new("contents"),root,&to)?;
-    finish_extraction(initial-remaining,nodes,published,&loc,trash_identity.as_deref())
+    finish_extraction(initial-remaining,nodes,published,&loc,trash_identity.as_deref(),durability.parent)
 }
 
-fn finish_extraction(bytes:u64,nodes:usize,published:Published,loc:&Location,trash_identity:Option<&str>) -> Result<(u64,usize,PathBuf),String> {
+fn finish_extraction(bytes:u64,nodes:usize,published:Published,loc:&Location,trash_identity:Option<&str>,sync_parent:fn(&File)->Result<(),String>) -> Result<(u64,usize,PathBuf),String> {
     published.verify()?;
     if let Some(expected) = trash_identity {
         // Do not remove a new or modified archive or trash after cancellation.
         // Destination is already committed; report partial success if trash fails.
+        if CANCELLED.load(Ordering::Relaxed) ||
+            !crate::undo::identity(&loc.outer).is_ok_and(|id|id==expected) {
+            return Err(format!("Extracted to {}, but archive changed or extraction was cancelled; source not trashed",published.path.display()));
+        }
+        // Persist the no-replace publication in its exact destination
+        // parent, then revalidate the receipt and cancellation/source
+        // identity. Failure leaves published bytes and the original archive.
+        sync_parent(&published.parent).map_err(|e|format!("Extracted to {}, but destination synchronization failed; source not trashed: {e}",published.path.display()))?;
+        published.verify().map_err(|e|format!("Published extraction at {} could not be revalidated; source not trashed: {e}",published.path.display()))?;
         if CANCELLED.load(Ordering::Relaxed) ||
             !crate::undo::identity(&loc.outer).is_ok_and(|id|id==expected) {
             return Err(format!("Extracted to {}, but archive changed or extraction was cancelled; source not trashed",published.path.display()));
@@ -1503,6 +1573,44 @@ mod tests {
         assert!(receipt.undo_identity().is_none(),"replacement must never receive an undo token");
         assert_eq!(fs::read(&path).unwrap(),b"replacement");
         assert_eq!(fs::read(dest.join("published-original")).unwrap(),b"genuine");
+    }
+    #[test]
+    fn extract_and_trash_requires_durable_publication(){
+        fs::create_dir_all(".tmp").unwrap();
+        let outer=staging_in(Path::new(".tmp")).unwrap();
+        let source=outer.0.join("source.tar");
+        let bytes=summary_tar(&[("nested/payload",b"synthetic",b'0')]);
+        fs::write(&source,&bytes).unwrap();
+        let identity=crate::undo::identity(&source).unwrap();
+        let uri=format!("archive:/{}!/",source.display());
+        let fail_file=ArchiveDurability{file:|_|Err("synthetic delayed file writeback".into()),..ARCHIVE_DURABILITY};
+        let fail_tree=ArchiveDurability{tree:|_|Err("synthetic staged directory sync".into()),..ARCHIVE_DURABILITY};
+        let fail_parent=ArchiveDurability{parent:|_|Err("synthetic destination sync".into()),..ARCHIVE_DURABILITY};
+        for (name,policy,diagnostic,published) in [
+            ("file-failure",fail_file,"Cannot durably confirm archive member",false),
+            ("tree-failure",fail_tree,"Cannot durably confirm extracted directories",false),
+            ("parent-failure",fail_parent,"destination synchronization failed",true),
+        ]{
+            let dest=outer.0.join(name);fs::create_dir(&dest).unwrap();
+            let error=extract_impl_with_sync(&uri,&dest,1024,32,true,true,Some(&identity),None,policy).unwrap_err();
+            assert!(error.contains(diagnostic)&&error.contains("source not trashed"),"{error}");
+            assert_eq!(fs::read(&source).unwrap(),bytes);
+            assert_eq!(crate::undo::identity(&source).unwrap(),identity);
+            let entries=fs::read_dir(&dest).unwrap().map(|e|e.unwrap().file_name()).collect::<Vec<_>>();
+            if published{
+                assert_eq!(entries,vec![std::ffi::OsString::from("nested")]);
+                assert_eq!(fs::read(dest.join("nested/payload")).unwrap(),b"synthetic");
+            }else{assert!(entries.is_empty(),"failed staging was published or leaked: {entries:?}");}
+        }
+        // Ordinary Extract must not pay for the destructive-only gates.
+        let keep=outer.0.join("keep");fs::create_dir(&keep).unwrap();
+        let no_sync=ArchiveDurability{
+            file:|_|panic!("keep file sync"),tree:|_|panic!("keep tree sync"),parent:|_|panic!("keep parent sync"),
+        };
+        let saved=extract_impl_with_sync(&uri,&keep,1024,32,true,false,None,None,no_sync).unwrap().2;
+        assert_eq!(saved,keep.join("nested"));
+        assert_eq!(fs::read(saved.join("payload")).unwrap(),b"synthetic");
+        assert_eq!(fs::read(&source).unwrap(),bytes);
     }
     #[test]
     fn budget_counts_skipped_headers() {
