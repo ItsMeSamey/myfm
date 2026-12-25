@@ -4553,9 +4553,10 @@ static int usageClosingReplayFixture(){
  if(!replay.add(action(1,399,"stop"))||!replay.add(action(1,400,"resume"))||!replay.add(action(1,400,"stop")))return 525;
  if(!replay.add(action(1,399,"unsubscribe"))||!replay.add(subscription(2,1,false))||!replay.add(action(2,1,"unsubscribe")))return 526;
  if(!replay.add(subscription(3,1,true))||!replay.add(action(3,1,"pause"))||!replay.add(subscription(3,2,false)))return 527;
- if(!replay.add(subscription(4,1,true))||!replay.add(QJsonObject{{"op","invalidate"},{"path","/synthetic"}})||!replay.add(subscription(5,1,true))||!replay.add(action(5,1,"pause"))||!replay.add(subscription(6,1,false))||!replay.add(action(6,1,"stop"))||!replay.add(action(6,1,"resume")))return 528;
- QVector<QJsonObject> sent;replay.replay([](quint64 id,quint64 request){return (id==1&&request==400)||(id==3&&request==2)||((id==5||id==6)&&request==1);},[&](const QJsonObject&o){sent.append(o);});
- if(!replay.isEmpty()||sent.size()!=7||sent[0]!=subscription(1,400,true)||sent[1]!=action(1,400,"stop")||sent[2]!=subscription(3,2,false)||sent[3]!=subscription(5,1,true)||sent[4]!=action(5,1,"pause")||sent[5]!=subscription(6,1,false)||sent[6]!=action(6,1,"resume"))return 529;
+ auto summary=subscription(7,2,true);summary.insert("summary_only",true);summary.insert("expected_dev",QStringLiteral("18446744073709551610"));summary.insert("expected_ino",QStringLiteral("9007199254740993"));summary.insert("cross_mounts",true);
+ if(!replay.add(subscription(4,1,true))||!replay.add(QJsonObject{{"op","invalidate"},{"path","/synthetic"}})||!replay.add(subscription(5,1,true))||!replay.add(action(5,1,"pause"))||!replay.add(subscription(6,1,false))||!replay.add(action(6,1,"stop"))||!replay.add(action(6,1,"resume"))||!replay.add(subscription(7,1,false))||!replay.add(summary))return 528;
+ QVector<QJsonObject> sent;replay.replay([](quint64 id,quint64 request){return (id==1&&request==400)||(id==3&&request==2)||((id==5||id==6)&&request==1)||(id==7&&request==2);},[&](const QJsonObject&o){sent.append(o);});
+ if(!replay.isEmpty()||sent.size()!=8||sent[0]!=subscription(1,400,true)||sent[1]!=action(1,400,"stop")||sent[2]!=subscription(3,2,false)||sent[3]!=subscription(5,1,true)||sent[4]!=action(5,1,"pause")||sent[5]!=subscription(6,1,false)||sent[6]!=action(6,1,"resume")||sent[7]!=summary)return 529;
  for(int id=1;id<=UsageClosingReplay::limit;++id)if(!replay.add(subscription(id,1,false)))return 530;
  if(replay.add(subscription(65,1,false))||!replay.add(action(64,1,"unsubscribe"))||!replay.add(subscription(65,1,true)))return 531;
  sent.clear();replay.replay([](quint64,quint64){return true;},[&](const QJsonObject&o){sent.append(o);});
