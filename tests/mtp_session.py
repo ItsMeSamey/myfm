@@ -166,6 +166,45 @@ int LIBMTP_Get_File_To_File_Descriptor(LIBMTP_mtpdevice_t*d,uint32_t id,int fd,L
         proc.stdin.close();assert proc.wait(timeout=5)==0
     finally:
         if proc.poll() is None:proc.kill();proc.wait()
+    # The native mock holds the exact file descriptor after writing four
+    # bytes. Replace the staged pathname or its enclosing directory before
+    # the terminal native success; neither substituted object may be
+    # published or removed. This exercises the real Rust worker, not Qt's
+    # fake response path.
+    for change in ("payload", "root"):
+        release=p/("release-stage-"+change);proc=start(MYFM_MTP_WAIT_GET_FILE=str(release))
+        try:
+            visit(proc);dest=p/("substituted-"+change+".bin");st=stage("substitute-"+change)
+            root_stat=st.parent.stat();identity=f"{root_stat.st_dev}:{root_stat.st_ino}"
+            ident=send(proc,'get','mtp:/99/2/7/43',path=str(dest),stage=str(st),stageIdentity=identity)
+            until=time.monotonic()+1.5
+            while not (st.exists() and st.stat().st_size==4) and time.monotonic()<until:time.sleep(.01)
+            assert st.read_bytes()==b'test'
+            if change=="payload":
+                original=st.with_name('original-held');st.rename(original)
+            else:
+                moved=st.parent.with_name(st.parent.name+'-original');st.parent.rename(moved)
+                original=moved/'payload.part';st.parent.mkdir(mode=0o700)
+            st.write_bytes(b'fake')
+            release.touch();actual,code,msg=read(proc)
+            assert (actual,code)==(ident,1),(actual,code,msg)
+            assert b'changed' in msg and not dest.exists() and original.read_bytes()==b'test' and st.read_bytes()==b'fake',msg
+            call(proc,'scan','mtp:/99/2/7/11')
+            proc.stdin.close();assert proc.wait(timeout=5)==0
+        finally:
+            if proc.poll() is None:proc.kill();proc.wait()
+    # Qt's stage receipt also fences replacement before the worker opens it.
+    proc=start()
+    try:
+        visit(proc);dest=p/'pre-admission-stage.bin';st=stage('pre-admission')
+        old=st.parent.stat();identity=f"{old.st_dev}:{old.st_ino}"
+        st.parent.rename(st.parent.with_name(st.parent.name+'-original'));st.parent.mkdir(mode=0o700)
+        msg=call(proc,'get','mtp:/99/2/7/43',status=1,path=str(dest),stage=str(st),stageIdentity=identity)
+        assert b'changed' in msg and not st.exists() and not dest.exists(),msg
+        proc.stdin.close();assert proc.wait(timeout=5)==0
+    finally:
+        if proc.poll() is None:proc.kill();proc.wait()
+    print('MTP_REGULAR_STAGE_SUBSTITUTION_PASS')
     proc=start(MYFM_MTP_FAIL_GET='1')
     try:
         visit(proc);dest=p/'failed.bin';st=stage('failed');call(proc,'get','mtp:/99/2/7/43',status=2,path=str(dest),stage=str(st));assert not dest.exists() and not st.exists();assert proc.wait(timeout=5)==0

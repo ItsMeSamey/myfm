@@ -740,6 +740,19 @@ impl Published {
         if moved_signature(&actual.metadata().map_err(|e|e.to_string())?)!=self.stamp||moved_signature(&expected)!=self.stamp{return Err("Published archive entry changed; source retained".into());}
         Ok(())
     }
+    // The undo token must describe the actual published fd, never adopt a
+    // pathname replacement between publication and the receipt emission.
+    fn undo_identity(&self)->Option<String>{
+        self.verify().ok()?;
+        let m=self.handle.metadata().ok()?;
+        if !m.is_file()||moved_signature(&m)!=self.stamp{return None;}
+        // Rename changes ctime. Read the post-publication token from the
+        // owned inode, then compare the currently visible path. If the
+        // path changes after this check, the pinned token still cannot
+        // authorize the replacement during a later Undo.
+        let expected=format!("{}:{}:{}:{}:{}:{}",m.dev(),m.ino(),m.ctime(),m.ctime_nsec(),m.size(),m.mode());
+        (crate::undo::identity(&self.path).ok().as_ref()==Some(&expected)).then_some(expected)
+    }
 }
 impl Stage {
     fn verify(&self)->Result<(),String>{
@@ -1050,6 +1063,19 @@ fn finish_extraction(bytes:u64,nodes:usize,published:Published,loc:&Location,tra
     Ok((bytes,nodes,published.path))
 }
 
+fn archive_transfer_cancel_error(confirmed:usize,uncertain:bool,clean:String)->String{
+    if confirmed==0&&!uncertain{return clean;}
+    format!("Archive copy cancelled after {confirmed} confirmed item(s) published; completed copies retained{}",
+        if uncertain {"; another publication could not be confirmed"}else{""})
+}
+#[cfg(test)]
+#[test]
+fn archive_copy_cancellation_distinguishes_publication_receipts(){
+    let clean="Archive operation cancelled";
+    assert_eq!(archive_transfer_cancel_error(0,false,clean.into()),clean);
+    assert!(archive_transfer_cancel_error(1,false,clean.into()).contains("1 confirmed item"));
+    assert!(archive_transfer_cancel_error(0,true,clean.into()).contains("publication could not be confirmed"));
+}
 /// Copy sibling virtual archive entries in one streaming pass. Only final
 /// destination-filesystem staging is used, not exported temporary copies.
 pub fn transfer_paste(dest: &Path, rows: &[String]) -> Result<(), String> {
@@ -1146,16 +1172,25 @@ pub fn transfer_paste(dest: &Path, rows: &[String]) -> Result<(), String> {
     reader.finish()?;
     check_transfer_source(&loc, &identity, &pinned)?;
     let total = items.len();
+    let mut published=0usize;
+    let mut publication_uncertain=false;
     for (i, (name, item)) in items.into_iter().enumerate() {
-        check_cancel()?;
+        if let Err(error)=check_cancel(){
+            return Err(archive_transfer_cancel_error(published,publication_uncertain,error));
+        }
         let target = dest.join(&name);
         if !item.seen { errors.push(format!("{name}: Archive member not found")); }
-        else if let Err(e)=stage.publish_entry(&stage.1,std::ffi::OsStr::new(&name),item.handle.ok_or("Missing staged archive item")?,&target){errors.push(format!("{name}: {e}"));}
         else {
-            println!("changed {}", json!({"path":target,"recursive":true}));
-            if !item.dir {
-                if let Ok(id) = crate::undo::identity(&target) {
-                    println!("undo-copy {}", json!({"from":target,"identity":id}));
+            match stage.publish_entry(&stage.1,std::ffi::OsStr::new(&name),item.handle.ok_or("Missing staged archive item")?,&target) {
+                Err(e)=>{publication_uncertain=true;errors.push(format!("{name}: {e}"));}
+                Ok(receipt)=>{
+                    published+=1;
+                    println!("changed {}", json!({"path":target,"recursive":true}));
+                    if !item.dir {
+                        if let Some(id)=receipt.undo_identity(){
+                            println!("undo-copy {}", json!({"from":target,"identity":id}));
+                        }
+                    }
                 }
             }
         }
@@ -1227,9 +1262,13 @@ mod tests {
         let mut member=member_file(&next.1,Path::new("expected")).unwrap();member.write_all(b"genuine").unwrap();
         let path=next.0.parent().unwrap().join("published");
         let receipt=next.publish_entry(&next.1,std::ffi::OsStr::new("expected"),member,&path).unwrap();
+        let original_token=receipt.undo_identity().expect("fresh published original identity");
+        assert_eq!(crate::undo::identity(&path).unwrap(),original_token);
         fs::rename(&path,dest.join("published-original")).unwrap();
         fs::write(&path,b"replacement").unwrap();
+        assert_ne!(crate::undo::identity(&path).unwrap(),original_token);
         assert!(receipt.verify().is_err());
+        assert!(receipt.undo_identity().is_none(),"replacement must never receive an undo token");
         assert_eq!(fs::read(&path).unwrap(),b"replacement");
         assert_eq!(fs::read(dest.join("published-original")).unwrap(),b"genuine");
     }
@@ -1283,8 +1322,9 @@ mod tests {
     }
 }
 
-/// Create the archive in a private same-directory file, then atomically
-/// publish without overwriting a destination that appeared mid-compression.
+/// Create the archive in a pinned private same-directory staging tree.
+/// Compression helpers write the already-open descriptor, never a mutable
+/// destination pathname; publication verifies identity and cannot overwrite.
 pub fn compress(dest: &Path, base: &Path, names: &[String]) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let dest = resolved_dest(dest)?;
@@ -1292,7 +1332,7 @@ pub fn compress(dest: &Path, base: &Path, names: &[String]) -> Result<(), String
     if names.is_empty() {
         return Err("No files selected".into());
     }
-    if dest.exists() {
+    if dest.symlink_metadata().is_ok() {
         return Err("Archive exists".into());
     }
     if !names
@@ -1301,45 +1341,23 @@ pub fn compress(dest: &Path, base: &Path, names: &[String]) -> Result<(), String
     {
         return Err("Invalid archive input name".into());
     }
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let parent_real = parent.canonicalize().map_err(|e| e.to_string())?;
+    let parent = dest.parent().ok_or("Invalid archive destination")?;
     let base_real = base.canonicalize().map_err(|e| e.to_string())?;
+    let base_handle = open_directory(&base_real)?;
+    let base_pinned = fd_path(&base_handle);
     for n in names {
         let input = base_real.join(n);
-        if fs::symlink_metadata(&input).is_ok_and(|m| m.is_dir()) && parent_real.starts_with(&input)
-        {
+        if fs::symlink_metadata(base_pinned.join(n)).is_ok_and(|m| m.is_dir()) && parent.starts_with(&input) {
             return Err("Archive destination cannot be inside a selected directory".into());
         }
     }
-    let mut pattern = CString::new(parent.join(".myfm-archive-XXXXXX").as_os_str().as_bytes())
-        .map_err(|_| "Invalid archive destination")?
-        .into_bytes_with_nul();
-    let fd = unsafe { libc::mkstemp(pattern.as_mut_ptr().cast()) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error().to_string());
-    }
-    use std::os::unix::{ffi::OsStringExt, io::FromRawFd};
-    let temp = PathBuf::from(std::ffi::OsString::from_vec(
-        pattern[..pattern.len() - 1].to_vec(),
-    ));
-    struct Guard(PathBuf);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
-        }
-    }
-    let tmp = Guard(temp);
-    let file = unsafe { File::from_raw_fd(fd) };
     let lower = dest.to_string_lossy().to_ascii_lowercase();
     let mut c = if lower.ends_with(".xz") && !lower.ends_with(".tar.xz")
         || lower.ends_with(".gz") && !lower.ends_with(".tar.gz")
         || lower.ends_with(".bz2") && !lower.ends_with(".tar.bz2")
     {
         if names.len() != 1
-            || !fs::symlink_metadata(base.join(&names[0])).is_ok_and(|m| m.is_file())
+            || !fs::symlink_metadata(base_pinned.join(&names[0])).is_ok_and(|m| m.is_file())
         {
             return Err("Single-file compression requires one regular file".into());
         }
@@ -1351,12 +1369,10 @@ pub fn compress(dest: &Path, base: &Path, names: &[String]) -> Result<(), String
             "bzip2"
         };
         let mut c = Command::new(program);
-        c.args(["-c", "--"])
-            .arg(base.join(&names[0]))
-            .stdout(Stdio::from(file));
+        // A literal file named "-" must not become compressor stdin.
+        c.args(["-c", "--"]).arg(Path::new(".").join(&names[0]));
         c
     } else {
-        drop(file);
         let mut c = Command::new("bsdtar");
         c.arg("-c");
         if lower.ends_with(".zip") {
@@ -1372,31 +1388,59 @@ pub fn compress(dest: &Path, base: &Path, names: &[String]) -> Result<(), String
         } else if !lower.ends_with(".tar") {
             return Err("Unsupported archive extension".into());
         }
-        c.arg("-f")
-            .arg(&tmp.0)
-            .arg("-C")
-            .arg(base)
-            .arg("--")
-            .args(names);
+        // libarchive's stdout mode pads the final block (even with -b 1).
+        // A named regular-file output avoids invalid trailing bytes in zstd
+        // and retains the same child-owned staging inode via its stdout FD.
+        c.args(["-f", "/proc/self/fd/1", "--"]).args(names);
         c
     };
-    let mut child = c.spawn().map_err(|e| e.to_string())?;
-    loop {
-        if check_cancel().is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Archive operation cancelled".into());
-        }
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(status) => {
-                if !status.success() {
-                    return Err("Archive creation failed".into());
+    let stage = staging(dest)?;
+    let name = std::ffi::OsStr::new("archive");
+    let file = member_file(&stage.1, Path::new(name))?;
+    // chdir occurs while the pinned directory handle is still available,
+    // before exec closes it; selected relative names remain conventional.
+    // Stdio owns a clone, so the helper cannot reopen a substituted output.
+    c.current_dir(&base_pinned)
+        .stdout(Stdio::from(file.try_clone().map_err(|e|e.to_string())?));
+    let result = (|| {
+        check_cancel()?;
+        let mut child = c.spawn().map_err(|e| e.to_string())?;
+        loop {
+            if check_cancel().is_err() {
+                let _ = child.kill();
+                if child.wait().is_err(){
+                    stage.3.set(true);
+                    return Err("Archive cancellation could not confirm helper exit; staging retained".into());
                 }
-                break;
+                return Err("Archive operation cancelled".into());
             }
-            None => std::thread::sleep(std::time::Duration::from_millis(50)),
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {return Err("Archive creation failed".into());}
+                    break;
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Err(error) => {
+                    // Never drop the stage while the exact helper may still
+                    // have writable ownership of its descriptor.
+                    let _=child.kill();
+                    if child.wait().is_err(){stage.3.set(true);}
+                    return Err(error.to_string());
+                }
+            }
         }
+        check_cancel()?;
+        stage.publish_entry(&stage.1,name,file.try_clone().map_err(|e|e.to_string())?,dest)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        // Even on cancellation, a different entry placed in our stage must
+        // not disappear through Stage::drop. Fail closed on missing/uncertain
+        // identity rather than recursively cleaning a substituted tree.
+        let matches = crate::delete::open_child(&stage.1,name).ok()
+            .and_then(|current|Some(same_inode(&current.metadata().ok()?,&file.metadata().ok()?)))
+            .unwrap_or(false);
+        if !matches {stage.3.set(true);}
     }
-    check_cancel()?;
-    publish(&tmp.0, dest)
+    result
 }

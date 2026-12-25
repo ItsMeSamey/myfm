@@ -484,48 +484,143 @@ impl Admission {
         }
     }
 }
-struct Stage(PathBuf);
-impl Drop for Stage {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+// Regular downloads own both the actual private directory and payload fd.
+// No pathname is reopened for publication; a changed name is a terminal
+// rejection, never permission to delete the new occupant.
+struct RegularStage {
+    destination: PathBuf,
+    parent: File,
+    private: File,
+    private_path: PathBuf,
+    name: CString,
+    file: File,
+    retained: bool,
+}
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.dev()==b.dev() && a.ino()==b.ino() && (a.mode()&libc::S_IFMT)==(b.mode()&libc::S_IFMT)
+}
+fn regular_stamp(m:&fs::Metadata)->(u64,u64,u32,u64,i64,i64){
+    (m.dev(),m.ino(),m.mode(),m.size(),m.mtime(),m.mtime_nsec())
+}
+fn fd_dir(path: &Path) -> Result<File, (u32,String)> {
+    OpenOptions::new().read(true).custom_flags(libc::O_PATH|libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC)
+        .open(path).map_err(|e| rejected(e.to_string()))
+}
+impl RegularStage {
+    fn create(dest: &Path, stage: &Path, expected_root: Option<&str>) -> Result<Self,(u32,String)> {
+        let private=stage.parent().ok_or_else(||rejected("Invalid private download directory"))?;
+        if !dest.is_absolute() || !stage.is_absolute() || dest==stage || private.parent()!=dest.parent()
+            || !private.file_name().is_some_and(|n|n.as_bytes().starts_with(b".myfm-mtp-"))
+            || stage.file_name()!=Some(std::ffi::OsStr::new("payload.part")) {
+            return Err(rejected("Invalid download staging destination"));
+        }
+        let dest_parent=dest.parent().ok_or_else(||rejected("Missing destination parent"))?;
+        let canonical=dest_parent.canonicalize().map_err(|e|rejected(e.to_string()))?;
+        let parent=fd_dir(&canonical)?;
+        let private_name=private.file_name().ok_or_else(||rejected("Invalid stage name"))?;
+        let private_fd=crate::delete::open_child(&parent,private_name).map_err(rejected)?;
+        let meta=private_fd.metadata().map_err(|e|rejected(e.to_string()))?;
+        if !meta.is_dir() || meta.uid()!=unsafe{libc::geteuid()} || meta.mode()&0o077!=0
+            || expected_root.is_some_and(|id|id!=format!("{}:{}",meta.dev(),meta.ino())) {
+            return Err(rejected("Download staging directory changed or is not private"));
+        }
+        // Do not trust an apparent ENOENT caused by an inaccessible parent.
+        let name=CString::new(dest.file_name().ok_or_else(||rejected("Invalid destination name"))?.as_bytes()).map_err(|_|rejected("Invalid destination name"))?;
+        let mut existing: libc::stat=unsafe{std::mem::zeroed()};
+        if unsafe{libc::fstatat(parent.as_raw_fd(),name.as_ptr(),&mut existing,libc::AT_SYMLINK_NOFOLLOW)}==0 {
+            return Err(rejected("Destination already exists"));
+        }
+        if io::Error::last_os_error().raw_os_error()!=Some(libc::ENOENT){return Err(rejected("Cannot verify destination absence"));}
+        let raw=unsafe{libc::openat(private_fd.as_raw_fd(),c"payload.part".as_ptr(),libc::O_WRONLY|libc::O_CREAT|libc::O_EXCL|libc::O_NOFOLLOW|libc::O_CLOEXEC,0o600)};
+        if raw<0{return Err(rejected(io::Error::last_os_error().to_string()));}
+        let result=Self{destination:dest.to_path_buf(),parent,private:private_fd,private_path:private.to_path_buf(),name,file:unsafe{File::from_raw_fd(raw)},retained:false};
+        result.verify_names()?;
+        Ok(result)
     }
+    fn verify_names(&self)->Result<(),(u32,String)> {
+        let parent_path=self.destination.parent().ok_or_else(||rejected("Missing destination parent"))?;
+        let parent=fs::metadata(parent_path).map_err(|e|rejected(e.to_string()))?;
+        let private=fs::symlink_metadata(&self.private_path).map_err(|e|rejected(e.to_string()))?;
+        if !private.is_dir()||private.uid()!=unsafe{libc::geteuid()}||private.mode()&0o077!=0
+            || !same_file(&parent,&self.parent.metadata().map_err(|e|rejected(e.to_string()))?)
+            || !same_file(&private,&self.private.metadata().map_err(|e|rejected(e.to_string()))?) {
+            return Err(rejected("Download destination or staging directory changed; private data retained"));
+        }
+        let current=crate::delete::open_child(&self.private,std::ffi::OsStr::new("payload.part")).map_err(rejected)?;
+        if !same_file(&current.metadata().map_err(|e|rejected(e.to_string()))?,&self.file.metadata().map_err(|e|rejected(e.to_string()))?) {
+            return Err(rejected("Download staging payload changed; private data retained"));
+        }
+        Ok(())
+    }
+    fn publish(&mut self,expected:&fs::Metadata)->Result<(),(u32,String)> {
+        if let Err(e)=self.verify_names(){self.retained=true;return Err(e);}
+        if !self.file.metadata().is_ok_and(|m|regular_stamp(&m)==regular_stamp(expected)){self.retained=true;return Err(rejected("Downloaded payload changed; private data retained"));}
+        // Link the actual descriptor, not the mutable stage name, when
+        // supported. The destination is always created with no replacement.
+        let fd=CString::new(format!("/proc/self/fd/{}",self.file.as_raw_fd())).unwrap();
+        let linked=unsafe{libc::linkat(libc::AT_FDCWD,fd.as_ptr(),self.parent.as_raw_fd(),self.name.as_ptr(),libc::AT_SYMLINK_FOLLOW)}==0;
+        if !linked {
+            let e=io::Error::last_os_error();
+            // FAT/exFAT and some filesystems do not support hard links.
+            // Preserve normal copy on those filesystems using pinned dirs,
+            // NOREPLACE, and a mandatory post-publication inode receipt.
+            if !matches!(e.raw_os_error(),Some(libc::EPERM|libc::EOPNOTSUPP|libc::ENOSYS|libc::EINVAL|libc::EXDEV)) {return Err(rejected(e.to_string()));}
+            if let Err(e)=self.verify_names(){self.retained=true;return Err(e);}
+            if unsafe{libc::renameat2(self.private.as_raw_fd(),c"payload.part".as_ptr(),self.parent.as_raw_fd(),self.name.as_ptr(),libc::RENAME_NOREPLACE)}!=0 {
+                return Err(rejected(io::Error::last_os_error().to_string()));
+            }
+        }
+        // Do not report success, or authorize deletion, after either the
+        // destination directory or its file name changed. A name-based
+        // fallback race can be detected but not atomically undone safely.
+        let meta=self.file.metadata().map_err(|e|rejected(e.to_string()))?;
+        let actual=fs::symlink_metadata(&self.destination);
+        let parent=fs::metadata(self.destination.parent().unwrap());
+        if regular_stamp(&meta)!=regular_stamp(expected) || !actual.is_ok_and(|m|m.is_file()&&regular_stamp(&m)==regular_stamp(expected))
+            || !parent.is_ok_and(|m|self.parent.metadata().is_ok_and(|p|same_file(&m,&p))) {
+            self.retained=true;
+            return Err(rejected("Download publication unconfirmed; check destination, source and private data retained"));
+        }
+        if linked {self.remove_owned_payload();}
+        Ok(())
+    }
+    fn cut_identity(&self,completed:&fs::Metadata,expected:u64)->Result<String,(u32,String)> {
+        // The directory that was synced must still be the visible parent;
+        // the actual payload must retain its pre-publication size/mtime.
+        // Ctime can change due to publication/link removal, so derive the
+        // final authorization only from the pinned file after both checks.
+        let original=self.file.metadata().map_err(|e|rejected(e.to_string()))?;
+        let current=fs::symlink_metadata(&self.destination).map_err(|e|rejected(e.to_string()))?;
+        let parent=fs::metadata(self.destination.parent().ok_or_else(||rejected("Missing destination parent"))?).map_err(|e|rejected(e.to_string()))?;
+        let pinned_parent=self.parent.metadata().map_err(|e|rejected(e.to_string()))?;
+        let identity=|m:&fs::Metadata|(m.dev(),m.ino(),m.ctime(),m.ctime_nsec(),m.size(),m.mode());
+        if !same_file(&parent,&pinned_parent)||!current.is_file()||regular_stamp(&original)!=regular_stamp(completed)
+            ||regular_stamp(&current)!=regular_stamp(completed)||identity(&original)!=identity(&current)||current.size()!=expected {
+            return Err(rejected("Download publication unconfirmed; destination changed, MTP source retained"));
+        }
+        let (dev,ino,ctime,nsec,size,mode)=identity(&original);
+        Ok(format!("{dev}:{ino}:{ctime}:{nsec}:{size}:{mode}"))
+    }
+    fn remove_owned_payload(&mut self) {
+        // Never traverse or remove a substituted file or private root.
+        // As with any pathname unlink, a concurrent same-UID rename can
+        // occur between inspection and unlink; keep on detected ambiguity.
+        if self.verify_names().is_ok(){
+            let _=unsafe{libc::unlinkat(self.private.as_raw_fd(),c"payload.part".as_ptr(),0)};
+        } else {self.retained=true;}
+    }
+}
+impl Drop for RegularStage {
+    fn drop(&mut self){if !self.retained{self.remove_owned_payload();}}
 }
 fn rejected(s: impl Into<String>) -> (u32, String) {
     (ERROR, s.into())
 }
-fn download(device: &Device, ids: &[u32], expected: u64, dest: &Path, stage: &Path, receipt:Option<&Receipt>, progress: Option<&mut Progress<'_>>) -> Result<Option<String>, (u32, String)> {
-    // Stage is a caller-tracked unique sibling so a killed worker cannot leave
-    // a partial user-visible file. Neither local existing file is overwritten.
-    let private = stage
-        .parent()
-        .ok_or_else(|| rejected("Invalid private download directory"))?;
-    if !dest.is_absolute()
-        || !stage.is_absolute()
-        || dest == stage
-        || private.parent() != dest.parent()
-        || !private
-            .file_name()
-            .is_some_and(|n| n.as_bytes().starts_with(b".myfm-mtp-"))
-        || stage.file_name() != Some(std::ffi::OsStr::new("payload.part"))
-    {
-        return Err(rejected("Invalid download staging destination"));
-    }
-    let meta = fs::symlink_metadata(private).map_err(|e| rejected(e.to_string()))?;
-    if !meta.is_dir() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
-        return Err(rejected("Download staging directory is not private"));
-    }
-    if fs::symlink_metadata(dest).is_ok() {
-        return Err(rejected("Destination already exists"));
-    }
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(stage)
-        .map_err(|e| rejected(e.to_string()))?;
-    let stage = Stage(stage.to_path_buf());
-    device.request_checked(ids[2],ids[3],1,file.as_raw_fd(),None,0,receipt.map_or(ROOT,|r|r.parent),receipt,progress)?;
-    let actual = file.metadata().map_err(|e| rejected(e.to_string()))?.len();
+fn download(device: &Device, ids: &[u32], expected: u64, dest: &Path, stage: &Path, expected_root:Option<&str>, receipt:Option<&Receipt>, progress: Option<&mut Progress<'_>>) -> Result<Option<String>, (u32, String)> {
+    let mut stage=RegularStage::create(dest,stage,expected_root)?;
+    device.request_checked(ids[2],ids[3],1,stage.file.as_raw_fd(),None,0,receipt.map_or(ROOT,|r|r.parent),receipt,progress)?;
+    let completed=stage.file.metadata().map_err(|e|rejected(e.to_string()))?;
+    let actual=completed.len();
     // libmtp permits partially populated metadata (zero), and PTP's 32-bit
     // maximum is also the large-object size placeholder. Preserve those
     // legitimate unknown-size transfers, but never publish a known mismatch.
@@ -541,19 +636,11 @@ fn download(device: &Device, ids: &[u32], expected: u64, dest: &Path, stage: &Pa
     // receipt after a known-size file is durably published, and only for
     // the exact opened inode. Unknown metadata remains copy-only.
     let durable=receipt.is_some() && known_size;
-    if durable {file.sync_all().map_err(|e|rejected(e.to_string()))?;}
-    super::archive::publish(&stage.0, dest).map_err(rejected)?;
+    if durable {stage.file.sync_all().map_err(|e|rejected(e.to_string()))?;}
+    stage.publish(&completed)?;
     if !durable {return Ok(None);}
-    let parent=dest.parent().ok_or_else(||rejected("Missing destination parent"))?;
-    File::open(parent).and_then(|d|d.sync_all()).map_err(|e|rejected(e.to_string()))?;
-    let original=file.metadata().map_err(|e|rejected(e.to_string()))?;
-    let current=fs::symlink_metadata(dest).map_err(|e|rejected(e.to_string()))?;
-    let identity=|m:&fs::Metadata|(m.dev(),m.ino(),m.ctime(),m.ctime_nsec(),m.size(),m.mode());
-    if !current.is_file()||identity(&original)!=identity(&current)||current.size()!=expected {
-        return Err(rejected("Published download changed; do not remove the MTP source"));
-    }
-    let (dev,ino,ctime,nsec,size,mode)=identity(&current);
-    Ok(Some(format!("{dev}:{ino}:{ctime}:{nsec}:{size}:{mode}")))
+    File::open(format!("/proc/self/fd/{}",stage.parent.as_raw_fd())).and_then(|d|d.sync_all()).map_err(|e|rejected(e.to_string()))?;
+    stage.cut_identity(&completed,expected).map(Some)
 }
 fn fresh_listing(device:&Device, storage:u32, parent:u32)->Result<Rows,(u32,String)> {
     let rows=device.request(storage,parent,0,-1,None,0)?;
@@ -805,7 +892,7 @@ pub fn run(mount: &str) -> Result<(), String> {
                     };
                     let mut progress=Progress{id,out:&mut out,last:None,failed:false};
                     let identity=download(&device,&ids,expected,Path::new(path),
-                        Path::new(request["stage"].as_str().unwrap_or("")),receipt.as_ref(),
+                        Path::new(request["stage"].as_str().unwrap_or("")),request["stageIdentity"].as_str(),receipt.as_ref(),
                         wants_progress.then_some(&mut progress))?;
                     Ok(identity.map_or(Reply::Empty,Reply::Identity))
                 }
@@ -863,4 +950,45 @@ pub fn run(mount: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod regular_stage_tests {
+    use super::*;
+    #[test]
+    fn cut_receipt_rechecks_synced_parent_and_completed_stamp() {
+        // Unique private synthetic root; no device, external paths or host
+        // filesystem state. The actual test runner must isolate TMPDIR.
+        let mut pattern=CString::new(std::env::temp_dir().join("myfm-mtp-receipt-XXXXXX").as_os_str().as_bytes()).unwrap().into_bytes_with_nul();
+        assert!(!unsafe{libc::mkdtemp(pattern.as_mut_ptr().cast())}.is_null());
+        use std::os::unix::ffi::OsStringExt;
+        let root=PathBuf::from(std::ffi::OsString::from_vec(pattern[..pattern.len()-1].to_vec()));
+        struct TestRoot(PathBuf);
+        impl Drop for TestRoot {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+        let _cleanup=TestRoot(root.clone());
+        for change in ["parent","bytes"] {
+            let parent=root.join(change);fs::create_dir(&parent).unwrap();
+            let private=parent.join(".myfm-mtp-test");fs::create_dir(&private).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&private,fs::Permissions::from_mode(0o700)).unwrap();
+            let dest=parent.join("target.bin");
+            let mut stage=RegularStage::create(&dest,&private.join("payload.part"),None).unwrap();
+            stage.file.write_all(b"test").unwrap();stage.file.sync_all().unwrap();
+            let completed=stage.file.metadata().unwrap();stage.publish(&completed).unwrap();
+            File::open(format!("/proc/self/fd/{}",stage.parent.as_raw_fd())).unwrap().sync_all().unwrap();
+            assert!(stage.cut_identity(&completed,4).is_ok());
+            if change=="parent" {
+                let moved=root.join("parent-moved");fs::rename(&parent,&moved).unwrap();fs::create_dir(&parent).unwrap();
+                fs::hard_link(moved.join("target.bin"),&dest).unwrap();
+                assert!(same_file(&fs::metadata(&dest).unwrap(),&stage.file.metadata().unwrap()));
+            } else {
+                let mut f=OpenOptions::new().write(true).open(&dest).unwrap();f.write_all(b"fake").unwrap();
+                // Force a different timestamp even on coarse filesystems.
+                let before=completed.modified().unwrap();
+                f.set_times(fs::FileTimes::new().set_modified(before-std::time::Duration::from_secs(10))).unwrap();
+            }
+            assert!(stage.cut_identity(&completed,4).is_err());
+            assert!(dest.exists());
+        }
+    }
 }

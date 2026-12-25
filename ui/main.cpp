@@ -1016,6 +1016,7 @@ static void retireReadWorker(QProcess*p,QObject*receiver){
 }
 class Window:public QMainWindow{
  OperationTasks operationTasks{this};
+ bool closePromptOpen=false,closeAfterOperations=false,closeOperationsPosted=false;QAction*keepWindowOpenAction=nullptr;
  Model model; TrashModel trashModel; QAbstractItemView *view=nullptr; FileGrid *grid=nullptr; QPointer<ArchiveDragJob> archiveDrag; GridDelegate *gridDelegate=nullptr; QTreeView *list=nullptr; QStackedWidget *views=nullptr; QString trashPath;
  struct TrashBrowseRoot{QString stored,identity,label;};QHash<QString,TrashBrowseRoot> trashBrowseRoots;
  struct TrashBrowseTarget{TrashBrowseRoot root;QString token,relative;QStringList parts;};
@@ -1041,7 +1042,7 @@ class Window:public QMainWindow{
  std::optional<ViewRestore> pendingViewRestore;
  struct GestureSettings{int sidebar=185,icon=64;friend bool operator==(const GestureSettings&,const GestureSettings&)=default;};
  GestureSettings gestureCurrent,gestureStored;QTimer gestureTimer,gridLayoutTimer; QLabel *status; QLabel *hoverInfo=nullptr; bool layoutDirty=false,gridLayoutForce=false,visualExposed=true,devicesDirty=false,detectDevicesDirty=false,mtpDetectPending=false,trashIconDirty=false,themeDirty=false;
- QPointer<QWindow> exposureWindow;bool nativeDestinationGesture=false;quint64 exposureEpoch=0;QString deferredDirectory,deferredError;int deviceQueries=0,trashQueries=0; std::shared_ptr<QTemporaryDir> archiveFiles; QHash<QString,QString> archiveOrigins; QFileSystemWatcher watcher,themeWatcher,trashWatcher; DirectorySelfWatch selfWatch{[this](const QString&p){directorySelfChanged(p);}}; QTimer themeDelay; QTimer debounce,deviceDelay,usageDelay,trashIconDelay; bool trashFull=false;quint64 trashIconGeneration=0; QString path; QString pending;bool pendingRecord=false;int pendingCursor=-1; QHash<QString,QByteArray> directoryCache; QStringList cacheLru; qsizetype cacheBytes=0;QString pendingDirectoryWatch,unavailableDirectory,staleDirectoryIdentity;bool pendingDirectoryChanged=false,pendingDirectoryWatchAdmitted=false,pendingDirectoryIdentityLost=false;quint64 pendingDirectorySelfReceipt=0; QStringList history; int pos=-1; quint64 generation=0; QProcess *scan=nullptr; QProcess *deviceMonitor=nullptr; MtpSession*mtp=nullptr;QPointer<QProcess>mtpProbe;UsageSession*usageSession=nullptr;QString core;  QString copied; QStringList clipboardPaths; bool cut=false; bool batchActive=false;bool shuttingDown=false;
+ QPointer<QWindow> exposureWindow;bool nativeDestinationGesture=false;quint64 exposureEpoch=0,blockDeviceGeneration=0;QString deferredDirectory,deferredError;int deviceQueries=0,trashQueries=0; std::shared_ptr<QTemporaryDir> archiveFiles; QHash<QString,QString> archiveOrigins; QFileSystemWatcher watcher,themeWatcher,trashWatcher; DirectorySelfWatch selfWatch{[this](const QString&p){directorySelfChanged(p);}}; QTimer themeDelay; QTimer debounce,deviceDelay,usageDelay,trashIconDelay; bool trashFull=false;quint64 trashIconGeneration=0; QString path; QString pending;bool pendingRecord=false;int pendingCursor=-1; QHash<QString,QByteArray> directoryCache; QStringList cacheLru; qsizetype cacheBytes=0;QString pendingDirectoryWatch,unavailableDirectory,staleDirectoryIdentity;bool pendingDirectoryChanged=false,pendingDirectoryWatchAdmitted=false,pendingDirectoryIdentityLost=false;quint64 pendingDirectorySelfReceipt=0; QStringList history; int pos=-1; quint64 generation=0; QProcess *scan=nullptr; QProcess *deviceMonitor=nullptr; MtpSession*mtp=nullptr;QPointer<QProcess>mtpProbe;UsageSession*usageSession=nullptr;QString core;  QString copied; QStringList clipboardPaths; bool cut=false; bool batchActive=false;bool shuttingDown=false;
  using Callback=std::function<void(QByteArray)>;
  void cancelInlineRename(){if(!grid||!gridDelegate)return;if(auto*editor=grid->findChild<QWidget*>("myfmInlineRenameEditor"))gridDelegate->cancelRename(editor);}
  QString archiveOuterDisplay(const QString&outer)const{auto it=archiveOrigins.constFind(outer);return it==archiveOrigins.cend()?outer:*it+"/"+QFileInfo(outer).fileName();}
@@ -1052,6 +1053,8 @@ class Window:public QMainWindow{
  }
  QStringList mtpPrefixes(const QString&uri)const{QStringList result;auto parts=uri.split('/');if(parts.size()<3)return result;auto route=parts.mid(0,3).join('/');result<<route;for(int i=3;i<parts.size();++i){route+="/"+parts[i];result<<route;}return result;}
  QString locationDisplay(const QString&p)const{if(p.startsWith("mtp:/")){QStringList labels;for(const auto&route:mtpPrefixes(p))labels<<mtpDisplayLabel(route);return labels.join(" / ");}return p==trashPath?QStringLiteral("Trash"):archivePath(p)?archiveLocationDisplay(p,archiveOuterDisplay(archiveOuter(p))):p;}
+ struct MtpReadRetry{QString route,mount;quint64 tab,location,exposure;bool record=true;int cursor=-1;};
+ std::optional<MtpReadRetry> mtpReadRetry;
  quint64 locationRequest=0;QPointer<QProcess> archiveLocationResolver;
  void cancelArchiveLocation(){if(archiveLocationResolver){auto*p=archiveLocationResolver.data();archiveLocationResolver.clear();retireReadWorker(p,this);}}
  void cancelScan(){retireReadWorker(std::exchange(scan,nullptr),this);}
@@ -1288,17 +1291,22 @@ class Window:public QMainWindow{
    d->change=[this,target,guard](QString field,QString value,QJsonObject expected){
     if(!guard||shuttingDown)return;
     QStringList args{"properties-change",target};for(auto key:{"dev","ino","mode","uid","gid","ctime_ns","links","birth_ns"})args<<expected[key].toString();args<<field<<value;
-    auto*p=new QProcess(this);
-    connect(p,&QProcess::finished,this,[this,target,guard,p](int code,QProcess::ExitStatus exit){
+    auto*p=new QProcess(this);const auto task=operationTasks.begin(operationTitle("properties-change"),target,1,tr("items"));
+    connect(p,&QProcess::finished,this,[this,target,guard,p,task](int code,QProcess::ExitStatus exit){
      auto out=p->readAllStandardOutput();auto error=QString::fromUtf8(p->readAllStandardError()).trimmed();p->deleteLater();
      if(shuttingDown)return;
+     const bool completed=!code&&exit==QProcess::NormalExit;
+     const auto result=completed?QJsonDocument::fromJson(out).object():QJsonObject{};
+     const bool success=completed&&!result.isEmpty();
+     if(completed&&!success)error=tr("Properties response was invalid; reopen the dialog");
+     operationTasks.finish(task,success,error);
      auto parent=QFileInfo(target).absolutePath();invalidate(parent);if(path==parent)refresh();
      if(!guard||!guard->acceptsUpdates())return;
-     if(code||exit!=QProcess::NormalExit){guard->fail(error);return;}
-     auto result=QJsonDocument::fromJson(out).object();if(result.isEmpty()){guard->fail("Properties response was invalid; reopen the dialog");return;}guard->setSnapshot(result);
+     if(!success){guard->fail(error);return;}
+     guard->setSnapshot(result);
      if(result["kind"].toString()=="Folder")guard->startContents(usageSession);
     });
-    connect(p,&QProcess::errorOccurred,this,[guard,p](QProcess::ProcessError e){if(e==QProcess::FailedToStart){if(guard)guard->fail(p->errorString());p->deleteLater();}});
+    connect(p,&QProcess::errorOccurred,this,[this,guard,p,task](QProcess::ProcessError e){if(e==QProcess::FailedToStart){if(!shuttingDown){const auto error=p->errorString();operationTasks.finish(task,false,error);if(guard)guard->fail(error);}p->deleteLater();}});
     p->start(core,args);
    };
    fitNaturalDialog(d,this,72,22);d->show();
@@ -1406,6 +1414,8 @@ class Window:public QMainWindow{
   if(op=="rename"||op=="rename-record")return "Rename";
   if(op=="mkdir")return "Create folder";
   if(op=="new-file")return "Create file";
+  if(op=="properties-change")return "Change file properties";
+  if(op=="folder-color")return "Change folder colour";
   if(op=="mount")return "Mount device";
   if(op=="unmount")return "Unmount device";
   if(op=="eject")return "Eject device";
@@ -1426,7 +1436,7 @@ class Window:public QMainWindow{
   QTimer::singleShot(0,this,[this]{
    if(shuttingDown||!mtpDetectPending||mtpProbe||(mtp&&mtp->isOpen()))return;
    if(!visualExposed){devicesDirty=true;detectDevicesDirty=true;return;}
-   devices(true); // consume pending only when a later probe really starts
+   requestMtpDiscovery(); // consume pending only when a later probe really starts
   });
  }
  void job(QStringList args,Callback done={},bool quiet=false,std::function<void()> failed={}){
@@ -1533,7 +1543,7 @@ class Window:public QMainWindow{
  }
  void switchTab(int index){if(index<0||index>=tabStates.size()||index==activeTab)return;clearDestinationDropFeedback();if(grid)grid->cancelRouteGesture();cancelArchiveDrag();const bool fromUsage=activeUsage()!=nullptr;saveTab();activeTab=index;auto state=tabStates[index];if(fromUsage&&!state.usage){view=grid;views->setCurrentWidget(grid);model.clear();}restoreTab(state);}
  void addTab(QString p){clearDestinationDropFeedback();if(grid)grid->cancelRouteGesture();if(p.isEmpty())p=QDir::homePath();const bool fromUsage=activeUsage()!=nullptr;saveTab();if(fromUsage){view=grid;views->setCurrentWidget(grid);model.clear();}tabStates.append(TabState{});QSignalBlocker block(tabs);auto index=tabs->addTab(themed(p==trashPath?"user-trash":"folder"),p==trashPath?"Trash":QFileInfo(p).fileName());tabs->setCurrentIndex(index);activeTab=index;history.clear();pos=-1;restoringTab=false;path.clear();pending.clear();navigate(p,true,true);}
- void closeTab(int index){if(index<0||index>=tabStates.size())return;clearDestinationDropFeedback();if(grid&&index==activeTab)grid->cancelRouteGesture();cancelArchiveDrag();sessionTimer.start();if(tabStates.size()==1)return;saveTab();QSignalBlocker block(tabs);bool current=index==activeTab;auto panel=tabStates[index].usage;if(panel){panel->retire();if(current){view=grid;views->setCurrentWidget(grid);model.clear();}views->removeWidget(panel);panel->deleteLater();}tabStates.removeAt(index);tabs->removeTab(index);if(index<activeTab)--activeTab;if(current){activeTab=qMin(index,int(tabStates.size()-1));auto state=tabStates[activeTab];tabs->setCurrentIndex(activeTab);restoreTab(state);}}
+ void closeTab(int index){if(index<0||index>=tabStates.size())return;if(tabStates.size()==1){close();return;}clearDestinationDropFeedback();if(grid&&index==activeTab)grid->cancelRouteGesture();cancelArchiveDrag();sessionTimer.start();saveTab();QSignalBlocker block(tabs);bool current=index==activeTab;auto panel=tabStates[index].usage;if(panel){panel->retire();if(current){view=grid;views->setCurrentWidget(grid);model.clear();}views->removeWidget(panel);panel->deleteLater();}tabStates.removeAt(index);tabs->removeTab(index);if(index<activeTab)--activeTab;if(current){activeTab=qMin(index,int(tabStates.size()-1));auto state=tabStates[activeTab];tabs->setCurrentIndex(activeTab);restoreTab(state);}}
  void commitHistory(const QString&p,bool record,int cursor){if(cursor>=0&&cursor<history.size()&&history.at(cursor)==p)pos=cursor;else if(record&&(pos<0||history.value(pos)!=p)){while(history.size()>pos+1)history.removeLast();
   if(activeTab>=0&&activeTab<tabStates.size()){auto&saved=tabStates[activeTab].historyViews;for(auto i=saved.begin();i!=saved.end();)if(i.key()>pos)i=saved.erase(i);else ++i;}
   history.append(p);pos=history.size()-1;}}
@@ -1694,6 +1704,14 @@ class Window:public QMainWindow{
    if(dirtyRetry&&watcher.directories().contains(path))markDirectoryDirty();
    else if(deferredDirectory==path&&!watcher.directories().contains(path))deferredDirectory.clear();
    refreshDeferredDirectory();return;
+  }
+  if(path.startsWith("mtp:/")&&unavailableDirectory==path){
+   // A different pending route failed after the old device worker retired.
+   // Never re-enable the stale device rows while returning to its breadcrumb.
+   model.clear();model.setMutationAllowed(false);grid->selectionModel()->clear();
+   if(deferredDirectory==path)deferredDirectory.clear();debounce.stop();
+   const auto fallback=QStringLiteral("MTP session ended — refresh to reconnect");
+   status->setText(error.isEmpty()?fallback:error.trimmed()+QStringLiteral(" · ")+fallback);return;
   }
   // A resumed request belongs to this tab, not to the previously displayed
   // tab's model. Recover its last committed directory if the request failed.
@@ -1956,7 +1974,13 @@ class Window:public QMainWindow{
   };
   if(mtpProbe&&mtpProbe->state()!=QProcess::NotRunning){auto probe=mtpProbe;connect(probe,&QProcess::finished,this,[launch](int,QProcess::ExitStatus){launch();},Qt::SingleShotConnection);connect(probe,&QProcess::errorOccurred,this,[launch](QProcess::ProcessError e){if(e==QProcess::FailedToStart)launch();},Qt::SingleShotConnection);probe->terminate();QTimer::singleShot(500,probe,[probe]{if(probe&&probe->state()!=QProcess::NotRunning)probe->kill();});}else launch();
  }
- void navigate(QString p,bool record=true,bool force=false,int cursor=-1){clearDestinationDropFeedback();cancelArchiveDrag();++locationRequest;cancelArchiveLocation();if(activeUsage()){navigateUsage(p,record,force,cursor);return;}refreshUsageTool();if(grid)if(auto*old=grid->viewport()->findChild<QWidget*>("inlineFolderCreator")){old->hide();old->deleteLater();}if(p=="trash:"||p=="trash:/"||p=="trash:///")p=trashPath;else if(!archivePath(p)&&!trashBrowsePath(p))p=QDir::cleanPath(p);if(!p.startsWith('/')&&!p.startsWith("mtp:/")&&!archivePath(p)&&!trashBrowsePath(p)&&p!=trashPath)p=QDir(path).absoluteFilePath(p);rememberHistoryView(p);if(p.startsWith("mtp:/")&&mtp){const auto mount=MtpSession::endpoint(p);if(mount.isEmpty()){showOperationError("Invalid MTP location");return;}if(!mtp->matches(mount)&&p!=mount){p=mount;record=true;force=true;cursor=-1;}}else{if(mtp&&!mtpBusy)mtp->leave();if(model.isPreviewing())model.clear();if(activeTab>=0&&activeTab<tabStates.size())tabStates[activeTab].mtpNav.reset();}if(!force&&p==path&&pending==path&&p!=unavailableDirectory&&p!=staleDirectoryIdentity){if(cursor>=0){commitHistory(p,record,cursor);updateLocation(p);}return;}const auto departedMtpToken=mtpListed()?mtp->token():QString();mtpListingToken.clear();mtpListingPath.clear();cancelScan();model.cancelPendingLoad();pendingRecord=record;pendingCursor=cursor;beginDirectoryWatch(p);if(p!=path){if(grid)grid->cancelRouteGesture();model.setMutationAllowed(false);cancelInlineRename();}
+ void navigate(QString p,bool record=true,bool force=false,int cursor=-1){mtpReadRetry.reset();clearDestinationDropFeedback();cancelArchiveDrag();++locationRequest;cancelArchiveLocation();if(activeUsage()){navigateUsage(p,record,force,cursor);return;}refreshUsageTool();if(grid)if(auto*old=grid->viewport()->findChild<QWidget*>("inlineFolderCreator")){old->hide();old->deleteLater();}if(p=="trash:"||p=="trash:/"||p=="trash:///")p=trashPath;else if(!archivePath(p)&&!trashBrowsePath(p))p=QDir::cleanPath(p);if(!p.startsWith('/')&&!p.startsWith("mtp:/")&&!archivePath(p)&&!trashBrowsePath(p)&&p!=trashPath)p=QDir(path).absoluteFilePath(p);rememberHistoryView(p);if(p.startsWith("mtp:/")&&mtp){const auto mount=MtpSession::endpoint(p);if(mount.isEmpty()){showOperationError("Invalid MTP location");return;}if(mtp->stoppingReadMount()==mount){
+  // Admit only a newly requested device root. Keep it at the Window
+  // until the old worker is proven terminal; never queue numeric IDs.
+  if(p==mount){mtpReadRetry=MtpReadRetry{path,mount,activeTabIdentity(),locationRequest,exposureEpoch,record,cursor};status->setText("Finishing cancelled device listing — reconnecting at device root…");}
+  else status->setText("Device listing is stopping — open the device root again after it ends.");
+  return;
+ }if(!mtp->matches(mount)&&p!=mount){p=mount;record=true;force=true;cursor=-1;}}else{if(mtp&&!mtpBusy)mtp->leave();if(model.isPreviewing())model.clear();if(activeTab>=0&&activeTab<tabStates.size())tabStates[activeTab].mtpNav.reset();}if(!force&&p==path&&pending==path&&p!=unavailableDirectory&&p!=staleDirectoryIdentity){if(cursor>=0){commitHistory(p,record,cursor);updateLocation(p);}return;}const auto departedMtpToken=mtpListed()?mtp->token():QString();mtpListingToken.clear();mtpListingPath.clear();cancelScan();model.cancelPendingLoad();pendingRecord=record;pendingCursor=cursor;beginDirectoryWatch(p);if(p!=path){if(grid)grid->cancelRouteGesture();model.setMutationAllowed(false);cancelInlineRename();}
  if(p==trashPath){auto id=++generation;pending=p;model.setMutationAllowed(p==path&&p!=unavailableDirectory&&p!=staleDirectoryIdentity);debounce.stop();cancelScan();job({"trash-list"},[=,this](QByteArray b){if(id!=generation)return;const int sortColumn=list->header()->sortIndicatorSection();const auto sortOrder=list->header()->sortIndicatorOrder();list->setSortingEnabled(false);
  trashModel.removeRows(0,trashModel.rowCount());static QMimeDatabase mime;
  for(auto v:QJsonDocument::fromJson(b).array()){
@@ -1976,8 +2000,153 @@ class Window:public QMainWindow{
  QStringList scanArgs{"scan",p};if(archivePath(p))scanArgs<<listingStamp;if(trashBrowsePath(p)){auto target=trashTarget(p);if(!target){failTrashNavigation(id,p,"Trash item no longer exists or changed");return;}scanArgs={"trash-browse",target->root.stored,target->root.identity,target->relative};}
  auto*proc=new QProcess(this);proc->setObjectName("directoryScanWorker");scan=proc;connect(proc,&QProcess::finished,this,[=,this](int code,QProcess::ExitStatus st){auto data=proc->readAllStandardOutput();auto err=proc->readAllStandardError();if(scan==proc)scan=nullptr;proc->deleteLater();if(id!=generation)return;if(code||st!=QProcess::NormalExit){if(trashBrowsePath(p))failTrashNavigation(id,p,QString::fromUtf8(err).trimmed());else navigationFailed(id,QString::fromUtf8(err));return;}rememberDirectory(p,data);model.load(std::move(data),[=,this](bool ok){if(id!=generation)return;if(!ok){invalidate(p);if(trashBrowsePath(p))failTrashNavigation(id,p,"Invalid Trash directory data");else navigationFailed(id,"Invalid directory data");return;}if(archivePath(p)){archiveListingPath=p;archiveListingIdentity=listingStamp;}commitDirectory(p,record,cursor);});});connect(proc,&QProcess::errorOccurred,this,[=,this](QProcess::ProcessError e){if(e==QProcess::FailedToStart){if(scan==proc)scan=nullptr;proc->deleteLater();if(id!=generation)return;if(trashBrowsePath(p))failTrashNavigation(id,p,proc->errorString());else navigationFailed(id,proc->errorString());}});proc->start(core,scanArgs);}
  QString selected()const{if(!stableRows())return {};if(auto*u=activeUsage())return u->selection().value(0);auto i=view->currentIndex();if(path==trashPath)return i.isValid()?trashModel.index(i.row(),0).data(Qt::UserRole).toString():QString();return i.isValid()&&model.safe(i.row())?(trashBrowsePath(path)?trashBrowseChild(path,model.file(i.row())):archivePath(path)?archiveChild(path,model.file(i.row())):QDir(path).filePath(model.file(i.row()))):QString();}
- void refresh(){if(mtpBusy){markDirectoryDirty();return;}if(activeUsage()){if(!path.isEmpty())navigateUsage(path,false,true);return;}if(!visualExposed){markDirectoryDirty();return;}if(!pending.isEmpty()&&pending!=path)return;gridDelegate->invalidate();model.invalidateMime();invalidate(path);navigate(path,false,true);queueUsageDeviceRefresh();queueTrashIcon();}
- void devices(bool detectMtp=true){if(!visualExposed){devicesDirty=true;detectDevicesDirty|=detectMtp;return;}if(mtpProbe){mtpDetectPending|=detectMtp;detectMtp=false;}else if(mtp&&mtp->isOpen())detectMtp=false;const auto epoch=exposureEpoch;++deviceQueries;job({"devices"},[this,detectMtp,epoch](QByteArray b){--deviceQueries;if(!visualExposed){devicesDirty=true;detectDevicesDirty|=detectMtp;return;}if(epoch!=exposureEpoch)return;const bool refreshMtp=detectMtp&&(!mtp||!mtp->isOpen())&&!mtpProbe;auto*root=devicesGroup;auto*rootPlace=root->child(0);bool rootFound=false;QHash<QString,QTreeWidgetItem*> existing;for(int j=0;j<root->childCount();++j){auto*i=root->child(j);if(i==rootPlace)continue;auto key=i->data(0,Qt::UserRole+1).toString();if(!key.isEmpty())existing.insert(key,i);else if(refreshMtp){delete root->takeChild(j--);}}for(auto v:QJsonDocument::fromJson(b).array()){auto o=v.toObject();auto mount=o["mount"].toString();auto*i=mount=="/"?rootPlace:existing.take(o["path"].toString());if(!i)i=new QTreeWidgetItem(root);if(mount=="/"){rootFound=true;i->setText(0,"Root");}else i->setText(0,o["label"].toString());i->setData(0,Qt::UserRole,mount);i->setToolTip(0,mount.isEmpty()?o["size"].toString()+" · Not mounted":mount+"\n"+QLocale().formattedDataSize(o["available"].toDouble())+" free of "+QLocale().formattedDataSize(o["total"].toDouble()));i->setData(0,Qt::UserRole+1,o["path"].toString());i->setData(0,Qt::UserRole+2,o["protected"].toBool());i->setData(0,Qt::UserRole+3,o["total"].toDouble());i->setData(0,Qt::UserRole+4,o["used"].toDouble());i->setData(0,Qt::UserRole+5,o["available"].toDouble());i->setData(0,Qt::UserRole+14,o["eject_kind"].toString());i->setData(0,Qt::UserRole+15,o["eject_ready"].toBool());i->setData(0,Qt::UserRole+16,o["size"].toString());i->setData(0,Qt::UserRole+17,o["filesystem"].toString());setSidebarIcon(i,o["icon"].toString(mount=="/"?"drive-harddisk-root":o["removable"].toBool()?"drive-removable-media":"drive-harddisk"),style()->standardIcon(QStyle::SP_DriveHDIcon));}for(auto*i:existing)delete i;if(!rootFound){rootPlace->setData(0,Qt::UserRole,QStringLiteral("/"));rootPlace->setData(0,Qt::UserRole+2,true);for(int role:{1,3,4,5,14,15,16,17})rootPlace->setData(0,Qt::UserRole+role,QVariant());rootPlace->setToolTip(0,"/");setSidebarIcon(rootPlace,"drive-harddisk-root",style()->standardIcon(QStyle::SP_DriveHDIcon));}root->setExpanded(true);if(path.startsWith('/')){for(int j=0;j<root->childCount();++j){auto*i=root->child(j);if(i->data(0,Qt::UserRole).toString()==path){side->setCurrentItem(i);break;}}}if(refreshMtp){++deviceQueries;job({"mtp-detect"},[this,epoch](QByteArray b){--deviceQueries;if(!visualExposed){devicesDirty=true;detectDevicesDirty=true;return;}if(epoch!=exposureEpoch)return;auto*root=devicesGroup;for(auto v:QJsonDocument::fromJson(b).array()){auto o=v.toObject();auto*i=new QTreeWidgetItem(root,{o["label"].toString()});const auto mount=o["mount"].toString();i->setData(0,Qt::UserRole,mount);if(!mount.isEmpty())rememberMtpLabel(mount,o["label"].toString(),true);setSidebarIcon(i,"smartphone");}},true,[this]{--deviceQueries;});}},false,[this]{--deviceQueries;});}
+ void completeMtpReadRetry(){
+  invalidateMtpClipboard();
+  const auto retry=std::exchange(mtpReadRetry,std::nullopt);
+  if(!retry){devices();return;}
+  QTimer::singleShot(0,this,[this,retry]{
+   if(shuttingDown)return;
+   if(visualExposed&&mtp&&!mtp->isOpen()&&!mtpBusy&&path==retry->route&&
+      activeTabIdentity()==retry->tab&&locationRequest==retry->location&&exposureEpoch==retry->exposure&&
+      ownedMtpClipboard.isEmpty()&&ownedMtpDrag.isEmpty()&&mtpDeferredRelease.isEmpty()){
+    // The old session's numeric storage/object IDs are no longer
+    // authoritative. Reconnect at the known device root, never replay them.
+    navigate(retry->mount,retry->record,true,retry->cursor);devices(false);
+   }else devices();
+  });
+ }
+ bool recoverLoadingMtp(){
+  if(!mtp||!path.startsWith("mtp:/")||activeTab<0||activeTab>=tabStates.size())return false;
+  if(mtp->stoppingReadListing()){
+   status->setText(mtp->stoppingReadMount()==MtpSession::endpoint(path)?
+    QStringLiteral("Cancelling device folder listing — reconnecting at device root…"):
+    QStringLiteral("Waiting for the previous device listing to stop…"));
+   return true;
+  }
+  const auto nav=tabStates[activeTab].mtpNav;
+  if(!displayingMtp(nav)||!nav->loading||!nav->issued)return false;
+  if(!ownedMtpClipboard.isEmpty()||!ownedMtpDrag.isEmpty()||!mtpDeferredRelease.isEmpty()){
+   showOperationError("Device folder is still loading; restarting would invalidate copied or dragged items. Keep waiting or copy something else first.");
+   return true;
+  }
+  const auto retry=MtpReadRetry{path,MtpSession::endpoint(path),activeTabIdentity(),locationRequest,exposureEpoch};
+  const auto result=mtp->cancelReadListing(nav->owner);
+  if(result==MtpSession::ListingCancel::NoMatch)return false;
+  if(result==MtpSession::ListingCancel::Protected){
+   showOperationError("Device folder is still loading; cannot restart while another device operation owns the session.");
+   return true;
+  }
+  mtpReadRetry=retry;status->setText("Cancelling device folder listing — reconnecting at device root…");return true;
+ }
+ void refresh(bool explicitRetry=false){if(mtpBusy){markDirectoryDirty();return;}if(activeUsage()){if(!path.isEmpty())navigateUsage(path,false,true);return;}if(!visualExposed){markDirectoryDirty();return;}if(explicitRetry&&recoverLoadingMtp())return;if(mtp&&path.startsWith("mtp:/")&&mtp->stoppingReadListing())return;if(!pending.isEmpty()&&pending!=path)return;gridDelegate->invalidate();model.invalidateMime();invalidate(path);navigate(path,false,true);queueUsageDeviceRefresh();queueTrashIcon();}
+ void requestMtpDiscovery(){
+  if(shuttingDown)return;
+  mtpDetectPending=true;
+  if(!visualExposed){devicesDirty=true;detectDevicesDirty=true;return;}
+  if(mtpProbe||(mtp&&mtp->isOpen()))return;
+  const auto epoch=exposureEpoch;
+  ++deviceQueries;
+  job({"mtp-detect"},[this,epoch](QByteArray bytes){
+   --deviceQueries;
+   if(!visualExposed){devicesDirty=true;detectDevicesDirty=true;return;}
+   if(epoch!=exposureEpoch)return;
+   // Publish only an exact, complete discovery snapshot. A failed or
+   // malformed reply is not an empty device list; preserve known rows.
+   QJsonParseError error;const auto snapshot=QJsonDocument::fromJson(bytes,&error);
+   if(error.error!=QJsonParseError::NoError||!snapshot.isArray())return;
+   QHash<QString,QString> discovered;
+   for(const auto&value:snapshot.array()){
+    if(!value.isObject())return;
+    const auto obj=value.toObject();const auto mount=obj.value("mount").toString(),label=obj.value("label").toString();
+    if(!obj.value("mount").isString()||!obj.value("label").isString()||mount.isEmpty()||
+       MtpSession::endpoint(mount)!=mount||label.isEmpty()||discovered.contains(mount))return;
+    discovered.insert(mount,label);
+   }
+   auto*root=devicesGroup;QHash<QString,QTreeWidgetItem*> existing;QList<QTreeWidgetItem*> duplicate;
+   for(int i=0;i<root->childCount();++i){
+    auto*item=root->child(i);const auto mount=item->data(0,Qt::UserRole).toString();
+    if(!mount.startsWith("mtp:/")||!item->data(0,Qt::UserRole+1).toString().isEmpty())continue;
+    if(existing.contains(mount))duplicate.append(item);else existing.insert(mount,item);
+   }
+   // Preserve item identities for the still-attached devices and append
+   // new ones in the native result order. Block rows are never touched.
+   for(const auto&value:snapshot.array()){
+    const auto obj=value.toObject();const auto mount=obj.value("mount").toString(),label=discovered.value(mount);
+    auto*item=existing.take(mount);if(!item)item=new QTreeWidgetItem(root);
+    item->setText(0,label);item->setData(0,Qt::UserRole,mount);rememberMtpLabel(mount,label,true);
+    setSidebarIcon(item,"smartphone");
+   }
+   for(auto*item:existing)delete item;
+   for(auto*item:duplicate)delete item;
+   root->setExpanded(true);
+  },true,[this]{--deviceQueries;});
+ }
+ void devices(bool detectMtp=true){
+  if(!visualExposed){devicesDirty=true;detectDevicesDirty|=detectMtp;return;}
+  const auto epoch=exposureEpoch,request=++blockDeviceGeneration;++deviceQueries;
+  job({"devices"},[this,epoch,request](QByteArray b){
+   --deviceQueries;if(!visualExposed){devicesDirty=true;return;}
+   // A later refresh is authoritative even if it fails. Retain the last
+   // good snapshot, never apply an older in-flight result afterwards.
+   if(epoch!=exposureEpoch||request!=blockDeviceGeneration)return;
+   QJsonParseError error;const auto snapshot=QJsonDocument::fromJson(b,&error);
+   if(error.error!=QJsonParseError::NoError||!snapshot.isArray())return;
+   // Validate every row before touching the sidebar. Missing identities
+   // must not become permanent untracked rows, and duplicates must not
+   // consume an existing item twice or replace the dedicated Root item.
+   auto canonicalDevice=[](const QString&v){return v.startsWith("/dev/")&&!v.contains(QChar::Null)&&QDir::cleanPath(v)==v;};
+   QHash<QString,qsizetype> positions;QList<QJsonObject> normalized;bool hasRoot=false;
+   for(const auto&value:snapshot.array()){
+    if(!value.isObject())return;
+    auto o=value.toObject();
+    const auto device=o.value("path"),mountValue=o.value("mount"),name=o.value("label");
+    if(!device.isString()||!mountValue.isString()||!name.isString())return;
+    const auto key=device.toString(),mount=mountValue.toString();
+    if(!canonicalDevice(key)||
+       (!mount.isEmpty()&&(!QDir::isAbsolutePath(mount)||mount.contains(QChar::Null)))||
+       name.toString().isEmpty()||name.toString().contains(QChar::Null))return;
+    for(const auto field:{"protected","removable","eject_ready"})
+     if(o.contains(field)&&!o.value(field).isBool())return;
+    for(const auto field:{"total","used","available"}){
+     const auto n=o.value(field);
+     if(o.contains(field)&&(!n.isDouble()||!std::isfinite(n.toDouble())||n.toDouble()<0))return;
+    }
+    // lsblk can return a null display size. No authority is derived from it.
+    if(o.value("size").isNull())o.remove("size");
+    for(const auto field:{"size","filesystem","icon","eject_kind","eject_target"})
+     if(o.contains(field)&&!o.value(field).isString())return;
+    // Never advertise destructive authorization from an invalid target
+    // or an unknown removal mechanism, including a single-row snapshot.
+    const auto ejectKind=o.value("eject_kind").toString(),ejectTarget=o.value("eject_target").toString();
+    if((ejectKind!="usb"&&ejectKind!="optical")||!canonicalDevice(ejectTarget)){
+     o.insert("eject_kind",QString());o.insert("eject_target",QString());o.insert("eject_ready",false);
+    }
+    const auto found=positions.constFind(key);
+    if(found==positions.cend()){
+     if(mount=="/"&&hasRoot)return;
+     hasRoot|=mount=="/";positions.insert(key,normalized.size());normalized.append(std::move(o));continue;
+    }
+    // lsblk --tree may repeat a device beneath several parents. Its
+    // identity must agree; inherited safety flags may legitimately differ.
+    // Keep the first display/accounting sample (statvfs can change during
+    // enumeration), OR protection, and never authorize an ambiguous eject.
+    auto&prior=normalized[*found];
+    for(const auto field:{"mount","label","filesystem"})
+     if(prior.value(field)!=o.value(field))return;
+    prior.insert("protected",prior.value("protected").toBool()||o.value("protected").toBool());
+    prior.insert("removable",prior.value("removable").toBool()||o.value("removable").toBool());
+    const auto kind=prior.value("eject_kind").toString(),target=prior.value("eject_target").toString();
+    if(kind.isEmpty()||target.isEmpty()||kind!=o.value("eject_kind").toString()||
+       target!=o.value("eject_target").toString()){
+     prior.insert("eject_kind",QString());prior.insert("eject_target",QString());prior.insert("eject_ready",false);
+    }else prior.insert("eject_ready",prior.value("eject_ready").toBool()&&o.value("eject_ready").toBool());
+   }
+   auto*root=devicesGroup;auto*rootPlace=root->child(0);bool rootFound=false;QHash<QString,QTreeWidgetItem*> existing;QList<QTreeWidgetItem*> duplicates;for(int j=0;j<root->childCount();++j){auto*i=root->child(j);if(i==rootPlace)continue;auto key=i->data(0,Qt::UserRole+1).toString();if(!key.isEmpty()){if(existing.contains(key))duplicates.append(i);else existing.insert(key,i);}}for(const auto&o:normalized){auto mount=o["mount"].toString();auto*i=mount=="/"?rootPlace:existing.take(o["path"].toString());if(!i)i=new QTreeWidgetItem(root);if(mount=="/"){rootFound=true;i->setText(0,"Root");}else i->setText(0,o["label"].toString());i->setData(0,Qt::UserRole,mount);i->setToolTip(0,mount.isEmpty()?o["size"].toString()+" · Not mounted":mount+"\n"+QLocale().formattedDataSize(o["available"].toDouble())+" free of "+QLocale().formattedDataSize(o["total"].toDouble()));i->setData(0,Qt::UserRole+1,o["path"].toString());i->setData(0,Qt::UserRole+2,o["protected"].toBool());i->setData(0,Qt::UserRole+3,o["total"].toDouble());i->setData(0,Qt::UserRole+4,o["used"].toDouble());i->setData(0,Qt::UserRole+5,o["available"].toDouble());i->setData(0,Qt::UserRole+14,o["eject_kind"].toString());i->setData(0,Qt::UserRole+15,o["eject_ready"].toBool());i->setData(0,Qt::UserRole+16,o["size"].toString());i->setData(0,Qt::UserRole+17,o["filesystem"].toString());setSidebarIcon(i,o["icon"].toString(mount=="/"?"drive-harddisk-root":o["removable"].toBool()?"drive-removable-media":"drive-harddisk"),style()->standardIcon(QStyle::SP_DriveHDIcon));}for(auto*i:existing)delete i;for(auto*i:duplicates)delete i;if(!rootFound){rootPlace->setData(0,Qt::UserRole,QStringLiteral("/"));rootPlace->setData(0,Qt::UserRole+2,true);for(int role:{1,3,4,5,14,15,16,17})rootPlace->setData(0,Qt::UserRole+role,QVariant());rootPlace->setToolTip(0,"/");setSidebarIcon(rootPlace,"drive-harddisk-root",style()->standardIcon(QStyle::SP_DriveHDIcon));}root->setExpanded(true);if(path.startsWith('/')){for(int j=0;j<root->childCount();++j){auto*i=root->child(j);if(i->data(0,Qt::UserRole).toString()==path){side->setCurrentItem(i);break;}}}
+  },false,[this]{--deviceQueries;});
+  // Block enumeration may fail or stall independently of USB/MTP.
+  // Neither job owns the other's lifetime or sidebar rows.
+  if(detectMtp)requestMtpDiscovery();
+ }
  void renderTrashPreview(const QString&name,bool symlink,QByteArray bytes={},quint64 total=0){
   auto*d=new QDialog(this);d->setAttribute(Qt::WA_DeleteOnClose);d->setObjectName("trashReadOnlyPreview");d->setWindowTitle(name+QStringLiteral(" — Trash preview"));bool contentView=false;
   auto*l=new QVBoxLayout(d);auto*title=new QLabel(name,d);title->setTextFormat(Qt::PlainText);title->setWordWrap(true);l->addWidget(title);
@@ -2081,11 +2250,18 @@ class Window:public QMainWindow{
   const auto original=QFileInfo(outer).absolutePath();
   if(trashSource&&(expected.isEmpty()||trashActionIdentity(outer)!=expected)){showOperationError("Archive changed since action was offered; source retained");return;}
   QStringList args{"archive-extract-here",source,dest,trashSource?"trash":"keep"};if(trashSource)args<<expected;
-  job(args,[this,dest,original,trashSource](auto bytes){
-   invalidate(dest);if(trashSource)invalidate(original);if(usageSession){usageSession->invalidate(dest,true);if(trashSource&&original!=dest)usageSession->invalidate(original,true);}
+  // Publication precedes optional checked Trash. A terminal failure or
+  // cancellation may therefore have committed files or changed the source
+  // directory. Reconcile conservatively without granting success to a
+  // failed task or inferring publication from a diagnostic string.
+  auto reconcile=[this,dest,original,trashSource]{
+   invalidate(dest);if(trashSource&&original!=dest)invalidate(original);
+   if(usageSession){usageSession->invalidate(dest,true);if(trashSource&&original!=dest)usageSession->invalidate(original,true);}
    if(path==dest||(trashSource&&path==original))refresh();else if(trashSource)queueTrashIcon();
-   status->setText(QString("Extracted to %1").arg(QString::fromUtf8(bytes).trimmed()));
-  });
+  };
+  job(args,[this,reconcile](auto bytes){
+   reconcile();status->setText(QString("Extracted to %1").arg(QString::fromUtf8(bytes).trimmed()));
+  },false,reconcile);
  }
 
  void launchLocalFile(LocalLaunch::File file,bool terminal=false){
@@ -2424,9 +2600,10 @@ public:
    const auto prompt=identity["directory"].toBool()?QStringLiteral("Permanently remove this exact empty folder using administrator authorization? Non-empty folders are refused."):QStringLiteral("Permanently delete this exact file using administrator authorization?");
    QMessageBox confirm(QMessageBox::Warning,"Administrator deletion",prompt+QStringLiteral("\n\n")+target+QStringLiteral("\n\nThis is not Trash and cannot be undone."),QMessageBox::Yes|QMessageBox::Cancel,this);
    confirm.setTextFormat(Qt::PlainText);confirm.setDefaultButton(QMessageBox::Cancel);
-   if(confirm.exec()!=QMessageBox::Yes||!privilegedAvailable()||!stableRows()||path!=parent||generation!=requestGeneration)return;
-   auto*p=new QProcess(this);connect(p,&QProcess::finished,this,[this,p,parent,target](int code,QProcess::ExitStatus status){auto err=QString::fromUtf8(p->readAllStandardError()).trimmed();p->deleteLater();if(shuttingDown)return;if(code||status!=QProcess::NormalExit){showOperationError(err.isEmpty()?QStringLiteral("Administrator deletion canceled or denied"):err);return;}invalidate(parent);if(usageSession)usageSession->invalidate(target,false);if(path==parent)refresh();});
-   connect(p,&QProcess::errorOccurred,this,[this,p](QProcess::ProcessError e){if(e==QProcess::FailedToStart){showOperationError("Could not start native administrator authorization");p->deleteLater();}});
+   if(confirm.exec()!=QMessageBox::Yes||shuttingDown||!privilegedAvailable()||!stableRows()||path!=parent||generation!=requestGeneration)return;
+   auto*p=new QProcess(this);const auto task=operationTasks.begin(tr("Administrator deletion"),target,1,tr("items"));
+   connect(p,&QProcess::finished,this,[this,p,parent,target,task](int code,QProcess::ExitStatus status){auto err=QString::fromUtf8(p->readAllStandardError()).trimmed();p->deleteLater();if(shuttingDown)return;const bool success=!code&&status==QProcess::NormalExit;const auto error=success?QString():err.isEmpty()?QStringLiteral("Administrator deletion canceled or denied"):err;operationTasks.finish(task,success,error);if(!success){showOperationError(error);return;}invalidate(parent);if(usageSession)usageSession->invalidate(target,false);if(path==parent)refresh();});
+   connect(p,&QProcess::errorOccurred,this,[this,p,task](QProcess::ProcessError e){if(e==QProcess::FailedToStart){if(!shuttingDown){const auto error=tr("Could not start native administrator authorization");operationTasks.finish(task,false,error);showOperationError(error);}p->deleteLater();}});
    p->start("/usr/bin/pkexec",args);
   });
  }
@@ -2526,6 +2703,12 @@ public:
   auto*p=new QProcess(this);
   const bool controlled=op!="archive-clipboard-copy"&&op!="trash-clipboard-copy"&&op!="trash-clipboard-move";
   const auto task=operationTasks.begin(operationTitle(op),dest.startsWith('/')?dest:QString(),paths.size(),"items",p,controlled);
+  const bool archiveCopy=op=="archive-clipboard-copy";
+  auto archiveCancelRequested=std::make_shared<bool>(false);
+  if(archiveCopy)operationTasks.setCancelHandler(task,[worker=QPointer<QProcess>(p),archiveCancelRequested]{
+   if(!worker||worker->state()!=QProcess::Running)return false;
+   *archiveCancelRequested=true;worker->terminate();return true;
+  },QStringLiteral("Cancelling archive copy safely"));
   auto byteMode=std::make_shared<bool>(false);
   auto recorded=std::make_shared<QVector<UndoMove>>();
   auto consumed=std::make_shared<QSet<int>>();
@@ -2541,7 +2724,16 @@ public:
     if(raw.startsWith("move-consumed ")){bool ok=false;auto item=raw.mid(14).toInt(&ok);if(ok&&item>=0)consumed->insert(item);continue;}
     if(raw.startsWith("trash-consumed ")){bool ok=false;auto item=raw.mid(15).toInt(&ok);if(ok&&item>=0)consumed->insert(item);continue;}
     if(raw.startsWith("trash-root ")){const auto o=QJsonDocument::fromJson(raw.mid(11)).object();const auto stored=o["stored"].toString(),old=o["old"].toString().section(':',0,1),identity=o["identity"].toString();for(auto it=trashBrowseRoots.begin();it!=trashBrowseRoots.end();){if(it->stored==stored&&it->identity.section(':',0,1)==old){if(identity.isEmpty()){it=trashBrowseRoots.erase(it);continue;}it->identity=identity;}++it;}continue;}
-    if(raw.startsWith("changed ")){auto o=QJsonDocument::fromJson(raw.mid(8)).object();if(usageSession&&!o.isEmpty())usageSession->invalidate(o["path"].toString(),o["recursive"].toBool());continue;}
+    if(raw.startsWith("changed ")){
+     const auto o=QJsonDocument::fromJson(raw.mid(8)).object();const auto changed=o["path"].toString();
+     if(changed.startsWith('/')){
+      const bool recursive=o["recursive"].toBool();
+      invalidate(changed);invalidate(QFileInfo(changed).absolutePath());
+      if(recursive)for(const auto&cached:directoryCache.keys())if(cached.startsWith(changed+"/"))invalidate(cached);
+      if(usageSession)usageSession->invalidate(changed,recursive);
+     }
+     continue;
+    }
     if(raw.startsWith("undo ")){
      auto o=QJsonDocument::fromJson(raw.mid(5)).object();
      if(!o.isEmpty())recorded->append({o["from"].toString(),o["to"].toString(),o["identity"].toString()});
@@ -2569,6 +2761,11 @@ public:
    readProgress();
    batchActive=false;
    auto error=QString::fromUtf8(p->readAllStandardError());
+   // Only the worker's exact no-publication cancellation receipt is clean.
+   // Partial commits are Failed with their progress and undo receipts intact.
+   if(archiveCopy&&*archiveCancelRequested&&code!=0&&exitStatus==QProcess::NormalExit&&
+      error.trimmed()==QStringLiteral("Archive operation cancelled"))operationTasks.acknowledgeCancellation(task);
+   if(archiveCopy){invalidate(dest);if(usageSession)usageSession->invalidate(dest,true);}
    const bool cancelled=operationTasks.finish(task,!code&&exitStatus==QProcess::NormalExit,error);
    p->deleteLater();
    if(op=="move"||op=="copy"||op=="trash"||op=="trash-clipboard-copy"||op=="archive-clipboard-copy"){
@@ -2598,7 +2795,7 @@ public:
      if(remaining.isEmpty())QApplication::clipboard()->clear();else setTrashClipboard(remaining,true);
     }
    }
-   if(!activeUsage())refresh();else queueUsageDeviceRefresh();
+   if(!activeUsage()){if(!archiveCopy||path==dest)refresh();}else queueUsageDeviceRefresh();
    if(op=="trash-delete-checked")queueTrashIcon();
    if((code||exitStatus!=QProcess::NormalExit)&&!cancelled)showOperationError(error);
   });
@@ -2702,7 +2899,48 @@ protected:
  void hideEvent(QHideEvent*e)override{QMainWindow::hideEvent(e);syncExposure();}
  bool event(QEvent*e)override{if(e->type()==QEvent::ApplicationPaletteChange)queueThemeRefresh();return QMainWindow::event(e);}
  void changeEvent(QEvent*e)override{QMainWindow::changeEvent(e);if(e->type()==QEvent::ActivationChange){refreshNavigationChrome();}else if(e->type()==QEvent::WindowStateChange)syncExposure();else if(e->type()==QEvent::StyleChange){queueChromeMetrics();queueThemeRefresh();}else if(e->type()==QEvent::FontChange||e->type()==QEvent::ApplicationFontChange){queueChromeMetrics();if(polishedFont!=qApp->font())queueThemeRefresh();}else if(e->type()==QEvent::PaletteChange||e->type()==QEvent::ApplicationPaletteChange||e->type()==QEvent::ThemeChange)queueThemeRefresh();}
- void closeEvent(QCloseEvent*e)override{if(!shuttingDown&&operationTasks.active()){e->ignore();showOperationError("File operations are still running. Finish or cancel them before closing.");return;}if(!shuttingDown)persistSession(true);QMainWindow::closeEvent(e);if(e->isAccepted())retire();}
+ // A process-owned worker is not a background service: keep this window
+ // alive and its task controls usable until real terminal receipts.
+ void setCloseAfterOperations(bool pending){
+  closeAfterOperations=pending;
+  if(keepWindowOpenAction)keepWindowOpenAction->setVisible(pending);
+ }
+ void queueCloseAfterOperations(){
+  if(shuttingDown||closePromptOpen||!closeAfterOperations||operationTasks.active()||closeOperationsPosted)return;
+  closeOperationsPosted=true;
+  QTimer::singleShot(0,this,[this]{
+   closeOperationsPosted=false;
+   if(shuttingDown||closePromptOpen||!closeAfterOperations||operationTasks.active())return;
+   setCloseAfterOperations(false);close();
+  });
+ }
+ void operationMembershipChanged(bool started){
+  if(started){
+   // A new operation is not covered by the earlier close consent.
+   setCloseAfterOperations(false);
+  }else queueCloseAfterOperations();
+ }
+ void closeEvent(QCloseEvent*e)override{
+  if(!shuttingDown&&closePromptOpen){e->ignore();return;}
+  if(!shuttingDown&&operationTasks.active()){
+   e->ignore();setCloseAfterOperations(false);closePromptOpen=true;
+   const auto admission=operationTasks.admissionSerial();
+   const auto count=operationTasks.activeCount();
+   QMessageBox confirm(QMessageBox::Question,tr("File operations in progress"),
+    count==1?tr("1 file operation in this window has not finished."):tr("%1 file operations in this window have not finished.").arg(count),QMessageBox::NoButton,this);
+   confirm.setObjectName("closePendingOperationsDialog");confirm.setTextFormat(Qt::PlainText);
+   confirm.setInformativeText(tr("Closing now would interrupt these operations. You can keep the window open, or close it automatically when all operations finish. Resume or cancel paused operations in Tasks. No operation will be forcibly stopped."));
+   auto*keep=confirm.addButton(tr("Keep open"),QMessageBox::RejectRole);
+   auto*finish=confirm.addButton(tr("Close when finished"),QMessageBox::AcceptRole);
+   keep->setObjectName("keepOperationsOpen");finish->setObjectName("closeAfterOperations");
+   confirm.setDefaultButton(keep);confirm.setEscapeButton(keep);
+   confirm.exec();closePromptOpen=false;
+   if(shuttingDown||confirm.clickedButton()!=finish)return;
+   if(operationTasks.admissionSerial()!=admission){showOperationError(tr("A new file operation started. Close again when ready."));return;}
+   setCloseAfterOperations(true);queueCloseAfterOperations();return;
+  }
+  if(!shuttingDown)persistSession(true);QMainWindow::closeEvent(e);if(e->isAccepted())retire();
+ }
  // All native drop targets share one admission and action contract. A
  // successful event means a task was admitted, not that an asynchronous
  // file transfer has completed. Never acknowledge Move to a foreign source.
@@ -3227,7 +3465,212 @@ public:
   auto fresh=[&]{int found=0;for(int i=0;i<devicesGroup->childCount();++i){const auto label=devicesGroup->child(i)->text(0);if(label=="Before synthetic hotplug")return false;if(label=="After synthetic hotplug")++found;}return found==1;};
   if(!until([&]{return fresh()&&!mtpProbe&&!mtpDetectPending&&deviceQueries==0;})||mtp->isOpen())return 418;
   qunsetenv("MYFM_MTP_NAV_HOTPLUG_PROBE");
+  // Block enumeration failure must not prevent native synthetic MTP
+  // discovery. Preserve previous block rows, update the exact existing MTP
+  // item, and keep both snapshots on failed/malformed MTP replies.
+  auto deviceItem=[&](const QString&label)->QTreeWidgetItem*{
+   QTreeWidgetItem*found=nullptr;for(int i=0;i<devicesGroup->childCount();++i){
+    auto*item=devicesGroup->child(i);if(item->text(0)==label){if(found)return nullptr;found=item;}
+   }return found;
+  };
+  auto*block=deviceItem("Synthetic block sentinel");auto*priorMtp=deviceItem("After synthetic hotplug");
+  if(!block||!priorMtp)return 419;
+  auto settled=[&]{return !mtpProbe&&!mtpDetectPending&&deviceQueries==0&&!mtp->isOpen();};
+  qputenv("MYFM_MTP_NAV_DISCOVERY_PHASE","block-fail");
+  devices(true);
+  if(!until([&]{return settled()&&deviceItem("Discovered despite block failure");}))return 420;
+  auto*knownMtp=deviceItem("Discovered despite block failure");
+  if(knownMtp!=priorMtp||deviceItem("Synthetic block sentinel")!=block)return 421;
+  for(const auto phase:{"mtp-fail","mtp-malformed"}){
+   qputenv("MYFM_MTP_NAV_DISCOVERY_PHASE",phase);
+   devices(true);
+   if(!until(settled)||deviceItem("Discovered despite block failure")!=knownMtp||
+      deviceItem("Synthetic block sentinel")!=block||deviceItem("Never publish partial snapshot")||
+      deviceItem("Duplicate mount"))return 422;
+  }
+  // A successful empty MTP snapshot alone removes the old MTP item;
+  // an unrelated block item must survive.
+  qputenv("MYFM_MTP_NAV_DISCOVERY_PHASE","mtp-empty");
+  devices(true);
+  if(!until(settled)||deviceItem("Discovered despite block failure")||
+     deviceItem("Synthetic block sentinel")!=block)return 423;
+  qunsetenv("MYFM_MTP_NAV_DISCOVERY_PHASE");
+  // Malformed block snapshots cannot mutate the first otherwise-valid
+  // item, append an identity-less item, or consume an item twice.
+  for(const auto phase:{"missing","duplicate"}){
+   qputenv("MYFM_MTP_NAV_BLOCK_PHASE",phase);devices(false);
+   if(!until([&]{return deviceQueries==0;})||deviceItem("Synthetic block sentinel")!=block||
+      deviceItem("Never publish partial block")||deviceItem("Invalid block"))return 424;
+  }
+  // Multiparent lsblk trees repeat identical devices (including Root).
+  // Different inherited removal authorities must collapse conservatively.
+  qputenv("MYFM_MTP_NAV_BLOCK_PHASE","multiparent");devices(false);
+  if(!until([&]{return deviceQueries==0;})||deviceItem("Synthetic block sentinel")!=block||
+     !block->data(0,Qt::UserRole+2).toBool()||
+     !block->data(0,Qt::UserRole+14).toString().isEmpty()||block->data(0,Qt::UserRole+15).toBool()||
+     deviceItem("Root")!=devicesGroup->child(0)||devicesGroup->child(0)->data(0,Qt::UserRole+1).toString()!="/dev/myfm-fixture-root")return 430;
+  // Even a single otherwise-valid row must not expose an invalid
+  // removal target or mechanism. Repeat the valid-looking parent after
+  // an invalid contribution to ensure it cannot restore authorization.
+  qputenv("MYFM_MTP_NAV_BLOCK_PHASE","invalid-target");devices(false);
+  if(!until([&]{return deviceQueries==0;})||deviceItem("Synthetic block sentinel")!=block||
+     !block->data(0,Qt::UserRole+14).toString().isEmpty()||block->data(0,Qt::UserRole+15).toBool())return 431;
+  const auto badKind=deviceItem("Invalid removal mechanism");
+  if(!badKind||!badKind->data(0,Qt::UserRole+14).toString().isEmpty()||badKind->data(0,Qt::UserRole+15).toBool())return 432;
+  const auto olderReady=QDir(scratch).filePath("old-block-ready"),olderRelease=QDir(scratch).filePath("old-block-release");
+  if(QFileInfo::exists(olderReady)||QFileInfo::exists(olderRelease))return 425;
+  qputenv("MYFM_MTP_NAV_BLOCK_PHASE","older");devices(false);
+  if(!until([&]{return deviceQueries==1&&QFileInfo::exists(olderReady);}))return 426;
+  qputenv("MYFM_MTP_NAV_BLOCK_PHASE","newer");devices(false);
+  if(!until([&]{return deviceQueries==1&&deviceItem("Newer block snapshot")==block;}))return 427;
+  QFile oldRelease(olderRelease);if(!oldRelease.open(QIODevice::WriteOnly|QIODevice::NewOnly))return 428;oldRelease.close();
+  if(!until([&]{return deviceQueries==0;})||deviceItem("Newer block snapshot")!=block||
+     deviceItem("Older block snapshot"))return 429;
+  qunsetenv("MYFM_MTP_NAV_BLOCK_PHASE");
+  fprintf(stderr,"BLOCK_DISCOVERY_SNAPSHOT PASS malformed retention, multiparent normalization and deterministic newer-before-older reply\n");
+  fprintf(stderr,"MTP_DISCOVERY_INDEPENDENT PASS failed block, exact MTP identity, failed/malformed retention, valid empty removal\n");
   fprintf(stderr,"MTP_NAV PASS immediate human breadcrumbs, partial listing, tab switching/back-forward, in-flight transfer, exact bytes\n");return 0;
+ }
+ int mtpReadRetryFixture(){
+  const auto root=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath();
+  const auto scratch=QDir(qEnvironmentVariable("MYFM_MTP_RW_TEST_DIR")).canonicalPath();
+  if(root.isEmpty()||scratch.isEmpty()||!scratch.startsWith(root+"/")||QFileInfo(core).canonicalFilePath()!=root+"/target/release/myfm-core")return 487;
+  const auto mode=qEnvironmentVariable("MYFM_MTP_READ_RETRY_MODE"),mount=QStringLiteral("mtp:/99/1"),storage=mount+"/3",owned=storage+"/4";
+  if(mode!="retry"&&mode!="protected"&&mode!="navigate-away"&&mode!="navigate-away-failed"&&mode!="hide-reveal"&&mode!="local-refresh"&&mode!="fresh-root"&&mode!="other-device"&&mode!="lost-terminal")return 488;
+  auto until=[&](auto predicate){QElapsedTimer elapsed;elapsed.start();while(!predicate()&&elapsed.elapsed()<6000){QEventLoop wait;QTimer::singleShot(10,&wait,&QEventLoop::quit);wait.exec();}return predicate();};
+  auto at=[&](const QString&uri){return path==uri&&stableRows()&&(!uri.startsWith("mtp:/")||mtpListed());};
+  auto find=[&](const QString&name){const auto rows=model.match(model.index(0,0),Qt::DisplayRole,name,1,Qt::MatchExactly);return rows.isEmpty()?QModelIndex():rows.first();};
+  if(!until([&]{return at(mount);}))return 489;
+  navigate(storage);if(!until([&]{return at(storage);}))return 490;
+  navigate(owned);if(!until([&]{return at(owned)&&find("alpha.txt").isValid();}))return 491;
+  const auto oldToken=mtp->token();QByteArray clipboard;
+  if(mode=="protected"){
+   grid->selectionModel()->setCurrentIndex(find("alpha.txt"),QItemSelectionModel::ClearAndSelect);
+   operation("copy");if(!until([&]{return !mtpBusy&&!ownedMtpClipboard.isEmpty();}))return 492;
+   clipboard=ownedMtpClipboard;
+  }
+  const auto arm=QDir(scratch).filePath("read-stall-arm"),ready=QDir(scratch).filePath("read-stall-ready"),release=QDir(scratch).filePath("read-stall-release");
+  QFile armed(arm);if(!armed.open(QIODevice::WriteOnly|QIODevice::NewOnly))return 493;armed.close();
+  navigate(owned,false,true);
+  if(!until([&]{return QFileInfo::exists(ready)&&!stableRows()&&path==owned;}))return 494;
+  if(mode=="lost-terminal"){
+   if(!until([&]{return !mtpListed()&&status->text().contains("session ended");})||!mtp->isOpen()||mtpReadRetry)return 511;
+   // The fake worker retains its process even after the admitted LOST
+   // frame; only the bounded retirement of that exact process may permit
+   // a new open. Recovery is explicit and starts at the root.
+   if(!until([&]{return !mtp->isOpen();})||stableRows()||mtpListed()||mtpReadRetry)return 512;
+   navigate(mount,true,true);
+   if(!until([&]{return at(mount)&&mtp->token()!=oldToken&&!mtp->token().isEmpty();}))return 513;
+   fprintf(stderr,"MTP_READ_RETRY PASS %s\n",qPrintable(mode));return 0;
+  }
+  refresh(true);
+  if(mode=="protected"){
+   if(mtp->stoppingReadListing()||mtp->token()!=oldToken||ownedMtpClipboard!=clipboard||
+      !status->text().contains("invalidate copied or dragged items"))return 495;
+   QFile resumed(release);if(!resumed.open(QIODevice::WriteOnly|QIODevice::NewOnly))return 496;resumed.close();
+   if(!until([&]{return at(owned);})||mtp->token()!=oldToken||ownedMtpClipboard!=clipboard||
+      QApplication::clipboard()->mimeData()->data(mtpClipboardMime)!=clipboard)return 497;
+  }else{
+   if(!mtp->stoppingReadListing()||!mtpReadRetry||path!=owned)return 498;
+   if(mode=="navigate-away"||mode=="navigate-away-failed"||mode=="local-refresh"){
+    const auto local=QDir(scratch).filePath("download");navigate(local);
+    const auto localGeneration=generation;
+    if(mode=="navigate-away-failed"){
+     if(!until([&]{return !mtp->isOpen()&&!mtp->stoppingReadListing()&&!mtpReadRetry&&pending==path;})||
+        path!=owned||generation!=localGeneration||stableRows()||model.rowCount()!=0||mtpListed()||!status->text().contains("Synthetic local scan failure")||!status->text().contains("MTP session ended"))return 514;
+     fprintf(stderr,"MTP_READ_RETRY PASS %s\n",qPrintable(mode));return 0;
+    }
+    if(mode=="local-refresh"){
+     if(!until([&]{return at(local);})||!mtp->stoppingReadListing())return 501;
+     const auto before=generation;refresh(true);
+     if(generation<=before||!until([&]{return at(local);}))return 502;
+    }
+    if(!until([&]{return at(local)&&!mtp->isOpen()&&!mtp->stoppingReadListing()&&!mtpReadRetry;})||path!=local)return 499;
+    if(mode=="navigate-away"&&(generation!=localGeneration||!find("marker.txt").isValid()))return 515;
+   }else if(mode=="hide-reveal"){
+    const auto before=exposureEpoch;hide();if(!until([&]{return !visualExposed;})||!mtp->stoppingReadListing())return 503;
+    show();if(!until([&]{return visualExposed;})||exposureEpoch<=before||!mtp->stoppingReadListing())return 504;
+    if(!until([&]{return !mtp->isOpen()&&!mtpReadRetry;})||path!=owned||status->text().contains("reconnecting"))return 505;
+    // Allow the already-posted completion callback to run.
+    QCoreApplication::processEvents();if(mtp->isOpen()||path!=owned)return 506;
+   }else if(mode=="other-device"){
+    const auto other=QStringLiteral("mtp:/99/2");navigate(other,true,true);
+    if(path!=other||!mtp->stoppingReadListing()||mtpReadRetry)return 508;
+    refresh(true);if(!status->text().contains("previous device listing")||mtpReadRetry)return 509;
+    if(!until([&]{return at(other)&&mtp->token()!=oldToken&&!mtp->token().isEmpty();}))return 510;
+   }else{
+    if(mode=="fresh-root"){
+     const auto before=locationRequest;navigate(mount,true,true);
+     if(!mtp->stoppingReadListing()||!mtpReadRetry||mtpReadRetry->location<=before||mtpReadRetry->mount!=mount)return 507;
+    }
+    if(!until([&]{return at(mount)&&mtp->token()!=oldToken&&!mtp->token().isEmpty();})||mtpReadRetry)return 500;
+   }
+  }
+  fprintf(stderr,"MTP_READ_RETRY PASS %s\n",qPrintable(mode));return 0;
+ }
+ int archiveCopyCancelFixture(){
+  const auto root=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath();
+  const auto fixture=QDir(qEnvironmentVariable("MYFM_ARCHIVE_CANCEL_FIXTURE")).canonicalPath();
+  if(root.isEmpty()||fixture.isEmpty()||!fixture.startsWith(root+"/.tmp/")||
+     QFileInfo(core).canonicalFilePath()!=root+"/target/release/myfm-core")return 440;
+  const auto dest=QDir(fixture).filePath("dest"),other=QDir(fixture).filePath("other");
+  const auto published=QDir(dest).filePath("copied.txt");
+  auto until=[&](auto predicate){QElapsedTimer elapsed;elapsed.start();while(!predicate()&&elapsed.elapsed()<6000){QEventLoop wait;QTimer::singleShot(10,&wait,&QEventLoop::quit);wait.exec();}return predicate();};
+  if(!until([&]{return path==dest&&stableRows()&&directoryCache.contains(dest);}))return 441;
+  for(const auto mode:{"clean","partial","late"}){
+   if(path!=dest){navigate(dest);if(!until([&]{return path==dest&&stableRows()&&directoryCache.contains(dest);}))return 442;}
+   const auto ready=QDir(fixture).filePath(QString(mode)+"-ready"),release=QDir(fixture).filePath(QString(mode)+"-release");
+   if(QFileInfo::exists(ready)||QFileInfo::exists(release))return 443;
+   qputenv("MYFM_ARCHIVE_CANCEL_MODE",mode);
+   const auto beforeUndo=undoMoves.size();watcher.blockSignals(true);
+   if(!batch("archive-clipboard-copy",dest,{"fixture-item"}))return 444;
+   if(!until([&]{return QFileInfo::exists(ready)&&operationTasks.active();}))return 445;
+   const auto task=operationTasks.rows().last().id;const auto*admitted=operationTasks.row(task);
+   if(!admitted||!admitted->canCancel||admitted->canPause)return 446;
+   // Cache mutation is owned by actual receipts/terminal callback, not
+   // the separate directory watcher. Switch out while worker is held.
+   watcher.blockSignals(true);navigate(other);
+   if(!until([&]{return path==other&&stableRows();}))return 447;
+   operationTasks.cancel(task);
+   if(!until([&]{return !operationTasks.active()&&!batchActive;}))return 448;
+   const auto*done=operationTasks.row(task);if(!done||directoryCache.contains(dest)||path!=other)return 449;
+   if(QString(mode)=="clean"){
+    if(done->state!=OperationTasks::State::Cancelled||QFileInfo::exists(published)||undoMoves.size()!=beforeUndo)return 450;
+   }else if(QString(mode)=="partial"){
+    if(done->state!=OperationTasks::State::Failed||done->done!=1||!done->error.contains("confirmed item")||
+       !QFileInfo(published).isFile()||undoMoves.size()!=beforeUndo+1)return 451;
+   }else if(done->state!=OperationTasks::State::Completed||undoMoves.size()!=beforeUndo)return 452;
+   watcher.blockSignals(false);
+  }
+  qunsetenv("MYFM_ARCHIVE_CANCEL_MODE");
+  fprintf(stderr,"ARCHIVE_COPY_CANCEL PASS exact clean/partial/late task states, undo receipt, inactive destination invalidation, no Pause\n");return 0;
+ }
+ int archivePartialFixture(){
+  const auto root=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath();
+  const auto fixture=QDir(qEnvironmentVariable("MYFM_ARCHIVE_PARTIAL_FIXTURE")).canonicalPath();
+  if(root.isEmpty()||fixture.isEmpty()||!fixture.startsWith(root+"/.tmp/")||
+     QCoreApplication::arguments().value(1)!=fixture)return 433;
+  const auto source=QDir(fixture).filePath("partial.zip"),other=QDir(fixture).filePath("other");
+  const auto published=QDir(fixture).filePath("published.txt");
+  auto until=[&](auto predicate){QElapsedTimer elapsed;elapsed.start();while(!predicate()&&elapsed.elapsed()<6000){QEventLoop wait;QTimer::singleShot(10,&wait,&QEventLoop::quit);wait.exec();}return predicate();};
+  if(!until([&]{return path==fixture&&stableRows()&&directoryCache.contains(fixture);})||
+     !QFileInfo(source).isFile()||QFileInfo::exists(published))return 434;
+  navigate(other);
+  if(!until([&]{return path==other&&stableRows();})||!directoryCache.contains(fixture))return 435;
+  // Isolate the operation's own reconciliation from independent filesystem
+  // watcher invalidation. No directory is replaced; only contents change.
+  watcher.blockSignals(true);
+  const auto expected=trashActionIdentity(source);if(expected.isEmpty())return 436;
+  extractArchive(archiveRoot(source),true,false,expected);
+  if(!operationTasks.active()||!until([&]{return !operationTasks.active();}))return 437;
+  const auto rows=operationTasks.rows();
+  if(rows.isEmpty()||rows.last().title!="Extract archive"||
+     rows.last().state!=OperationTasks::State::Failed||!rows.last().error.contains("could not trash source")||
+     !QFileInfo(source).isFile()||!QFileInfo(published).isFile()||directoryCache.contains(fixture))return 438;
+  watcher.blockSignals(false);
+  navigate(fixture);
+  if(!until([&]{return path==fixture&&stableRows()&&model.match(model.index(0,0),Qt::DisplayRole,QStringLiteral("published.txt"),1,Qt::MatchExactly).size()==1;}))return 439;
+  fprintf(stderr,"ARCHIVE_PARTIAL_RECONCILE PASS committed destination, failed Trash, retained source, invalidated inactive directory, fresh listing\n");return 0;
  }
  int mtpRwFixture(){
   const auto root=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath();
@@ -3250,7 +3693,12 @@ public:
   QApplication::clipboard()->clear();if(compatiblePaste(path,QApplication::clipboard()->mimeData()))return 325;
   if(!select({"alpha.txt"}))return 326;operation("copy");
   if(!until([&]{return !mtpBusy&&!ownedMtpClipboard.isEmpty();})||!go(local)||!compatiblePaste(path,QApplication::clipboard()->mimeData()))return 327;
-  operation("paste");if(!until([&]{return !mtpBusy&&bytes("alpha.txt")=="alpha";}))return 328;
+  operation("paste");
+  if(qEnvironmentVariableIsSet("MYFM_MTP_REGULAR_STAGE_CHANGE")){
+   if(!until([&]{return !mtpBusy&&status->text().contains("staging changed");})||QFileInfo::exists(QDir(local).filePath("alpha.txt")))return 328;
+   return 0; // exact terminal error; outer fixture verifies both preserved paths
+  }
+  if(!until([&]{return !mtpBusy&&bytes("alpha.txt")=="alpha";}))return 328;
   if(!go(folder)||mtp->token()!=session||!select({"move.txt"}))return 329;
   operation("cut");if(!until([&]{return !mtpBusy&&clipboardMoving(QApplication::clipboard()->mimeData());})||!go(local))return 330;
   {QTimer answer;approve(answer,"Move from device");operation("paste");if(!until([&]{return !mtpBusy&&bytes("move.txt")=="move";}))return 331;}
@@ -3270,6 +3718,63 @@ public:
   fprintf(stderr,"MYFM_MTP_RW_UI_OK receipt=%s\n",bad?"refused":"verified");return 0;
  }
 
+ int mtpCutRetentionFixture(){
+  const auto root=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath();
+  const auto scratch=QDir(qEnvironmentVariable("MYFM_MTP_RW_TEST_DIR")).canonicalPath();
+  const auto mode=qEnvironmentVariable("MYFM_MTP_CUT_RETENTION_MODE");
+  if(root.isEmpty()||scratch.isEmpty()||!scratch.startsWith(root+"/")||
+     QFileInfo(core).canonicalFilePath()!=root+"/target/release/myfm-core"||
+     QCoreApplication::arguments().value(1)!="mtp:/99/1"||
+     !QStringList{"clean","partial","uncertain","lost","replacement"}.contains(mode))return 465;
+  const auto local=QDir(scratch).filePath("download");
+  auto until=[&](auto predicate){QElapsedTimer elapsed;elapsed.start();while(!predicate()&&elapsed.elapsed()<7000){QEventLoop wait;QTimer::singleShot(10,&wait,&QEventLoop::quit);wait.exec();}return predicate();};
+  auto find=[&](const QString&name){auto rows=model.match(model.index(0,0),Qt::DisplayRole,name,1,Qt::MatchExactly);return rows.isEmpty()?QModelIndex():rows.first();};
+  const QString mount="mtp:/99/1",storage=mount+"/3",folder=storage+"/4";
+  auto at=[&](const QString&uri){return path==uri&&stableRows()&&!mtpBusy&&(!uri.startsWith("mtp:/")||mtpListed());};
+  if(!until([&]{return at(mount)&&find("Storage").isValid();}))return 466;
+  activate(find("Storage"));if(!until([&]{return at(storage)&&find("Owned").isValid();}))return 467;
+  activate(find("Owned"));if(!until([&]{return at(folder)&&find("tail.txt").isValid();}))return 468;
+  const auto token=mtp->token();QApplication::clipboard()->clear();grid->selectionModel()->clearSelection();
+  for(const auto&name:QStringList{"alpha.txt","move.txt","tail.txt"}){
+   const auto i=find(name);if(!i.isValid())return 469;grid->selectionModel()->select(i,QItemSelectionModel::Select);
+  }
+  operation("cut");
+  if(!until([&]{return !mtpBusy&&!ownedMtpClipboard.isEmpty();}))return 470;
+  const auto original=ownedMtpClipboard;
+  const auto rows=admittedMtpPayload(original)["rows"].toArray();if(rows.size()!=3)return 471;
+  navigate(local,true,true);if(!until([&]{return at(local)&&compatiblePaste(path,QApplication::clipboard()->mimeData());}))return 472;
+  QTimer answer;answer.setInterval(10);connect(&answer,&QTimer::timeout,this,[]{if(auto*d=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());d&&d->windowTitle()=="Move from device")if(auto*b=d->button(QMessageBox::Yes))b->click();});
+  answer.start();operation("paste");answer.stop();if(!mtpBusy||!mtpTaskId)return 473;
+  const auto task=mtpTaskId;
+  if(mode=="clean"||mode=="partial"||mode=="replacement"){
+   const auto ready=QDir(scratch).filePath("cut-ready"),release=QDir(scratch).filePath("cut-release");
+   if(!until([&]{return QFileInfo::exists(ready)&&mtpBusy;}))return 474;
+   if(mode=="replacement")QApplication::clipboard()->setText(QStringLiteral("new independent clipboard"));
+   operationTasks.cancel(task);QFile f(release);if(!f.open(QIODevice::WriteOnly|QIODevice::NewOnly))return 475;f.close();
+  }
+  if(!until([&]{return !mtpBusy&&!operationTasks.active();}))return 476;
+  const auto*done=operationTasks.row(task);if(!done)return 477;
+  const auto*m=QApplication::clipboard()->mimeData();
+  const bool unknown=mode=="uncertain"||mode=="lost";
+  if(unknown){if(done->state!=OperationTasks::State::Failed||!done->error.contains("current source removal unconfirmed")||done->done!=0)return 478;}
+  else if(done->state!=OperationTasks::State::Cancelled||done->done!=(mode=="partial"?1:0))return 479;
+  if(mode=="lost"){
+   if(!until([&]{return ownedMtpClipboard.isEmpty()&&mtp->token().isEmpty();}))return 480;
+  }else if(mode=="replacement"){
+   if(!m||m->text()!="new independent clipboard"||m->hasFormat(mtpClipboardMime)||!ownedMtpClipboard.isEmpty())return 481;
+  }else {
+   const auto suffix=admittedMtpPayload(ownedMtpClipboard)["rows"].toArray();
+   QJsonArray expected;for(qsizetype i=mode=="clean"?0:1;i<rows.size();++i)expected.append(rows.at(i));
+   if(mtp->token()!=token||suffix!=expected||!m||m->data(mtpClipboardMime)!=ownedMtpClipboard||!clipboardMoving(m))return 482;
+   if(mode=="clean"&&ownedMtpClipboard!=original)return 483;
+  }
+  const auto retired=mode=="replacement"?rows.size():(mode=="partial"||mode=="uncertain"?1:0);
+  if(retired&&!until([&]{for(qsizetype i=0;i<retired;++i)if(!QFileInfo::exists(QDir(scratch).filePath("cut-unpin-"+rows.at(i).toObject()["ticket"].toString())))return false;return true;}))return 486;
+  const auto count=mode=="partial"?2:1;
+  for(int i=0;i<count;++i){const auto name=rows.at(i).toObject()["name"].toString();if(!QFileInfo(QDir(local).filePath(name)).isFile())return 484;}
+  for(int i=count;i<rows.size();++i){const auto name=rows.at(i).toObject()["name"].toString();if(QFileInfo::exists(QDir(local).filePath(name)))return 485;}
+  fprintf(stderr,"MTP_CUT_RETENTION PASS %s\n",qPrintable(mode));return 0;
+ }
  int mtpClipboardRoutingFixture(){
   const auto root=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath();
   const auto scratch=QDir(qEnvironmentVariable("MYFM_MTP_RW_TEST_DIR")).canonicalPath();
@@ -3475,6 +3980,61 @@ public:
   for(int i=0;i<model.rowCount();++i){auto index=model.index(i,0);if(index.data().toString()=="example.txt"||index.data().toString()=="second.txt")selection->select(index,QItemSelectionModel::Select|QItemSelectionModel::Rows);}
   bulkRename(program);
  }
+ // Private fixture: real native close/dialog routes with synthetic registry
+ // admissions only. Never launches a file mutation or administrator helper.
+ int closePendingFixture(){
+  if(!isVisible()||tabStates.size()!=1||operationTasks.active())return 1;
+  resize(1100,720);QApplication::processEvents();
+  auto*keepAction=findChild<QAction*>("keepWindowOpenAction");
+  auto*keepButton=keepAction&&navigationToolbar?qobject_cast<QToolButton*>(navigationToolbar->widgetForAction(keepAction)):nullptr;
+  if(!keepAction||!keepButton||keepAction->isVisible()||keepButton->isVisible())return 11;
+  bool seen=false,correct=false;quint64 added=0;
+  auto choose=[&](bool finish,int count,bool admitNew=false){
+   seen=correct=false;
+   QTimer::singleShot(0,this,[&,finish,count,admitNew]{
+    auto*box=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+    if(!box||box->objectName()!=QStringLiteral("closePendingOperationsDialog")){return;}
+    seen=true;
+    auto*keep=box->findChild<QPushButton*>("keepOperationsOpen");
+    auto*later=box->findChild<QPushButton*>("closeAfterOperations");
+    correct=keep&&later&&box->defaultButton()==keep&&box->escapeButton()==keep&&box->text().startsWith(QString::number(count)+" ");
+    if(!correct){box->reject();return;}
+    if(admitNew)added=operationTasks.begin(operationTitle("folder-color"));
+    (finish?later:keep)->click();
+   });
+  };
+  if(operationTitle("properties-change").isEmpty()||operationTitle("folder-color").isEmpty())return 10;
+  auto first=operationTasks.begin(operationTitle("properties-change"));
+  choose(false,1);
+  if(close()||!seen||!correct||!isVisible()||closeAfterOperations||operationTasks.activeCount()!=1)return 2;
+  // Explicit menu/shortcut authority uses the same guarded close event.
+  auto*quit=findChild<QAction*>("closeWindowAction");if(!quit)return 3;
+  choose(true,1,true);quit->trigger();
+  if(!seen||!correct||!added||!isVisible()||closeAfterOperations||operationTasks.activeCount()!=2)return 4;
+  operationTasks.finish(first,true);operationTasks.finish(added,true);
+  QApplication::processEvents();if(!isVisible()||shuttingDown)return 5;
+  auto canStay=operationTasks.begin("Synthetic copy after consent");
+  choose(true,1);if(close()||!seen||!correct||!closeAfterOperations||!isVisible())return 12;
+  QApplication::processEvents();
+  if(!keepAction->isVisible()||!keepButton->isVisible()||!keepButton->text().contains(tr("Keep open")))return 13;
+  keepButton->click(); // actual discoverable toolbar action; no task cancellation
+  if(closeAfterOperations||keepAction->isVisible()||operationTasks.activeCount()!=1)return 14;
+  operationTasks.finish(canStay,true);QApplication::processEvents();
+  if(!isVisible()||shuttingDown||keepButton->isVisible())return 15;
+  auto before=operationTasks.begin("Synthetic move");
+  choose(true,1);if(close()||!seen||!correct||!closeAfterOperations||!isVisible()||!keepAction->isVisible())return 6;
+  operationTasks.finish(before,true);
+  // A new admission before the deferred close executes cancels consent.
+  auto next=operationTasks.begin("Synthetic delete");QApplication::processEvents();
+  if(!isVisible()||shuttingDown||closeAfterOperations||keepAction->isVisible()||operationTasks.activeCount()!=1)return 7;
+  choose(true,1);closeTab(activeTab);
+  if(!seen||!correct||!closeAfterOperations||!isVisible())return 8;
+  operationTasks.finish(next,false,"Synthetic terminal failure");
+  QApplication::processEvents();
+  if(isVisible()||!shuttingDown||operationTasks.active()||keepAction->isVisible())return 9;
+  fprintf(stderr,"MYFM_CLOSE_PENDING_TASKS_PASS keep_open menu_new_admission visible_cancel deferred_race last_tab_terminal_close\n");
+  return 0;
+ }
  void openDialogSizeFixtures(){if(!path.startsWith('/')||model.rowCount()<2)return;searchFiles();auto*selection=grid->selectionModel();selection->clearSelection();selection->select(model.index(0,0),QItemSelectionModel::Select|QItemSelectionModel::Rows);selection->select(model.index(1,0),QItemSelectionModel::Select|QItemSelectionModel::Rows);bulkRename();}
  void openUsage(QString p={},bool partitionOnly=false,bool replaceEmpty=false){if(shuttingDown)return;if(!replaceEmpty)saveTab();auto*panel=new UsagePanel(usageSession,views);panel->setWindowExposed(visualExposed);panel->setPartitionOnly(partitionOnly);panel->navigateRequested=[this,panel](QString target){if(activeUsage()==panel)navigate(target);};panel->locationResolved=[this,panel](QString previous,QString resolved){if(shuttingDown)return;if(activeUsage()==panel&&path==previous){path=resolved;pending=resolved;if(pos>=0&&pos<history.size()&&history[pos]==previous)history[pos]=resolved;updateLocation(resolved);updateUsageTab();}else for(auto&t:tabStates)if(t.usage==panel&&t.path==previous){t.path=resolved;if(t.pos>=0&&t.pos<t.history.size()&&t.history[t.pos]==previous)t.history[t.pos]=resolved;break;}};panel->chooseRequested=[this,panel]{if(activeUsage()!=panel)return;auto picked=chooseLocalDirectory(this,"Choose Folder for Disk Usage",path.isEmpty()?QDir::homePath():path);if(!picked.isEmpty()&&activeUsage()==panel)navigate(picked);};panel->deleteRequested=[this](QStringList paths,bool permanent){deleteUsage(std::move(paths),permanent);};panel->openFileTabRequested=[this](QString target){addTab(target);};views->addWidget(panel);QSignalBlocker block(tabs);if(replaceEmpty&&tabStates.size()==1&&path.isEmpty()){tabs->removeTab(0);tabStates.clear();}TabState state;state.usage=panel;state.path=p;if(!p.isEmpty()){state.history={p};state.pos=0;}tabStates.append(state);activeTab=tabs->addTab(themed("view-statistics"),"Disk Usage");tabs->setCurrentIndex(activeTab);history=state.history;pos=state.pos;restoringTab=false;path.clear();pending.clear();if(p.isEmpty())showEmptyUsage(panel);else navigateUsage(p,false,false);}
  // Logical retirement precedes QWidget/QObject child destruction. Qt's
@@ -3482,7 +4042,7 @@ public:
  // process, even after the sidebar and C++ member state have been destroyed.
  void retire(){
   cancelArchiveDrag();
-  if(shuttingDown)return;nativeDestinationGesture=false;clearDestinationDropFeedback();shuttingDown=true;operationTasks.shutdown();QApplication::clipboard()->disconnect(this);for(auto&t:tabStates)if(t.usage)t.usage->retire();if(usageSession)usageSession->retire();if(mtp)mtp->retire();++generation;++trashIconGeneration;model.retire();if(gridDelegate)gridDelegate->retire();if(list)static_cast<TrashDelegate*>(list->itemDelegate())->retire();
+  if(shuttingDown)return;setCloseAfterOperations(false);nativeDestinationGesture=false;clearDestinationDropFeedback();shuttingDown=true;operationTasks.shutdown();QApplication::clipboard()->disconnect(this);for(auto&t:tabStates)if(t.usage)t.usage->retire();if(usageSession)usageSession->retire();if(mtp)mtp->retire();++generation;++trashIconGeneration;model.retire();if(gridDelegate)gridDelegate->retire();if(list)static_cast<TrashDelegate*>(list->itemDelegate())->retire();
   for(auto*t:{&sessionTimer,&gestureTimer,&gridLayoutTimer,&themeDelay,&debounce,&deviceDelay,&usageDelay,&trashIconDelay})t->stop();
   for(auto*t:findChildren<QTimer*>())t->stop();watcher.blockSignals(true);trashWatcher.blockSignals(true);themeWatcher.blockSignals(true);
   const auto children=findChildren<QProcess*>();
@@ -3493,7 +4053,14 @@ public:
   scan=nullptr;deviceMonitor=nullptr;
  }
  ~Window()override{retire();}
- Window(){connect(QApplication::clipboard(),&QClipboard::dataChanged,this,[this]{++clipboardGeneration;syncMtpClipboard();});gridLayoutTimer.setSingleShot(true);gridLayoutTimer.setTimerType(Qt::PreciseTimer);connect(&gridLayoutTimer,&QTimer::timeout,this,[this]{if(shuttingDown||!grid||!visualExposed||!grid->isVisible())return;layoutDirty=false;const bool force=std::exchange(gridLayoutForce,false);if(gridDelegate->admitLayout(grid,force))grid->doItemsLayout();});trashPath="trash:/";core=QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("../lib/myfm/myfm-core");if(!QFileInfo::exists(core))core=QCoreApplication::applicationDirPath()+"/../target/release/myfm-core";usageSession=new UsageSession(core,this);mtp=new MtpSession(core,this);mtp->operationTasks=&operationTasks;mtp->sessionLost=[this](QString mount){if(shuttingDown)return;invalidateMtpClipboard();mtpListingToken.clear();mtpListingPath.clear();for(auto&t:tabStates)if(t.mtpNav&&MtpSession::endpoint(t.mtpNav->uri)==mount){t.mtpNav->loading=false;t.mtpNav->presented=false;t.mtpNav->error="MTP session ended — refresh to reconnect";t.mtpNav->finalData.clear();t.mtpNav->batches.clear();t.mtpNav->previewBytes=0;}if(MtpSession::endpoint(path)==mount){++generation;model.clear();model.setMutationAllowed(false);status->setText("MTP session ended — refresh to reconnect");}};mtp->sessionClosed=[this]{if(!shuttingDown){invalidateMtpClipboard();devices();}};setWindowTitle("myfm");resize(1150,700);{QSettings settings("ItsMeSamey","myfm");restoreGeometry(settings.value("geometry").toByteArray());storedSession=readStoredSession(settings);}sessionTimer.setSingleShot(true);sessionTimer.setInterval(400);connect(&sessionTimer,&QTimer::timeout,this,[this]{persistSession();});gestureTimer.setSingleShot(true);gestureTimer.setInterval(400);connect(&gestureTimer,&QTimer::timeout,this,[this]{flushGestureSettings();});auto*toolbar=addToolBar("Navigation");navigationToolbar=toolbar;toolbar->setObjectName("navigationToolbar");refreshNavigationChrome();toolbar->installEventFilter(this);toolbar->setMovable(false);auto action=[&](QString label,QKeySequence key,auto fn){auto*a=toolbar->addAction(label);a->setShortcut(key);connect(a,&QAction::triggered,this,fn);return a;};backAction=action("Back",QKeySequence("Alt+Left"),[this]{if(pos>0)navigate(history[pos-1],false,false,pos-1);});forwardAction=action("Forward",QKeySequence("Alt+Right"),[this]{if(pos+1<history.size())navigate(history[pos+1],false,false,pos+1);});liveActionIcon(backAction,"go-previous",QStyle::SP_ArrowLeft);liveActionIcon(forwardAction,"go-next",QStyle::SP_ArrowRight);auto*up=action("Up",QKeySequence("Alt+Up"),[this]{if(activeUsage()&&path.isEmpty())return;if(path==trashPath)navigate(QDir::homePath());else if(trashBrowsePath(path))navigate(trashBrowseParent(path));else if(archivePath(path)){auto parent=archiveParent(path);if(parent==QFileInfo(archiveOuter(path)).absolutePath())parent=archiveOrigins.value(archiveOuter(path),parent);navigate(parent);}else if(path.startsWith("mtp:/")){auto p=path.lastIndexOf('/');if(path.count('/')>2)navigate(path.left(p));else navigate(QDir::homePath());}else navigate(QDir(path).absoluteFilePath(".."));});liveActionIcon(up,"go-up",QStyle::SP_ArrowUp);auto*enter=new QAction(this);enter->setShortcuts({QKeySequence(Qt::Key_Return),QKeySequence(Qt::Key_Enter),QKeySequence(QKeyCombination(Qt::KeypadModifier,Qt::Key_Enter))});enter->setShortcutContext(Qt::WidgetShortcut);connect(enter,&QAction::triggered,this,[this]{if(view&&view->currentIndex().isValid())activate(view->currentIndex());});auto*reload=action("Refresh",QKeySequence::Refresh,[this]{refresh();devices();});liveActionIcon(reload,"view-refresh",QStyle::SP_BrowserReload);toolbar->setToolButtonStyle(Qt::ToolButtonIconOnly);location=new QStackedWidget;location->setObjectName("locationStack");location->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);address=new QLineEdit;address->setObjectName("locationEditor");address->installEventFilter(this);crumbs=new QWidget;crumbs->setObjectName("breadcrumbs");crumbs->installEventFilter(this);crumbLayout=new QHBoxLayout(crumbs);crumbLayout->setContentsMargins(4,0,4,0);crumbLayout->setSpacing(0);location->addWidget(crumbs);location->addWidget(address);toolbar->addWidget(location);auto*editLocation=new QAction(this);editLocation->setShortcut(QKeySequence("Ctrl+L"));addAction(editLocation);connect(editLocation,&QAction::triggered,this,[this]{this->editLocation();});connect(address,&QLineEdit::returnPressed,this,[this]{auto p=address->text();if(p.isEmpty())return;address->setText(locationDisplay(path));location->setCurrentWidget(crumbs);if(view)view->setFocus();openLocation(p);});emptyTrashAction=action("Empty Trash",QKeySequence(),[this]{if(path==trashPath&&trashFull)operation("empty");});emptyTrashAction->setObjectName("emptyTrashAction");liveActionIcon(emptyTrashAction,"user-trash",QStyle::SP_TrashIcon);emptyTrashAction->setVisible(false);emptyTrashAction->setEnabled(false);
+ Window(){connect(QApplication::clipboard(),&QClipboard::dataChanged,this,[this]{++clipboardGeneration;syncMtpClipboard();});gridLayoutTimer.setSingleShot(true);gridLayoutTimer.setTimerType(Qt::PreciseTimer);connect(&gridLayoutTimer,&QTimer::timeout,this,[this]{if(shuttingDown||!grid||!visualExposed||!grid->isVisible())return;layoutDirty=false;const bool force=std::exchange(gridLayoutForce,false);if(gridDelegate->admitLayout(grid,force))grid->doItemsLayout();});trashPath="trash:/";core=QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("../lib/myfm/myfm-core");if(!QFileInfo::exists(core))core=QCoreApplication::applicationDirPath()+"/../target/release/myfm-core";usageSession=new UsageSession(core,this);mtp=new MtpSession(core,this);mtp->operationTasks=&operationTasks;mtp->sessionLost=[this](QString mount){if(shuttingDown)return;invalidateMtpClipboard();mtpListingToken.clear();mtpListingPath.clear();for(auto&t:tabStates)if(t.mtpNav&&MtpSession::endpoint(t.mtpNav->uri)==mount){t.mtpNav->loading=false;t.mtpNav->presented=false;t.mtpNav->error="MTP session ended — refresh to reconnect";t.mtpNav->finalData.clear();t.mtpNav->batches.clear();t.mtpNav->previewBytes=0;}if(MtpSession::endpoint(path)==mount){
+   if(!pending.isEmpty()&&MtpSession::endpoint(pending)!=mount){
+    // path is the last committed location while another route loads.
+    // The old worker cannot invalidate that route's generation/model.
+    // If the new route fails, its old MTP fallback is not actionable.
+    unavailableDirectory=path;if(deferredDirectory==path)deferredDirectory.clear();
+   }else{++generation;model.clear();model.setMutationAllowed(false);status->setText("MTP session ended — refresh to reconnect");}
+  }};mtp->sessionClosed=[this]{if(!shuttingDown)completeMtpReadRetry();};setWindowTitle("myfm");resize(1150,700);{QSettings settings("ItsMeSamey","myfm");restoreGeometry(settings.value("geometry").toByteArray());storedSession=readStoredSession(settings);}sessionTimer.setSingleShot(true);sessionTimer.setInterval(400);connect(&sessionTimer,&QTimer::timeout,this,[this]{persistSession();});gestureTimer.setSingleShot(true);gestureTimer.setInterval(400);connect(&gestureTimer,&QTimer::timeout,this,[this]{flushGestureSettings();});auto*toolbar=addToolBar("Navigation");navigationToolbar=toolbar;toolbar->setObjectName("navigationToolbar");refreshNavigationChrome();toolbar->installEventFilter(this);toolbar->setMovable(false);auto action=[&](QString label,QKeySequence key,auto fn){auto*a=toolbar->addAction(label);a->setShortcut(key);connect(a,&QAction::triggered,this,fn);return a;};backAction=action("Back",QKeySequence("Alt+Left"),[this]{if(pos>0)navigate(history[pos-1],false,false,pos-1);});forwardAction=action("Forward",QKeySequence("Alt+Right"),[this]{if(pos+1<history.size())navigate(history[pos+1],false,false,pos+1);});liveActionIcon(backAction,"go-previous",QStyle::SP_ArrowLeft);liveActionIcon(forwardAction,"go-next",QStyle::SP_ArrowRight);auto*up=action("Up",QKeySequence("Alt+Up"),[this]{if(activeUsage()&&path.isEmpty())return;if(path==trashPath)navigate(QDir::homePath());else if(trashBrowsePath(path))navigate(trashBrowseParent(path));else if(archivePath(path)){auto parent=archiveParent(path);if(parent==QFileInfo(archiveOuter(path)).absolutePath())parent=archiveOrigins.value(archiveOuter(path),parent);navigate(parent);}else if(path.startsWith("mtp:/")){auto p=path.lastIndexOf('/');if(path.count('/')>2)navigate(path.left(p));else navigate(QDir::homePath());}else navigate(QDir(path).absoluteFilePath(".."));});liveActionIcon(up,"go-up",QStyle::SP_ArrowUp);auto*enter=new QAction(this);enter->setShortcuts({QKeySequence(Qt::Key_Return),QKeySequence(Qt::Key_Enter),QKeySequence(QKeyCombination(Qt::KeypadModifier,Qt::Key_Enter))});enter->setShortcutContext(Qt::WidgetShortcut);connect(enter,&QAction::triggered,this,[this]{if(view&&view->currentIndex().isValid())activate(view->currentIndex());});auto*reload=action("Refresh",QKeySequence::Refresh,[this]{refresh(true);if(!mtp||!mtp->stoppingReadListing())devices();});liveActionIcon(reload,"view-refresh",QStyle::SP_BrowserReload);toolbar->setToolButtonStyle(Qt::ToolButtonIconOnly);location=new QStackedWidget;location->setObjectName("locationStack");location->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);address=new QLineEdit;address->setObjectName("locationEditor");address->installEventFilter(this);crumbs=new QWidget;crumbs->setObjectName("breadcrumbs");crumbs->installEventFilter(this);crumbLayout=new QHBoxLayout(crumbs);crumbLayout->setContentsMargins(4,0,4,0);crumbLayout->setSpacing(0);location->addWidget(crumbs);location->addWidget(address);toolbar->addWidget(location);auto*editLocation=new QAction(this);editLocation->setShortcut(QKeySequence("Ctrl+L"));addAction(editLocation);connect(editLocation,&QAction::triggered,this,[this]{this->editLocation();});connect(address,&QLineEdit::returnPressed,this,[this]{auto p=address->text();if(p.isEmpty())return;address->setText(locationDisplay(path));location->setCurrentWidget(crumbs);if(view)view->setFocus();openLocation(p);});emptyTrashAction=action("Empty Trash",QKeySequence(),[this]{if(path==trashPath&&trashFull)operation("empty");});emptyTrashAction->setObjectName("emptyTrashAction");liveActionIcon(emptyTrashAction,"user-trash",QStyle::SP_TrashIcon);emptyTrashAction->setVisible(false);emptyTrashAction->setEnabled(false);
  auto*find=action("Search",QKeySequence("Ctrl+F"),[this]{searchFiles();});find->setObjectName("searchAction");liveActionIcon(find,"edit-find");addAction(find);
  diskUsageAction=action("Live Disk Usage",QKeySequence("Ctrl+Shift+U"),[this]{if(activeUsage())addTab(path);else openUsage(path.startsWith('/')?path:QString());});diskUsageAction->setObjectName("diskUsageAction");refreshUsageTool();addAction(diskUsageAction);auto*h=new QAction("Show Hidden Files",this);liveActionIcon(h,"view-hidden-files");hiddenAction=h;h->setObjectName("hiddenAction");h->setShortcut(QKeySequence("Ctrl+H"));addAction(h);connect(h,&QAction::toggled,this,[this,h](bool checked){if(activeUsage()){QSignalBlocker block(h);h->setChecked(!checked);return;}model.showHidden(checked);QSettings settings("ItsMeSamey","myfm");settings.setValue("showHidden",checked);});h->setCheckable(true);{QSettings settings("ItsMeSamey","myfm");bool hidden=settings.value("showHidden",false).toBool();h->setChecked(hidden);model.showHidden(hidden);model.sort(qBound(0,settings.value("sortColumn",0).toInt(),2),settings.value("sortOrder",0).toInt()==1?Qt::DescendingOrder:Qt::AscendingOrder);}
  auto*central=new QWidget;auto*layout=new QVBoxLayout(central);layout->setContentsMargins(0,0,0,0);layout->setSpacing(0);auto*tabRow=new QWidget;tabStrip=tabRow;tabRow->setObjectName("tabStrip");auto*tabLayout=new QHBoxLayout(tabRow);tabLayout->setContentsMargins(0,0,0,0);tabLayout->setSpacing(2);tabs=new CompactTabs;tabs->setObjectName("documentTabs");tabs->setTabsClosable(false);tabs->setAcceptDrops(true);tabs->installEventFilter(this);static_cast<CompactTabs*>(tabs)->setMetrics(chromeNormal);tabs->setExpanding(false);tabs->setMovable(true);connect(tabs,&QTabBar::tabMoved,this,[this](int from,int to){tabStates.move(from,to);if(activeTab==from)activeTab=to;else if(from<activeTab&&to>=activeTab)--activeTab;else if(from>activeTab&&to<=activeTab)++activeTab;sessionTimer.start();});tabs->setDocumentMode(true);tabs->setUsesScrollButtons(true);tabs->setElideMode(Qt::ElideRight);tabs->addTab(themed("folder"),"Home");tabStates.append(TabState{});tabLayout->addWidget(tabs,1);auto*plus=new QToolButton;newTabButton=plus;plus->setObjectName("newTabButton");plus->setIcon(themed("list-add"));plus->setToolTip("New tab (Ctrl+T)");plus->setAccessibleName("New tab");plus->setStyleSheet("QToolButton{padding:0;}");plus->setFixedSize(chromeNormal.tabHeight-2,chromeNormal.tabHeight-2);plus->setIconSize(QSize(chromeNormal.tabIcon,chromeNormal.tabIcon));tabLayout->addWidget(plus);tabRow->setFixedHeight(chromeNormal.tabHeight+1);connect(plus,&QToolButton::clicked,this,[this]{addTab(path);});connect(tabs,&QTabBar::currentChanged,this,[this](int i){switchTab(i);});connect(tabs,&QTabBar::tabCloseRequested,this,[this](int i){closeTab(i);});auto*newTab=new QAction(this);newTab->setShortcut(QKeySequence("Ctrl+T"));addAction(newTab);connect(newTab,&QAction::triggered,this,[this]{addTab(path);});for(int direction:{-1,1}){auto*a=new QAction(this);a->setShortcut(QKeySequence(direction==1?"Ctrl+Tab":"Ctrl+Shift+Tab"));addAction(a);connect(a,&QAction::triggered,this,[this,direction]{tabs->setCurrentIndex((tabs->currentIndex()+direction+tabs->count())%tabs->count());});}auto*close=new QAction(this);close->setShortcut(QKeySequence("Ctrl+W"));addAction(close);connect(close,&QAction::triggered,this,[this]{closeTab(activeTab);});auto*split=new PlacesSplitter;layout->addWidget(split,1);setCentralWidget(central);side=new QTreeWidget;ThinScrollStyle::install(side,QPalette::Window);side->setHeaderHidden(true);side->setObjectName("placesSidebar");refreshNavigationChrome();side->setRootIsDecorated(false);side->setUniformRowHeights(false);side->setIndentation(0);side->setItemsExpandable(false);side->setExpandsOnDoubleClick(false);side->setMouseTracking(true);side->setAcceptDrops(true);side->viewport()->setAcceptDrops(true);side->viewport()->installEventFilter(this);side->installEventFilter(this);side->setMinimumWidth(PlacesSplitter::sideMinimum);sidebarDelegate=new DeviceDelegate(side);side->setItemDelegate(sidebarDelegate);side->setIconSize(QSize(chromeNormal.sideIcon,chromeNormal.sideIcon));split->addWidget(side);auto*places=new QTreeWidgetItem(side,{"Places"});places->setFlags(Qt::ItemIsEnabled);auto font=places->font(0);font.setBold(true);places->setFont(0,font);struct Place{QString label,path,icon;};QList<Place> standard{{"Home",QDir::homePath(),"go-home"},{"Desktop",QStandardPaths::writableLocation(QStandardPaths::DesktopLocation),"user-desktop"},{"Documents",QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation),"folder-documents"},{"Downloads",QStandardPaths::writableLocation(QStandardPaths::DownloadLocation),"folder-download"},{"Music",QStandardPaths::writableLocation(QStandardPaths::MusicLocation),"folder-music"},{"Pictures",QStandardPaths::writableLocation(QStandardPaths::PicturesLocation),"folder-pictures"},{"Videos",QStandardPaths::writableLocation(QStandardPaths::MoviesLocation),"folder-videos"}};auto*other=new QTreeWidgetItem(side,{"Bookmarks"});other->setFlags(Qt::ItemIsEnabled);other->setFont(0,font);QSet<QString> added;for(auto place:standard){if(place.path.isEmpty()||added.contains(place.path)||(place.path!=trashPath&&!QFileInfo(place.path).isDir()))continue;added.insert(place.path);auto*i=new QTreeWidgetItem(places,{place.label});i->setData(0,Qt::UserRole,place.path);setSidebarIcon(i,place.icon,style()->standardIcon(place.path==trashPath?QStyle::SP_TrashIcon:QStyle::SP_DirIcon));}{QSettings settings("ItsMeSamey","myfm");for(auto p:settings.value("bookmarks").toStringList()){auto*i=new QTreeWidgetItem(other,{QFileInfo(p).fileName()});i->setData(0,Qt::UserRole,p);setSidebarIcon(i,"folder-bookmark");i->setData(0,Qt::UserRole+10,true);}}places->setExpanded(true);other->setExpanded(true);other->setHidden(other->childCount()==0);auto*trashPlace=new QTreeWidgetItem(side,{"Trash"});trashPlace->setData(0,Qt::UserRole,trashPath);setSidebarIcon(trashPlace,"user-trash",style()->standardIcon(QStyle::SP_TrashIcon));auto*deviceRoot=new QTreeWidgetItem(side,{"Devices"});devicesGroup=deviceRoot;deviceRoot->setFlags(Qt::ItemIsEnabled);deviceRoot->setFont(0,font);auto*rootPlace=new QTreeWidgetItem(deviceRoot,{"Root"});rootPlace->setData(0,Qt::UserRole,QStringLiteral("/"));rootPlace->setData(0,Qt::UserRole+2,true);rootPlace->setData(0,Qt::UserRole+13,true);setSidebarIcon(rootPlace,"drive-harddisk-root",style()->standardIcon(QStyle::SP_DriveHDIcon));deviceRoot->setExpanded(true);
@@ -3514,11 +4081,20 @@ public:
  connect(split,&QSplitter::splitterMoved,this,[this,split](int,int){const int width=split->movedWidth();if(width>=PlacesSplitter::sideMinimum&&width!=gestureCurrent.sidebar){gestureCurrent.sidebar=width;queueGestureSettings();}});status=new QLabel(this);status->hide();
  for(auto*v:{static_cast<QAbstractItemView*>(grid),static_cast<QAbstractItemView*>(list)})connect(v,&QAbstractItemView::doubleClicked,this,&Window::activate);connect(side,&QTreeWidget::itemClicked,this,[this](QTreeWidgetItem*i){activateSidebarEntry(i);});side->setContextMenuPolicy(Qt::CustomContextMenu);connect(side,&QWidget::customContextMenuRequested,this,[this](QPoint p){showSidebarMenu(p);});
  operationTaskPanel=new OperationTaskPanel(&operationTasks,toolbar,[](const QString&name,QStyle::StandardPixmap fallback){return menuIcon(name,fallback);},{},this);
+ operationTasks.membershipChanged=[this](bool started){operationMembershipChanged(started);};
+ // A deferred close must be discoverable and reversible without opening
+ // another confirmation, while all normal task controls remain available.
+ keepWindowOpenAction=toolbar->addAction(tr("Closing when tasks finish · Keep open"));
+ keepWindowOpenAction->setObjectName("keepWindowOpenAction");
+ keepWindowOpenAction->setToolTip(tr("Keep this window open. File operations continue normally."));
+ if(auto*button=qobject_cast<QToolButton*>(toolbar->widgetForAction(keepWindowOpenAction)))button->setToolButtonStyle(Qt::ToolButtonTextOnly);
+ keepWindowOpenAction->setVisible(false);
+ connect(keepWindowOpenAction,&QAction::triggered,this,[this]{setCloseAfterOperations(false);});
  auto*menuButton=new QToolButton;navigationMenu=menuButton;menuButton->setObjectName("mainMenuButton");menuButton->setIcon(compactIcon("view-more",compactIcon("overflow-menu",compactIcon("application-menu"))));menuButton->setToolTip("Menu");menuButton->setPopupMode(QToolButton::InstantPopup);auto*menu=new QMenu(menuButton);menu->setObjectName("mainMenu");menuButton->setMenu(menu);toolbar->addWidget(menuButton);updateChromeMetrics();
  auto shortcut=[this](QString key,auto fn){auto*a=new QAction(this);a->setShortcut(QKeySequence(key));addAction(a);connect(a,&QAction::triggered,this,fn);};
  auto*newFolder=menu->addAction("New Folder…");liveActionIcon(newFolder,"folder-new",QStyle::SP_FileDialogNewFolder);newFolder->setShortcut(QKeySequence("Ctrl+Shift+N"));newFolder->setShortcutContext(Qt::WidgetShortcut);connect(newFolder,&QAction::triggered,this,[this]{operation("mkdir");});shortcut("Ctrl+Shift+N",[this]{if(path.startsWith('/')||path.startsWith("mtp:/"))operation("mkdir");});
  auto*undo=menu->addAction("Undo Last Operation");liveActionIcon(undo,"edit-undo",QStyle::SP_ArrowBack);undo->setShortcut(QKeySequence("Ctrl+Z"));undo->setShortcutContext(Qt::WidgetShortcut);connect(undo,&QAction::triggered,this,[this]{undoLast();});shortcut("Ctrl+Z",[this]{undoLast();});
- auto*renameMenu=menu->addAction("Rename…");liveActionIcon(renameMenu,"edit-rename",QStyle::SP_FileIcon);renameMenu->setShortcut(QKeySequence("F2"));renameMenu->setShortcutContext(Qt::WidgetShortcut);connect(renameMenu,&QAction::triggered,this,[this]{operation("rename");});menu->addSeparator();menu->addAction(h);for(auto*a:menu->actions())if(!a->isSeparator())a->setIconVisibleInMenu(true);
+ auto*renameMenu=menu->addAction("Rename…");liveActionIcon(renameMenu,"edit-rename",QStyle::SP_FileIcon);renameMenu->setShortcut(QKeySequence("F2"));renameMenu->setShortcutContext(Qt::WidgetShortcut);connect(renameMenu,&QAction::triggered,this,[this]{operation("rename");});menu->addSeparator();menu->addAction(h);menu->addSeparator();auto*quitWindow=menu->addAction(tr("Close Window"));quitWindow->setObjectName("closeWindowAction");liveActionIcon(quitWindow,"window-close",QStyle::SP_DialogCloseButton);quitWindow->setShortcut(QKeySequence("Ctrl+Q"));quitWindow->setShortcutContext(Qt::WidgetShortcut);connect(quitWindow,&QAction::triggered,this,[this]{this->close();});shortcut("Ctrl+Q",[this]{this->close();});for(auto*a:menu->actions())if(!a->isSeparator())a->setIconVisibleInMenu(true);
  connect(menu,&QMenu::aboutToShow,this,[this,newFolder,undo,renameMenu,h]{const bool fileMode=!activeUsage(),local=path.startsWith('/'),device=mtpValidDestination(path);const bool selected=view&&view->selectionModel()->hasSelection();const bool renameAllowed=selected&&(local||(device&&mtpSelectionRows(true,false).size()==1));newFolder->setVisible(fileMode);newFolder->setEnabled(fileMode&&(local||device)&&!batchActive&&!mtpBusy);undo->setEnabled(!undoMoves.isEmpty()&&!undoBusy&&!batchActive&&!mtpBusy);renameMenu->setVisible(fileMode&&renameAllowed);renameMenu->setEnabled(fileMode&&renameAllowed&&!batchActive&&!mtpBusy);h->setVisible(fileMode);h->setEnabled(fileMode);});
  for(auto x:QList<QPair<QString,QString>>{{"rename","F2"},{"copy","Ctrl+C"},{"cut","Ctrl+X"},{"paste","Ctrl+V"},{"trash","Delete"}})shortcut(x.second,[=,this]{if(x.first=="paste"||(view&&view->selectionModel()->hasSelection()))operation(x.first);});shortcut("Alt+Return",[this]{if(!stableRows()||activeUsage())return;if(path.startsWith('/')){const auto item=selected();showProperties(item.isEmpty()?path:item);}else if(view)showVirtualProperties(view->currentIndex());});shortcut("Shift+Delete",[this]{if(view&&view->selectionModel()->hasSelection()&&(activeUsage()||path==trashPath||path.startsWith('/')||path.startsWith("mtp:/")))operation("delete");});for(auto*v:{static_cast<QAbstractItemView*>(grid),static_cast<QAbstractItemView*>(list)}){v->setContextMenuPolicy(Qt::CustomContextMenu);connect(v,&QWidget::customContextMenuRequested,this,[this,v](QPoint p){contextMenu(v,p);});}debounce.setSingleShot(true);debounce.setInterval(150);connect(&watcher,&QFileSystemWatcher::directoryChanged,this,[this](const QString&p){directoryChanged(p);});trashIconDelay.setSingleShot(true);trashIconDelay.setInterval(200);connect(&trashIconDelay,&QTimer::timeout,this,[this]{updateTrashIcon();});connect(&trashWatcher,&QFileSystemWatcher::directoryChanged,this,[this](QString){queueTrashIcon();if(path==trashPath||trashBrowsePath(path)){if(visualExposed)debounce.start();else markDirectoryDirty();}});connect(&debounce,&QTimer::timeout,this,[this]{refresh();});usageDelay.setSingleShot(true);usageDelay.setInterval(800);connect(&usageDelay,&QTimer::timeout,this,[this]{devices(false);});deviceDelay.setSingleShot(true);deviceDelay.setInterval(350);connect(&deviceDelay,&QTimer::timeout,this,[this]{devices();queueTrashIcon();});auto*udev=new QProcess(this);deviceMonitor=udev;connect(udev,&QProcess::readyReadStandardOutput,this,[this,udev]{udev->readAllStandardOutput();if(visualExposed)deviceDelay.start();else{devicesDirty=true;detectDevicesDirty=true;trashIconDirty=true;}});udev->start("udevadm",{"monitor","--udev","--subsystem-match=block","--subsystem-match=usb"});themeDelay.setSingleShot(true);themeDelay.setInterval(200);watchThemeConfig();connect(&themeWatcher,&QFileSystemWatcher::fileChanged,this,[this]{queueThemeRefresh();});connect(&themeWatcher,&QFileSystemWatcher::directoryChanged,this,[this]{themeDirectoryChanged();});connect(&themeDelay,&QTimer::timeout,this,[this]{refreshTheme();});devices();queueTrashIcon();auto args=QCoreApplication::arguments();if(args.size()>1&&args[1]=="--usage")openUsage(args.value(2),true,true);else if(args.size()>1&&!args[1].startsWith("--"))navigate(args[1]);else{QSettings settings("ItsMeSamey","myfm");int count=settings.beginReadArray("tabs");if(count>0){QSignalBlocker block(tabs);tabs->removeTab(0);tabStates.clear();for(int i=0;i<qMin(count,32);++i){settings.setArrayIndex(i);auto p=settings.value("path",QDir::homePath()).toString();if(trashBrowsePath(p))p=trashPath;if(p.startsWith("mtp:/")||(p.startsWith('/')&&!QFileInfo(p).isDir())||(archivePath(p)&&!QFileInfo(archiveOuter(p)).isFile()))p=QDir::homePath();auto h=settings.value("history",QStringList{p}).toStringList();int cursor=qBound(-1,settings.value("pos",0).toInt(),int(h.size())-1);if(h.value(cursor)!=p){const int found=h.lastIndexOf(p);if(found>=0)cursor=found;else{while(h.size()>cursor+1)h.removeLast();h.append(p);cursor=h.size()-1;}}tabStates.append({p,h,cursor,settings.value("scroll",0).toInt(),settings.value("selected").toString()});tabs->addTab(themed(p==trashPath?"user-trash":"folder"),p==trashPath?"Trash":QFileInfo(p).fileName());}settings.endArray();activeTab=qBound(0,settings.value("activeTab",0).toInt(),int(tabStates.size()-1));tabs->setCurrentIndex(activeTab);auto state=tabStates[activeTab];history=state.history;pos=state.pos;restoringTab=true;navigate(state.path,false);}else{settings.endArray();navigate(QDir::homePath());}}}
 };
@@ -3744,7 +4320,7 @@ if(app.arguments().contains("--rename-ui-test")){
  if(!file.open(QIODevice::WriteOnly|QIODevice::NewOnly))return 13;
  file.write("inline rename acceptance");
 }
-if(app.arguments().contains("--mtp-rw-ui-test")||app.arguments().contains("--mtp-tree-ui-test")||app.arguments().contains("--mtp-nav-ui-test")||app.arguments().contains("--mtp-clipboard-routing-test")||app.arguments().contains("--mtp-fail-nav-ui-test")){
+if(app.arguments().contains("--mtp-rw-ui-test")||app.arguments().contains("--mtp-tree-ui-test")||app.arguments().contains("--mtp-nav-ui-test")||app.arguments().contains("--mtp-clipboard-routing-test")||app.arguments().contains("--mtp-fail-nav-ui-test")||app.arguments().contains("--mtp-cut-retention-ui-test")||app.arguments().contains("--mtp-read-retry-ui-test")){
  const auto root=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath();
  const auto scratch=QDir(qEnvironmentVariable("MYFM_MTP_RW_TEST_DIR")).canonicalPath();
  QFile mock(root+"/target/release/myfm-core");
@@ -3761,7 +4337,10 @@ if(app.arguments().contains("--dnd-points-test")){
     QFileInfo(root+"/lib/myfm/myfm-core").exists()||QFileInfo(mock.fileName()).canonicalFilePath()!=mock.fileName()||
     !mock.open(QIODevice::ReadOnly)||mock.read(2)!="#!"||!QFileInfo(plan["ready"].toString()).absolutePath().startsWith(fixture+"/"))return 91;
 }
+const bool closePendingTest=app.arguments().contains("--close-pending-operations-test");
+if(closePendingTest&&(qEnvironmentVariable("MYFM_PRIVATE_CLOSE_PENDING_TEST")!="1"||app.platformName()!="offscreen"))return 210;
 Window w;
+if(closePendingTest){app.setQuitOnLastWindowClosed(false);w.show();return w.closePendingFixture();}
 if(app.arguments().contains("--external-drag-ui-test")){
  if(qEnvironmentVariable("MYFM_PRIVATE_DRAG_TEST")!="1"||app.platformName()!="xcb")return 87;
  w.setGeometry(0,0,1000,750);
@@ -4318,9 +4897,13 @@ if(app.arguments().contains("--archive-extract-ui-test")){
   if(*step==2&&exists("many/one")&&exists("many/two")&&!exists("many.zip")){app.exit(0);return;}
  });timer->start();
 }
+if(app.arguments().contains("--archive-copy-cancel-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.archiveCopyCancelFixture());});
+if(app.arguments().contains("--archive-partial-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.archivePartialFixture());});
 if(app.arguments().contains("--mtp-fail-nav-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpFailedNavigationFixture());});
 if(app.arguments().contains("--mtp-nav-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpNavigationFixture());});
 if(app.arguments().contains("--mtp-rw-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpRwFixture());});
+if(app.arguments().contains("--mtp-read-retry-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpReadRetryFixture());});
+if(app.arguments().contains("--mtp-cut-retention-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpCutRetentionFixture());});
 if(app.arguments().contains("--mtp-tree-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpTreeUiFixture());});
 if(app.arguments().contains("--mtp-clipboard-routing-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpClipboardRoutingFixture());});
 if(app.arguments().contains("--archive-ui-test")){

@@ -10,8 +10,10 @@ bad_receipt = os.environ.get("MYFM_MTP_RW_TEST_BAD_RECEIPT") == "1"
 tree_mode = os.environ.get("MYFM_MTP_TREE_UI_TEST") == "1"
 tree_fail = os.environ.get("MYFM_MTP_TREE_UI_FAIL") == "1"
 nav_mode = os.environ.get("MYFM_MTP_NAV_TEST") == "1"
+read_retry_mode = os.environ.get("MYFM_MTP_READ_RETRY_MODE", "")
 nav_fail = os.environ.get("MYFM_MTP_NAV_FAIL_TEST", "")
-endpoint = "mtp:/99/2" if nav_fail=="other" and sys.argv[1:]==["mtp-session","mtp:/99/2"] else "mtp:/99/1"
+cut_mode = os.environ.get("MYFM_MTP_CUT_RETENTION_MODE", "")
+endpoint = "mtp:/99/2" if (nav_fail=="other" or read_retry_mode=="other-device") and sys.argv[1:]==["mtp-session","mtp:/99/2"] else "mtp:/99/1"
 writable = endpoint + "/3"
 owned = writable + "/4"
 readonly = endpoint + "/5"
@@ -41,7 +43,73 @@ def rows(entries):
 
 
 args = sys.argv[1:]
+# The private navigation fixture owns device discovery completely. It may
+# deliberately fail lsblk without accessing sysfs or a real device.
+discovery_phase = os.environ.get("MYFM_MTP_NAV_DISCOVERY_PHASE", "")
+if (nav_mode or cut_mode or read_retry_mode) and args == ["devices"]:
+    block_phase = os.environ.get("MYFM_MTP_NAV_BLOCK_PHASE", "")
+    if block_phase:
+        sentinel = {"path":"/dev/myfm-fixture-never-opened","mount":"","label":"Never publish partial block"}
+        if block_phase == "missing":
+            data = [sentinel, {"mount":"","label":"Invalid block"}]
+        elif block_phase == "duplicate":
+            data = [sentinel, dict(sentinel,label="Invalid block")]
+        elif block_phase == "multiparent":
+            base = dict(sentinel,label="Synthetic block sentinel",filesystem="ext4",size=None,
+                        protected=False,removable=True,eject_kind="usb",
+                        eject_target="/dev/myfm-parent-a",eject_ready=True)
+            root = dict(path="/dev/myfm-fixture-root",mount="/",label="Root",filesystem="ext4",protected=True)
+            data = [base, dict(base,protected=True,eject_target="/dev/myfm-parent-b"), root, dict(root)]
+        elif block_phase == "invalid-target":
+            base=dict(sentinel,label="Synthetic block sentinel",eject_kind="usb",
+                      eject_target="/dev/../myfm-invalid-parent",eject_ready=True)
+            data=[base,dict(base,eject_target="/dev/myfm-valid-parent"),
+                  dict(base,path="/dev/myfm-fixture-invalid-kind",label="Invalid removal mechanism",
+                       eject_kind="custom",eject_target="/dev/myfm-valid-parent")]
+        elif block_phase == "older":
+            ready, release = fixture/"old-block-ready", fixture/"old-block-release"
+            with ready.open("x") as marker:
+                marker.write("snapshot already taken")
+            for _ in range(500):
+                if release.exists():
+                    break
+                time.sleep(.01)
+            else:
+                sys.exit(96)
+            data = [dict(sentinel,label="Older block snapshot")]
+        elif block_phase == "newer":
+            data = [dict(sentinel,label="Newer block snapshot")]
+        else:
+            sys.exit(97)
+        audit(op="block-snapshot",phase=block_phase)
+        print(json.dumps(data),flush=True)
+        sys.exit(0)
+    if discovery_phase in ("block-fail", "mtp-fail", "mtp-malformed"):
+        audit(op="block-discovery",phase=discovery_phase,result="failed")
+        print("Synthetic block enumeration failed", file=sys.stderr)
+        sys.exit(94)
+    audit(op="block-discovery",phase=discovery_phase,result="ok")
+    print(json.dumps([{"path":"/dev/myfm-fixture-never-opened","mount":"","label":"Synthetic block sentinel"}]))
+    sys.exit(0)
 if args == ["mtp-detect"]:
+    if nav_mode and discovery_phase:
+        audit(op="independent-mtp-discovery",phase=discovery_phase)
+        if discovery_phase == "mtp-fail":
+            print("Synthetic MTP enumeration failed",file=sys.stderr)
+            sys.exit(95)
+        if discovery_phase == "mtp-malformed":
+            # Valid JSON but invalid/duplicate identity: never publish even
+            # the valid first row or clear the previous MTP snapshot.
+            print(json.dumps([{"label":"Never publish partial snapshot","mount":endpoint},
+                              {"label":"Duplicate mount","mount":endpoint}]))
+            sys.exit(0)
+        if discovery_phase == "block-fail":
+            print(json.dumps([{"label":"Discovered despite block failure","mount":endpoint}]))
+            sys.exit(0)
+        if discovery_phase == "mtp-empty":
+            print("[]")
+            sys.exit(0)
+
     if nav_mode and os.environ.get("MYFM_MTP_NAV_DELAY_PROBE") == "1":
         import signal
         # This copied synthetic worker deliberately ignores cooperative
@@ -75,6 +143,25 @@ if args != ["mtp-session", endpoint]:
     if args and (args[0].startswith("mtp-") or (args[0] == "scan" and len(args) > 1 and args[1].startswith("mtp:/"))):
         audit(op="unexpected-stateless", argv=args)
         sys.exit(91)
+    if read_retry_mode in ("navigate-away","navigate-away-failed") and args==["scan",str(fixture/"download")]:
+        import subprocess
+        audit(op="local-scan-start")
+        # The old read-only worker must actually terminate before the
+        # result for the unrelated local directory is allowed to return.
+        for _ in range(300):
+            if (fixture/"read-stall-terminal").exists():break
+            time.sleep(.01)
+        else:sys.exit(90)
+        time.sleep(.25)
+        if read_retry_mode=="navigate-away-failed":
+            audit(op="local-scan-finished",rc=1)
+            sys.stderr.write("Synthetic local scan failure")
+            sys.exit(1)
+        result=subprocess.run([str(real),*args],capture_output=True,timeout=3)
+        audit(op="local-scan-finished",rc=result.returncode)
+        sys.stdout.buffer.write(result.stdout);sys.stdout.buffer.flush()
+        sys.stderr.buffer.write(result.stderr);sys.stderr.buffer.flush()
+        sys.exit(result.returncode)
     os.execv(real, [str(real), *args])
 
 # The fake worker intentionally enforces its current folder and ticket
@@ -87,6 +174,17 @@ entries = {
     51: ["protected.txt", b"protected", 4|128],
 }
 folder_trees = {43: {}}
+if cut_mode:
+    assert cut_mode in ("clean","partial","uncertain","lost","replacement")
+    entries[44]=["tail.txt",b"tail",0]
+get_count=delete_count=0
+def cut_barrier():
+    ready=fixture/"cut-ready";release=fixture/"cut-release"
+    with ready.open("x") as marker: marker.write("download published before terminal receipt")
+    deadline=time.monotonic()+6
+    while not release.exists():
+        if time.monotonic()>=deadline: raise SystemExit(98)
+        time.sleep(.01)
 if tree_mode:
     entries.pop(42);entries.pop(43);folder_trees.clear()
     entries[60]=["RemoteTree",b"",1]
@@ -124,6 +222,32 @@ try:
                     time.sleep(.25)
                 latest=writable; frame(request,0,rows(listing))
             elif uri == owned:
+                if read_retry_mode and (fixture/"read-stall-arm").exists() and not (fixture/"read-stall-ready").exists():
+                    if read_retry_mode in ("hide-reveal","local-refresh","fresh-root","other-device","lost-terminal"):
+                        # Keep the exact private read-only worker alive until
+                        # the production bounded kill, not a fabricated state.
+                        import signal
+                        signal.signal(signal.SIGTERM,signal.SIG_IGN)
+                    if read_retry_mode in ("navigate-away","navigate-away-failed"):
+                        import signal
+                        def stopped(sig,_frame):
+                            audit(op="read-worker-terminated")
+                            (fixture/"read-stall-terminal").touch(exist_ok=False)
+                            signal.signal(signal.SIGTERM,signal.SIG_DFL)
+                            os.kill(os.getpid(),signal.SIGTERM)
+                        signal.signal(signal.SIGTERM,stopped)
+                    with (fixture/"read-stall-ready").open("x") as marker:marker.write("exact read-only listing stalled")
+                    audit(op="read-stall",mode=read_retry_mode)
+                    if read_retry_mode=="lost-terminal":
+                        audit(op="terminal-lost",uri=uri)
+                        frame(request,2,b"synthetic transport lost before native cleanup")
+                        # A normal exit here would not exercise retirement.
+                        time.sleep(15)
+                        sys.exit(99)
+                    for _ in range(1500):
+                        if (fixture/"read-stall-release").exists():break
+                        time.sleep(.01)
+                    else:sys.exit(98)
                 listing=[(name,len(data),flags,obj) for obj,(name,data,flags) in entries.items() if obj != 51]
                 if nav_mode and req.get("listing"):
                     frame(request,4,rows(listing[:1]));time.sleep(.55)
@@ -142,7 +266,11 @@ try:
             audit(**event,issued=token);frame(request,0,token.encode());continue
         if op == "unpin":
             if token is not None and tickets.get(str(token), (None,None))[0]==uri:tickets.pop(str(token),None)
-            audit(**event);frame(request,0);continue
+            audit(**event)
+            if cut_mode and token is not None:
+                assert str(token).isdigit()
+                with (fixture/("cut-unpin-"+str(token))).open("x") as marker:marker.write("exact release")
+            frame(request,0);continue
         if op == "plan-delete-tree":
             obj=int(uri.rsplit("/",1)[1]); receipt=tickets.get(str(token)) if token is not None else None
             admitted=receipt==(uri,obj) if token is not None else latest==owned and uri==f"{writable}/{obj}"
@@ -198,12 +326,28 @@ try:
                 dest=local(path);stage=local(req["stage"])
                 assert stage.parent.parent==dest.parent and stage.name=="payload.part" and stage.parent.name.startswith(".myfm-mtp-")
                 with stage.open("xb") as out:out.write(data)
+                st_root=stage.parent.stat()
+                assert req.get("stageIdentity")==f"{st_root.st_dev}:{st_root.st_ino}",event
+                stage_change=os.environ.get("MYFM_MTP_REGULAR_STAGE_CHANGE","")
+                if stage_change:
+                    assert stage_change in ("payload","root")
+                    if stage_change=="payload":
+                        original=stage.with_name("original-held");stage.rename(original)
+                    else:
+                        moved=stage.parent.with_name(stage.parent.name+"-original");stage.parent.rename(moved)
+                        original=moved/"payload.part";stage.parent.mkdir(mode=0o700)
+                    stage.write_bytes(b"foreign")
+                    audit(**event,result="stage-substitution",original=str(original),stage=str(stage))
+                    frame(request,1,b"Download staging changed; private data retained");continue
                 os.link(stage,dest);stage.unlink()
                 if req.get("progress"):frame(request,3,struct.pack("<QQ",len(data),len(data)))
                 st=dest.lstat();sec,ns=divmod(st.st_ctime_ns,10**9)
                 inode=st.st_ino+1 if bad_receipt and obj==42 else st.st_ino
                 identity=f"{st.st_dev}:{inode}:{sec}:{ns}:{st.st_size}:{st.st_mode}"
                 audit(**event,object=obj,result="ok",bad_receipt=bad_receipt and obj==42)
+                get_count+=1
+                if (cut_mode in ("clean","replacement") and get_count==1) or (cut_mode=="partial" and get_count==2):
+                    cut_barrier()
                 frame(request,0,identity.encode());continue
             if obj==51:
                 audit(**event,object=obj,result="readonly-rejected");frame(request,1,b"read only");continue
@@ -214,6 +358,14 @@ try:
                 del entries[obj];latest=None
                 for saved,value in list(tickets.items()):
                     if value[1]==obj:tickets.pop(saved)
+                delete_count+=1
+                if cut_mode in ("uncertain","lost") and delete_count==1:
+                    # Simulate the remote deletion having happened but no
+                    # successful receipt; GUI must not offer it again.
+                    audit(**event,object=obj,name=name,result="delete-unconfirmed")
+                    frame(request,2 if cut_mode=="lost" else 1,b"synthetic source removal receipt lost")
+                    if cut_mode=="lost":sys.exit(0)
+                    continue
                 audit(**event,object=obj,name=name,result="ok");frame(request,0);continue
             assert op=="rename" and latest==owned and token is None, event
             assert path=="renamed.txt" and name=="upload-a.txt", event

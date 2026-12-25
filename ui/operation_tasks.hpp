@@ -23,18 +23,21 @@ public:
  // Zero means membership/order changed; otherwise only that row changed.
  std::function<void(quint64)> changed;
  std::function<void(const Task&)> terminal;
+ // Membership only, separate from task-panel row/progress notifications.
+ std::function<void(bool started)> membershipChanged;
  explicit OperationTasks(QObject* parent=nullptr):QObject(parent){}
  const QList<Task>& rows()const{return tasks;}
  static bool finished(State state){return state==State::Completed||state==State::Failed||state==State::Cancelled;}
  bool active()const{return activeCount_!=0;}
  int activeCount()const{return activeCount_;}
+ quint64 admissionSerial()const{return serial;}
  const Task* row(quint64 id)const{for(const auto&t:tasks)if(t.id==id)return &t;return nullptr;}
  quint64 begin(QString title,QString detail={},quint64 total=0,QString unit={},QProcess*worker=nullptr,bool controlled=false){
   if(stopped)return 0;
   auto id=++serial;
   tasks.append({id,std::move(title),std::move(detail),{},std::move(unit),State::Running,0,total,controlled,controlled});
   if(controlled) controls.insert(id,worker);
-  ++activeCount_;emitChanged();return id;
+  ++activeCount_;emitChanged();if(!stopped&&membershipChanged)membershipChanged(true);return id;
  }
  void progress(quint64 id,quint64 done,quint64 total,QString unit){
   auto*t=find(id);if(!t||finished(t->state))return;
@@ -80,10 +83,10 @@ public:
   // Recent history is ordered by actual completion, not admission. A
   // long-running old task must not disappear the moment it finishes.
   auto result=*t;const auto index=t-tasks.data();tasks.removeAt(index);tasks.append(result);--activeCount_;
-  trim();emitChanged();if(!stopped&&terminal)terminal(result);return wasCancelled;
+  trim();emitChanged();if(!stopped&&terminal)terminal(result);if(!stopped&&membershipChanged)membershipChanged(false);return wasCancelled;
  }
  void clearFinished(){if(tasks.removeIf([](const Task&t){return finished(t.state);}))emitChanged();}
- void shutdown(){stopped=true;changed={};terminal={};controls.clear();customCancels.clear();cancelled.clear();}
+ void shutdown(){stopped=true;changed={};terminal={};membershipChanged={};controls.clear();customCancels.clear();cancelled.clear();}
 private:
  QList<Task> tasks; QHash<quint64,QPointer<QProcess>> controls; QHash<quint64,std::function<bool()>> customCancels; QSet<quint64> cancelled;
  quint64 serial=0;int activeCount_=0;bool stopped=false;

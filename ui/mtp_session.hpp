@@ -31,7 +31,8 @@ public:
   // write; leave the private directory recoverable if shutdown timed out.
   if(queued)discard(*queued);
   if(active&&(!process||process->state()==QProcess::NotRunning))discard(*active);
-  else if(active&&active->stageDir)active->stageDir->setAutoRemove(false);
+  // Regular and tree stages disable automatic removal at creation.
+  // A nonterminal process retains its private staging directory.
  }
  bool isOpen()const{return process!=nullptr;}
  bool matches(const QString&mount)const{return process&&!closing&&currentMount==mount;}
@@ -43,6 +44,26 @@ public:
   if(active&&active->op=="scan"&&active->listingBatch&&active->listingOwner==owner&&queued&&queued->op=="scan"&&queued->listingBatch&&queued->listingOwner!=owner){
    auto old=std::move(*queued);queued.reset();fail(old,"MTP folder request superseded");
   }
+ }
+ enum class ListingCancel { NoMatch, Stopping, Protected };
+ bool stoppingReadListing()const{return readListingStopping;}
+ QString stoppingReadMount()const{return readListingStopping?currentMount:QString();}
+ ListingCancel cancelReadListing(quint64 owner){
+  if(readListingStopping)return ListingCancel::Stopping;
+  const auto readOnly=[](const Request&r){return r.op=="scan"&&bool(r.listingBatch)&&!r.grouped&&!r.cancellable;};
+  const bool exact=(active&&active->listingOwner==owner&&readOnly(*active))||
+                   (queued&&queued->listingOwner==owner&&readOnly(*queued));
+  if(!exact)return ListingCancel::NoMatch;
+  // Restarting a transport discards its session tickets. Never do that to
+  // a clipboard, active drag, grouped transfer, or queued write.
+  if(retired||closing||!process||!active||!readOnly(*active)||(queued&&!readOnly(*queued))||
+     clipboardHeld||dragHeld||!unpins.isEmpty()||groupedTask)return ListingCancel::Protected;
+  readListingStopping=true;
+  if(queued){auto old=std::move(*queued);queued.reset();fail(old,"Device folder listing cancelled by Refresh");}
+  // Only a proven read-only worker can be terminated. The existing abort
+  // retires exactly this QProcess, bounded by its own terminal receipt.
+  abort("Device folder listing cancelled by Refresh");
+  return ListingCancel::Stopping;
  }
  void retainClipboard(const QString&token){clipboardHeld=!token.isEmpty()&&token==this->token();if(clipboardHeld)idle.stop();else armIdle();}
  // A native drag can remain active across tab/Places hover navigation.
@@ -64,7 +85,7 @@ public:
     r.treeStage=std::make_unique<TreeStage>(dest.absolutePath()+"/.myfm-mtp-XXXXXX");
     if(!r.treeStage->valid()){fail(r,"Cannot pin private tree staging directory");return;}
     r.stage=r.treeStage->dir.filePath("tree.part");
-   }else{r.stageDir=std::make_unique<QTemporaryDir>(dest.absolutePath()+"/.myfm-mtp-XXXXXX");if(!r.stageDir->isValid()){fail(r,"Cannot create private download staging directory");return;}r.stage=r.stageDir->filePath("payload.part");}}
+   }else{r.stageDir=std::make_unique<TreeStage>(dest.absolutePath()+"/.myfm-mtp-XXXXXX");if(!r.stageDir->valid()||r.stageDir->identity().isEmpty()){fail(r,"Cannot pin private download staging directory");return;}r.stage=r.stageDir->dir.filePath("payload.part");}}
   if(transfer&&!matches(mount)){fail(r,"MTP session expired; open the device again");return;}
   wanted=true;idle.stop();
   if(queued){if(queued->op!="scan"){fail(r,"Finish or cancel the current MTP transfer");return;}auto old=std::move(*queued);queued.reset();fail(old,"MTP folder request superseded");}
@@ -84,6 +105,14 @@ private:
   QTemporaryDir dir;int root=-1;
   explicit TreeStage(const QString&path):dir(path){dir.setAutoRemove(false);if(dir.isValid())root=::open(QFile::encodeName(dir.path()).constData(),O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);}
   bool valid()const{return dir.isValid()&&root>=0;}
+  QString identity()const{struct stat st{};if(root<0||::fstat(root,&st)!=0||!S_ISDIR(st.st_mode)||st.st_uid!=::geteuid()||(st.st_mode&077))return {};return QString("%1:%2").arg(qulonglong(st.st_dev)).arg(qulonglong(st.st_ino));}
+  // Regular stage cleanup may remove only an empty exact directory.
+  // If a killed worker left data, or a replacement appeared, retain it.
+  void cleanupEmpty(){
+   struct stat old{},now{};const auto path=QFile::encodeName(dir.path());
+   if(root<0||::fstat(root,&old)!=0||::lstat(path.constData(),&now)!=0||!S_ISDIR(now.st_mode)||old.st_dev!=now.st_dev||old.st_ino!=now.st_ino||now.st_uid!=::geteuid()||(now.st_mode&077))return;
+   ::rmdir(path.constData()); // no recursive cleanup, symlink follow or mount crossing
+  }
   // The existing native delete worker verifies root identity and refuses
   // symlink/mount crossing. Qt recursive auto-removal cannot do that.
   void cleanup(const QString&core){
@@ -95,12 +124,12 @@ private:
   }
   ~TreeStage(){if(root>=0)::close(root);}
  };
- struct Request{quint64 id;QString op,uri,path,stage,ticket;std::unique_ptr<QTemporaryDir> stageDir;std::unique_ptr<TreeStage> treeStage;Done done;Failed failed;QPointer<QProgressDialog> progress;bool cancelled,confirm,cancellable;Done listingBatch;quint64 listingOwner=0;quint64 task=0;bool grouped=false;};
- QString core,currentMount,sessionToken,latestListingUri;quint64 latestListing=0;QWidget*window;QProcess*process=nullptr;QFileSystemWatcher watch;QTimer idle;QByteArray buffer,diagnostics;quint64 serial=0;bool ready=false,closing=false,broken=false,lostNotified=false,wanted=false,retired=false,clipboardHeld=false,dragHeld=false;
+ struct Request{quint64 id;QString op,uri,path,stage,ticket;std::unique_ptr<TreeStage> stageDir;std::unique_ptr<TreeStage> treeStage;Done done;Failed failed;QPointer<QProgressDialog> progress;bool cancelled,confirm,cancellable;Done listingBatch;quint64 listingOwner=0;quint64 task=0;bool grouped=false;};
+ QString core,currentMount,sessionToken,latestListingUri;quint64 latestListing=0;QWidget*window;QProcess*process=nullptr;QFileSystemWatcher watch;QTimer idle;QByteArray buffer,diagnostics;quint64 serial=0;bool ready=false,closing=false,broken=false,lostNotified=false,wanted=false,retired=false,clipboardHeld=false,dragHeld=false,readListingStopping=false;
  std::optional<Request> active,queued;QList<QPair<QString,QString>> unpins;
  static constexpr quint32 maxFrame=64u*1024u*1024u;
  void hideProgress(Request&r){if(r.progress){r.progress->hide();r.progress->deleteLater();r.progress.clear();}}
- void discard(Request&r){hideProgress(r);r.stageDir.reset();if(r.treeStage){r.treeStage->cleanup(core);r.treeStage.reset();}}
+ void discard(Request&r){hideProgress(r);if(r.stageDir){r.stageDir->cleanupEmpty();r.stageDir.reset();}if(r.treeStage){r.treeStage->cleanup(core);r.treeStage.reset();}}
  void fail(Request&r,const QString&message){discard(r);if(!retired&&operationTasks&&r.task&&!r.grouped)operationTasks->finish(r.task,false,message);if(!retired&&r.failed)r.failed(r.cancelled?QStringLiteral("MTP operation canceled; refresh before trying again. ")+message:message);}
  void armIdle(){if(!wanted&&!clipboardHeld&&!dragHeld&&!active&&!queued&&unpins.isEmpty()&&process&&!closing)idle.start();}
  void clearWatch(){const auto files=watch.files();if(!files.isEmpty())watch.removePaths(files);}
@@ -116,7 +145,7 @@ private:
  void closeGracefully(){if(!process||closing)return;closing=true;ready=false;idle.stop();process->closeWriteChannel();auto p=QPointer<QProcess>(process);QTimer::singleShot(2000,this,[this,p]{if(p&&p==process&&closing&&p->state()!=QProcess::NotRunning)p->terminate();});QTimer::singleShot(4000,this,[this,p]{if(p&&p==process&&closing&&p->state()!=QProcess::NotRunning)p->kill();});}
  void abort(const QString&reason){if(!process)return;diagnostics=reason.toUtf8();closing=true;broken=true;ready=false;process->terminate();auto p=QPointer<QProcess>(process);QTimer::singleShot(2000,this,[this,p]{if(p&&p==process&&p->state()!=QProcess::NotRunning)p->kill();});}
  void finish(QProcess*p,const QString&why){
-  latestListing=0;latestListingUri.clear();const auto old=currentMount;const bool intentional=closing&&!broken&&!active;process=nullptr;currentMount.clear();sessionToken.clear();clipboardHeld=false;dragHeld=false;unpins.clear();ready=false;closing=false;buffer.clear();diagnostics.clear();clearWatch();p->disconnect(this);p->deleteLater();idle.stop();
+  latestListing=0;latestListingUri.clear();const auto old=currentMount;const bool intentional=closing&&!broken&&!active;process=nullptr;readListingStopping=false;currentMount.clear();sessionToken.clear();clipboardHeld=false;dragHeld=false;unpins.clear();ready=false;closing=false;buffer.clear();diagnostics.clear();clearWatch();p->disconnect(this);p->deleteLater();idle.stop();
   if(active){auto r=std::move(*active);active.reset();fail(r,why);}
   if(queued&&endpoint(queued->uri)==old&&!intentional){auto r=std::move(*queued);queued.reset();fail(r,why);}
   if(!retired){if(!intentional&&!lostNotified&&sessionLost)sessionLost(old);if(queued)start(endpoint(queued->uri));else if(sessionClosed)sessionClosed();}
@@ -136,7 +165,7 @@ private:
   if(!r.task&&(r.cancellable||(r.op!="scan"&&r.op!="pin"&&r.op!="unpin"&&r.op!="cancel-tree-plan"))){
    const auto label=r.op=="put"||r.op=="get"?QStringLiteral("Transferring file…"):r.op=="put-tree"||r.op=="get-tree"?QStringLiteral("Transferring folder…"):r.op=="delete-tree"?QStringLiteral("Deleting device tree…"):r.op=="plan-delete-tree"?QStringLiteral("Checking device folder…"):r.op=="scan"?QStringLiteral("Checking destination…"):QStringLiteral("Updating device…");
    auto*d=new QProgressDialog(label,"Cancel",0,0,window);d->setWindowModality(Qt::NonModal);d->setMinimumDuration(250);d->setAutoClose(false);d->setAutoReset(false);d->setValue(0);r.progress=d;auto id=r.id;connect(d,&QProgressDialog::canceled,this,[this,id]{if(active&&active->id==id){active->cancelled=true;abort("MTP transfer cancelled");}});}
-  QJsonObject request{{"id",qint64(r.id)},{"op",r.op},{"uri",r.uri},{"path",r.path},{"stage",r.stage}};if(r.listingBatch)request.insert("listing",true);if(!r.ticket.isEmpty())request.insert("ticket",r.ticket);if(r.op=="get"||r.op=="put"||r.op=="get-tree"||r.op=="put-tree"||r.op=="delete-tree")request.insert("progress",true);if(r.op=="delete-tree"&&r.confirm)request.insert("confirm",true);auto line=QJsonDocument(request).toJson(QJsonDocument::Compact)+'\n';if(process->write(line)!=line.size())abort("MTP session input failed");
+  QJsonObject request{{"id",qint64(r.id)},{"op",r.op},{"uri",r.uri},{"path",r.path},{"stage",r.stage}};if(r.stageDir)request.insert("stageIdentity",r.stageDir->identity());if(r.listingBatch)request.insert("listing",true);if(!r.ticket.isEmpty())request.insert("ticket",r.ticket);if(r.op=="get"||r.op=="put"||r.op=="get-tree"||r.op=="put-tree"||r.op=="delete-tree")request.insert("progress",true);if(r.op=="delete-tree"&&r.confirm)request.insert("confirm",true);auto line=QJsonDocument(request).toJson(QJsonDocument::Compact)+'\n';if(process->write(line)!=line.size())abort("MTP session input failed");
  }
  void receive(){
   while(process&&buffer.size()>=16){const auto*p=reinterpret_cast<const uchar*>(buffer.constData());auto id=qFromLittleEndian<quint64>(p);auto status=qFromLittleEndian<quint32>(p+8);auto size=qFromLittleEndian<quint32>(p+12);if(size>maxFrame||status>4||(status==3&&size!=16)||(status==4&&size<4)){abort("Invalid MTP worker response");return;}if(buffer.size()<qsizetype(16)+size)return;auto payload=buffer.mid(16,size);buffer.remove(0,16+qsizetype(size));
@@ -156,7 +185,12 @@ private:
     }
     if(active->progress&&!active->cancelled){auto*d=active->progress.data();if(total){if(d->maximum()!=1000)d->setRange(0,1000);d->setValue(int(1000.0*double(qMin(sent,total))/double(total)));if(active->op.endsWith("-tree"))d->setLabelText(QString("%1 of %2 device items").arg(qMin(sent,total)).arg(total));}else if(d->maximum()!=0)d->setRange(0,0);}continue;
    }
-   auto r=std::move(*active);active.reset();const bool lost=status==2;if(lost){closing=true;broken=true;ready=false;process->closeWriteChannel();}
+   auto r=std::move(*active);active.reset();const bool lost=status==2;if(lost){
+    // The worker reported a terminal transport loss, but native teardown
+    // can still stall. Reuse the exact process retirement deadlines; no
+    // operation is replayed or acknowledged as successful.
+    broken=true;closeGracefully();
+   }
    if(status||r.cancelled)fail(r,status?QString::fromUtf8(payload):QStringLiteral("The device response arrived after cancellation; the operation may have completed."));else{if(r.op=="scan"){latestListing=r.id;latestListingUri=r.uri;}discard(r);if(!retired&&operationTasks&&r.task&&!r.grouped)operationTasks->finish(r.task,true);if(!retired&&r.done)r.done(std::move(payload));}
    if(retired)return;if(lost){lostNotified=true;if(sessionLost)sessionLost(currentMount);return;}dispatch();armIdle();
   }

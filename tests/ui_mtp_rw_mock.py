@@ -72,9 +72,25 @@ def test(work,bad):
     print("MTP_RW_NATIVE_UI_BAD_RECEIPT_SOURCE_RETAINED" if bad else "MTP_RW_NATIVE_UI_COPY_CUT_PASTE_MKDIR_RENAME_DELETE_READONLY",flush=True)
 
 
+def stage_substitution(work, change):
+    fixture,audit,env=prepare(work, {"MYFM_MTP_REGULAR_STAGE_CHANGE":change})
+    result=subprocess.run([work/"build/myfm","mtp:/99/1","--mtp-rw-ui-test"],env=env,timeout=35,capture_output=True)
+    assert result.returncode==0,(result.returncode,result.stdout,result.stderr)
+    events=[json.loads(line) for line in audit.read_text().splitlines()]
+    matches=[event for event in events if event.get("result")=="stage-substitution"]
+    assert len(matches)==1 and matches[0]["op"]=="get",events
+    original=pathlib.Path(matches[0]["original"]);stage=pathlib.Path(matches[0]["stage"])
+    assert original.is_relative_to(fixture) and stage.is_relative_to(fixture)
+    assert original.read_bytes()==b"alpha" and stage.read_bytes()==b"foreign"
+    assert not (fixture/"download/alpha.txt").exists()
+    assert not any(event.get("op")=="delete" for event in events),events
+    print("MTP_REGULAR_QT_STAGE_RETAINED",change,flush=True)
+
+
 if __name__=="__main__":
     (ROOT/".tmp").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT/".tmp",prefix="mtp-rw-ui-") as directory:
         work=pathlib.Path(directory)
         test(work/"normal",False)
         test(work/"bad-receipt",True)
+        for change in ("payload","root"): stage_substitution(work/("stage-"+change),change)

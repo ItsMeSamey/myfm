@@ -264,6 +264,79 @@ fn removal_kind(d:&Value) -> &'static str {
         _ => "",
     }
 }
+fn canonical_device_path(path:&str)->bool {
+    path.starts_with("/dev/") && !path.contains('\0') &&
+        path[5..].split('/').all(|part|!part.is_empty()&&part!="."&&part!="..")
+}
+fn validate_block_tree(tree:&Value)->Result<(),String>{
+    let rows=tree.as_array().ok_or("Invalid block-device tree")?;
+    for row in rows {
+        if !row.is_object() ||
+            !row["path"].as_str().is_some_and(canonical_device_path) ||
+            !row["type"].as_str().is_some_and(|s|!s.is_empty()) ||
+            !row["mountpoints"].as_array().is_some_and(|mounts|mounts.iter().all(|m|
+                m.is_null()||m.as_str().is_some_and(|s|s.is_empty()||(s.starts_with('/')&&!s.contains('\0'))||
+                    (s=="[SWAP]"&&row["fstype"]=="swap")))) {
+            return Err("Invalid block-device identity or mount state".into());
+        }
+        if let Some(children)=row.get("children"){validate_block_tree(children)?;}
+    }
+    Ok(())
+}
+// lsblk --tree can repeat a filesystem under several parent devices.
+// Normalize before *any* caller can use these rows as action authority.
+fn normalize_device_rows(rows:Vec<Value>)->Result<Vec<Value>,String>{
+    use std::collections::{HashMap,HashSet};
+    let mut positions=HashMap::<String,usize>::new();
+    let mut blocked_targets=HashSet::<String>::new();
+    let mut output=Vec::<Value>::new();
+    let mut root_seen=false;
+    for mut row in rows {
+        let path=row["path"].as_str().filter(|p|canonical_device_path(p)).ok_or("Invalid device path")?.to_owned();
+        let kind=row["eject_kind"].as_str().unwrap_or("").to_owned();
+        let target=row["eject_target"].as_str().unwrap_or("").to_owned();
+        let authority=matches!(kind.as_str(),"usb"|"optical")&&canonical_device_path(&target);
+        if !authority {
+            row["eject_kind"]=json!("");row["eject_target"]=json!("");row["eject_ready"]=json!(false);
+        }else if row["protected"]==true||row["eject_ready"]!=true{
+            blocked_targets.insert(target.clone());
+        }
+        if let Some(&i)=positions.get(&path){
+            let prior=&mut output[i];
+            for field in ["mount","label","filesystem"]{
+                if prior[field]!=row[field]{return Err("Contradictory block-device identity".into());}
+            }
+            let protected=prior["protected"]==true||row["protected"]==true;
+            let removable=prior["removable"]==true||row["removable"]==true;
+            prior["protected"]=json!(protected);prior["removable"]=json!(removable);
+            let prior_target=prior["eject_target"].as_str().unwrap_or("").to_owned();
+            let same=authority&&prior["eject_kind"]==row["eject_kind"]&&prior["eject_target"]==row["eject_target"];
+            if !same{
+                // An ambiguous child must not leave either possible parent
+                // eligible via a different sibling's action.
+                if canonical_device_path(&prior_target){blocked_targets.insert(prior_target);}
+                if authority{blocked_targets.insert(target);}
+                prior["eject_kind"]=json!("");prior["eject_target"]=json!("");prior["eject_ready"]=json!(false);
+            }else{
+                let ready=!protected&&prior["eject_ready"]==true&&row["eject_ready"]==true;
+                prior["eject_ready"]=json!(ready);
+                if !ready{blocked_targets.insert(target);}
+            }
+        }else{
+            if row["mount"]=="/"{
+                if root_seen{return Err("Conflicting root device identities".into());}
+                root_seen=true;
+            }
+            positions.insert(path,output.len());output.push(row);
+        }
+    }
+    for row in &mut output{
+        if row["protected"]==true||row["eject_target"].as_str().is_some_and(|t|blocked_targets.contains(t)){
+            row["eject_ready"]=json!(false);
+        }
+    }
+    Ok(output)
+}
 fn device_list() -> Result<Vec<Value>, String> {
     let raw = run(
         "lsblk",
@@ -275,6 +348,7 @@ fn device_list() -> Result<Vec<Value>, String> {
         ],
     )?;
     let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    validate_block_tree(&v["blockdevices"])?;
     fn walk(v: &Value, out: &mut Vec<Value>, inherited_removable:bool,
             inherited_transport:&str, inherited_rotational:Option<bool>, home:&Path,
             remove_target:&str, remove_kind:&str, remove_ready:bool) {
@@ -325,7 +399,7 @@ fn device_list() -> Result<Vec<Value>, String> {
     }
     let mut out = Vec::new();
     walk(&v["blockdevices"], &mut out,false,"",None,&PathBuf::from(env::var_os("HOME").unwrap_or_default()),"","",false);
-    Ok(out)
+    normalize_device_rows(out)
 }
 fn devices() -> Result<(), String> {
     println!("{}", json!(device_list()?));
@@ -652,7 +726,7 @@ fn main() -> ExitCode {
             "mount" | "unmount" => {
                 let op = arg(1)?;
                 let dev = arg(2)?;
-                if !dev.starts_with("/dev/") {
+                if !canonical_device_path(dev) {
                     return Err("Invalid device".into());
                 }
                 let devices=device_list()?;
@@ -665,13 +739,13 @@ fn main() -> ExitCode {
             }
             "eject" => {
                 let dev=arg(2)?;
-                if !dev.starts_with("/dev/"){return Err("Invalid device".into());}
+                if !canonical_device_path(dev){return Err("Invalid device".into());}
                 // Re-read current topology just before acting; no UI-supplied
                 // parent device or stale mount state is trusted.
                 let devices=device_list()?;
                 let row=devices.iter().find(|d|d["path"]==dev&&d["eject_ready"]==true&&d["protected"]!=true)
                     .ok_or_else(||"Unmount all partitions on this removable device before ejecting".to_owned())?;
-                let target=row["eject_target"].as_str().filter(|p|p.starts_with("/dev/")).ok_or_else(||"Invalid removal target".to_owned())?;
+                let target=row["eject_target"].as_str().filter(|p|canonical_device_path(p)).ok_or_else(||"Invalid removal target".to_owned())?;
                 match row["eject_kind"].as_str(){
                     Some("usb")=>print!("{}",run("udisksctl",&["power-off","-b",target])?),
                     // Never let eject itself unmount a filesystem or other

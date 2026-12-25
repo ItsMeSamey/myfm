@@ -10,7 +10,7 @@
  QByteArray ownedMtpClipboard,ownedMtpDrag;
  QJsonArray mtpDeferredRelease;
  struct MtpRowsWork{QString token,origin;quint64 generation=0;QJsonArray rows;int next=0;bool clipboardIntent=false;};
- struct MtpGetWork{QString token,dest;QJsonArray rows;int next=0;quint64 files=0,folders=0;bool moving=false;QByteArray payload;};
+ struct MtpGetWork{QString token,dest;QJsonArray rows;int next=0;quint64 files=0,folders=0,clipboardReceipt=0;bool moving=false,ownedCut=false,deletePending=false;QByteArray payload;};
  struct MtpPutWork{QString token,dest;QStringList paths;QList<bool> directories;int next=0;quint64 files=0,folders=0;};
  struct MtpTreeCounts{quint64 files=0,folders=0,bytes=0,unknown=0;};
  struct MtpDeleteWork{QString token;QJsonArray rows;QList<int> order;int preflight=0,next=0,planRow=-1;QString planToken;MtpTreeCounts planCounts,total;bool attempted=false;};
@@ -137,11 +137,35 @@
   for(const auto*type:{archiveClipboardMime,trashClipboardMime})if(m->hasFormat(type)){auto rows=QJsonDocument::fromJson(m->data(type)).array();if(rows.isEmpty())return false;for(const auto&v:rows)if(!v.isObject()||v.toObject().isEmpty())return false;return true;}
   return !localClipboardFiles(m).isEmpty();
  }
+ void reconcileMtpCutClipboard(const std::shared_ptr<MtpGetWork>&work){
+  if(!work->moving||!work->ownedCut||!mtp||mtp->token()!=work->token||clipboardGeneration!=work->clipboardReceipt||
+     ownedMtpClipboard!=work->payload)return;
+  const auto*m=QApplication::clipboard()->mimeData();
+  if(!m||m->data(mtpClipboardMime)!=work->payload||!clipboardMoving(m))return;
+  // Confirmed moved items, and a current deletion without a success
+  // receipt, must never be automatically offered for another move.
+  // All later untouched sources still own their original live tickets.
+  const auto retire=qMin(qsizetype(work->next)+(work->deletePending?1:0),work->rows.size());
+  if(!retire)return; // no change; don't churn clipboard ownership
+  QJsonArray completed,remaining;
+  for(qsizetype i=0;i<work->rows.size();++i)(i<retire?completed:remaining).append(work->rows.at(i));
+  releaseMtpRows(work->token,completed);
+  // Update ownership before the clipboard dataChanged callback. Otherwise
+  // syncMtpClipboard would release ALL old tickets, including this suffix.
+  clipboardPaths.clear();copied.clear();cut=!remaining.isEmpty();
+  if(remaining.isEmpty()){ownedMtpClipboard.clear();QApplication::clipboard()->clear();return;}
+  ownedMtpClipboard=mtpPayload(work->token,remaining,true);
+  auto*next=new QMimeData;next->setData(mtpClipboardMime,ownedMtpClipboard);next->setData("application/x-kde-cutselection","1");
+  QApplication::clipboard()->setMimeData(next);
+ }
  void finishMtpGet(const std::shared_ptr<MtpGetWork>&work,QString error={}){
-  if(work->moving&&ownedMtpClipboard==work->payload){const auto*m=QApplication::clipboard()->mimeData();if(m&&m->data(mtpClipboardMime)==work->payload)QApplication::clipboard()->clear();}
+  reconcileMtpCutClipboard(work);
   invalidate(work->dest);if(usageSession)usageSession->invalidate(work->dest,true);
   if(path==work->dest)markDirectoryDirty();
-  if(!error.isEmpty())error=QString("%1 — %2 of %3 complete; remaining sources were not removed").arg(error).arg(work->next).arg(work->rows.size());
+  if(!error.isEmpty()){
+   const auto remaining=work->moving?(work->deletePending?QStringLiteral("current source removal unconfirmed; later sources were not removed"):QStringLiteral("remaining sources were not removed")):QStringLiteral("source files were not removed");
+   error=QString("%1 — %2 of %3 complete; %4").arg(error).arg(work->next).arg(work->rows.size()).arg(remaining);
+  }
   const bool refreshDevice=work->moving;endMtpWork(refreshDevice,error,error.isEmpty()?QString("%1 %2 files and %3 folders (%4 selected items)").arg(work->moving?"Moved":"Downloaded").arg(work->files).arg(work->folders).arg(work->next):QString());
  }
  static QString mtpLocalIdentity(const QString&file){
@@ -169,7 +193,8 @@
    bool ok=false;const auto size=row["size"].toString().toULongLong(&ok);const auto receipt=QString::fromUtf8(reply).trimmed();
    if(!ok||!mtpKnownSize(size)||receipt.isEmpty()||mtpLocalIdentity(dest)!=receipt||receipt.split(':').value(4)!=QString::number(size)||mtp->token()!=work->token){finishMtpGet(work,"Copy retained; could not verify destination for source removal");return;}
    if(mtpCancelPending){mtpCancelledClean=true;finishMtpGet(work,"Download retained; device original was not removed");return;}
-   mtp->request("delete",uri,{},[this,work](QByteArray){++work->files;++work->next;mtpTaskProgress(work->next,work->rows.size());mtpGetNext(work);},[this,work](QString error){finishMtpGet(work,"Copy retained; device source removal failed: "+error);},ticket);
+   work->deletePending=true;
+   mtp->request("delete",uri,{},[this,work](QByteArray){work->deletePending=false;++work->files;++work->next;mtpTaskProgress(work->next,work->rows.size());mtpGetNext(work);},[this,work](QString error){finishMtpGet(work,"Copy retained; device source removal could not be confirmed: "+error);},ticket);
   },[this,work](QString error){finishMtpGet(work,error);},ticket);
  }
  bool downloadMtpPayload(const QByteArray&data,const QString&dest,bool forceCopy=false){
@@ -184,8 +209,12 @@
    if(::lstat(target.constData(),&st)==0||errno!=ENOENT){showOperationError("A download destination already exists or cannot be checked; choose another folder");return false;}
   }
   const auto requestGeneration=generation;const auto origin=path;
-  if(moving){if(!mtpMoveRows(rows)){showOperationError("Cannot safely move this selection");return false;}QMessageBox confirm(QMessageBox::Warning,"Move from device",QString("Copy %1 file(s) here and permanently remove their device originals only after verified downloads? Device deletion cannot be undone.").arg(rows.size()),QMessageBox::Yes|QMessageBox::Cancel,this);confirm.setDefaultButton(QMessageBox::Cancel);confirm.setTextFormat(Qt::PlainText);if(confirm.exec()!=QMessageBox::Yes||generation!=requestGeneration||path!=origin||admittedMtpPayload(data).isEmpty())return false;}
-  if(!beginMtpWork())return false;auto work=std::make_shared<MtpGetWork>();work->token=admitted["session"].toString();work->dest=dest;work->rows=rows;work->moving=moving;work->payload=data;beginMtpTask(moving?QStringLiteral("Move from device"):QStringLiteral("Copy from device"),dest,rows.size());mtpGetNext(work);return true;
+  const auto clipboardReceipt=clipboardGeneration;
+  const auto*clipboard=QApplication::clipboard()->mimeData();
+  const bool ownedCut=moving&&ownedMtpClipboard==data&&clipboard&&clipboard->data(mtpClipboardMime)==data&&clipboardMoving(clipboard);
+  if(moving){if(!mtpMoveRows(rows)){showOperationError("Cannot safely move this selection");return false;}QMessageBox confirm(QMessageBox::Warning,"Move from device",QString("Copy %1 file(s) here and permanently remove their device originals only after verified downloads? Device deletion cannot be undone.").arg(rows.size()),QMessageBox::Yes|QMessageBox::Cancel,this);confirm.setDefaultButton(QMessageBox::Cancel);confirm.setTextFormat(Qt::PlainText);if(confirm.exec()!=QMessageBox::Yes||generation!=requestGeneration||path!=origin||admittedMtpPayload(data).isEmpty()||
+    (ownedCut&&clipboardGeneration!=clipboardReceipt))return false;}
+  if(!beginMtpWork())return false;auto work=std::make_shared<MtpGetWork>();work->token=admitted["session"].toString();work->dest=dest;work->rows=rows;work->moving=moving;work->ownedCut=ownedCut;work->clipboardReceipt=clipboardReceipt;work->payload=data;beginMtpTask(moving?QStringLiteral("Move from device"):QStringLiteral("Copy from device"),dest,rows.size());mtpGetNext(work);return true;
  }
  void finishMtpPut(const std::shared_ptr<MtpPutWork>&work,QString error={}){
   if(!error.isEmpty())error=QString("%1 — %2 of %3 uploaded; unprocessed files were left unchanged").arg(error).arg(work->next).arg(work->paths.size());
