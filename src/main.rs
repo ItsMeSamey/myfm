@@ -401,6 +401,25 @@ impl ProgressTracker {
         std::time::Duration::from_millis(if self.regular { 50 } else if count > 2000 { 1000 } else if count > 300 { 500 } else { 150 })
     }
 }
+fn plan_progress(paths:&[String], moving:bool, target_dev:Option<u64>, budget:&mut ProgressBudget,
+                 checkpoint:&mut impl FnMut()->bool)->Option<(Vec<ProgressTracker>,u64)> {
+    let mut trackers=Vec::new();
+    let mut total=0u64;
+    for p in paths {
+        let src=Path::new(p);
+        // Selected roots count too: a batch of only regular files,
+        // symlinks or empty directories must not evade the shared bound.
+        if !checkpoint()||!budget.charge(src,checkpoint){return None;}
+        // A same-filesystem move is normally instantaneous; an unknown
+        // byte total means use item progress for the entire batch.
+        if moving&&target_dev.is_some()&&fs::symlink_metadata(src).ok().map(|m|m.dev())==target_dev{return None;}
+        let tracker=ProgressTracker::new(src,budget,checkpoint)?;
+        total=total.checked_add(tracker.total)?;
+        trackers.push(tracker);
+    }
+    Some((trackers,total))
+}
+
 fn transfer(src: &Path, dst: &Path, moving: bool) -> Result<(), String> {
     transfer_progress(src, dst, moving, None, |_| {}).map(|_|())
 }
@@ -474,9 +493,7 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
         if ids.len()!=paths.len() || ids.iter().any(String::is_empty) {return Err("Invalid deletion identities".into());}
         Some(ids)
     } else {None};
-    let mut trackers=Vec::new();
-    let mut total=0u64;
-    if bytes&&(op=="copy"||op=="move"){
+    let (trackers,total)=if bytes&&(op=="copy"||op=="move"){
         let target_dev=fs::metadata(dest).ok().map(|m|m.dev());
         let mut budget=ProgressBudget::default();
         let mut cancelled=false;
@@ -485,20 +502,10 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
             cancelled|=!run;
             run
         };
-        for p in paths {
-            if !checkpoint(){break;}
-            // A same-filesystem move is normally instantaneous; an unknown
-            // byte total means use item progress for the entire batch.
-            let tracker=if op=="move"&&target_dev.is_some()&&fs::symlink_metadata(p).ok().map(|m|m.dev())==target_dev {
-                None
-            }else{ProgressTracker::new(Path::new(p),&mut budget,&mut checkpoint)};
-            let Some(t)=tracker else{trackers.clear();total=0;break;};
-            let Some(sum)=total.checked_add(t.total) else{trackers.clear();total=0;break;};
-            total=sum;
-            trackers.push(t);
-        }
+        let plan=plan_progress(paths,op=="move",target_dev,&mut budget,&mut checkpoint);
         if cancelled{return Ok(());} // no source has started
-    }
+        plan.unwrap_or_default()
+    }else{(Vec::new(),0)};
     let mut done=0u64;
     let mut errors = Vec::new();
     for (i, p) in paths.iter().enumerate() {
@@ -863,6 +870,26 @@ mod progress_planning_tests {
             fs::create_dir(&deep).unwrap();
         }
         assert!(ProgressTracker::new(root,&mut ProgressBudget::default(),&mut ||true).is_none());
+    }
+    #[test]
+    fn progress_planning_counts_selected_roots_without_descendants() {
+        let fixture=Fixture::new();
+        let file=fixture.0.join("file");
+        let empty=fixture.0.join("empty");
+        let link=fixture.0.join("link");
+        fs::write(&file,b"exact").unwrap();
+        fs::create_dir(&empty).unwrap();
+        std::os::unix::fs::symlink(&file,&link).unwrap();
+        let paths=[&file,&empty,&link].map(|p|p.to_str().unwrap().to_owned());
+        let mut budget=ProgressBudget{entries:PROGRESS_SCAN_ENTRIES-2,names:0};
+        assert!(plan_progress(&paths,false,None,&mut budget,&mut ||true).is_none());
+        assert_eq!(budget.entries,PROGRESS_SCAN_ENTRIES);
+        let mut budget=ProgressBudget::default();
+        let (trackers,total)=plan_progress(&paths,false,None,&mut budget,&mut ||true).unwrap();
+        assert_eq!(budget.entries,3);
+        assert_eq!(trackers.len(),3);
+        assert_eq!(total,5);
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
     }
     #[test]
     fn progress_planning_checkpoint_stops_before_more_entries() {
