@@ -2335,7 +2335,7 @@ class Window:public QMainWindow{
   requestTrashPreview(root,{},root.label,item.data(TrashSymlinkRole).toBool());
  }
  void activate(QModelIndex i){if(!stableRows()||!i.isValid())return;if(path==trashPath){previewTrash(i);return;}if(trashBrowsePath(path)){if(!model.safe(i.row()))return;const auto name=model.file(i.row()),child=trashBrowseChild(path,name);if(model.dir(i.row())&&!model.symlink(i.row()))navigate(child);else if(auto target=trashTarget(child))requestTrashPreview(target->root,target->relative,name,model.symlink(i.row()));return;}if(path.startsWith("mtp:/")){if(!mtpListed()||!model.safe(i.row())||!model.object(i.row()))return;if(model.dir(i.row())){navigate(namedMtpChild(i.row()));}else if(model.safe(i.row())){const auto bytes=model.fileSize(i.row());QStorageInfo storage(archiveFiles?archiveFiles->path():QDir::tempPath());if(bytes>8ull*1024*1024*1024||storage.isValid()&&storage.bytesAvailable()>=0&&bytes>quint64(storage.bytesAvailable())){showOperationError("File is too large for a private preview; use Copy to download it");return;}auto dest=temporaryArchiveFile(model.file(i.row()));if(dest.isEmpty())return;auto origin=path;auto uri=path.split('/').mid(0,4).join('/')+"/"+QString::number(model.object(i.row()));job({"mtp-get",uri,dest},[this,dest,origin](auto){if(archiveFile(dest)){archiveOrigins.insert(dest,origin);if(path==origin)navigate(archiveRoot(dest));else showOperationError("Archive downloaded; reopen it from the device to browse");}else openLocalFiles({dest},false);});}return;}
- if(archivePath(path)){if(!model.safe(i.row()))return;const auto name=model.file(i.row());const auto child=archiveChild(path,name);if(model.dir(i.row()))navigate(child);else if(archiveFile(name))navigate(child+"!/");else {auto dest=temporaryArchiveFile(name);if(!dest.isEmpty())job({"archive-member",child,dest},[this,dest](auto){openLocalFiles({dest},false);});}return;}if(!model.safe(i.row())){status->setText("Filename cannot be represented safely");return;}auto p=QDir(path).filePath(model.file(i.row()));if(model.dir(i.row()))navigate(p);else if(archiveFile(p))browseArchive(p);else activateLocalFile(p);}
+ if(archivePath(path)){if(!model.safe(i.row()))return;const auto name=model.file(i.row());const auto child=archiveChild(path,name);if(model.dir(i.row()))navigate(child);else if(archiveFile(name))navigate(child+"!/");else {const auto receipt=archiveActionReceipt();if(!receipt){showOperationError("Archive selection changed; refresh and try again");return;}if(!admitArchiveAction(*receipt))return;auto dest=temporaryArchiveFile(name);if(!dest.isEmpty())job({"archive-member",child,dest,receipt->identity},[this,dest](auto){openLocalFiles({dest},false);});}return;}if(!model.safe(i.row())){status->setText("Filename cannot be represented safely");return;}auto p=QDir(path).filePath(model.file(i.row()));if(model.dir(i.row()))navigate(p);else if(archiveFile(p))browseArchive(p);else activateLocalFile(p);}
  void bulkRename(QString previewProgram={}){
   auto paths=selection();if(paths.size()<2)return;
   if(previewProgram.isEmpty())previewProgram=core;
@@ -2392,14 +2392,31 @@ class Window:public QMainWindow{
 
  QString temporaryArchiveFile(const QString&name){if(!archiveFiles)archiveFiles=std::make_shared<QTemporaryDir>();if(!archiveFiles->isValid()||name.isEmpty()||name=="."||name==".."||name.contains('/')){showOperationError("Cannot create private archive preview");return {};}QTemporaryDir folder(archiveFiles->filePath("member-XXXXXX"));if(!folder.isValid()){showOperationError("Cannot create private archive preview");return {};}folder.setAutoRemove(false);return folder.filePath(name);}
  void browseArchive(QString target){navigate(archivePath(target)?target+"!/":archiveRoot(target));}
- void extractArchive(QString source,bool trashSource=false,bool chooseDestination=false,QString expected={}){
+ struct ArchiveActionReceipt{QString route,identity;quint64 generation,tab;};
+ std::optional<ArchiveActionReceipt> archiveActionReceipt()const{
+  if(!stableRows()||!archivePath(path)||archiveListingPath!=path||archiveListingIdentity.isEmpty())return {};
+  return ArchiveActionReceipt{path,archiveListingIdentity,generation,activeTabIdentity()};
+ }
+ bool admitArchiveAction(const ArchiveActionReceipt&receipt){
+  if(!shuttingDown&&stableRows()&&path==receipt.route&&generation==receipt.generation&&activeTabIdentity()==receipt.tab&&
+     archiveListingPath==receipt.route&&archiveListingIdentity==receipt.identity&&archiveStamp(archiveOuter(path))==receipt.identity)return true;
+  showOperationError("Archive selection changed; refresh and try again");return false;
+ }
+ void extractArchiveMember(QString source,const ArchiveActionReceipt&receipt){
+  if(!admitArchiveAction(receipt))return;
+  const auto dst=chooseLocalDestination(this,"Extract file",QDir::home().filePath(archiveLabel(source)));
+  if(!dst.isEmpty()&&admitArchiveAction(receipt))job({"archive-member",source,dst,receipt.identity});
+ }
+ void extractArchive(QString source,bool trashSource=false,bool chooseDestination=false,QString expected={},std::optional<ArchiveActionReceipt> receipt={}){
+  if(receipt&&!admitArchiveAction(*receipt))return;
   const auto outer=archiveOuter(source);if(outer.isEmpty()){showOperationError("Invalid archive location");return;}
   auto dest=archiveOrigins.value(outer,QFileInfo(outer).absolutePath());
   if(!dest.startsWith('/')){dest=QDir::homePath();chooseDestination=true;}
   if(chooseDestination){dest=chooseLocalDirectory(this,"Extract to Folder",dest);if(dest.isEmpty())return;}
+  if(receipt&&!admitArchiveAction(*receipt))return;
   const auto original=QFileInfo(outer).absolutePath();
   if(trashSource&&(expected.isEmpty()||trashActionIdentity(outer)!=expected)){showOperationError("Archive changed since action was offered; source retained");return;}
-  QStringList args{"archive-extract-here",source,dest,trashSource?"trash":"keep"};if(trashSource)args<<expected;
+  QStringList args{"archive-extract-here",source,dest,trashSource?"trash":"keep"};if(trashSource)args<<expected;else if(receipt)args<<receipt->identity;
   // Publication precedes optional checked Trash. A terminal failure or
   // cancellation may therefore have committed files or changed the source
   // directory. Reconcile conservatively without granting success to a
@@ -2794,7 +2811,7 @@ public:
   const bool helper=privilegedAvailable();admin->setEnabled(!filesystemRestricted&&model.safe(index.row())&&helper);
   admin->setToolTip(filesystemRestricted?"Immutable, append-only or read-only filesystems require separate manual administration":!helper?"No trusted installed administrator helper is available":leaf?"Requires native authorization and a protected entry (including root-owned entries in sticky directories)":"Requires native authorization; only an empty, protected folder can be removed");menu.addSeparator();
  }
- if(archivePath(path)){if(item&&!model.safe(index.row()))return;const auto target=item?archiveChild(path,model.file(index.row())):path;if(item){if(folder){add(&menu,"Open in New Tab","tab-new","",[this,target]{addTab(target);});add(&menu,"Open in New Window","window-new","",[this,target]{openWindow(target);});add(&menu,"Extract Folder…","package-x-generic","",[this,target]{extractArchive(target,false,true);});}else{if(archiveFile(model.file(index.row())))add(&menu,"Extract Archive…","package-x-generic","",[this,target]{extractArchive(target+"!/",false,true);});add(&menu,"Extract File…","document-save-as","",[this,target]{const auto name=archiveLabel(target);const auto dst=chooseLocalDestination(this,"Extract file",QDir::home().filePath(name));if(!dst.isEmpty())job({"archive-member",target,dst});});}}else add(&menu,"Extract Archive Here","package-x-generic","",[this]{extractArchive(path);});menu.addSeparator();if(item)add(&menu,"Copy","edit-copy","Ctrl+C",[this]{copyArchiveSelection();});add(&menu,"Copy Location","edit-copy","",[this,target]{QApplication::clipboard()->setText(locationDisplay(target));});if(item){menu.addSeparator();add(&menu,"Properties","document-properties","Alt+Return",[this,persistent=QPersistentModelIndex(index)]{if(persistent.isValid())showVirtualProperties(persistent);});}menu.exec(v->viewport()->mapToGlobal(point));return;}
+ if(archivePath(path)){if(item&&!model.safe(index.row()))return;const auto receipt=archiveActionReceipt();if(!receipt){showOperationError("Archive selection changed; refresh and try again");return;}const auto target=item?archiveChild(path,model.file(index.row())):path;if(item){if(folder){add(&menu,"Open in New Tab","tab-new","",[this,target]{addTab(target);});add(&menu,"Open in New Window","window-new","",[this,target]{openWindow(target);});add(&menu,"Extract Folder…","package-x-generic","",[this,target,receipt]{extractArchive(target,false,true,{},receipt);});}else{if(archiveFile(model.file(index.row())))add(&menu,"Extract Archive…","package-x-generic","",[this,target,receipt]{extractArchive(target+"!/",false,true,{},receipt);});add(&menu,"Extract File…","document-save-as","",[this,target,receipt]{extractArchiveMember(target,*receipt);});}}else add(&menu,"Extract Archive Here","package-x-generic","",[this,target,receipt]{extractArchive(target,false,false,{},receipt);});menu.addSeparator();if(item)add(&menu,"Copy","edit-copy","Ctrl+C",[this]{copyArchiveSelection();});add(&menu,"Copy Location","edit-copy","",[this,target]{QApplication::clipboard()->setText(locationDisplay(target));});if(item){menu.addSeparator();add(&menu,"Properties","document-properties","Alt+Return",[this,persistent=QPersistentModelIndex(index)]{if(persistent.isValid())showVirtualProperties(persistent);});}menu.exec(v->viewport()->mapToGlobal(point));return;}
  if(item){if(local&&!folder){
   QStringList selectedFiles,selectedFolders;bool complete=true;
   for(auto chosen:v->selectionModel()->selectedIndexes()){
@@ -3812,6 +3829,38 @@ public:
   }
   qunsetenv("MYFM_ARCHIVE_CANCEL_MODE");
   fprintf(stderr,"ARCHIVE_COPY_CANCEL PASS exact clean/partial/late task states, undo receipt, inactive destination invalidation, no Pause\n");return 0;
+ }
+ int archiveSelectedVersionFixture(){
+  const auto root=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath();
+  const auto fixture=QDir(qEnvironmentVariable("MYFM_ARCHIVE_SELECTED_FIXTURE")).canonicalPath();
+  if(root.isEmpty()||fixture.isEmpty()||!fixture.startsWith(root+"/.tmp/")||QCoreApplication::arguments().value(1)!=fixture||
+     QFileInfo(core).canonicalFilePath()!=root+"/target/release/myfm-core")return 533;
+  const auto source=QDir(fixture).filePath("selected.zip"),replacement=QDir(fixture).filePath("replacement.zip"),held=QDir(fixture).filePath("held.zip"),destination=QDir(fixture).filePath("destination");
+  if(!QFileInfo(source).isFile()||!QFileInfo(replacement).isFile()||!QFileInfo(destination).isDir()||QFileInfo::exists(held))return 534;
+  const auto route=archiveRoot(source);auto until=[&](auto predicate){QElapsedTimer elapsed;elapsed.start();while(!predicate()&&elapsed.elapsed()<6000){QEventLoop wait;QTimer::singleShot(10,&wait,&QEventLoop::quit);wait.exec();}return predicate();};
+  navigate(route);if(!until([&]{return path==route&&stableRows()&&archiveListingPath==route&&!archiveListingIdentity.isEmpty();}))return 535;
+  const auto receipt=archiveActionReceipt();if(!receipt||!admitArchiveAction(*receipt))return 536;
+  const auto before=operationTasks.rows().size();struct ModalState{bool active=true,replaced=false,accepted=false;};auto modal=std::make_shared<ModalState>();
+  QTimer::singleShot(0,this,[modal,source,held,replacement,destination]{if(!modal->active)return;if(auto*d=qobject_cast<QFileDialog*>(QApplication::activeModalWidget())){
+   if(d->windowTitle()!="Extract to Folder"){d->reject();return;}
+   modal->replaced=QFile::rename(source,held)&&QFile::rename(replacement,source);if(!modal->replaced){d->reject();return;}
+   d->setDirectory(destination);d->selectFile(destination);
+   modal->accepted=QMetaObject::invokeMethod(d,"accept",Qt::DirectConnection);
+  }});
+  // Same production chooser and captured receipt; replace only the
+  // disposable fixture while the chooser's nested event loop is active.
+  extractArchive(route,false,true,{},receipt);modal->active=false;
+  if(!modal->replaced||!modal->accepted||archiveStamp(source)==receipt->identity||operationTasks.rows().size()!=before||
+     !status->text().contains("Archive selection changed")||!QDir(destination).entryList(QDir::AllEntries|QDir::NoDotAndDotDot).isEmpty())return 537;
+  const auto rows=model.match(model.index(0,0),Qt::DisplayRole,QStringLiteral("member.txt"),1,Qt::MatchExactly);
+  if(rows.isEmpty())return 538;
+  activate(rows.first()); // stale double-click must not launch a preview or worker
+  if(operationTasks.rows().size()!=before||!status->text().contains("Archive selection changed"))return 539;
+  navigate(route,false,true);if(!until([&]{return path==route&&stableRows()&&archiveListingIdentity==archiveStamp(source);}))return 540;
+  const auto current=archiveActionReceipt();if(!current||current->identity==receipt->identity)return 541;
+  extractArchive(route,false,false,{},current);
+  if(!operationTasks.active()||!until([&]{return !operationTasks.active();})||operationTasks.rows().size()!=before+1||operationTasks.rows().last().state!=OperationTasks::State::Completed)return 542;
+  fprintf(stderr,"ARCHIVE_SELECTED_VERSION_UI PASS changed while destination chooser open, stale preview refused, refreshed exact extraction\n");return 0;
  }
  int archivePartialFixture(){
   const auto root=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath();
@@ -5170,6 +5219,7 @@ if(app.arguments().contains("--archive-extract-ui-test")){
  });timer->start();
 }
 if(app.arguments().contains("--archive-copy-cancel-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.archiveCopyCancelFixture());});
+if(app.arguments().contains("--archive-selected-version-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.archiveSelectedVersionFixture());});
 if(app.arguments().contains("--archive-partial-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.archivePartialFixture());});
 if(app.arguments().contains("--mtp-fail-nav-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpFailedNavigationFixture());});
 if(app.arguments().contains("--mtp-nav-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpNavigationFixture());});

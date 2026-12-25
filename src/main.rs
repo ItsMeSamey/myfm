@@ -711,7 +711,7 @@ fn main() -> ExitCode {
             "archive-folder-summary" | "archive-folder-summary-progress" => {archive::cancellation();archive::summarize_folder(arg(2)?,arg(3)?,arg(1)?.ends_with("-progress"))},
             "archive-locate" => {archive::cancellation();archive::locate(arg(2)?,arg(3)?)},
             "archive-transfer-paste" => {archive::cancellation();archive::transfer_paste(Path::new(arg(2)?),&a[3..])},
-            "archive-member" => {archive::cancellation();archive::member(arg(2)?,Path::new(arg(3)?))},
+            "archive-member" => {archive::cancellation();archive::member(arg(2)?,Path::new(arg(3)?),a.get(4).map(String::as_str))},
             "archive-extract" => {archive::cancellation();archive::extract(arg(2)?,Path::new(arg(3)?))},
             "archive-extract-here" => {archive::cancellation();let mode=arg(4)?;if mode!="keep"&&mode!="trash"{return Err("Invalid extraction mode".into());}archive::extract_here(arg(2)?,Path::new(arg(3)?),mode=="trash",a.get(5).map(String::as_str))},
             "archive-export" => {archive::cancellation();archive::export(arg(2)?,Path::new(arg(3)?),arg(4)?,arg(5)?.parse().map_err(|_| "Invalid archive export byte budget")?,arg(6)?.parse().map_err(|_| "Invalid archive export entry budget")?,arg(7)?)},

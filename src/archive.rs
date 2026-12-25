@@ -977,15 +977,14 @@ fn staging_in(parent: &Path) -> Result<Stage, String> {
     Ok(stage)
 }
 
-pub fn member(uri: &str, dest: &Path) -> Result<(), String> {
-    member_limited(uri, dest, MAX_MEMBER_BYTES, None).map(|_| ())
+pub fn member(uri: &str, dest: &Path, expected:Option<&str>) -> Result<(), String> {
+    member_limited(uri, dest, MAX_MEMBER_BYTES, expected).map(|_| ())
 }
 fn member_limited(uri: &str, dest: &Path, budget: u64, expected: Option<&str>) -> Result<u64, String> {
     let dest = resolved_dest(dest)?;
     let dest = dest.as_path();
     let loc = parse(uri)?;
-    let mut r = reader(&loc)?;
-    let source = export_source(&loc, &r, expected)?;
+    let (mut r, source) = reader_for_selected_source(&loc, expected)?;
     let h = r.find(&loc.member)?;
     let stage = staging(dest)?;
     let limit = MAX_MEMBER_BYTES.min(budget).min(available(&fd_path(&stage.1)));
@@ -1026,16 +1025,28 @@ fn reader_file(reader:&Reader)->Result<&File,String>{
     if let Some(nested)=&reader._source{return reader_file(&nested.parent);}
     Err("Missing archive source".into())
 }
-// Keep a duplicate of the actual outer reader descriptor across finish().
-fn export_source(loc:&Location, reader:&Reader, expected:Option<&str>) -> Result<Option<File>,String> {
-    let Some(expected)=expected else{return Ok(None);};
-    let pinned=reader_file(reader)?.try_clone().map_err(|e|e.to_string())?;
-    check_transfer_source(loc,expected,&pinned)?;
-    Ok(Some(pinned))
+// Reject a stale selected outer version before descending into nested
+// streams. The actual pinned outer reader and current pathname must both
+// match, then keep its descriptor across finish() and final publication.
+fn reader_for_selected_source(loc:&Location, expected:Option<&str>) -> Result<(Reader,Option<File>),String> {
+    if let Some(expected)=expected {
+        if !fs::metadata(&loc.outer).is_ok_and(|m|m.is_file()&&transfer_identity(&m)==expected){
+            return Err("Source archive changed since selection; refresh and try again".into());
+        }
+    }
+    let mut reader=Reader::local(&loc.outer)?;
+    let pinned=if let Some(expected)=expected {
+        let file=reader_file(&reader)?.try_clone().map_err(|e|e.to_string())?;
+        verify_export_source(loc,Some(expected),Some(&file))?;
+        Some(file)
+    }else{None};
+    for nested in &loc.nested{reader=reader.nested(nested)?;}
+    Ok((reader,pinned))
 }
 fn verify_export_source(loc:&Location, expected:Option<&str>, pinned:Option<&File>) -> Result<(),String> {
     if let Some(expected)=expected {
-        check_transfer_source(loc,expected,pinned.ok_or("Missing archive export source")?)?;
+        check_transfer_source(loc,expected,pinned.ok_or("Missing archive export source")?)
+            .map_err(|_|"Source archive changed since selection; refresh and try again".to_owned())?;
     }
     Ok(())
 }
@@ -1046,7 +1057,8 @@ fn reader_source(reader: &Reader) -> Result<fs::Metadata,String> {
 }
 
 pub fn extract_here(uri: &str, dest: &Path, trash: bool,expected:Option<&str>) -> Result<(),String> {
-    let (_,_,published) = extract_impl(uri,dest,MAX_EXTRACT_BYTES,usize::MAX,true,trash,expected,None)?;
+    let (_,_,published) = extract_impl(uri,dest,MAX_EXTRACT_BYTES,usize::MAX,true,trash,
+        if trash{expected}else{None},if trash{None}else{expected})?;
     println!("{}", published.display());
     Ok(())
 }
@@ -1065,8 +1077,7 @@ fn extract_impl(uri: &str, dest: &Path, budget: u64, node_budget: usize, smart: 
         if expected.is_some_and(|value|value!=identity){return Err("Archive changed since action was offered".into());}
         Some(identity)
     } else {None};
-    let mut r = reader(&loc)?;
-    let export_reader = export_source(&loc, &r, export_expected)?;
+    let (mut r,export_reader) = reader_for_selected_source(&loc,export_expected)?;
     let source_signature = if smart {Some(file_signature(&reader_source(&r)?))} else {None};
     if trash_identity.as_ref().is_some_and(|expected|
         crate::undo::identity(&loc.outer).as_ref() != Ok(expected)) {
@@ -1158,6 +1169,7 @@ fn extract_impl(uri: &str, dest: &Path, budget: u64, node_budget: usize, smart: 
                 // Verify the enclosing contents inode was not substituted.
                 let current=crate::delete::open_child(&stage.1,std::ffi::OsStr::new("contents"))?;
                 if !same_inode(&current.metadata().map_err(|e|e.to_string())?,&root.metadata().map_err(|e|e.to_string())?){return Err("Staged archive contents changed".into());}
+                verify_export_source(&loc,export_expected,export_reader.as_ref())?;
                 let published=stage.publish_entry(&root,&name,child,&to)?;
                 return finish_extraction(initial-remaining,nodes,published,&loc,trash_identity.as_deref());
             }
