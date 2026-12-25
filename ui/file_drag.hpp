@@ -13,7 +13,8 @@
 #include <unistd.h>
 
 // QListView's static icon layout must still support a real native drag.
-// Blank-space presses remain entirely with QListView's native rubber-band.
+// Qt retains selection/autoscroll; paint the rubber-band from the press
+// rather than Qt's selection state, which may stay idle over empty space.
 class FileGrid final : public QListView {
     QPersistentModelIndex anchor, clickIndex, renameCandidate, previousClick;
     QItemSelection previous;
@@ -21,6 +22,19 @@ class FileGrid final : public QListView {
     QElapsedTimer clickAge;
     bool tracking=false, consumed=false, directArchiveDrop=false, leftPress=false, revoked=false;
     quint64 dragGesture_=1;
+    QPoint bandAnchor,bandCursor;
+    QRect band;
+    bool bandTracking=false,bandMoved=false;
+    QPoint bandOffset()const{return {horizontalOffset(),verticalOffset()};}
+    void updateBand(){
+        const auto old=band;
+        band=bandTracking&&bandMoved?QRect(bandAnchor-bandOffset(),bandCursor).normalized().intersected(viewport()->rect()):QRect();
+        if(old!=band)viewport()->update(old.united(band));
+    }
+    void clearBand(){
+        bandTracking=bandMoved=false;
+        if(!band.isEmpty()){const auto old=band;band={};viewport()->update(old);}
+    }
     void advanceDragGesture(){if(++dragGesture_==0)++dragGesture_;}
     bool soleSelected(const QModelIndex&i)const{
         if(!i.isValid()||!selectionModel()->isSelected(i))return false;
@@ -42,7 +56,7 @@ public:
     // An already-running native QDrag owns its MIME data independently;
     // revocation only prevents a not-yet-admitted asynchronous export.
     void cancelRouteGesture() {
-        advanceDragGesture();
+        advanceDragGesture();clearBand();
         if(!leftPress&&!tracking&&!consumed&&state()!=QAbstractItemView::DragSelectingState){forgetClick();return;}
         tracking=false;anchor=QPersistentModelIndex();previous.clear();forgetClick();
         revoked=true;consumed=leftPress||consumed;setState(QAbstractItemView::NoState);
@@ -78,7 +92,7 @@ public:
 protected:
     void mousePressEvent(QMouseEvent *event) override {
         if(event->button()==Qt::LeftButton){
-            advanceDragGesture();
+            advanceDragGesture();clearBand();
             if(cancelPreparation)cancelPreparation();
             consumed=false;tracking=false;revoked=false;leftPress=true;previous.clear();anchor=QPersistentModelIndex();
             const auto hit=indexAt(event->position().toPoint());
@@ -101,12 +115,14 @@ protected:
                 anchor=hit;origin=event->position().toPoint();tracking=true;
                 if(selectionModel()->isSelected(hit)&&event->modifiers()==Qt::NoModifier)
                     previous=selectionModel()->selection();
+            }else if(selectionMode()==ExtendedSelection||selectionMode()==MultiSelection||selectionMode()==ContiguousSelection){
+                bandTracking=true;bandCursor=event->position().toPoint();bandAnchor=bandCursor+bandOffset();
             }
         }else forgetClick();
         QListView::mousePressEvent(event);
     }
     void mouseDoubleClickEvent(QMouseEvent*event)override{
-        forgetClick();QListView::mouseDoubleClickEvent(event);
+        clearBand();forgetClick();QListView::mouseDoubleClickEvent(event);
     }
     void mouseMoveEvent(QMouseEvent *event) override {
         if((event->buttons()&Qt::LeftButton)&&clickIndex.isValid()&&
@@ -134,11 +150,24 @@ protected:
             if(beginFileDrag)beginFileDrag();
             return;
         }
-        QListView::mouseMoveEvent(event);
+        if(bandTracking){
+            if(!(event->buttons()&Qt::LeftButton))clearBand();
+            else{bandCursor=event->position().toPoint();bandMoved|=(bandCursor-(bandAnchor-bandOffset())).manhattanLength()>=QApplication::startDragDistance();}
+        }
+        QListView::mouseMoveEvent(event);updateBand();
     }
+    void paintEvent(QPaintEvent*event)override{
+        QListView::paintEvent(event);
+        if(!band.isEmpty()){QPainter painter(viewport());auto fill=palette().color(QPalette::Highlight);fill.setAlpha(48);painter.fillRect(band,fill);}
+    }
+    void scrollContentsBy(int dx,int dy)override{
+        const bool painting=!band.isEmpty();QListView::scrollContentsBy(dx,dy);
+        if(bandTracking)updateBand();if(painting)viewport()->update();
+    }
+    void reset()override{clearBand();QListView::reset();}
     void mouseReleaseEvent(QMouseEvent *event) override {
         if(event->button()==Qt::LeftButton){
-            advanceDragGesture();leftPress=false;tracking=false;anchor=QPersistentModelIndex();previous.clear();revoked=false;
+            advanceDragGesture();clearBand();leftPress=false;tracking=false;anchor=QPersistentModelIndex();previous.clear();revoked=false;
             if(std::exchange(consumed,false)){
                 forgetClick();
                 if(cancelPreparation)cancelPreparation();
@@ -164,12 +193,13 @@ protected:
         QListView::focusOutEvent(event);
     }
     bool viewportEvent(QEvent*event)override{
-        if(event->type()==QEvent::Hide||(event->type()==QEvent::UngrabMouse&&!consumed))cancelRouteGesture();
+        if(event->type()==QEvent::Hide||((event->type()==QEvent::UngrabMouse||event->type()==QEvent::WindowDeactivate)&&!consumed))cancelRouteGesture();
         return QListView::viewportEvent(event);
     }
     void wheelEvent(QWheelEvent*event)override{forgetClick();QListView::wheelEvent(event);}
     void keyPressEvent(QKeyEvent *event) override {
         forgetClick();
+        if(event->key()==Qt::Key_Escape&&bandTracking){cancelRouteGesture();event->accept();return;}
         if(event->key()==Qt::Key_Escape&&consumed){
             advanceDragGesture();revoked=true;
             if(cancelPreparation)cancelPreparation();

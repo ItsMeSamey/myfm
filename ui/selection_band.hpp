@@ -5,6 +5,8 @@
 // QTreeView supports native extended drag selection but (unlike QListView)
 // has no selectionRectVisible property. Paint only the selection gesture's
 // area, without replacing Qt's selection model, drag, or autoscroll handling.
+// Qt may remain in NoState while the rectangle intersects no row. The
+// admitted press and drag threshold, not Qt selection state, own the paint.
 class SelectionBandTree final : public QTreeView {
     QPoint anchor, cursor;
     QRect band;
@@ -21,7 +23,7 @@ class SelectionBandTree final : public QTreeView {
     QPoint contentOffset() const {return {horizontalOffset(),verticalOffset()};}
     void updateBand(){
         const auto old=band;
-        band=tracking&&moved&&state()==DragSelectingState
+        band=tracking&&moved
             ?QRect(anchor-contentOffset(),cursor).normalized().intersected(viewport()->rect())
             :QRect();
         if(old!=band)viewport()->update(old.united(band));
@@ -33,12 +35,12 @@ class SelectionBandTree final : public QTreeView {
 protected:
     void mousePressEvent(QMouseEvent*event)override{
         if(event->button()==Qt::LeftButton){
-            clearBand();tracking=true;cursor=event->position().toPoint();anchor=cursor+contentOffset();
+            clearBand();tracking=selectionMode()==ExtendedSelection||selectionMode()==MultiSelection||selectionMode()==ContiguousSelection;cursor=event->position().toPoint();anchor=cursor+contentOffset();
             if(beginFileDrag){
                 advanceDragGesture();clearDragTracking();dragPressed=true;dragConsumed=dragRevoked=false;
                 const auto index=indexAt(cursor);const auto row=index.siblingAtColumn(0);
                 if(event->modifiers()==Qt::NoModifier&&row.isValid()&&(model()->flags(row)&Qt::ItemIsDragEnabled)){
-                    dragAnchor=row;dragOrigin=cursor;dragTracking=true;
+                    dragAnchor=row;dragOrigin=cursor;dragTracking=true;clearBand();
                     if(selectionModel()->isSelected(row))dragPrevious=selectionModel()->selection();
                 }
             }
@@ -81,7 +83,7 @@ protected:
     }
     void paintEvent(QPaintEvent*event)override{
         QTreeView::paintEvent(event);
-        if(!band.isEmpty()&&state()==DragSelectingState){
+        if(!band.isEmpty()){
             QPainter painter(viewport());
             auto fill=palette().color(QPalette::Highlight);fill.setAlpha(48);
             painter.fillRect(band,fill);
@@ -101,13 +103,13 @@ protected:
         return QTreeView::viewportEvent(event);
     }
     void focusOutEvent(QFocusEvent*event)override{clearBand();if(beginFileDrag&&!dragConsumed)cancelDragGesture();QTreeView::focusOutEvent(event);}
-    void keyPressEvent(QKeyEvent*event)override{if(beginFileDrag&&dragConsumed&&event->key()==Qt::Key_Escape){cancelDragGesture();event->accept();return;}QTreeView::keyPressEvent(event);}
+    void keyPressEvent(QKeyEvent*event)override{if(event->key()==Qt::Key_Escape&&(tracking||(beginFileDrag&&dragConsumed))){cancelDragGesture();event->accept();return;}QTreeView::keyPressEvent(event);}
 public:
     explicit SelectionBandTree(QWidget*parent=nullptr):QTreeView(parent){}
     std::function<void()> beginFileDrag;
     quint64 dragGesture()const{return dragGesture_;}
     bool heldDrag(quint64 expected)const{return expected==dragGesture_&&dragPressed&&dragConsumed&&!dragRevoked&&(QApplication::mouseButtons()&Qt::LeftButton);}
-    void cancelDragGesture(){advanceDragGesture();clearDragTracking();dragRevoked=true;dragConsumed=dragPressed||dragConsumed;setState(QAbstractItemView::NoState);}
+    void cancelDragGesture(){clearBand();advanceDragGesture();clearDragTracking();dragRevoked=true;dragConsumed=dragPressed||dragConsumed;setState(QAbstractItemView::NoState);}
     Qt::DropAction exportVirtualItems(const char*type,const QByteArray&payload,const QList<QUrl>&urls={}){
         if(payload.isEmpty()||!heldDrag(dragGesture_))return Qt::IgnoreAction;
         auto*drag=new QDrag(this);auto*mime=new QMimeData;mime->setData(type,payload);if(!urls.isEmpty())mime->setUrls(urls);drag->setMimeData(mime);
