@@ -91,7 +91,7 @@ class FilePropertiesDialog final : public QDialog {
     void contentsUnavailable(QString message){
         setField("size","Unavailable");setField("allocated","Unavailable");
         setField("contentsStatus",message.isEmpty()?QStringLiteral("Contents unavailable"):message);
-        setProperty("contentsState","error");stopContents();
+        setProperty("contentsState","error");setProperty("contentsApparent",QVariant());setProperty("contentsAllocated",QVariant());setProperty("contentsItems",QVariant());stopContents();
     }
     void acceptContents(const QJsonObject&msg){
         if(closed||!summaryId)return;
@@ -180,21 +180,21 @@ public:
         fields.value("contentsStatus")->setToolTip(QStringLiteral("Declared uncompressed archive sizes only. No files are extracted."));
         setProperty("contentsState","scanning");setProperty("contentsApparent",QVariant());setProperty("contentsItems",QVariant());
     }
-    void archiveContentsResult(const QJsonObject&msg,const QString&error){
+    void archiveContentsResult(const QJsonObject&msg,const QString&error,bool provisional=false){
         if(closed||!virtualItem()||!folderItem())return;
         bool ok=false;const auto bytes=msg["apparent"].toString().toULongLong(&ok);
         const auto items=msg["items"].toInteger(-1),unknown=msg["unknown"].toInteger(-1),skipped=msg["skipped"].toInteger(-1);
-        if(!error.isEmpty()||msg["version"].toInt()!=1||!ok||items<0||unknown<0||unknown>items||skipped<0||!msg["complete"].isBool()||msg["complete"].toBool()!=(unknown==0&&skipped==0)){
+        if(!error.isEmpty()||msg["version"].toInt()!=1||!ok||items<0||unknown<0||unknown>items||skipped<0||!msg["complete"].isBool()||msg["complete"].toBool()!=(!provisional&&unknown==0&&skipped==0)){
             contentsUnavailable(error.isEmpty()?QStringLiteral("Invalid archive contents response"):error.left(512));return;
         }
         const bool complete=msg["complete"].toBool();
-        setField("size",complete?sizeText(QString::number(bytes)):QStringLiteral("Known: %1").arg(sizeText(QString::number(bytes))));
+        setField("size",complete?sizeText(QString::number(bytes)):(provisional?QStringLiteral("Known so far: %1"):QStringLiteral("Known: %1")).arg(sizeText(QString::number(bytes))));
         setField("allocated","Unavailable");
         auto text=QStringLiteral("%1 items").arg(QLocale().toString(items));
-        if(!complete)text+=QStringLiteral(" · incomplete");
+        if(provisional)text+=QStringLiteral(" · calculating…");else if(!complete)text+=QStringLiteral(" · incomplete");
         if(unknown)text+=QStringLiteral(" · %1 unknown sizes").arg(QLocale().toString(unknown));
         if(skipped)text+=QStringLiteral(" · %1 skipped archive entries").arg(QLocale().toString(skipped));
-        setField("contentsStatus",text);setProperty("contentsState",complete?"complete":"incomplete");
+        setField("contentsStatus",text);setProperty("contentsState",provisional?"scanning":complete?"complete":"incomplete");
         setProperty("contentsApparent",QString::number(bytes));setProperty("contentsItems",items);
     }
     void virtualContentsUnavailable(const QString&message){
@@ -208,21 +208,24 @@ public:
         setProperty("contentsState","scanning");setProperty("contentsApparent",QVariant());
         setProperty("contentsAllocated",QVariant());setProperty("contentsItems",QVariant());
     }
-    void trashContentsResult(const QJsonObject&msg,const QString&error){
+    void trashContentsResult(const QJsonObject&msg,const QString&error,bool provisional=false){
         if(closed||!virtualItem()||!folderItem())return;
         bool apparentOk=false,allocatedOk=false;
         const auto apparent=msg["apparent"].toString().toULongLong(&apparentOk),allocated=msg["allocated"].toString().toULongLong(&allocatedOk);
         const auto items=msg["items"].toInteger(-1),errors=msg["errors"].toInteger(-1);
+        const bool limited=msg["limited"].toBool();
         if(!error.isEmpty()||msg["version"].toInt()!=1||!apparentOk||!allocatedOk||items<0||errors<0||
-           !msg["complete"].isBool()||msg["complete"].toBool()!=(errors==0)){
+           !msg["limited"].isBool()||!msg["complete"].isBool()||msg["complete"].toBool()!=(!provisional&&errors==0&&!limited)){
             contentsUnavailable(error.isEmpty()?QStringLiteral("Invalid Trash contents response"):error.left(512));return;
         }
         const bool complete=msg["complete"].toBool();
-        auto display=[complete](quint64 value){const auto size=sizeText(QString::number(value));return complete?size:QStringLiteral("Known: %1").arg(size);};
+        auto display=[complete,provisional](quint64 value){const auto size=sizeText(QString::number(value));return complete?size:(provisional?QStringLiteral("Known so far: %1"):QStringLiteral("Known: %1")).arg(size);};
         setField("size",display(apparent));setField("allocated",display(allocated));
         auto text=QStringLiteral("%1 items").arg(QLocale().toString(items));
-        if(!complete)text+=QStringLiteral(" · incomplete · %1 skipped or unreadable").arg(QLocale().toString(errors));
-        setField("contentsStatus",text);setProperty("contentsState",complete?"complete":"incomplete");
+        if(provisional)text+=QStringLiteral(" · calculating…");else if(!complete)text+=QStringLiteral(" · incomplete");
+        if(errors)text+=QStringLiteral(" · %1 skipped or unreadable").arg(QLocale().toString(errors));
+        if(limited)text+=QStringLiteral(" · scan limit reached (not all contents counted)");
+        setField("contentsStatus",text);setProperty("contentsState",provisional?"scanning":complete?"complete":"incomplete");
         setProperty("contentsApparent",QString::number(apparent));setProperty("contentsAllocated",QString::number(allocated));setProperty("contentsItems",items);
     }
     void associationLoading(){

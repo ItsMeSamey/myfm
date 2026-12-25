@@ -10,7 +10,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 GUI = pathlib.Path(os.environ.get("MYFM_GUI", ROOT / "build/myfm")).resolve()
 CORE = pathlib.Path(os.environ.get("MYFM_CORE", ROOT / "target/release/myfm-core")).resolve()
 WRAPPER = r"""
-import os, sys, time
+import json, os, sys, time
 from pathlib import Path
 args = sys.argv[1:]
 if args == ["mtp-detect"]:
@@ -18,15 +18,33 @@ if args == ["mtp-detect"]:
     sys.exit(0)
 if args and args[0].startswith("mtp-"):
     sys.exit(1)
-if args and args[0] == "trash-folder-summary":
+if args and args[0] == "trash-folder-summary-progress":
     root = Path(os.environ["MYFM_TRASH_SUMMARY_PRIVATE"]).resolve()
     assert len(args) == 6 and args[1] == str(root / "data/Trash/files/folder")
     assert args[2] and args[3] == "" and args[2] == args[4] and args[5]
     with open(os.environ["MYFM_TRASH_SUMMARY_LOG"], "a") as log: log.write("summary\n")
     mode = os.environ["MYFM_TRASH_SUMMARY_MODE"]
     if mode == "cancel":
+        print(json.dumps(dict(type="progress",version=1,apparent="3",allocated="4096",
+                              items=1,errors=0,limited=False,complete=False)), flush=True)
         Path(os.environ["MYFM_TRASH_SUMMARY_MARKER"]).touch()
         while True: time.sleep(1)
+    if mode == "regress":
+        # A regressing provisional receipt must fail closed, not retain
+        # the earlier count or advertise a terminal total.
+        row = dict(type="progress",version=1,apparent="3",allocated="4096",
+                   items=1,errors=0,limited=False,complete=False)
+        print(json.dumps(row),flush=True)
+        row["apparent"] = "2"
+        print(json.dumps(row),flush=True)
+        sys.exit(0)
+    if mode == "limited":
+        # UI protocol-only limit receipt; Rust unit fixture exercises the
+        # actual bounded walk with a deliberately near-exhausted budget.
+        print(json.dumps(dict(type="result",version=1,apparent=os.environ["MYFM_TRASH_SUMMARY_APPARENT"],
+            allocated=os.environ["MYFM_TRASH_SUMMARY_ALLOCATED"],items=int(os.environ["MYFM_TRASH_SUMMARY_ITEMS"]),
+            errors=0,limited=True,complete=False)),flush=True)
+        sys.exit(0)
     if mode == "stale":
         metadata = root / "data/Trash/info/folder.trashinfo"
         assert metadata.is_file() and not metadata.is_symlink()
@@ -72,6 +90,8 @@ def run(work, mode):
         blocked.chmod(0)
         entries.append(blocked)
 
+    if mode == "limited":
+        entries = [folder / "a"]
     seen = set()
     apparent = allocated = 0
     for path in entries:
@@ -112,5 +132,5 @@ def run(work, mode):
 if __name__ == "__main__":
     (ROOT / ".tmp").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / ".tmp", prefix="trash-contents-") as directory:
-        for mode in ("real", "partial", "cancel", "stale"):
+        for mode in ("real", "partial", "cancel", "stale", "limited", "regress"):
             run(pathlib.Path(directory) / mode, mode)

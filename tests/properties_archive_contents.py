@@ -11,7 +11,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 GUI = pathlib.Path(os.environ.get("MYFM_GUI", ROOT / "build/myfm")).resolve()
 CORE = pathlib.Path(os.environ.get("MYFM_CORE", ROOT / "target/release/myfm-core")).resolve()
 WRAPPER = r"""
-import os, sys, time
+import json, os, sys, time
 from pathlib import Path
 args = sys.argv[1:]
 if args == ["mtp-detect"]:
@@ -19,10 +19,14 @@ if args == ["mtp-detect"]:
     sys.exit(0)
 if args and args[0].startswith("mtp-"):
     sys.exit(1)
-if args and args[0] == "archive-folder-summary":
+if args and args[0] == "archive-folder-summary-progress":
     with open(os.environ["MYFM_ARCHIVE_SUMMARY_LOG"], "a") as f:
         f.write("summary\n")
     if os.environ["MYFM_ARCHIVE_SUMMARY_CANCEL"] == "1":
+        # Test-only known provisional protocol record. The worker remains
+        # held for late observer attachment/cancellation.
+        print(json.dumps(dict(type="progress",version=1,apparent="3",items=1,
+                              unknown=0,skipped=0,complete=False)), flush=True)
         Path(os.environ["MYFM_ARCHIVE_SUMMARY_MARKER"]).touch()
         while True: time.sleep(1)
 real = os.environ["MYFM_ARCHIVE_REAL_CORE"]

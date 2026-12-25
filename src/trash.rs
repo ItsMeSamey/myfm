@@ -635,17 +635,20 @@ struct TrashSummary {
     attempted: usize,
     items: usize,
     errors: usize,
+    limited: bool,
     apparent: u64,
     allocated: u64,
     links: HashSet<(u64,u64)>,
 }
 impl TrashSummary {
-    fn attempt(&mut self) -> Result<(),String> {
-        if self.attempted>=TRASH_SUMMARY_ENTRIES {
-            return Err("Incomplete Trash contents: item limit reached".into());
-        }
-        self.attempted+=1;
-        Ok(())
+    fn attempt(&mut self) -> bool {
+        if self.attempted>=TRASH_SUMMARY_ENTRIES {self.limited=true;return false;}
+        self.attempted+=1;true
+    }
+    fn value(&self,final_verified:bool)->Value {
+        json!({"version":1,"apparent":self.apparent.to_string(),"allocated":self.allocated.to_string(),
+            "items":self.items,"errors":self.errors,"limited":self.limited,
+            "complete":final_verified&&self.errors==0&&!self.limited})
     }
     fn add(&mut self,m:&fs::Metadata) -> Result<(),String> {
         self.items+=1;
@@ -657,16 +660,16 @@ impl TrashSummary {
         self.allocated=self.allocated.checked_add(blocks).ok_or("Trash contents allocation overflow")?;
         Ok(())
     }
-    fn walk(&mut self,folder:&fs::File,device:u64,depth:usize) -> Result<(),String> {
+    fn walk(&mut self,folder:&fs::File,device:u64,depth:usize,progress:&mut super::summary_progress::SummaryProgress) -> Result<(),String> {
         use std::os::fd::AsRawFd;
-        if depth>TRASH_SUMMARY_DEPTH{return Err("Incomplete Trash contents: nesting limit reached".into());}
+        if depth>TRASH_SUMMARY_DEPTH{self.limited=true;return Ok(());}
         let before=folder.metadata().map_err(|e|e.to_string())?;
         if !before.is_dir()||before.dev()!=device{return Err("Trash contents crossed a filesystem boundary".into());}
         let Ok(entries)=fs::read_dir(format!("/proc/self/fd/{}",folder.as_raw_fd())) else {
             self.errors+=1;return Ok(());
         };
         for entry in entries {
-            self.attempt()?;
+            if !self.attempt(){break;}
             let Ok(entry)=entry else {self.errors+=1;continue;};
             // Re-resolve every child under the held parent with openat2.
             // DirEntry metadata alone could follow a foreign bind mount.
@@ -675,7 +678,8 @@ impl TrashSummary {
             let Ok(m)=child.metadata() else {self.errors+=1;continue;};
             if m.dev()!=device {self.errors+=1;continue;}
             self.add(&m)?;
-            if m.is_dir(){self.walk(&child,device,depth+1)?;}
+            progress.update(||self.value(false))?;
+            if m.is_dir(){self.walk(&child,device,depth+1,progress)?;}
         }
         // A rename/add/remove while enumerating can mix different trees.
         // Refuse the result instead of labeling such a scan complete.
@@ -697,28 +701,37 @@ fn verify_summary_receipt(entry:&Value,root:&str,leaf:&str,info:&str,folder:&fs:
     }
     Ok(())
 }
+#[cfg(test)]
 fn summarize_opened_folder(entry:&Value,folder:&fs::File,root:&str,relative:&str,leaf:&str,info:&str)->Result<Value,String>{
+    summarize_opened_folder_progress(entry,folder,root,relative,leaf,info,&mut super::summary_progress::SummaryProgress::new(false))
+}
+fn summarize_opened_folder_progress(entry:&Value,folder:&fs::File,root:&str,relative:&str,leaf:&str,info:&str,progress:&mut super::summary_progress::SummaryProgress)->Result<Value,String>{
     verify_summary_receipt(entry,root,leaf,info,folder)?;
     let mut summary=TrashSummary::default();
-    summary.walk(folder,folder.metadata().map_err(|e|e.to_string())?.dev(),0)?;
+    summary.walk(folder,folder.metadata().map_err(|e|e.to_string())?.dev(),0,progress)?;
     // The held descriptor alone could refer to a moved-away child. Reopen
     // the exact selected route under the admitted root and compare both.
     let current=open_browse_entry(entry,root,relative,true)?;
     verify_summary_receipt(entry,root,leaf,info,folder)?;
     verify_summary_receipt(entry,root,leaf,info,&current)?;
-    Ok(json!({"version":1,"apparent":summary.apparent.to_string(),
-        "allocated":summary.allocated.to_string(),"items":summary.items,
-        "errors":summary.errors,"complete":summary.errors==0}))
+    Ok(summary.value(true))
 }
-pub fn summarize_folder(stored:&str,root:&str,relative:&str,leaf:&str,info:&str)->Result<(),String>{
+pub fn summarize_folder(stored:&str,root:&str,relative:&str,leaf:&str,info:&str,stream:bool)->Result<(),String>{
     // The caller must already hold the exact read-only describe receipt
     // (root, relative, leaf and .trashinfo identity). Do not substitute a
     // fresh path receipt when a selected object has changed.
     // This process performs no writes; default SIGTERM/SIGKILL cancellation
     // is safe and does not require waiting for an unrelated shared worker.
     let (entry,folder)=open_browse(stored,root,relative,true)?;
-    let result=summarize_opened_folder(&entry,&folder,root,relative,leaf,info)?;
-    serde_json::to_writer(io::stdout().lock(),&result).map_err(|e|e.to_string())
+    let mut progress=super::summary_progress::SummaryProgress::new(stream);
+    let mut result=summarize_opened_folder_progress(&entry,&folder,root,relative,leaf,info,&mut progress)?;
+    if !stream {
+        // Preserve the established scalar wire shape and limit failure.
+        // Only the opt-in progress route exposes a verified known subtotal.
+        if result["limited"]==true{return Err("Incomplete Trash contents: scan limit reached".into());}
+        result.as_object_mut().unwrap().remove("limited");
+    }
+    progress.finish(result)
 }
 pub fn browse_preview(stored:&str,expected:&str,relative:&str,full:bool)->Result<(),String>{
     use std::{io::{Read,Write},os::{fd::AsRawFd,unix::fs::OpenOptionsExt}};
@@ -1175,6 +1188,17 @@ mod trash_summary_tests {
         assert_eq!(result["apparent"],apparent.to_string());
         assert_eq!(result["allocated"],allocated.to_string());
         assert_eq!(result["complete"],true);
+        // Exercise the real descriptor walk with just one remaining entry,
+        // avoiding a 100k-file fixture. Stop all further descent on the cap,
+        // but still unwind through every opened directory's identity check.
+        let mut near_cap=TrashSummary{attempted:TRASH_SUMMARY_ENTRIES-1,..Default::default()};
+        let mut no_progress=super::super::summary_progress::SummaryProgress::new(false);
+        near_cap.walk(&folder,folder.metadata().unwrap().dev(),0,&mut no_progress).unwrap();
+        assert_eq!(near_cap.items,1);
+        assert!(near_cap.limited);
+        assert_eq!(near_cap.errors,0);
+        assert!(near_cap.apparent<=apparent&&near_cap.allocated<=allocated);
+        assert_eq!(near_cap.value(true)["complete"],false);
         assert!(open_browse_entry(&entry,&root,"selected/sub/link",true).is_err());
         assert!(open_browse_entry(&entry,&root,"selected/../outside",true).is_err());
         assert!(summarize_opened_folder(&entry,&folder,&root,"selected","bad-leaf",&info).is_err());
@@ -1200,7 +1224,9 @@ mod trash_summary_tests {
         assert_eq!(browse_identity(&stored.symlink_metadata().unwrap()),root);
         assert!(summarize_opened_folder(&entry,&folder,&root,"parent/selected",&leaf,&info).is_err());
         let mut bounded=TrashSummary{attempted:TRASH_SUMMARY_ENTRIES,..Default::default()};
-        assert!(bounded.attempt().is_err());
+        assert!(!bounded.attempt());
+        assert_eq!(bounded.value(true)["limited"],true);
+        assert_eq!(bounded.value(true)["complete"],false);
     }
 }
 

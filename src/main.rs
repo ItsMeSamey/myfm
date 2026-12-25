@@ -12,6 +12,7 @@ mod usage_shared;
 mod delete;
 mod task_control;
 mod self_copy;
+mod summary_progress;
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -686,7 +687,7 @@ fn main() -> ExitCode {
                     scan(Path::new(p)).map_err(ioerr)
                 }
             }
-            "archive-folder-summary" => {archive::cancellation();archive::summarize_folder(arg(2)?,arg(3)?)},
+            "archive-folder-summary" | "archive-folder-summary-progress" => {archive::cancellation();archive::summarize_folder(arg(2)?,arg(3)?,arg(1)?.ends_with("-progress"))},
             "archive-locate" => {archive::cancellation();archive::locate(arg(2)?,arg(3)?)},
             "archive-transfer-paste" => {archive::cancellation();archive::transfer_paste(Path::new(arg(2)?),&a[3..])},
             "archive-member" => {archive::cancellation();archive::member(arg(2)?,Path::new(arg(3)?))},
@@ -715,7 +716,7 @@ fn main() -> ExitCode {
             }
             "trash-transfer-describe" => trash::transfer_describe(&a[2..]),
             "trash-transfer-paste" => trash::transfer_paste(arg(2)?, arg(3)?, &a[4..]),
-            "trash-folder-summary" => trash::summarize_folder(arg(2)?,arg(3)?,arg(4)?,arg(5)?,arg(6)?),
+            "trash-folder-summary" | "trash-folder-summary-progress" => trash::summarize_folder(arg(2)?,arg(3)?,arg(4)?,arg(5)?,arg(6)?,arg(1)?.ends_with("-progress")),
             "trash-browse" => trash::browse(arg(2)?, arg(3)?, arg(4)?),
             "trash-browse-preview" => {let mode=arg(5)?;if mode!="prefix"&&mode!="full"{return Err("Invalid Trash preview mode".into());}trash::browse_preview(arg(2)?,arg(3)?,arg(4)?,mode=="full")},
             "restore" | "trash-delete" => trash::change(arg(1)?, arg(2)?),

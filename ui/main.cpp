@@ -1317,15 +1317,60 @@ class Window:public QMainWindow{
  struct VirtualSummaryRequest{
   QStringList args;
   QList<QPointer<FilePropertiesDialog>> observers;
+  QByteArray pending;
+  QJsonObject progress,result;
+  bool invalid=false;
  };
  QHash<QProcess*,VirtualSummaryRequest> virtualSummaries;
- void finishVirtualSummary(QProcess*p,QString error){
+ static bool virtualSummaryRecord(const QJsonObject&o,const QJsonObject&previous,bool trash,bool final){
+  if(o["version"].toInt()!=1||!o["complete"].isBool()||(!final&&o["complete"].toBool()))return false;
+  auto size=[&](const char*key){bool ok=false,oldOk=false;const auto text=o[key].toString();const auto n=text.toULongLong(&ok),old=previous[key].toString().toULongLong(&oldOk);return ok&&QString::number(n)==text&&(!oldOk||n>=old);};
+  auto count=[&](const char*key){const auto n=o[key].toInteger(-1),old=previous[key].toInteger(-1);return n>=0&&n>=old;};
+  if(!size("apparent")||!count("items"))return false;
+  if(trash)return size("allocated")&&count("errors")&&o["limited"].isBool()&&
+    (!previous["limited"].toBool()||o["limited"].toBool())&&
+    (!final||o["complete"].toBool()==(o["errors"].toInteger()==0&&!o["limited"].toBool()));
+  return count("unknown")&&count("skipped")&&o["unknown"].toInteger()<=o["items"].toInteger()&&
+    (!final||o["complete"].toBool()==(o["unknown"].toInteger()==0&&o["skipped"].toInteger()==0));
+ }
+ void notifyVirtualProgress(QList<QPointer<FilePropertiesDialog>> observers,bool trash,QJsonObject progress){
+  if(shuttingDown||progress.isEmpty())return;
+  for(const auto&observer:observers)if(observer&&observer->acceptsUpdates()){
+   if(trash)observer->trashContentsResult(progress,{},true);
+   else observer->archiveContentsResult(progress,{},true);
+  }
+ }
+ void readVirtualSummary(QProcess*p){
   auto it=virtualSummaries.find(p);if(it==virtualSummaries.end())return;
   const bool trash=it->args.value(0)=="trash-folder-summary";
-  const auto observers=std::move(it->observers);virtualSummaries.erase(it);
   const auto bytes=p->readAllStandardOutput();
-  if(error.isEmpty()&&bytes.size()>4096)error=QStringLiteral("Invalid contents response");
-  const auto result=error.isEmpty()?QJsonDocument::fromJson(bytes).object():QJsonObject();
+  if(it->invalid)return;
+  bool changed=false;
+  // Keep only the incomplete line and last validated snapshot. Never retain
+  // a history of progress or allocate one per observer.
+  for(qsizetype offset=0;offset<bytes.size();){
+   const auto newline=bytes.indexOf('\n',offset),end=newline<0?bytes.size():newline;
+   if(end-offset>4096-it->pending.size()){it->invalid=true;break;}
+   it->pending.append(bytes.constData()+offset,end-offset);
+   if(newline<0)break;
+   QJsonParseError parseError;const auto object=QJsonDocument::fromJson(it->pending,&parseError).object();
+   it->pending.clear();offset=end+1;
+   const auto kind=object["type"].toString();const bool final=kind=="result";
+   if(parseError.error!=QJsonParseError::NoError||!it->result.isEmpty()||
+      (!final&&kind!="progress")||!virtualSummaryRecord(object,it->progress,trash,final)){it->invalid=true;break;}
+   if(final)it->result=object;else{it->progress=object;changed=true;}
+  }
+  if(it->invalid){if(p->state()!=QProcess::NotRunning)p->kill();return;}
+  if(changed)notifyVirtualProgress(it->observers,trash,it->progress);
+ }
+ void finishVirtualSummary(QProcess*p,QString error){
+  readVirtualSummary(p);
+  auto it=virtualSummaries.find(p);if(it==virtualSummaries.end())return;
+  const bool trash=it->args.value(0)=="trash-folder-summary";
+  if(it->invalid||(!it->pending.isEmpty()&&error.isEmpty())||(error.isEmpty()&&it->result.isEmpty()))
+   error=QStringLiteral("Invalid contents response");
+  const auto result=error.isEmpty()?it->result:QJsonObject();
+  const auto observers=std::move(it->observers);virtualSummaries.erase(it);
   p->disconnect(this);p->deleteLater();
   if(shuttingDown)return;
   for(const auto&observer:observers)if(observer&&observer->acceptsUpdates()){
@@ -1351,13 +1396,14 @@ class Window:public QMainWindow{
   if(!valid){error(trash?QStringLiteral("Trash listing changed; reopen it"):QStringLiteral("Archive listing changed; reopen it"));return;}
   QProcess*p=nullptr;
   for(auto it=virtualSummaries.begin();it!=virtualSummaries.end();++it)
-   if(it->args==args&&!it->observers.isEmpty()){p=it.key();break;}
+   if(it->args==args&&!it->invalid&&!it->observers.isEmpty()){p=it.key();break;}
   if(p&&virtualSummaries.constFind(p)->observers.size()>=32){error(QStringLiteral("Too many open Properties dialogs"));return;}
   const bool fresh=!p;
   if(fresh){
    if(virtualSummaries.size()>=4){error(QStringLiteral("Too many contents scans; close another Properties dialog"));return;}
    p=new QProcess(this);p->setObjectName(trash?"trashContentsWorker":"archiveContentsWorker");
    virtualSummaries.insert(p,{args,{}});
+   connect(p,&QProcess::readyReadStandardOutput,this,[this,p]{readVirtualSummary(p);});
    connect(p,&QProcess::started,this,[this,p]{auto it=virtualSummaries.constFind(p);if(it==virtualSummaries.cend()||it->observers.isEmpty())p->kill();});
    connect(p,&QProcess::finished,this,[this,p](int code,QProcess::ExitStatus exit){
     const auto error=(code||exit!=QProcess::NormalExit)?QString::fromUtf8(p->readAllStandardError()).trimmed():QString();
@@ -1369,7 +1415,8 @@ class Window:public QMainWindow{
   QPointer<QProcess> worker(p);
   connect(d,&QDialog::finished,this,[this,worker,d]{if(!shuttingDown&&worker)detachVirtualSummary(worker,d);});
   connect(d,&QObject::destroyed,this,[this,worker,d]{if(!shuttingDown&&worker)detachVirtualSummary(worker,d);});
-  if(fresh)p->start(core,args);
+  if(fresh){auto execution=args;execution[0]+="-progress";p->start(core,execution);}
+  else notifyVirtualProgress({QPointer<FilePropertiesDialog>(d)},trash,virtualSummaries[p].progress);
  }
  void showVirtualProperties(QModelIndex index){
   if(!stableRows()||activeUsage()||!view||!index.isValid()||index.model()!=view->model()||path.startsWith('/'))return;
@@ -3953,12 +4000,20 @@ public:
   auto until=[&](auto predicate){QElapsedTimer elapsed;elapsed.start();while(!predicate()&&elapsed.elapsed()<8000){QEventLoop wait;QTimer::singleShot(15,&wait,&QEventLoop::quit);wait.exec();}return predicate();};
   if(!until([&]{return archivePath(path)&&stableRows()&&model.findVisibleName("folder")>=0;}))return 1;
   const auto row=model.index(model.findVisibleName("folder"),0);if(!model.dir(row.row()))return 2;
-  showVirtualProperties(row);showVirtualProperties(row);
+  showVirtualProperties(row);
+  if(cancel){
+   const auto marker=qEnvironmentVariable("MYFM_ARCHIVE_SUMMARY_MARKER");
+   auto dialogs=findChildren<QDialog*>("filePropertiesDialog");
+   if(dialogs.size()!=1||marker.isEmpty()||!until([&]{return QFileInfo::exists(marker)&&dialogs.first()->property("contentsApparent").toString()=="3";}))return 4;
+   if(dialogs.first()->property("contentsState").toString()!="scanning"||
+      !dialogs.first()->findChild<QLabel*>("property_size")->text().startsWith("Known so far:"))return 10;
+  }
+  showVirtualProperties(row);
   auto dialogs=findChildren<QDialog*>("filePropertiesDialog");
   if(dialogs.size()!=2||virtualSummaries.size()!=1||virtualSummaries.cbegin()->observers.size()!=2)return 3;
   if(cancel){
-   const auto marker=qEnvironmentVariable("MYFM_ARCHIVE_SUMMARY_MARKER");
-   if(marker.isEmpty()||!until([&]{return QFileInfo::exists(marker);}))return 4;
+   // Late observer gets the same retained provisional snapshot, not a rescan.
+   for(auto*d:dialogs)if(d->property("contentsApparent").toString()!="3"||d->property("contentsState").toString()!="scanning")return 11;
    dialogs.first()->close();
    if(virtualSummaries.size()!=1||virtualSummaries.cbegin()->observers.size()!=1||
       virtualSummaries.cbegin().key()->state()!=QProcess::Running)return 5;
@@ -3982,27 +4037,35 @@ public:
   auto find=[&]{for(int i=0;i<trashModel.rowCount();++i)if(trashModel.index(i,0).data().toString()=="folder")return trashModel.index(i,0);return QModelIndex();};
   if(!until([&]{return path==trashPath&&stableRows()&&find().isValid();}))return 1;
   const auto row=find();if(!row.data(TrashFolderRole).toBool())return 2;
-  showVirtualProperties(row);showVirtualProperties(row);
+  showVirtualProperties(row);
+  if(mode=="cancel"){
+   const auto marker=qEnvironmentVariable("MYFM_TRASH_SUMMARY_MARKER");
+   auto dialogs=findChildren<QDialog*>("filePropertiesDialog");
+   if(dialogs.size()!=1||marker.isEmpty()||!until([&]{return QFileInfo::exists(marker)&&dialogs.first()->property("contentsApparent").toString()=="3";}))return 4;
+   if(dialogs.first()->property("contentsState").toString()!="scanning"||
+      !dialogs.first()->findChild<QLabel*>("property_size")->text().startsWith("Known so far:"))return 12;
+  }
+  showVirtualProperties(row);
   auto dialogs=findChildren<QDialog*>("filePropertiesDialog");
   if(dialogs.size()!=2||virtualSummaries.size()!=1||virtualSummaries.cbegin()->observers.size()!=2)return 3;
   if(mode=="cancel"){
-   const auto marker=qEnvironmentVariable("MYFM_TRASH_SUMMARY_MARKER");
-   if(marker.isEmpty()||!until([&]{return QFileInfo::exists(marker);}))return 4;
+   for(auto*d:dialogs)if(d->property("contentsApparent").toString()!="3"||d->property("contentsState").toString()!="scanning")return 13;
    dialogs.first()->close();
    if(virtualSummaries.size()!=1||virtualSummaries.cbegin()->observers.size()!=1||virtualSummaries.cbegin().key()->state()!=QProcess::Running)return 5;
    dialogs.last()->close();if(!until([&]{return virtualSummaries.isEmpty();}))return 6;
   }else{
-   const auto expected=mode=="stale"?QStringLiteral("error"):mode=="partial"?QStringLiteral("incomplete"):QStringLiteral("complete");
+   const auto expected=(mode=="stale"||mode=="regress")?QStringLiteral("error"):(mode=="partial"||mode=="limited")?QStringLiteral("incomplete"):QStringLiteral("complete");
    if(!until([&]{return std::all_of(dialogs.begin(),dialogs.end(),[&](auto*d){return d->property("contentsState").toString()==expected;});}))return 7;
    for(auto*d:dialogs){
-    if(mode=="stale"){
+    if(mode=="stale"||mode=="regress"){
      if(d->findChild<QLabel*>("property_size")->text()!="Unavailable"||d->property("contentsApparent").isValid())return 8;
     }else if(d->property("contentsApparent").toString()!=qEnvironmentVariable("MYFM_TRASH_SUMMARY_APPARENT")||
        d->property("contentsAllocated").toString()!=qEnvironmentVariable("MYFM_TRASH_SUMMARY_ALLOCATED")||
        d->property("contentsItems").toInt()!=qEnvironmentVariableIntValue("MYFM_TRASH_SUMMARY_ITEMS"))return 9;
-    if(mode=="partial"&&(!d->findChild<QLabel*>("property_size")->text().startsWith("Known:")||
+    if((mode=="partial"||mode=="limited")&&(!d->findChild<QLabel*>("property_size")->text().startsWith("Known:")||
        !d->findChild<QLabel*>("property_allocated")->text().startsWith("Known:")||
        !d->findChild<QLabel*>("property_contentsStatus")->text().contains("incomplete")))return 11;
+    if(mode=="limited"&&!d->findChild<QLabel*>("property_contentsStatus")->text().contains("scan limit reached"))return 14;
     d->close();
    }
    if(!virtualSummaries.isEmpty())return 10;

@@ -712,7 +712,11 @@ fn summary_source(l: &Location, expected: &str, f: &File) -> Result<(), String> 
     check_transfer_source(l, expected, f)
         .map_err(|_| "Archive changed since listing; reopen it".into())
 }
+#[cfg(test)]
 fn folder_summary(uri: &str, expected: &str) -> Result<serde_json::Value, String> {
+    folder_summary_progress(uri,expected,&mut super::summary_progress::SummaryProgress::new(false))
+}
+fn folder_summary_progress(uri: &str, expected: &str, progress:&mut super::summary_progress::SummaryProgress) -> Result<serde_json::Value, String> {
     let loc = parse(uri)?;
     // Check the admitted version before opening bytes, then retain the exact
     // descriptor over nested readers, header traversal and final verification.
@@ -741,6 +745,10 @@ fn folder_summary(uri: &str, expected: &str) -> Result<serde_json::Value, String
         if relative.is_empty() { continue; }
         exists = true;
         summary.add(relative, &h)?;
+        // Provisional observed metadata only, not a verified total until
+        // all remaining headers and the pinned outer identity are checked.
+        progress.update(||serde_json::json!({"version":1,"apparent":summary.bytes.to_string(),
+            "items":summary.nodes.len(),"unknown":summary.unknown,"skipped":r.skipped,"complete":false}))?;
     }
     // Skipped unsafe/unrepresentable names and special entries cannot
     // reliably be attributed to this subtree. Mark the result conservative.
@@ -758,9 +766,10 @@ fn folder_summary(uri: &str, expected: &str) -> Result<serde_json::Value, String
         "complete": summary.unknown == 0 && skipped == 0,
     }))
 }
-pub fn summarize_folder(uri: &str, expected: &str) -> Result<(), String> {
-    let result = folder_summary(uri, expected)?;
-    serde_json::to_writer(io::stdout().lock(), &result).map_err(|e| e.to_string())
+pub fn summarize_folder(uri: &str, expected: &str,stream:bool) -> Result<(), String> {
+    let mut progress=super::summary_progress::SummaryProgress::new(stream);
+    let result = folder_summary_progress(uri, expected,&mut progress)?;
+    progress.finish(result)
 }
 fn create_file(path: &Path) -> io::Result<File> {
     OpenOptions::new()
