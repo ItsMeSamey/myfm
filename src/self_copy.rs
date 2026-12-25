@@ -247,6 +247,7 @@ pub(super) fn duplicate(
     src: &Path,
     dst: &Path,
     interval: Option<Duration>,
+    attempted: &mut Option<PathBuf>,
     mut progress: impl FnMut(&Path),
 ) -> Result<Option<PathBuf>, String> {
     let Some(name) = src.file_name() else {
@@ -275,6 +276,10 @@ pub(super) fn duplicate(
     let names = CopyName::new(name, initial.is_dir(), max_len);
     // Fail before copying if the original name cannot admit a suffix.
     names.candidate(names.first)?;
+    // A private stage can remain on failure, or its eventual published
+    // copy name can be uncertain. The containing directory is the smallest
+    // conservative invalidation scope for this exceptional path.
+    *attempted = Some(parent_path.to_owned());
     let mut stage = Stage::new(&target_parent)?;
     let payload = stage.payload();
     match fs::symlink_metadata(&payload) {

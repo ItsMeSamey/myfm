@@ -501,7 +501,12 @@ fn plan_progress(paths:&[String], moving:bool, target_dev:Option<u64>, budget:&m
 fn transfer(src: &Path, dst: &Path, moving: bool) -> Result<(), String> {
     transfer_progress(src, dst, moving, None, |_| {}).map(|_|())
 }
-fn transfer_progress(src: &Path,dst:&Path,moving:bool,interval:Option<std::time::Duration>,mut progress:impl FnMut(&Path))->Result<PathBuf,String>{
+fn transfer_progress(src: &Path,dst:&Path,moving:bool,interval:Option<std::time::Duration>,progress:impl FnMut(&Path))->Result<PathBuf,String>{
+    transfer_progress_attempt(src,dst,moving,interval,&mut None,progress)
+}
+// Only mark a potentially affected path once a mutating stage/child may
+// have been attempted. Failure never implies that nothing was written.
+fn transfer_progress_attempt(src: &Path,dst:&Path,moving:bool,interval:Option<std::time::Duration>,attempted:&mut Option<PathBuf>,mut progress:impl FnMut(&Path))->Result<PathBuf,String>{
     // cp -a and mv operate on the link itself, not its referent.
     // Only real source directories can recursively contain the destination.
     if fs::symlink_metadata(src).is_ok_and(|m| m.is_dir())
@@ -529,13 +534,14 @@ fn transfer_progress(src: &Path,dst:&Path,moving:bool,interval:Option<std::time:
     }
     if fs::symlink_metadata(dst).is_ok() {
         if !moving {
-            if let Some(target)=self_copy::duplicate(src,dst,interval,&mut progress)? {
+            if let Some(target)=self_copy::duplicate(src,dst,interval,attempted,&mut progress)? {
                 return Ok(target);
             }
         }
         return Err(format!("Destination exists: {}", dst.display()));
     }
     let child=cmd.arg("--").arg(src).arg(dst).spawn().map_err(|e|e.to_string())?;
+    *attempted=Some(dst.to_owned());
     let status=wait_transfer(child,dst,interval,progress)?;
     if !status.success()
         || !dst.symlink_metadata().is_ok()
@@ -593,6 +599,7 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
             break;
         }
         let mut actual_target=None;
+        let mut attempted_target=None;
         let result = match op {
             "copy" | "move" => {
                 let src = Path::new(p);
@@ -601,7 +608,7 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
                         let tracker=trackers.get(i);
                         let interval=tracker.filter(|_|total>0).map(ProgressTracker::interval);
                         let mut last_report=None;
-                        transfer_progress(src,&Path::new(dest).join(n),op=="move",interval,|target|{
+                        transfer_progress_attempt(src,&Path::new(dest).join(n),op=="move",interval,&mut attempted_target,|target|{
                             if let Some(tracker)=tracker.filter(|_|total>0){
                                 let current=done+tracker.current(target);
                                 if last_report!=Some(current){
@@ -653,6 +660,17 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
                         println!("undo-copy {}",json!({"from":copied.to_string_lossy(),"identity":identity}));
                     }
                 }
+            }
+        }
+        if !success&&bytes {
+            // GNU cp/mv may leave partial destination data (or change the
+            // cross-device move source) before reporting failure. No undo,
+            // consumed receipt or success is emitted for this item; only
+            // invalidate the touched scope, including any failed private
+            // same-folder staging/publication whose exact name is unknown.
+            if let Some(target)=attempted_target.as_ref(){
+                if op=="move"{println!("changed {}",json!({"path":p,"recursive":true}));}
+                println!("changed {}",json!({"path":target.to_string_lossy(),"recursive":true}));
             }
         }
         if success&&bytes { match op {
