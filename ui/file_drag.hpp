@@ -79,13 +79,15 @@ public:
         setState(QAbstractItemView::NoState);
         return drag->exec(Qt::CopyAction,Qt::CopyAction);
     }
-    Qt::DropAction exportVirtualItems(const char*type,const QByteArray&payload,const QList<QUrl>&urls={}) {
+    Qt::DropAction exportVirtualItems(const char*type,const QByteArray&payload,const QList<QUrl>&urls={},
+                                     const char*extraType=nullptr,const QByteArray&extraPayload={}) {
         if(payload.isEmpty()||!heldDrag())return Qt::IgnoreAction;
         auto*drag=new QDrag(this);auto*mime=new QMimeData;
         // A session receipt is not itself a local file URL. Only callers
         // with verified physical paths may also supply URLs; never infer
         // source deletion from an external drop.
-        mime->setData(type,payload);if(!urls.isEmpty())mime->setUrls(urls);drag->setMimeData(mime);
+        mime->setData(type,payload);if(extraType&&!extraPayload.isEmpty())mime->setData(extraType,extraPayload);
+        if(!urls.isEmpty())mime->setUrls(urls);drag->setMimeData(mime);
         setState(QAbstractItemView::NoState);
         return drag->exec(Qt::CopyAction,Qt::CopyAction);
     }

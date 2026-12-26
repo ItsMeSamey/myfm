@@ -18,7 +18,7 @@ public:
  enum class State {Running,Pausing,Paused,Cancelling,Completed,Failed,Cancelled};
  struct Task {
   quint64 id=0; QString title,detail,error,unit; State state=State::Running;
-  quint64 done=0,total=0; bool canPause=false,canCancel=false; QString activity,cancelText;quint64 controlEpoch=0;
+  quint64 done=0,total=0; bool canPause=false,canCancel=false; QString activity,cancelText;quint64 controlEpoch=0;bool notifyCompletion=true;
  };
  // Zero means membership/order changed; otherwise only that row changed.
  std::function<void(quint64)> changed;
@@ -32,10 +32,11 @@ public:
  int activeCount()const{return activeCount_;}
  quint64 admissionSerial()const{return serial;}
  const Task* row(quint64 id)const{for(const auto&t:tasks)if(t.id==id)return &t;return nullptr;}
- quint64 begin(QString title,QString detail={},quint64 total=0,QString unit={},QProcess*worker=nullptr,bool controlled=false){
+ quint64 begin(QString title,QString detail={},quint64 total=0,QString unit={},QProcess*worker=nullptr,bool controlled=false,bool notifyCompletion=true){
   if(stopped)return 0;
   auto id=++serial;
   tasks.append({id,std::move(title),std::move(detail),{},std::move(unit),State::Running,0,total,controlled,controlled});
+  tasks.last().notifyCompletion=notifyCompletion;
   if(controlled) controls.insert(id,worker);
   ++activeCount_;emitChanged();if(!stopped&&membershipChanged)membershipChanged(true);return id;
  }

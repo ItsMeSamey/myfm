@@ -30,6 +30,7 @@ HEADERS += ui/properties_dialog.hpp
 HEADERS += ui/file_drag.hpp
 
 HEADERS += ui/mtp_operations.hpp ui/menu_geometry_fixture.hpp
+HEADERS += ui/mtp_drag_capability.hpp ui/mtp_drag_task.hpp ui/mtp_cooperative_drop.hpp
 
 HEADERS += ui/inline_rename.hpp ui/operation_tasks.hpp ui/operation_task_panel.hpp ui/compact_switch.hpp
 

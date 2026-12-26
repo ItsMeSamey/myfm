@@ -234,10 +234,10 @@ os.execv(real,[real,*a])
                          ("XDG_CACHE_HOME","cache"),("XDG_STATE_HOME","state"),("TMPDIR","tmp")):
             target=p/name;target.mkdir(mode=0o700);env[key]=str(target)
         return env
-    def launch(case, location, env, sub, kind, names=(), destination="", label=""):
+    def launch(case, location, env, sub, kind, names=(), destination="", label="", task_receipt=""):
         tag=case.name+"-"+sub
         return d.client(exe, str(location), env, dict(ready=str(case/(sub+".json")),kind=kind,
-                           tag=tag,names=list(names),destination=str(destination),label=label))
+                           tag=tag,names=list(names),destination=str(destination),label=label,taskReceipt=str(task_receipt)))
     def file(path, data):
         path.write_bytes(data);return path
     def contents(path,data):
@@ -375,6 +375,58 @@ os.execv(real,[real,*a])
                 events=[json.loads(x) for x in (case/"mtp-audit.jsonl").read_text().splitlines()]
                 assert len([e for e in events if e.get("op")=="get" and e.get("result")=="ok"])==1,events
                 assert not any(e.get("op") in ("put","delete","delete-tree") for e in events),events
+            elif name in ("mtp-cooperative-copy","mtp-cooperative-conflict","mtp-cooperative-cancel"):
+                target=case/"receiver";target.mkdir()
+                src_env=client_env(case,"source",mtp=True)
+                src_env["MYFM_MTP_TREE_UI_TEST"]="1"
+                dst_env=client_env(case,"receiver-app") # this process has no MTP backend
+                source_receipt=case/"source-task.json";target_receipt=case/"target-task.json"
+                if name=="mtp-cooperative-conflict":
+                    file(target/"alpha.txt",b"unrelated target sentinel")
+                a=launch(case,"mtp:/99/1/3/4",src_env,"source","source",["alpha.txt","RemoteTree"],task_receipt=source_receipt)
+                b=launch(case,target,dst_env,"receiver-app","blank",task_receipt=target_receipt)
+                # Both are actual native Qt clients; no URI/document portal
+                # is needed for the opaque cooperative MTP capability.
+                d.drag(a,b,cancel=name=="mtp-cooperative-cancel",settle=1.5)
+                audit=case/"mtp-audit.jsonl"
+                def events():
+                    if not audit.exists():return []
+                    try:return [json.loads(line) for line in audit.read_text().splitlines()]
+                    except json.JSONDecodeError:return []
+                def released():
+                    rows=events()
+                    pins=[e for e in rows if e.get("op")=="pin"]
+                    unpins=[e for e in rows if e.get("op")=="unpin"]
+                    return len(pins)==len(unpins)==2 and {e["issued"] for e in pins}=={e["ticket"] for e in unpins}
+                def receipt(path):
+                    if not path.is_file():return None
+                    try:return json.loads(path.read_text())
+                    except json.JSONDecodeError:return None
+                if name=="mtp-cooperative-copy":
+                    wait(lambda:contents(target/"alpha.txt",b"alpha") and contents(target/"RemoteTree/nested/child.txt",b"tree-child"),"cooperative MTP regular and tree copy")
+                    source_task=wait(lambda:receipt(source_receipt),"source terminal task receipt")
+                    target_task=wait(lambda:receipt(target_receipt),"target terminal task receipt")
+                    assert source_task==dict(state=4,done=2,total=2,notify=True,error=""),source_task
+                    assert target_task==dict(state=4,done=2,total=2,notify=False,error=""),target_task
+                elif name=="mtp-cooperative-conflict":
+                    target_task=wait(lambda:receipt(target_receipt),"target refusal receipt")
+                    assert target_task["state"]==5 and target_task["done"]==0 and target_task["total"]==2 and not target_task["notify"],target_task
+                    assert "destination already exists" in target_task["error"],target_task
+                    assert contents(target/"alpha.txt",b"unrelated target sentinel") and not (target/"RemoteTree").exists()
+                    assert not source_receipt.exists()
+                else:
+                    assert not (target/"alpha.txt").exists() and not (target/"RemoteTree").exists()
+                    assert not source_receipt.exists() and not target_receipt.exists()
+                wait(released,"exact source drag ticket retirement")
+                rows=events()
+                assert sum(e.get("op")=="open" for e in rows)==1,rows
+                gets=[e for e in rows if e.get("op") in ("get","get-tree")]
+                if name=="mtp-cooperative-copy":
+                    assert {(e["op"],e["object"],e["result"]) for e in gets}=={("get",41,"ok"),("get-tree",60,"ok")} and len(gets)==2,rows
+                else:assert not gets,rows
+                assert not any(e.get("op") in ("delete","delete-tree","put","put-tree","unexpected-stateless") for e in rows),rows
+                assert not list(target.glob(".myfm-mtp-*"))
+                d.stop(a,b)
             elif name=="mtp-in":
                 src.rename(local/"upload-a.txt");src=local/"upload-a.txt"
                 a=launch(case,local,client_env(case,"source"),"source","source",[src.name])
@@ -405,7 +457,8 @@ def main():
     parser.add_argument("--same-process-only",action="store_true")
     parser.add_argument("--cases",nargs="+",default=["local-folder","local-cross","local-sidebar","local-tab",
                                                         "local-move","local-cancel","local-self-copy","local-self-noop","local-descendant","local-special",
-                                                        "local-trash","archive-sidebar","archive-sidebar-invalid","archive-cross","trash-out","mtp-out","mtp-in"])
+                                                        "local-trash","archive-sidebar","archive-sidebar-invalid","archive-cross","trash-out","mtp-out","mtp-in",
+                                                        "mtp-cooperative-copy","mtp-cooperative-conflict","mtp-cooperative-cancel"])
     a=parser.parse_args()
     if a.inside:
         assert a.parent_pid_ns and os.readlink("/proc/self/ns/pid")!=a.parent_pid_ns
@@ -413,7 +466,7 @@ def main():
         assert a.parent_mnt_ns and os.readlink("/proc/self/ns/mnt")!=a.parent_mnt_ns
         if a.same_process_only:
             assert not pathlib.Path("/dev/fuse").exists(),"Same-process fixture does not require FUSE"
-            assert not set(a.cases)&{"local-cross","archive-cross","mtp-in"},"Cross-process Qt needs real portal"
+            assert not set(a.cases)&{"local-cross","archive-cross","mtp-in"},"Cross-process URL routes need real portal"
         run_cases(a.inside,a.gui,a.core,a.wm,a.weston,a.cases,a.parent_pid_ns,a.parent_mnt_ns,a.same_process_only)
         return
     # The Wayland and compositor Unix socket paths must fit sun_path,
@@ -425,7 +478,7 @@ def main():
     if a.same_process_only:
         skipped={"local-cross","archive-cross","mtp-in"}
         a.cases=[case for case in a.cases if case not in skipped]
-        print("Same-process native mode; cross-process Qt portal routes not exercised:",", ".join(sorted(skipped)),flush=True)
+        print("No-portal native mode; cross-process URL portal routes not exercised:",", ".join(sorted(skipped)),flush=True)
     devices=["--dev","/dev"]
     cmd=["bwrap","--ro-bind","/","/","--bind",str(root),str(root),*devices,"--tmpfs","/dev/shm",
          "--tmpfs","/tmp","--tmpfs","/run/user","--proc","/proc","--unshare-pid","--unshare-ipc","--unshare-net","--die-with-parent",

@@ -196,6 +196,9 @@ private:
   connect(watcher,&QDBusPendingCallWatcher::finished,qApp,[watcher,keepAlive]{watcher->deleteLater();});
  }
  void finished(const Task&t){
+  // A cooperating target mirrors the source-owned task; only its actual
+  // worker owner sends the desktop completion notification.
+  if(!t.notifyCompletion)return;
   // Registry/task rows and inline errors are independent of desktop
   // notifications. Only a background completion may reach the desktop.
   QString summary;

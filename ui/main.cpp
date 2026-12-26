@@ -6,6 +6,7 @@
 #include "directory_model_abi.hpp"
 #include "directory_self_watch.hpp"
 #include "mtp_session.hpp"
+#include "mtp_drag_task.hpp"
 #include "sharp_style.hpp"
 #include "thin_scroll.hpp"
 #include "visual_admission.hpp"
@@ -2743,6 +2744,7 @@ class Window:public QMainWindow{
  }
  static constexpr const char* trashClipboardMime="application/x-myfm-trash-items+json";
  #include "mtp_operations.hpp"
+ #include "mtp_cooperative_drop.hpp"
  quint64 clipboardGeneration=0;
  void setTrashClipboard(const QJsonArray&rows,bool moving){
   auto*m=new QMimeData;
@@ -3212,7 +3214,7 @@ protected:
   const auto accept=[&]{e->setDropAction(Qt::CopyAction);e->accept();return true;};
   if(shuttingDown||batchActive||mtpBusy||!stableRows()||dest.isEmpty()||!(e->possibleActions()&Qt::CopyAction))return reject();
   const auto*m=e->mimeData();if(!m)return reject();
-  const bool archive=m->hasFormat(archiveClipboardMime),trash=m->hasFormat(trashClipboardMime),device=m->hasFormat(mtpClipboardMime);
+  const bool archive=m->hasFormat(archiveClipboardMime),trash=m->hasFormat(trashClipboardMime),device=m->hasFormat(mtpClipboardMime)||m->hasFormat(MtpDragCapability::mime);
   const int privateKinds=int(archive)+int(trash)+int(device);
   const bool local=trustedLocalDrag(e)&&!privateKinds&&!m->hasFormat(FileGrid::archiveMarker);
   const bool ctrl=e->modifiers().testFlag(Qt::ControlModifier),shift=e->modifiers().testFlag(Qt::ShiftModifier);
@@ -3236,7 +3238,15 @@ protected:
   // on commit, not every mouse position; backend rechecks before mutation.
   if(!commit)return accept();
   if(!QFileInfo(dest).isDir()||::faccessat(AT_FDCWD,QFile::encodeName(dest).constData(),W_OK|X_OK,AT_EACCESS)!=0)return reject("Drop destination is unavailable or read-only");
-  if(device)return downloadMtpPayload(m->data(mtpClipboardMime),dest,true)?accept():reject();
+  if(device){
+   const auto data=m->data(mtpClipboardMime);
+   if(!admittedMtpPayload(data).isEmpty()){
+    const bool copied=downloadMtpPayload(data,dest,true);
+    if(copied)markDirectMtpDrop(data);return copied?accept():reject();
+   }
+   if(!m->hasFormat(MtpDragCapability::mime))return reject("Device drag selection expired or belongs to another window");
+   return receiveCooperativeMtpDrop(m->data(MtpDragCapability::mime),dest)?accept():reject();
+  }
   if(archive||trash){
    const auto rows=dropReceiptRows(m->data(archive?archiveClipboardMime:trashClipboardMime));
    if(rows.isEmpty())return reject("Invalid or oversized virtual-file selection");
@@ -3265,7 +3275,7 @@ protected:
  }
  static bool fileDestinationMime(const QMimeData*m){
   return m&&(m->hasUrls()||m->hasFormat(archiveClipboardMime)||
-    m->hasFormat(trashClipboardMime)||m->hasFormat(mtpClipboardMime)||
+    m->hasFormat(trashClipboardMime)||m->hasFormat(mtpClipboardMime)||m->hasFormat(MtpDragCapability::mime)||
     m->hasFormat(FileGrid::archiveMarker)||m->hasFormat(FileGrid::localMarker));
  }
  static bool destinationDragEvent(QEvent::Type type){
@@ -3521,6 +3531,21 @@ public:
   const auto ready=plan["ready"].toString(),kind=plan["kind"].toString(),destination=plan["destination"].toString(),label=plan["label"].toString();
   const auto names=plan["names"].toArray();const auto initial=QCoreApplication::arguments().value(1);
   const auto tag=plan["tag"].toString();
+  const auto taskReceipt=plan["taskReceipt"].toString();
+  if(!taskReceipt.isEmpty()){
+   const auto fixture=QDir(qEnvironmentVariable("MYFM_PRIVATE_DND_ROOT")).canonicalPath();
+   const QFileInfo file(taskReceipt);
+   if(fixture.isEmpty()||!QDir(file.absolutePath()).canonicalPath().startsWith(fixture+"/")||
+      file.exists()||file.isSymLink()||!file.isAbsolute()){qApp->exit(93);return;}
+   // Private native fixture only: record the actual operation registry's
+   // terminal state, never synthesize a drop or operation callback.
+   operationTasks.terminal=[taskReceipt](const OperationTasks::Task&t){
+    if(t.title!="Copy from device")return;
+    const auto record=QJsonDocument(QJsonObject{{"state",int(t.state)},{"done",qint64(t.done)},{"total",qint64(t.total)},
+       {"notify",t.notifyCompletion},{"error",t.error}}).toJson(QJsonDocument::Compact);
+    QFile f(taskReceipt);if(!f.open(QIODevice::WriteOnly|QIODevice::NewOnly)||f.write(record)!=record.size())qApp->exit(93);
+   };
+  }
   const auto originalTab=activeTab;auto phase=std::make_shared<int>(0);auto selected=std::make_shared<bool>(false);
   auto*timer=new QTimer(this);timer->setInterval(50);auto ticks=std::make_shared<int>(0);
   connect(timer,&QTimer::timeout,this,[=,this]{
@@ -4565,7 +4590,7 @@ public:
  // process, even after the sidebar and C++ member state have been destroyed.
  void retire(){
   cancelArchiveDrag();
-  if(shuttingDown)return;setCloseAfterOperations(false);nativeDestinationGesture=false;clearDestinationDropFeedback();shuttingDown=true;operationTasks.shutdown();QApplication::clipboard()->disconnect(this);for(auto&t:tabStates)if(t.usage)t.usage->retire();if(usageSession)usageSession->retire();if(mtp)mtp->retire();++generation;++trashIconGeneration;model.retire();if(gridDelegate)gridDelegate->retire();if(list)static_cast<TrashDelegate*>(list->itemDelegate())->retire();
+  if(shuttingDown)return;setCloseAfterOperations(false);nativeDestinationGesture=false;clearDestinationDropFeedback();shuttingDown=true;retireCooperativeMtp();operationTasks.shutdown();QApplication::clipboard()->disconnect(this);for(auto&t:tabStates)if(t.usage)t.usage->retire();if(usageSession)usageSession->retire();if(mtp)mtp->retire();++generation;++trashIconGeneration;model.retire();if(gridDelegate)gridDelegate->retire();if(list)static_cast<TrashDelegate*>(list->itemDelegate())->retire();
   for(auto*t:{&sessionTimer,&gestureTimer,&gridLayoutTimer,&themeDelay,&debounce,&deviceDelay,&usageDelay,&trashIconDelay})t->stop();
   for(auto*t:findChildren<QTimer*>())t->stop();watcher.blockSignals(true);trashWatcher.blockSignals(true);themeWatcher.blockSignals(true);
   const auto children=findChildren<QProcess*>();
