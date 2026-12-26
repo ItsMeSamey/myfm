@@ -541,9 +541,9 @@ fn transfer_progress_attempt(src: &Path,dst:&Path,moving:bool,interval:Option<st
         }
         return Err(format!("Destination exists: {}", dst.display()));
     }
-    let child=cmd.arg("--").arg(src).arg(dst).spawn().map_err(|e|e.to_string())?;
+    let mut child=cmd.arg("--").arg(src).arg(dst).spawn().map_err(|e|e.to_string())?;
     *attempted=Some(dst.to_owned());
-    let status=wait_transfer(child,dst,interval,progress,io_control)?;
+    let status=wait_transfer(&mut child,dst,interval,progress,io_control)?;
     if !status.success()
         || !dst.symlink_metadata().is_ok()
         || (moving && src.symlink_metadata().is_ok())
@@ -571,7 +571,7 @@ fn owned_copy_io(child:&std::process::Child)->Option<(u64,u64)>{
     let text=fs::read_to_string(format!("/proc/{}/io",child.id())).ok()?;
     parse_copy_io(&text)
 }
-fn wait_unknown_copy(mut child:std::process::Child,control:&task_control::Control)->Result<std::process::ExitStatus,String>{
+fn wait_unknown_copy(child:&mut std::process::Child,control:&task_control::Control)->Result<std::process::ExitStatus,String>{
     use std::os::fd::{AsRawFd,FromRawFd,OwnedFd};
     use std::time::{Duration,Instant};
     // An exit-ready pidfd avoids delaying quick copies by the reporting
@@ -583,7 +583,7 @@ fn wait_unknown_copy(mut child:std::process::Child,control:&task_control::Contro
         if let Some(status)=child.try_wait().map_err(|e|e.to_string())?{return Ok(status);}
         let now=Instant::now();
         if reporting&&now>=next{
-            if let Some(io)=owned_copy_io(&child).filter(|io|Some(*io)!=previous){
+            if let Some(io)=owned_copy_io(child).filter(|io|Some(*io)!=previous){
                 reporting=control.send_line(format_args!("task-io {} {}",io.0,io.1));
                 previous=Some(io);
             }
@@ -599,7 +599,7 @@ fn wait_unknown_copy(mut child:std::process::Child,control:&task_control::Contro
         }else{std::thread::sleep(Duration::from_millis(30));}
     }
 }
-fn wait_transfer(mut child:std::process::Child,dst:&Path,interval:Option<std::time::Duration>,mut progress:impl FnMut(&Path),io_control:Option<&task_control::Control>)->Result<std::process::ExitStatus,String>{
+fn wait_transfer(child:&mut std::process::Child,dst:&Path,interval:Option<std::time::Duration>,mut progress:impl FnMut(&Path),io_control:Option<&task_control::Control>)->Result<std::process::ExitStatus,String>{
     let status=if let Some(interval)=interval {
         let mut next_report=std::time::Instant::now();
         loop {

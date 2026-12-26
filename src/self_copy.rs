@@ -312,8 +312,21 @@ pub(super) fn duplicate(
     dst: &Path,
     interval: Option<Duration>,
     attempted: &mut Option<PathBuf>,
+    progress: impl FnMut(&Path),
+    io_control:Option<&super::task_control::Control>,
+) -> Result<Option<PathBuf>, String> {
+    // This stage's direct child must be the copy itself, not a PATH
+    // launcher with unowned descendants. The test seam is private.
+    duplicate_with(src,dst,interval,attempted,progress,io_control,Command::new("/usr/bin/cp"))
+}
+fn duplicate_with(
+    src: &Path,
+    dst: &Path,
+    interval: Option<Duration>,
+    attempted: &mut Option<PathBuf>,
     mut progress: impl FnMut(&Path),
     io_control:Option<&super::task_control::Control>,
+    mut cmd:Command,
 ) -> Result<Option<PathBuf>, String> {
     let Some(name) = src.file_name() else {
         return Ok(None);
@@ -352,7 +365,14 @@ pub(super) fn duplicate(
         _ => return Err("Private copy stage payload is not empty".into()),
     }
 
-    let mut cmd = Command::new("cp");
+    // Same-directory tree duplicates can pre-pin an empty payload just
+    // like controlled copies. If that entry is moved/replaced while cp
+    // runs, neither publication nor cleanup may touch the replacement.
+    if initial.is_dir() {
+        fs::create_dir(&payload).map_err(|e| e.to_string())?;
+        stage.pinned_tree=Some(dir(&payload,true).map_err(|e|e.to_string())?);
+        stage.owns_payload=true;
+    }
     cmd.args([
         "-a",
         "--reflink=auto",
@@ -360,13 +380,21 @@ pub(super) fn duplicate(
         "--no-target-directory",
         "--",
     ])
-    .arg(&source)
-    .arg(&payload);
-    // /proc/self/fd paths must remain valid in the child. Clear CLOEXEC
-    // only in the forked child, never on the worker's own descriptors.
-    let fds = [target_parent.as_raw_fd(), stage.dir.as_raw_fd()];
+    .arg(&source);
+    let output=stage.pinned_tree.as_ref().unwrap_or(&stage.dir);
+    cmd.arg(if initial.is_dir(){fd_path(output).join(".")}else{payload.clone()});
+    // Preserve only these exact descriptors in the direct cp; close the
+    // fork/prctl owner-death race, as in the controlled path.
+    let fds = [target_parent.as_raw_fd(), output.as_raw_fd()];
+    let owner=std::process::id() as libc::pid_t;
     unsafe {
         cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGKILL)!=0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid()!=owner {
+                return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+            }
             for fd in fds {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
                 if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
@@ -377,10 +405,18 @@ pub(super) fn duplicate(
         });
     }
     stage.owns_payload = true;
-    let child = cmd.spawn().map_err(|e| e.to_string())?;
-    let status = match super::wait_transfer(child, &payload, interval, &mut progress,io_control){
-        Ok(status)=>status,
-        Err(error)=>{stage.preserve();return Err(format!("Copy child retirement could not be proved: {error}; private stage retained"));}
+    let status={
+        let child=cmd.spawn().map_err(|e|e.to_string())?;
+        let mut owned=StagedChild{child,stage:&mut stage,settled:false};
+        match super::wait_transfer(&mut owned.child,&payload,interval,&mut progress,io_control) {
+            Ok(status)=>{owned.settled=true;status}
+            Err(error)=>{
+                if let Err(cleanup)=owned.settle() {
+                    return Err(format!("Copy wait failed: {error}; unable to reap copy child: {cleanup}; private stage retained"));
+                }
+                return Err(format!("Copy wait failed: {error}"));
+            }
+        }
     };
     if !status.success() || fs::symlink_metadata(&payload).is_err() {
         return Err("Copy failed; original not overwritten".into());
@@ -391,7 +427,8 @@ pub(super) fn duplicate(
     }
     let copied = super::delete::open_child(&stage.dir, OsStr::new("payload"))?;
     let copied_identity = copied.metadata().map_err(|e| e.to_string())?;
-    stage.pinned_duplicate = Some(copied);
+    stage.verify_tree(&copied_identity)?;
+    if stage.pinned_tree.is_none() { stage.pinned_duplicate=Some(copied); }
     // The costly data copy is already complete. Never recopy on a name
     // collision and never fall back to ordinary rename (which could replace
     // an independent file or merge into an existing directory).
@@ -884,6 +921,120 @@ mod controlled_tests {
                 let _=worker.join();
             }
         }
+    }
+
+    // Private test-only command injection. The real cp exits before the
+    // shell holds its FIFO; the held test child has no descendants. A
+    // bounded builtin read prevents fixture teardown from hanging.
+    struct LegacyHeld {
+        marker:PathBuf,
+        gate:PathBuf,
+        worker:Option<thread::JoinHandle<Result<Option<PathBuf>,String>>>,
+    }
+    impl LegacyHeld {
+        fn start(root:&Path,src:&Path,exit_code:i32,progress:impl FnMut(&Path)+Send+'static)->Self {
+            let marker=root.join("legacy-child-ready");
+            let gate=root.join("legacy-child-gate");
+            let c=CString::new(gate.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe{libc::mkfifo(c.as_ptr(),0o600)},0);
+            let mut command=Command::new("/usr/bin/bash");
+            command.args(["-c",r#"marker=$1; gate=$2; code=$3; shift 3; /usr/bin/cp "$@" || exit; exec 3<>"$gate"; printf '%s\n' "$$" > "$marker"; read -r -t 8 line <&3 || exit 8; exit "$code""#,"fixture"])
+                .arg(&marker).arg(&gate).arg(exit_code.to_string());
+            let source=src.to_owned();
+            let worker=thread::spawn(move||duplicate_with(&source,&source,Some(Duration::from_millis(50)),&mut None,progress,None,command));
+            let held=Self{marker,gate,worker:Some(worker)};
+            wait(||fs::read_to_string(&held.marker).ok().is_some_and(|s|s.trim().parse::<u32>().is_ok()));
+            held
+        }
+        fn pid(&self)->u32 {fs::read_to_string(&self.marker).unwrap().trim().parse().unwrap()}
+        fn release(&self) {
+            let mut writer=OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&self.gate).unwrap();
+            writer.write_all(b"continue\n").unwrap();
+        }
+        fn finish(mut self)->thread::Result<Result<Option<PathBuf>,String>> {
+            wait(||self.worker.as_ref().unwrap().is_finished());
+            let result=self.worker.take().unwrap().join();
+            assert_eq!(fs::read_to_string(&self.marker).unwrap().lines().count(),1,"copy was restarted");
+            result
+        }
+    }
+    impl Drop for LegacyHeld {
+        fn drop(&mut self) {
+            if let Some(worker)=self.worker.take() {
+                if !worker.is_finished() {
+                    if let Ok(mut gate)=OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&self.gate) {let _=gate.write_all(b"continue\n");}
+                }
+                let _=worker.join();
+            }
+        }
+    }
+    fn only_stage(root:&Path)->PathBuf {
+        let stages:Vec<_>=fs::read_dir(root).unwrap().map(|p|p.unwrap().path())
+            .filter(|p|p.file_name().unwrap().as_bytes().starts_with(b".myfm-copy-")).collect();
+        assert_eq!(stages.len(),1);stages.into_iter().next().unwrap()
+    }
+    #[test]
+    fn legacy_duplicate_stage_refuses_displaced_or_nonprivate_root() {
+        for displaced in [false,true] {
+            for child_exit in [0,9] {
+                let t=Temp::new();let src=t.0.join("item.txt");fs::write(&src,b"original").unwrap();
+                let held=LegacyHeld::start(&t.0,&src,child_exit,|_|{});
+                let stage=only_stage(&t.0);let identity=fs::metadata(&stage).unwrap().ino();
+                let residue=if displaced {
+                    let moved=t.0.join("displaced-stage");fs::rename(&stage,&moved).unwrap();
+                    fs::create_dir(&stage).unwrap();fs::write(stage.join("payload"),b"independent").unwrap();moved
+                }else{fs::set_permissions(&stage,fs::Permissions::from_mode(0o755)).unwrap();stage.clone()};
+                held.release();assert!(held.finish().unwrap().is_err());
+                assert!(!t.0.join("item (copy).txt").exists());
+                assert_eq!(fs::read(&src).unwrap(),b"original");
+                assert_eq!(fs::metadata(&residue).unwrap().ino(),identity);
+                assert_eq!(fs::read(residue.join("payload")).unwrap(),b"original");
+                if displaced {assert_eq!(fs::read(stage.join("payload")).unwrap(),b"independent");}
+                else {assert_eq!(fs::metadata(&stage).unwrap().mode()&0o777,0o755);}
+            }
+        }
+    }
+    #[test]
+    fn legacy_duplicate_late_collision_reuses_completed_copy() {
+        let t=Temp::new();let src=t.0.join("item.txt");fs::write(&src,b"original").unwrap();
+        let held=LegacyHeld::start(&t.0,&src,0,|_|{});
+        let collision=t.0.join("item (copy).txt");fs::write(&collision,b"independent").unwrap();
+        held.release();let actual=held.finish().unwrap().unwrap().unwrap();
+        assert_eq!(actual,t.0.join("item (copy 2).txt"));
+        assert_eq!(fs::read(actual).unwrap(),b"original");assert_eq!(fs::read(collision).unwrap(),b"independent");
+        assert_eq!(fs::read(src).unwrap(),b"original");no_stages(&t.0);
+    }
+    #[test]
+    fn legacy_duplicate_callback_unwind_reaps_exact_copy_child_before_cleanup() {
+        let t=Temp::new();let src=t.0.join("item.txt");fs::write(&src,b"original").unwrap();
+        let marker=t.0.join("legacy-child-ready");
+        let held=LegacyHeld::start(&t.0,&src,0,move |_| {
+            if fs::read_to_string(&marker).ok().is_some_and(|s|s.trim().parse::<u32>().is_ok()) {panic!("synthetic duplicate progress unwind");}
+        });
+        let pid=held.pid();assert!(held.finish().is_err());
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());no_stages(&t.0);
+        assert!(!t.0.join("item (copy).txt").exists());assert_eq!(fs::read(src).unwrap(),b"original");
+    }
+    #[test]
+    fn legacy_duplicate_pinned_tree_rejects_replaced_payload() {
+        let t=Temp::new();let src=t.0.join("tree");fs::create_dir(&src).unwrap();fs::write(src.join("item"),b"original").unwrap();
+        let held=LegacyHeld::start(&t.0,&src,0,|_|{});let stage=only_stage(&t.0);
+        let payload=stage.join("payload");let displaced=stage.join("displaced-tree");
+        fs::rename(&payload,&displaced).unwrap();fs::create_dir(&payload).unwrap();fs::write(payload.join("item"),b"replacement").unwrap();
+        held.release();assert!(held.finish().unwrap().is_err());assert!(!t.0.join("tree (copy)").exists());
+        assert_eq!(fs::read(src.join("item")).unwrap(),b"original");
+        assert_eq!(fs::read(displaced.join("item")).unwrap(),b"original");
+        assert_eq!(fs::read(payload.join("item")).unwrap(),b"replacement");
+    }
+    #[test]
+    fn legacy_duplicate_failed_tree_copy_retires_and_reports_attempted_parent() {
+        let t=Temp::new();let src=t.0.join("tree");fs::create_dir(&src).unwrap();fs::write(src.join("item"),b"original").unwrap();
+        let mut child=Command::new("/usr/bin/bash");
+        child.args(["-c",r#"for output; do :; done; printf 'partial' > "$output/partial"; exit 9"#,"fixture"]);
+        let mut attempted=None;
+        assert!(duplicate_with(&src,&src,None,&mut attempted,|_|{},None,child).is_err());
+        assert_eq!(attempted,Some(t.0.clone()));assert!(!t.0.join("tree (copy)").exists());
+        assert_eq!(fs::read(src.join("item")).unwrap(),b"original");no_stages(&t.0);
     }
 
     #[test]

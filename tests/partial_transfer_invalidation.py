@@ -46,7 +46,7 @@ def run(work, mode):
         shim.chmod(0o700)
     env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
                MYFM_PARTIAL_FIXTURE_ROOT=str(work.resolve()))
-    dest = source_dir if mode == "duplicate" else dest_dir
+    dest = dest_dir
     op = "move" if mode == "move" else "copy"
     if mode == "collision":
         (dest / source.name).mkdir()
@@ -57,9 +57,6 @@ def run(work, mode):
     if mode == "collision":
         assert records == [], records  # preflight rejected, no attempted transfer
         assert list((dest / source.name).iterdir()) == []
-    elif mode == "duplicate":
-        assert records == [{"path": str(source_dir), "recursive": True}], records
-        assert not (source_dir / "item (copy)").exists()
     else:
         expected = [{"path": str(dest / source.name), "recursive": True}]
         if mode == "move":
@@ -77,5 +74,7 @@ def run(work, mode):
 if __name__ == "__main__":
     (ROOT / ".tmp").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / ".tmp", prefix="partial-transfer-") as tmp:
-        for mode in ("copy", "move", "duplicate", "collision"):
+        # The fixed system cp same-entry path uses the private Rust seam:
+        # legacy_duplicate_failed_tree_copy_retires_and_reports_attempted_parent.
+        for mode in ("copy", "move", "collision"):
             run(Path(tmp) / mode, mode)

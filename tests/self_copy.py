@@ -9,7 +9,6 @@ import pathlib
 import subprocess
 import sys
 import tempfile
-import time
 
 root = pathlib.Path(__file__).resolve().parents[1]
 core = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root / 'target/release/myfm-core'
@@ -104,107 +103,9 @@ with tempfile.TemporaryDirectory(dir=root / '.tmp', prefix='self-copy-') as d:
     os.link(file,same_inode)
     assert run('copy',file,same_inode).returncode!=0 and same_inode.read_text()=='original content'
 
-    # Deterministically place an unrelated destination *after* the worker
-    # has copied into its private staging directory, before publication.
-    # The child wrapper gates only this fixture's cp and logs invocation count.
-    wrapper=p/'bin'
-    wrapper.mkdir()
-    ready,release,count=(p/'copy-ready',p/'copy-release',p/'copy-count')
-    cp=wrapper/'cp'
-    cp.write_text('''#!/bin/sh
-set -eu
-/usr/bin/cp "$@"
-printf 'copied\\n' >> "$MYFM_COPY_COUNT"
-: > "$MYFM_COPY_READY"
-n=0
-while [ ! -e "$MYFM_COPY_RELEASE" ]; do
- n=$((n+1)); [ "$n" -lt 200 ] || exit 2
- sleep .05
-done
-exit "${MYFM_COPY_EXIT:-0}"
-''')
-    cp.chmod(0o700)
-    race=source/'race.txt'
-    race.write_text('staged data')
-    env=dict(os.environ,PATH=str(wrapper)+':'+os.environ.get('PATH','/usr/bin:/bin'),
-             MYFM_COPY_READY=str(ready),MYFM_COPY_RELEASE=str(release),MYFM_COPY_COUNT=str(count))
-    proc=subprocess.Popen([core,'batch-progress','copy',source,race],env=env,
-                          stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
-    try:
-        deadline=time.monotonic()+5
-        while not ready.exists() and proc.poll() is None and time.monotonic()<deadline:
-            time.sleep(.01)
-        assert ready.exists(), 'copy did not reach the private stage'
-        independent=source/'race (copy).txt'
-        independent.write_text('independent late collision')
-        release.touch()
-        out,err=proc.communicate(timeout=10)
-        assert proc.returncode==0,err
-        actual=source/'race (copy 2).txt'
-        assert actual.read_text()=='staged data'
-        assert independent.read_text()=='independent late collision' and race.read_text()=='staged data'
-        assert count.read_text().splitlines()==['copied'], 'collision triggered another data copy'
-        assert [json.loads(line[10:])['from'] for line in out.splitlines() if line.startswith('undo-copy ')]==[str(actual)]
-    finally:
-        release.touch(exist_ok=True)
-        if proc.poll() is None:
-            proc.terminate()
-            proc.communicate(timeout=10)
-
-    # The legacy small same-entry path (not controlled >=16MiB) must
-    # refuse both publication and cleanup after its stage loses identity
-    # or privacy. Hold the real local cp after it exits, then change only
-    # synthetic stage metadata. The displaced/demoted payload and any
-    # independent replacement are deliberately retained for inspection.
-    for change in ('chmod', 'rename'):
-        for exit_code in (0, 9):
-            scope=p/f'{change}-{exit_code}'
-            scope.mkdir()
-            selected=scope/'item.txt'
-            selected.write_bytes(b'original fixture')
-            for marker in (ready,release,count):
-                marker.unlink(missing_ok=True)
-            proc=subprocess.Popen([core,'batch-progress','copy',scope,selected],
-                                  env=dict(env,MYFM_COPY_EXIT=str(exit_code)),
-                                  stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
-            try:
-                deadline=time.monotonic()+5
-                while not ready.exists() and proc.poll() is None and time.monotonic()<deadline:
-                    time.sleep(.01)
-                assert ready.exists(), 'copy did not reach private stage'
-                stages=list(scope.glob('.myfm-copy-*'))
-                assert len(stages)==1,stages
-                named=stages[0]
-                identity=named.stat().st_ino
-                assert (named/'payload').read_bytes()==b'original fixture'
-                if change=='chmod':
-                    named.chmod(0o755)
-                    residual=named
-                else:
-                    residual=scope/'displaced-private-stage'
-                    named.rename(residual)
-                    named.mkdir(mode=0o700)
-                    (named/'payload').write_bytes(b'independent replacement')
-                release.touch()
-                out,err=proc.communicate(timeout=10)
-                assert proc.returncode!=0,(out,err)
-                assert 'private stage retained' in err or 'cleanup incomplete' in err,err
-                assert not (scope/'item (copy).txt').exists()
-                assert selected.read_bytes()==b'original fixture'
-                assert residual.stat().st_ino==identity
-                assert (residual/'payload').read_bytes()==b'original fixture'
-                if change=='rename':
-                    assert (named/'payload').read_bytes()==b'independent replacement'
-                else:
-                    assert residual.stat().st_mode & 0o777==0o755
-                assert not any(line.startswith('undo-copy ') for line in out.splitlines()),out
-                assert count.read_text().splitlines()==['copied']
-                print(f'SELF_COPY_STAGE_FENCE {change} child_exit={exit_code} PASS')
-            finally:
-                release.touch(exist_ok=True)
-                if proc.poll() is None:
-                    proc.terminate()
-                    proc.communicate(timeout=10)
+    # Late collisions, displaced/nonprivate stage, callback-unwind child
+    # retirement and mutable tree payload are deterministic Rust tests
+    # using the private duplicate_with seam (fixed production coreutils).
 
     # Two concurrent processes also choose distinct names without relying on
     # a vulnerable pre-stat check or modifying the original item.
@@ -218,4 +119,4 @@ exit "${MYFM_COPY_EXIT:-0}"
     assert (source/'concurrent (copy).txt').read_text()==concurrent.read_text()
     assert (source/'concurrent (copy 2).txt').read_text()==concurrent.read_text()
     assert not list(source.glob('.myfm-copy-*')), 'private stages were not cleaned'
-print('Same-entry file/folder copies, suffix semantics, exact records and atomic late/concurrent collision protection passed')
+print('Same-entry file/folder copies, suffix semantics, exact records and atomic concurrent collision protection passed')
