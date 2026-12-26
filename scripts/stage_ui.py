@@ -13,6 +13,7 @@ import tempfile
 MIB = 1024 * 1024
 MODULE = Path("native/applications/myfm")
 SHARED = frozenset((Path("qt/include/smallthingz/icon_theme.hpp"),
+                    Path("qt/include/smallthingz/system_palette.hpp"),
                     Path("qt/include/smallthingz/LICENSE-myted")))
 
 

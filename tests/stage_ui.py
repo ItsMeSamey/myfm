@@ -22,6 +22,7 @@ FILES = {
     MODULE + "chrome_metrics.hpp": b"fixture metrics",
     MODULE + "tests/a.cpp": b"fixture test",
     "qt/include/smallthingz/icon_theme.hpp": b"fixture shared resolver",
+    "qt/include/smallthingz/system_palette.hpp": b"fixture shared system palette",
     "qt/include/smallthingz/LICENSE-myted": b"fixture shared license",
 }
 
@@ -127,6 +128,16 @@ with tempfile.TemporaryDirectory(prefix="myfm-stage-ui-") as tmp:
     assert (shared_root / header).read_bytes() == shared_changed[header]
     assert (root / header).read_bytes() == FILES[header]
     assert set(cache.iterdir()) == {root, changed_root, shared_root}
+    palette_changed = dict(FILES)
+    palette = "qt/include/smallthingz/system_palette.hpp"
+    palette_changed[palette] = b"changed shared system palette"
+    e = "e" * 40
+    lock, fifth, _ = install_inputs(private, e, archive(e, palette_changed))
+    palette_root = stage_ui.stage(lock, fifth, cache)
+    assert palette_root not in (root, changed_root, shared_root)
+    assert (palette_root / palette).read_bytes() == palette_changed[palette]
+    assert (root / palette).read_bytes() == FILES[palette]
+    assert set(cache.iterdir()) == {root, changed_root, shared_root, palette_root}
     print("MYFM_STAGE_SHARED_INPUT_DIGEST_PASS", flush=True)
     lock, third, _ = install_inputs(private, c, archive(c, changed))
     (changed_root / (MODULE + "main.cpp")).write_bytes(b"bad cache")
@@ -175,7 +186,9 @@ with tempfile.TemporaryDirectory(prefix="myfm-stage-ui-") as tmp:
     lock, bad_path, _ = install_inputs(private, b, archive(b, incomplete))
     rejects(lambda: stage_ui.stage(lock, bad_path, cache))
     assert fingerprint(cache) == altered
-    for required in ("qt/include/smallthingz/icon_theme.hpp", "qt/include/smallthingz/LICENSE-myted"):
+    for required in ("qt/include/smallthingz/icon_theme.hpp",
+                     "qt/include/smallthingz/system_palette.hpp",
+                     "qt/include/smallthingz/LICENSE-myted"):
         incomplete = dict(FILES)
         del incomplete[required]
         lock, bad_path, _ = install_inputs(private, b, archive(b, incomplete))
