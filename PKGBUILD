@@ -57,6 +57,9 @@ check(){
  "$sandbox/grid-interaction"
  c++ -std=c++20 -fPIC "$frontend/tests/drag_lease_retirement.cpp" -o "$sandbox/drag-lease-retirement" $(pkg-config --cflags --libs Qt6Widgets Qt6Concurrent Qt6Network)
  TMPDIR="$sandbox" python3 -B tests/drag_lease_retirement.py "$startdir/target/release/myfm-core" "$sandbox/drag-lease-retirement"
+ TMPDIR="$sandbox" python3 -B "$frontend/tests/drag_retirement_deadline.py" "$startdir/target/release/myfm-core" "$sandbox/drag-lease-retirement"
+ c++ -std=c++20 -fPIC "$frontend/tests/mtp_pin_preparation.cpp" -o "$sandbox/mtp-pin-preparation" $(pkg-config --cflags --libs Qt6Core)
+ "$sandbox/mtp-pin-preparation"
  c++ -std=c++20 -fPIC tests/no_external_picker.cpp -o "$sandbox/no_external_picker" $(pkg-config --cflags --libs Qt6Core gio-2.0)
  "$sandbox/no_external_picker"
  # Bounded cooperative-copy receipt policy, with explicit opt-in to native

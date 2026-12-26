@@ -158,6 +158,10 @@ c++ -std=c++20 "$frontend/tests/grid_interaction.cpp" -o "$W/runtime/grid-intera
 run grid-interaction "$W/runtime/grid-interaction"
 c++ -std=c++20 -fPIC "$frontend/tests/drag_lease_retirement.cpp" -o "$W/runtime/drag-lease-retirement" $(pkg-config --cflags --libs Qt6Widgets Qt6Concurrent Qt6Network) >"$E/lease-build.log" 2>&1
 run archive-retirement python3 -B tests/drag_lease_retirement.py target/release/myfm-core "$W/runtime/drag-lease-retirement"
+run archive-retirement-deadline python3 -B "$frontend/tests/drag_retirement_deadline.py" target/release/myfm-core "$W/runtime/drag-lease-retirement"
+c++ -std=c++20 -fPIC "$frontend/tests/mtp_pin_preparation.cpp" -o "$W/runtime/mtp-pin-preparation" $(pkg-config --cflags --libs Qt6Core) >"$E/mtp-pin-build.log" 2>&1
+run mtp-pin-preparation "$W/runtime/mtp-pin-preparation"
+grep -Fxc 'MTP_PIN_PREPARATION_PASS release Escape new-gesture route late receipt exact cleanup valid full batch' "$E/mtp-pin-preparation.log"|grep -Fx 1
 for t in ui_grid_gesture ui_history_selection ui_mtp_navigation ui_tab_identity ui_chrome_scale ui_vow_chrome ui_menu_geometry ui_sidebar_narrow ui_system_palette ui_surface_palette;do
  run "$t" python3 -B "tests/$t.py"
 done
