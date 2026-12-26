@@ -52,6 +52,8 @@ check(){
  TMPDIR="$sandbox" python tests/controlled_directory.py "$startdir/target/release/myfm-core"
  c++ -std=c++20 -fPIC "$frontend/tests/task_panel.cpp" -o "$sandbox/task_panel" $(pkg-config --cflags --libs Qt6Widgets Qt6DBus)
  "$sandbox/task_panel"
+ c++ -std=c++20 "$frontend/tests/grid_interaction.cpp" -o "$sandbox/grid-interaction"
+ "$sandbox/grid-interaction"
  c++ -std=c++20 -fPIC "$frontend/tests/drag_lease_retirement.cpp" -o "$sandbox/drag-lease-retirement" $(pkg-config --cflags --libs Qt6Widgets Qt6Concurrent Qt6Network)
  TMPDIR="$sandbox" python3 -B tests/drag_lease_retirement.py "$startdir/target/release/myfm-core" "$sandbox/drag-lease-retirement"
  c++ -std=c++20 -fPIC tests/no_external_picker.cpp -o "$sandbox/no_external_picker" $(pkg-config --cflags --libs Qt6Core gio-2.0)

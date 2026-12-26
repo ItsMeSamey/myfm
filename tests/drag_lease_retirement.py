@@ -108,3 +108,105 @@ with tempfile.TemporaryDirectory(dir=ROOT,prefix="retire-leases-") as d:
     assert result.returncode!=0 and "ADMITTED" not in result.stdout
     exact(unknown,b"not a lease")
     print("ARCHIVE_RETIRE_SCOPE_AND_BOUND_PASS wrong parent, deadline and count refused",flush=True)
+    # Exercise the real live cleanup admission in the still-running source
+    # owner, including the immediate rejected-export path. Each case owns
+    # a separate private runtime/temp root and releases its exact child
+    # only after any synthetic privacy/parent change is complete.
+    for mode,change in (("live","none"),("rejected","none"),("live","chmod"),
+                        ("rejected","chmod"),("live","parent"),("rejected","parent")):
+        scope=private(root,f"live-{mode}-{change}")
+        case_runtime=private(scope,"runtime");case_tmp=private(scope,"tmp")
+        cenv=dict(env,XDG_RUNTIME_DIR=str(case_runtime),TMPDIR=str(case_tmp))
+        duration=700 if mode=="live" else 5000
+        proc=subprocess.Popen([OWNER,CORE,str(duration),"1",mode],env=cenv,stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        try:
+            ready,_,_=select.select([proc.stdout],[],[],5)
+            assert ready,"live cleanup owner did not publish exact fixture record"
+            rows=json.loads(proc.stdout.readline());assert len(rows)==1
+            row=rows[0];path=pathlib.Path(row["path"]);deadline=int(row["deadline"])
+            assert path.parent in (case_runtime,case_tmp);exact(path,b"late recipient 0")
+            original=path.lstat();parent=path.parent;parent_identity=parent.lstat()
+            if change=="chmod":
+                path.chmod(0o755)
+            elif change=="parent":
+                # Keep the exact root inode at its original spelling while
+                # replacing ONLY its containing synthetic directory. The
+                # old cleanupArgs accepted this (root inode unchanged).
+                moved=parent.with_name(parent.name+"-displaced");parent.rename(moved)
+                parent.mkdir(mode=0o700)
+                (moved/path.name).rename(path)
+                (parent/"independent").write_bytes(b"replacement parent sentinel")
+                assert moved.stat().st_ino==parent_identity.st_ino
+                assert parent.stat().st_ino!=parent_identity.st_ino
+                assert path.stat().st_ino==original.st_ino
+            out,err=proc.communicate(input="\n",timeout=8)
+            assert proc.returncode==0,(out,err)
+            expected=1 if change=="none" else 0
+            assert out.strip()==f"ARCHIVE_LIVE_CLEANUP_RESULT {expected}",(out,err)
+            if expected:
+                assert not path.exists()
+                if mode=="live":assert clock()>=deadline,"live accepted lease retired early"
+                else:assert clock()<deadline,"rejected export waited for the synthetic future deadline"
+            else:
+                exact(path,b"late recipient 0");assert path.stat().st_ino==original.st_ino
+                if change=="chmod":assert path.stat().st_mode&0o777==0o755
+                else:assert (parent/"independent").read_bytes()==b"replacement parent sentinel"
+            print(f"ARCHIVE_LIVE_RETIRE_{mode.upper()}_{change.upper()}_PASS",flush=True)
+        finally:
+            if proc.poll() is None:
+                proc.terminate();proc.communicate(timeout=5)
+
+    # Reject an unadmitted runtime/temporary parent before even making an
+    # empty export leaf. Preserve exact synthetic entries and permissions.
+    for kind in ("nonprivate", "symlink"):
+        scope=private(root,f"invalid-parent-{kind}")
+        bad_runtime=private(scope,"runtime");bad_runtime.chmod(0o755)
+        real_tmp=private(scope,"actual-temp")
+        (real_tmp/"sentinel").write_bytes(b"unchanged")
+        if kind=="nonprivate":
+            real_tmp.chmod(0o755);candidate=real_tmp
+        else:
+            candidate=scope/"linked-temp";candidate.symlink_to(real_tmp,target_is_directory=True)
+        before=real_tmp.stat();runtime_before=bad_runtime.stat()
+        cenv=dict(env,XDG_RUNTIME_DIR=str(bad_runtime),TMPDIR=str(candidate))
+        result=subprocess.run([OWNER,CORE,"700","1","admission-refused"],env=cenv,capture_output=True,text=True,timeout=8)
+        assert result.returncode==0 and result.stdout.strip()=="ARCHIVE_EXPORT_PARENT_ADMISSION_REFUSED",(result.returncode,result.stdout,result.stderr)
+        assert sorted(p.name for p in real_tmp.iterdir())==["sentinel"] and not list(bad_runtime.iterdir())
+        assert (real_tmp/"sentinel").read_bytes()==b"unchanged"
+        after=real_tmp.stat();runtime_after=bad_runtime.stat()
+        assert (after.st_ino,after.st_mode,after.st_mtime_ns,after.st_ctime_ns)==(before.st_ino,before.st_mode,before.st_mtime_ns,before.st_ctime_ns)
+        assert (runtime_after.st_ino,runtime_after.st_mode,runtime_after.st_mtime_ns,runtime_after.st_ctime_ns)==(runtime_before.st_ino,runtime_before.st_mode,runtime_before.st_mtime_ns,runtime_before.st_ctime_ns)
+        if kind=="symlink":assert candidate.is_symlink() and candidate.resolve()==real_tmp
+        print(f"ARCHIVE_EXPORT_INVALID_PARENT_{kind.upper()}_NO_WRITE_PASS",flush=True)
+    # Switch the exact admitted parent after its FD/metadata admission, but
+    # BEFORE mkdir. The real constructor must create relative to the held
+    # original parent only, reject the stale canonical path, then remove
+    # only its exact empty provisional leaf through that same descriptor.
+    scope=private(root,"precreate-parent-switch")
+    case_runtime=private(scope,"runtime");case_tmp=private(scope,"tmp")
+    cenv=dict(env,XDG_RUNTIME_DIR=str(case_runtime),TMPDIR=str(case_tmp))
+    proc=subprocess.Popen([OWNER,CORE,"700","1","pre-create"],env=cenv,stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+    try:
+        ready,_,_=select.select([proc.stdout],[],[],5);assert ready,"pre-create exact parent gate missing"
+        row=json.loads(proc.stdout.readline());parent=pathlib.Path(row["parent"])
+        assert parent in (case_runtime,case_tmp) and not list(parent.iterdir())
+        identity=parent.stat().st_ino;moved=parent.with_name(parent.name+"-displaced")
+        parent.rename(moved);parent.mkdir(mode=0o700)
+        (parent/"sentinel").write_bytes(b"replacement parent")
+        assert moved.stat().st_ino==identity and parent.stat().st_ino!=identity
+        before=parent.stat()
+        out,err=proc.communicate(input="\n",timeout=8)
+        assert proc.returncode==0 and out.strip()=="ARCHIVE_EXPORT_PARENT_SWITCH_REFUSED",(out,err)
+        assert not list(moved.iterdir()),"owned provisional stage leaked in displaced parent"
+        assert sorted(p.name for p in parent.iterdir())==["sentinel"]
+        assert (parent/"sentinel").read_bytes()==b"replacement parent"
+        after=parent.stat()
+        # Even a transient mkdir/unlink in the replacement bumps directory
+        # mtime/ctime. Ignore atime, which fixture observation may update.
+        assert (after.st_ino,after.st_mode,after.st_mtime_ns,after.st_ctime_ns)==(before.st_ino,before.st_mode,before.st_mtime_ns,before.st_ctime_ns)
+        print("ARCHIVE_EXPORT_PRECREATE_PARENT_SWITCH_NO_REPLACEMENT_WRITE_OR_RESIDUE_PASS",flush=True)
+    finally:
+        if proc.poll() is None:
+            proc.terminate();proc.communicate(timeout=5)

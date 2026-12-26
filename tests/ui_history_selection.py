@@ -1,4 +1,4 @@
-"""Actual Back/Forward selection and scroll, isolated disposable filesystem."""
+"""Actual Back/Forward selection and grid wheel ownership in one private fixture."""
 import os,pathlib,subprocess,tempfile,shutil
 root=pathlib.Path(__file__).resolve().parents[1]
 gui=pathlib.Path(os.environ.get("MYFM_GUI",root/"build/myfm")).resolve()
@@ -16,3 +16,6 @@ with tempfile.TemporaryDirectory(dir=root/".tmp",prefix="history-selection-") as
     r=subprocess.run([p/"bin/myfm",fixture,"--history-selection-test"],env=env,capture_output=True,text=True,timeout=40)
     print(r.stderr,end="")
     assert r.returncode==0 and "BACK_HISTORY PASS" in r.stderr,(r.returncode,r.stdout,r.stderr)
+    r=subprocess.run([p/"bin/myfm",fixture,"--grid-wheel-owner-test"],env=env,capture_output=True,text=True,timeout=25)
+    print(r.stderr,end="")
+    assert r.returncode==0 and "GRID_WHEEL_OWNER_PASS" in r.stderr,(r.returncode,r.stdout,r.stderr)

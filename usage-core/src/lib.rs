@@ -651,13 +651,16 @@ impl Arena {
         d.overrides = None;
         self.set_state(id, Listing::Reading, 0);
     }
-    fn find_listed(&self, parent: Id, name: &[u8]) -> Option<Id> {
+    fn find_listed(&self, parent: Id, name: &[u8]) -> Option<(Id, Option<usize>)> {
         let d = self.directory(parent);
         d.children[..d.prior]
             .binary_search_by(|&id| self.name(id).cmp(name))
             .ok()
-            .map(|i| d.children[i])
-            .or_else(|| d.extras.iter().copied().find(|&id| self.name(id) == name))
+            .map(|i| (d.children[i], Some(i)))
+            .or_else(|| {
+                d.extras.iter().copied().find(|&id| self.name(id) == name)
+                    .map(|id| (id, None))
+            })
     }
     fn matches(&self, id: Id, meta: Meta) -> bool {
         let n = self.node(id);
@@ -747,8 +750,9 @@ impl Arena {
         removed
     }
     fn free_subtree(&mut self, id: Id) {
-        let mut stack = vec![id];
-        while let Some(i) = stack.pop() {
+        let mut stack = Vec::new();
+        let mut next = Some(id);
+        while let Some(i) = next {
             let n = self.node(i);
             if n.dir() {
                 let mut d = self.dirs[n.aux as usize].take().unwrap();
@@ -760,6 +764,7 @@ impl Arena {
             self.free_names[n.name_len as usize].push(n.name);
             self.nodes[i as usize].flags = DEAD;
             self.free.push(i);
+            next = stack.pop();
         }
     }
     // Replace an entry at the same raw name, preserving the sorted prior
@@ -769,6 +774,7 @@ impl Arena {
         &mut self,
         parent: Id,
         old: Id,
+        prior_index: Option<usize>,
         name: &[u8],
         meta: Meta,
     ) -> io::Result<(Id, u64)> {
@@ -780,14 +786,21 @@ impl Arena {
             (Totals::default(), Totals::default()),
         );
         let d = self.directory_mut(parent);
-        if let Some(i) = d.children.iter().position(|&x| x == old) {
+        if let Some(i) = prior_index {
+            // Allocation leaves the sorted prefix intact. Extras are appended
+            // after that prefix and cannot contain this entry.
+            debug_assert!(i < d.prior && d.children[i] == old);
             d.children[i] = new;
         } else {
-            d.children.push(new);
-        }
-        for i in &mut d.extras {
-            if *i == old {
-                *i = new;
+            if let Some(i) = d.children.iter().position(|&x| x == old) {
+                d.children[i] = new;
+            } else {
+                d.children.push(new);
+            }
+            for i in &mut d.extras {
+                if *i == old {
+                    *i = new;
+                }
             }
         }
         self.free_subtree(old);
@@ -1182,10 +1195,14 @@ impl Engine {
         })
     }
     fn overlaps(&self, id: Id) -> bool {
+        self.retained(id, true)
+    }
+    fn retained(&self, id: Id, include_ancestors: bool) -> bool {
         self.subs.values().any(|s| {
             s.mode != Mode::Stopped
                 && self.root(s).is_some_and(|r| {
-                    self.arena.contains(r, id, s.cross) || self.arena.contains(id, r, true)
+                    self.arena.contains(r, id, s.cross)
+                        || (include_ancestors && self.arena.contains(id, r, true))
                 })
         })
     }
@@ -1319,7 +1336,7 @@ impl Engine {
                     self.arena.root = Some(id);
                     id
                 } else {
-                    let (id, token) = self.arena.replace_child(parent, old, n, meta)?;
+                    let (id, token) = self.arena.replace_child(parent, old, None, n, meta)?;
                     self.removals.push((self.arena.token(parent), token));
                     id
                 }
@@ -1523,14 +1540,14 @@ impl Engine {
                 continue;
             }
             let existing = self.arena.find_listed(id, name);
-            let item = if let Some(old) = existing {
+            let item = if let Some((old, prior_index)) = existing {
                 if self.arena.matches(old, e.meta) {
                     self.arena.update_meta(old, e.meta);
                     self.observe_membership(old, e.meta);
                     Ok(old)
                 } else {
                     self.arena
-                        .replace_child(id, old, name, e.meta)
+                        .replace_child(id, old, prior_index, name, e.meta)
                         .map(|(new, t)| {
                             self.removals.push((self.arena.token(id), t));
                             new
@@ -1699,9 +1716,9 @@ impl Engine {
                         Mode::Stopped
                     };
                     s.status = if op == "pause" { "paused" } else { "stopped" };
-                    // No begin before root resolution: emit begin even for
-                    // a stopped-before-start view so its epoch is known.
-                    if s.reset {
+                    // JSON needs an epoch before state. A native checked view
+                    // treats Begin without identity as a failed resolution.
+                    if s.reset && out.needs_epoch_begin() {
                         out.begin(view, s.epoch, s.request, &s.path, None)?;
                         s.reset = false;
                     }
@@ -1719,7 +1736,8 @@ impl Engine {
                             s.resolving = false;
                         }
                     }
-                    self.cancel_unused();
+                    let stopped = self.subs.get(&view).and_then(|s| self.root(s).map(|r| (r, s.cross)));
+                    self.cancel_unused(stopped);
                 }
                 self.trim_cursors();
             }
@@ -1759,7 +1777,7 @@ impl Engine {
                 self.subs.remove(&view);
                 self.resolves
                     .retain(|j| !matches!(j,Job::Resolve{id,..} if *id==view));
-                self.cancel_unused();
+                self.cancel_unused(None);
                 self.trim_cursors();
                 if self.subs.is_empty() && self.arena.estimate() > 24 * 1024 * 1024 {
                     let serial = self.arena.serial;
@@ -1782,7 +1800,7 @@ impl Engine {
         self.dirty = true;
         Ok(())
     }
-    fn cancel_unused(&mut self) {
+    fn cancel_unused(&mut self, stopped: Option<(Id, bool)>) {
         // Only inspect existing cursors, not every cached leaf. An in-flight
         // worker finishes its bounded chunk, rejected by the new generation.
         let mut cancelled = Vec::new();
@@ -1793,7 +1811,10 @@ impl Engine {
         });
         for &token in &self.work {
             let id = self.arena.live(token).unwrap();
-            if !self.demand(id) && !self.overlaps(id) {
+            // Preserve parked ancestor cursors during navigation. An explicit
+            // stop can drop its own cursor even if a child protects the cache.
+            let stopping = stopped.is_some_and(|(root, cross)| self.arena.contains(root, id, cross));
+            if !self.retained(id, !stopping) {
                 cancelled.push((token, id));
             }
         }
@@ -1809,7 +1830,9 @@ impl Engine {
             return;
         }
         let old = self.arena.lookup(path);
-        let parent = path.parent().and_then(|p| self.arena.lookup(p));
+        // A delayed child notification can follow a directory-to-file replacement.
+        let parent = path.parent().and_then(|p| self.arena.lookup(p))
+            .filter(|&id| self.arena.node(id).dir());
         let name = path.file_name().map(OsStr::as_bytes);
         let mut parent_meta = None;
         let metadata = (|| {
@@ -1870,7 +1893,7 @@ impl Engine {
             (Some(id), Ok(m)) => {
                 if !self.arena.matches(id, m) {
                     if let (Some(p), Some(n)) = (parent, name) {
-                        if let Ok((child, t)) = self.arena.replace_child(p, id, n, m) {
+                        if let Ok((child, t)) = self.arena.replace_child(p, id, None, n, m) {
                             self.removals.push((self.arena.token(p), t));
                             if self.arena.node(child).dir() {
                                 self.queue(child);
@@ -1972,7 +1995,7 @@ impl Engine {
                 )?;
             }
         }
-        self.cancel_unused();
+        self.cancel_unused(None);
         self.dirty = true;
         Ok(())
     }
@@ -2204,7 +2227,7 @@ impl Engine {
                 if has_links {
                     self.arena.hardlinks(child, cross, &mut seen, &mut total);
                 }
-                if !reset && !has_links && changed.binary_search(&child).is_err() {
+                if !reset && totals.links != 0 && !has_links && changed.binary_search(&child).is_err() {
                     continue;
                 }
                 if batch == 0 {
@@ -2304,6 +2327,9 @@ fn wire_json(out: &mut impl Write, v: &Value) -> io::Result<()> {
     out.write_all(b"\n")
 }
 trait EventSink {
+    fn needs_epoch_begin(&self) -> bool {
+        true
+    }
     fn command_space(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -2732,6 +2758,9 @@ fn signal_wake(wake: &Wake) -> io::Result<()> {
     }
 }
 impl EventSink for NativeSink {
+    fn needs_epoch_begin(&self) -> bool {
+        false
+    }
     fn export_chunk(&mut self, view: u64, request: u64, bytes: &[u8]) -> io::Result<()> {
         debug_assert!(bytes.len() <= EXPORT_CHUNK);
         self.send(Event::ExportChunk {
@@ -3669,6 +3698,104 @@ mod tests {
             membership: Membership::default(),
         }
     }
+    #[test]
+    fn refresh_reuses_sorted_slots_and_handles_external_entries() {
+        let mut e = Engine::new(MAX_CACHE, 1);
+        let a = &mut e.arena;
+        let root = a.allocate(NONE, b"", fake_meta(1, 1, true, false, 1)).unwrap();
+        a.root = Some(root);
+        for i in (0..512u64).rev() {
+            let name = format!("f{i:04}");
+            let id = a.allocate(root, name.as_bytes(), fake_meta(1, i + 2, false, false, 1)).unwrap();
+            a.add_child(root, id, false);
+        }
+        a.prepare(root);
+        let extra = a.allocate(root, b"x", fake_meta(1, 900, false, false, 1)).unwrap();
+        a.add_child(root, extra, true);
+        for i in (0..512u64).rev() {
+            let name = format!("f{i:04}");
+            let (old, slot) = a.find_listed(root, name.as_bytes()).unwrap();
+            assert_eq!(slot, Some(i as usize));
+            let m = fake_meta(1, i + 1000, false, false, 2);
+            let (new, token) = a.replace_child(root, old, slot, name.as_bytes(), m).unwrap();
+            assert!(a.live(token).is_none());
+            assert_eq!(a.find_listed(root, name.as_bytes()), Some((new, slot)));
+            assert!(a.matches(new, m));
+        }
+        let (old, slot) = a.find_listed(root, b"x").unwrap();
+        assert_eq!((old, slot), (extra, None));
+        let m = fake_meta(1, 999, false, false, 3);
+        let (new, _) = a.replace_child(root, old, slot, b"x", m).unwrap();
+        assert_eq!(a.find_listed(root, b"x"), Some((new, None)));
+        assert_eq!(a.totals(root).0.allocated, 1028);
+        // A delayed child invalidation after a directory became a file.
+        e.invalidate(Path::new("/x/stale"), false);
+        assert_eq!(e.arena.lookup(Path::new("/x")), Some(new));
+    }
+
+    #[test]
+    fn checked_pause_before_resolution_waits_for_verified_begin() {
+        let (events, rx) = mpsc::sync_channel(16);
+        let mut out = NativeSink {
+            events,
+            wake: Arc::new(create_wake().unwrap()),
+            rows: None,
+        };
+        let mut e = Engine::new(MAX_CACHE, 1);
+        let (cmd, path, expected) = Request::SubscribeChecked {
+            view: 1, request: 7, path: "/".into(), cross_mounts: false,
+            force: false, dev: 1, ino: 2,
+        }.into_command();
+        e.command_path(cmd, path, expected, &mut out).unwrap();
+        e.command(json!({"op":"pause","id":1,"request":7}), &mut out).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Event::State { status: Status::Paused, .. })));
+        let Some(Job::Resolve { epoch, .. }) = e.resolves.pop_front() else { panic!() };
+        let parts = vec![(OsString::new(), fake_meta(1, 2, true, false, 1))];
+        e.resolved(1, epoch, Ok(("/".into(), parts)), &mut out).unwrap();
+        e.publish(&mut out).unwrap();
+        assert!(rx.try_recv().is_err());
+        e.command(json!({"op":"resume","id":1,"request":7}), &mut out).unwrap();
+        e.publish(&mut out).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Event::Begin { root_identity: Some((1, 2)), .. })));
+    }
+
+    #[test]
+    fn explicit_stop_rejects_late_parent_listing_without_losing_child() {
+        let mut e = Engine::new(MAX_CACHE, 1);
+        let mut out = Vec::new();
+        let base = (OsString::new(), fake_meta(1, 1, true, false, 1));
+        let sub = (OsString::from("sub"), fake_meta(1, 2, true, false, 1));
+        for (view, path, parts) in [(1, "/", vec![base.clone()]), (2, "/sub", vec![base, sub])] {
+            e.command(json!({"op":"subscribe","version":PROTOCOL,"id":view,
+                "request":view,"path":path}), &mut out).unwrap();
+            let Some(Job::Resolve { epoch, .. }) = e.resolves.pop_front() else { panic!() };
+            e.resolved(view, epoch, Ok((path.into(), parts)), &mut out).unwrap();
+        }
+        let root = e.root(&e.subs[&1]).unwrap();
+        let child = e.root(&e.subs[&2]).unwrap();
+        for id in [root, child] {
+            e.arena.prepare(id);
+            e.arena.directory_mut(id).inflight = true;
+            e.work.insert(e.arena.token(id));
+        }
+        let token = e.arena.token(root);
+        let generation = e.arena.directory(root).generation;
+        e.command(json!({"op":"pause","id":1}), &mut out).unwrap();
+        e.cancel_unused(None);
+        assert!(e.work.contains(&token));
+        e.command(json!({"op":"stop","id":1}), &mut out).unwrap();
+        assert!(!e.work.contains(&token));
+        assert_ne!(generation, e.arena.directory(root).generation);
+        e.merge(token, generation, ListingChunk {
+            names: vec![], entries: vec![], errors: 0, cursor: None,
+            finished: true, fatal: None, directory_meta: None, opened_membership: None,
+        });
+        assert_eq!(e.root(&e.subs[&2]), Some(child));
+        assert!(e.work.contains(&e.arena.token(child)));
+        assert_eq!(e.arena.directory(root).state, Listing::Unknown);
+        assert_eq!(e.arena.directory(child).state, Listing::Reading);
+    }
+
     #[test]
     fn mount_scope_and_cycle_filtering() {
         let mut e = Engine::new(MAX_CACHE, 2);
