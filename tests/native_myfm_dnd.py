@@ -247,10 +247,10 @@ os.execv(real,[real,*a])
                          ("XDG_CACHE_HOME","cache"),("XDG_STATE_HOME","state"),("TMPDIR","tmp")):
             target=p/name;target.mkdir(mode=0o700);env[key]=str(target)
         return env
-    def launch(case, location, env, sub, kind, names=(), destination="", label="", task_receipt="", task_count=1, clipboard_ready=""):
+    def launch(case, location, env, sub, kind, names=(), destination="", label="", task_receipt="", task_count=1, clipboard_ready="", clipboard_revoke=False, ordinary_clipboard="", ordinary_proof=""):
         tag=case.name+"-"+sub
         return d.client(exe, str(location), env, dict(ready=str(case/(sub+".json")),kind=kind,
-                           tag=tag,names=list(names),destination=str(destination),label=label,taskReceipt=str(task_receipt),taskReceiptCount=task_count,clipboardReady=str(clipboard_ready),clipboardTest=case.name=="mtp-clipboard-repeat"))
+                           tag=tag,names=list(names),destination=str(destination),label=label,taskReceipt=str(task_receipt),taskReceiptCount=task_count,clipboardReady=str(clipboard_ready),clipboardRevokeTest=clipboard_revoke,ordinaryClipboard=str(ordinary_clipboard),ordinaryClipboardProof=str(ordinary_proof),clipboardTest=case.name in ("mtp-clipboard-repeat","mtp-clipboard-active-replacement")))
     def file(path, data):
         path.write_bytes(data);return path
     def contents(path,data):
@@ -536,6 +536,66 @@ os.execv(real,[real,*a])
                 assert all(entry[0].poll() is None for entry in [a,*receivers,ordinary]) and src.read_bytes()==data
                 print("NATIVE_MTP_CLIPBOARD_REPEAT_PASS exact source ownership, two native pastes across source navigation, one worker, pins retained until replacement",flush=True)
                 d.stop(a,*receivers,ordinary)
+            elif name=="mtp-clipboard-active-replacement":
+                src_env=client_env(case,"source",mtp=True)
+                src_env.update(MYFM_MTP_TREE_UI_TEST="1",MYFM_MTP_CLIPBOARD_HOLD_FIRST="1")
+                ready=case/"clipboard-owner";source_receipt=case/"source-task.json"
+                a=launch(case,"mtp:/99/1/3/4",src_env,"source","source",["alpha.txt","RemoteTree"],
+                         task_receipt=source_receipt,clipboard_ready=ready,clipboard_revoke=True)
+                target=case/"receiver";target.mkdir();target_receipt=case/"target-task.json"
+                b=launch(case,target,client_env(case,"receiver-app"),"receiver-app","blank",task_receipt=target_receipt)
+                ordinary_proof=case/"ordinary-owner"
+                ordinary=launch(case,local,client_env(case,"ordinary"),"ordinary","source",[src.name],
+                                ordinary_clipboard=src,ordinary_proof=ordinary_proof)
+                audit=case/"mtp-audit.jsonl";held=case/"clipboard-download-held";release=case/"clipboard-download-release"
+                def events():
+                    try:return [json.loads(line) for line in audit.read_text().splitlines()]
+                    except (FileNotFoundError,json.JSONDecodeError):return []
+                def receipt(path):
+                    try:return json.loads(path.read_text())
+                    except (FileNotFoundError,json.JSONDecodeError):return None
+                d.chord(a,46)
+                wait(lambda:contents(ready,b"owner-active\n"),"exact clipboard owner before held copy")
+                d.chord(b,47,blank=True)
+                try:
+                    wait(lambda:contents(held,b"first destination published, native terminal withheld"),"deterministic first worker receipt held")
+                    rows=events();pins=[e for e in rows if e.get("op")=="pin"]
+                    assert len(pins)==2 and sum(e.get("op")=="open" for e in rows)==1,rows
+                    assert len([e for e in rows if e.get("op") in ("get","get-tree")])==1,rows
+                    assert not source_receipt.exists() and not target_receipt.exists()
+                    d.chord(ordinary,46)
+                    wait(lambda:contents(pathlib.Path(str(ready)+".revoked"),b"revoked-active\n"),
+                         "source revoked exact old clipboard but retained active lease and deferred pins",7)
+                    rows=events()
+                    assert not any(e.get("op")=="unpin" for e in rows) and not source_receipt.exists() and not target_receipt.exists(),rows
+                finally:
+                    # Always release a successfully admitted synthetic
+                    # barrier, even if a test assertion fails. Bounded
+                    # worker timeout still prevents orphaned held work.
+                    if held.exists() and not release.exists():release.touch(exist_ok=False)
+                wait(lambda:contents(target/"alpha.txt",b"alpha") and contents(target/"RemoteTree/nested/child.txt",b"tree-child"),
+                     "held copy finishes both exact files despite clipboard replacement")
+                s=wait(lambda:receipt(source_receipt),"source terminal after replacement")
+                t=wait(lambda:receipt(target_receipt),"recipient terminal after replacement")
+                assert s==dict(state=4,done=2,total=2,notify=True,error=""),s
+                assert t==dict(state=4,done=2,total=2,notify=False,error=""),t
+                def released():
+                    rows=events();unpins=[e for e in rows if e.get("op")=="unpin"]
+                    return len(unpins)==2 and {e["issued"] for e in pins}=={e["ticket"] for e in unpins}
+                wait(released,"exact old pins retire only after source terminal")
+                rows=events();gets=[e for e in rows if e.get("op") in ("get","get-tree")]
+                assert len(gets)==2 and {(e["op"],e["object"],e["result"]) for e in gets}=={("get",41,"ok"),("get-tree",60,"ok")},rows
+                assert sum(e.get("op")=="open" for e in rows)==1 and len([e for e in rows if e.get("op")=="pin"])==2,rows
+                assert not any(e.get("op") in ("delete","delete-tree","put","put-tree","unexpected-stateless") for e in rows),rows
+                pathlib.Path(str(ordinary_proof)+".request").touch(exist_ok=False)
+                wait(lambda:contents(ordinary_proof,b"ordinary-owned\n"),"exact ordinary replacement still owned after old transfer")
+                def stages_retired():
+                    assert all(entry[0].poll() is None for entry in (a,b,ordinary))
+                    return not any(target.glob(".myfm-mtp-*"))
+                wait(stages_retired,"exact private MTP stages retired while clients alive")
+                assert src.read_bytes()==data
+                print("NATIVE_MTP_CLIPBOARD_ACTIVE_REPLACEMENT_PASS first native receipt held, pins deferred, both copied, new ordinary clipboard retained",flush=True)
+                d.stop(a,b,ordinary)
             elif name=="mtp-in":
                 src.rename(local/"upload-a.txt");src=local/"upload-a.txt"
                 a=launch(case,local,client_env(case,"source"),"source","source",[src.name])
@@ -567,7 +627,7 @@ def main():
     parser.add_argument("--cases",nargs="+",default=["local-folder","local-cross","local-sidebar","local-tab",
                                                         "local-move","local-cancel","local-self-copy","local-self-noop","local-descendant","local-special",
                                                         "local-trash","archive-sidebar","archive-sidebar-invalid","archive-cross","trash-out","mtp-out","mtp-in",
-                                                        "mtp-cooperative-copy","mtp-cooperative-conflict","mtp-cooperative-cancel","mtp-clipboard-repeat"])
+                                                        "mtp-cooperative-copy","mtp-cooperative-conflict","mtp-cooperative-cancel","mtp-clipboard-repeat","mtp-clipboard-active-replacement"])
     a=parser.parse_args()
     if a.inside:
         assert a.parent_pid_ns and os.readlink("/proc/self/ns/pid")!=a.parent_pid_ns

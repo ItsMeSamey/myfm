@@ -3586,6 +3586,15 @@ public:
   const auto names=plan["names"].toArray();const auto initial=QCoreApplication::arguments().value(1);
   const auto tag=plan["tag"].toString();
   const auto taskReceipt=plan["taskReceipt"].toString(),clipboardReady=plan["clipboardReady"].toString();
+  const auto ordinaryClipboard=plan["ordinaryClipboard"].toString(),ordinaryProof=plan["ordinaryClipboardProof"].toString();
+  const bool clipboardRevokeTest=plan["clipboardRevokeTest"].toBool();
+  if(!ordinaryClipboard.isEmpty()||!ordinaryProof.isEmpty()){
+   const auto fixture=QDir(qEnvironmentVariable("MYFM_PRIVATE_DND_ROOT")).canonicalPath();
+   const QFileInfo original(ordinaryClipboard),proof(ordinaryProof),request(ordinaryProof+".request");
+   if(fixture.isEmpty()||!original.isFile()||original.isSymLink()||!original.canonicalFilePath().startsWith(fixture+"/")||
+      ordinaryProof.isEmpty()||!proof.isAbsolute()||!QDir(proof.absolutePath()).canonicalPath().startsWith(fixture+"/")||
+      proof.exists()||proof.isSymLink()||request.exists()||request.isSymLink()){qApp->exit(93);return;}
+  }
   const int taskReceiptCount=plan["taskReceiptCount"].toInt(1);
   if(taskReceiptCount<1||taskReceiptCount>2){qApp->exit(93);return;}
   if(!clipboardReady.isEmpty()){
@@ -3613,6 +3622,7 @@ public:
   }
   const auto originalTab=activeTab;auto phase=std::make_shared<int>(0);auto selected=std::make_shared<bool>(false);
   auto clipboardReported=std::make_shared<int>(-1);auto clipboardNavigated=std::make_shared<bool>(false);
+  auto clipboardRevoked=std::make_shared<bool>(false),ordinaryReported=std::make_shared<bool>(false);
   auto*timer=new QTimer(this);timer->setInterval(50);auto ticks=std::make_shared<int>(0);
   connect(timer,&QTimer::timeout,this,[=,this]{
    if(++*ticks>(plan["clipboardTest"].toBool()?1800:600)){qApp->exit(89);return;}
@@ -3634,6 +3644,29 @@ public:
     QFile f(clipboardReady+".navigated");
     if(!f.open(QIODevice::WriteOnly|QIODevice::NewOnly)||f.write("owner-navigated\n")!=16){qApp->exit(93);return;}
     *clipboardNavigated=true;
+   }
+   if(clipboardRevokeTest&&!clipboardReady.isEmpty()&&!*clipboardRevoked&&mtpBusy&&
+      ownedMtpClipboard.isEmpty()&&!cooperativeMtpClipboard&&cooperativeClipboardTransfers.size()==1){
+    const auto work=cooperativeClipboardTransfers.cbegin().value();
+    const auto rows=QJsonDocument::fromJson(work->offer->payload).object()["rows"].toArray();
+    if(work->started&&!work->transferDone&&work->offer->transport&&work->offer->transport->active()&&
+       mtpReleaseToken==work->offer->token&&mtpDeferredRelease==rows&&rows.size()==work->offer->total){
+     QFile f(clipboardReady+".revoked");
+     if(!f.open(QIODevice::WriteOnly|QIODevice::NewOnly)||f.write("revoked-active\n")!=15){qApp->exit(93);return;}
+     *clipboardRevoked=true;
+    }
+   }
+   // The test requests this observation only after both terminal tasks
+   // and old worker unpins. A real ordinary clipboard must still belong
+   // to the exact replacement, not an old MTP publication.
+   if(!ordinaryProof.isEmpty()&&!*ordinaryReported&&QFileInfo::exists(ordinaryProof+".request")){
+    auto*clipboard=QApplication::clipboard();const auto*m=clipboard->mimeData();
+    if(clipboard->ownsClipboard()&&m&&m->urls()==QList<QUrl>{QUrl::fromLocalFile(ordinaryClipboard)}&&
+       !clipboardMoving(m)&&!m->hasFormat(mtpClipboardMime)&&!m->hasFormat(MtpClipboardCapability::mime)){
+     QFile f(ordinaryProof);
+     if(!f.open(QIODevice::WriteOnly|QIODevice::NewOnly)||f.write("ordinary-owned\n")!=15){qApp->exit(93);return;}
+     *ordinaryReported=true;
+    }
    }
    if(!stableRows()||!view||!view->isVisible()||(path.startsWith("mtp:/")&&!mtpListed()))return;
    if(view==grid&&(!grid->acceptDrops()||!grid->viewport()->acceptDrops()||grid->dragEnabled()||grid->movement()!=QListView::Static)){

@@ -13,6 +13,7 @@ nav_mode = os.environ.get("MYFM_MTP_NAV_TEST") == "1"
 read_retry_mode = os.environ.get("MYFM_MTP_READ_RETRY_MODE", "")
 nav_fail = os.environ.get("MYFM_MTP_NAV_FAIL_TEST", "")
 cut_mode = os.environ.get("MYFM_MTP_CUT_RETENTION_MODE", "")
+clipboard_hold = os.environ.get("MYFM_MTP_CLIPBOARD_HOLD_FIRST") == "1"
 endpoint = "mtp:/99/2" if (nav_fail=="other" or read_retry_mode=="other-device") and sys.argv[1:]==["mtp-session","mtp:/99/2"] else "mtp:/99/1"
 writable = endpoint + "/3"
 owned = writable + "/4"
@@ -195,7 +196,19 @@ folder_trees = {43: {}}
 if cut_mode:
     assert cut_mode in ("clean","partial","uncertain","lost","replacement")
     entries[44]=["tail.txt",b"tail",0]
-get_count=delete_count=0
+get_count=delete_count=clipboard_download_count=0
+def clipboard_barrier():
+    global clipboard_download_count
+    if not clipboard_hold:return
+    assert tree_mode and not cut_mode
+    clipboard_download_count+=1
+    if clipboard_download_count!=1:return
+    ready=fixture/"clipboard-download-held";release=fixture/"clipboard-download-release"
+    with ready.open("x") as marker:marker.write("first destination published, native terminal withheld")
+    deadline=time.monotonic()+12
+    while not release.exists():
+        if time.monotonic()>=deadline:raise SystemExit(98)
+        time.sleep(.01)
 def cut_barrier():
     ready=fixture/"cut-ready";release=fixture/"cut-release"
     with ready.open("x") as marker: marker.write("download published before terminal receipt")
@@ -331,7 +344,7 @@ try:
             os.rename(stage,dest)
             counts=summary(contents);counts["sourceUnknownSizes"]=0
             if req.get("progress"):frame(request,3,struct.pack("<QQ",counts["files"]+counts["folders"],counts["files"]+counts["folders"]))
-            audit(**event,object=obj,result="ok",counts=counts);frame(request,0,json.dumps(counts).encode());continue
+            audit(**event,object=obj,result="ok",counts=counts);clipboard_barrier();frame(request,0,json.dumps(counts).encode());continue
         if op in ("get","delete","rename"):
             receipt=tickets.get(str(token)) if token is not None else None
             obj=int(uri.rsplit("/",1)[1]);prefix=readonly if obj==51 else writable
@@ -367,7 +380,7 @@ try:
                 inode=st.st_ino+1 if bad_receipt and obj==42 else st.st_ino
                 identity=f"{st.st_dev}:{inode}:{sec}:{ns}:{st.st_size}:{st.st_mode}"
                 audit(**event,object=obj,result="ok",bad_receipt=bad_receipt and obj==42)
-                get_count+=1
+                get_count+=1;clipboard_barrier()
                 if (cut_mode in ("clean","replacement") and get_count==1) or (cut_mode=="partial" and get_count==2):
                     cut_barrier()
                 frame(request,0,identity.encode());continue
