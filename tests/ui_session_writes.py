@@ -77,6 +77,26 @@ with tempfile.TemporaryDirectory(dir=root / ".tmp", prefix="session-writes-") as
     finally:
         end(restart)
 
+    # Simulate the persisted choices from previous user interactions.
+    # The default-only restart above never exercises startup sort changes
+    # or the hidden-file action's toggled signal. Both must be read-only.
+    original = config.read_bytes()
+    assert original.count(b"[General]\n") == 1
+    for key in (b"sortColumn=", b"sortOrder=", b"showHidden="):
+        assert key not in original
+    config.write_bytes(original.replace(b"[General]\n",
+        b"[General]\nsortColumn=1\nsortOrder=1\nshowHidden=true\n"))
+    nondefault = snapshot()
+    for _ in range(2):
+        restart = launch()
+        try:
+            time.sleep(1.7)
+            assert restart.poll() is None
+            assert snapshot() == nondefault, "unchanged restored preferences rewrote configuration"
+        finally:
+            end(restart)
+    changed = nondefault
+
     failed = launch(p / "missing")
     try:
         time.sleep(1.5)
@@ -85,4 +105,4 @@ with tempfile.TemporaryDirectory(dir=root / ".tmp", prefix="session-writes-") as
     finally:
         end(failed)
 
-print("Session watcher/idle/restart no-op writes suppressed; real path change and failed path retained")
+print("Session watcher/idle/restart and nondefault preference restore no-op writes suppressed; real path change and failed path retained")
