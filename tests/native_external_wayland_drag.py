@@ -169,14 +169,23 @@ try:
     def move(p):ipc("pointer",x=p[0],y=p[1])
     def button(pressed):ipc("button",code=272,pressed=pressed)
     def key(code,pressed):ipc("key",code=code,pressed=pressed)
-    def drag(sx,tx,action,transit,rects,specs,source_id,target_id):
-        mod=29 if action in ("copy","mixed") else 42 # evdev left Ctrl / Shift
+    def drag(sx,tx,action,transit,rects,specs,source_id,target_id,clear_at=None):
+        # "plain" is the normal user gesture. A source with a fixture-
+        # selected row is first clicked on a proved blank point, making
+        # the next actual press responsible for selecting the dragged file.
+        mod=None if action in ("plain","fm-plain") else 29 if action in ("copy","mixed") else 42
         before=stats()["drags"]
         def unchanged():
             actual={ident:tuple(w["rect"]) for ident,w in windows().items()}
             assert actual==rects,("fixture geometry drift; do not credit a product drop",rects,actual)
         assert_hit(rects,source_id,sx);assert_hit(rects,target_id,tx)
         if transit is not None:assert_hit(rects,target_id,transit)
+        if clear_at is not None:
+            assert_hit(rects,source_id,clear_at)
+            assert clear_at!=sx
+            move(clear_at);time.sleep(.12);button(True);time.sleep(.06);button(False);time.sleep(.15)
+            unchanged()
+            assert stats()["drags"]==before and not stats()["drag_active"], "blank click initiated drag"
         move(sx);time.sleep(.12)
         unchanged()
         button(True)
@@ -188,7 +197,7 @@ try:
             move((sx[0]+dx,sx[1]))
             wait(lambda:(v if (v:=stats())["drags"]==before+1 and v["drag_active"] else None),"actual native drag start")
             unchanged()
-            key(mod,True)
+            if mod is not None:key(mod,True)
             ox,oy=sx[0]+dx,sx[1]
             if transit is not None:
                 # One direct movement makes the invalid header the first
@@ -218,7 +227,8 @@ try:
                 key(1,True);key(1,False)
             raise
         finally:
-            button(False);key(mod,False)
+            button(False)
+            if mod is not None:key(mod,False)
         wait(lambda:not stats()["drag_active"],"native drag retirement")
     # The guarded native test entry requires the readiness file's parent
     # to be a strict descendant of the fixture root. Keep these receipts
@@ -226,10 +236,13 @@ try:
     points=root/"points"
     points.mkdir(mode=0o700)
     for outgoing in (True,False):
-        for action in (("copy","move","move-only") if outgoing else ("copy","move","move-only","mixed","fail-copy")):
+        for action in (("copy","move","move-only","plain","fm-plain") if outgoing else ("copy","move","move-only","mixed","fail-copy","plain")):
             tag=("out-" if outgoing else "in-")+action
             requested=set(filter(None,os.environ.get("MYFM_TEST_EXTERNAL_CASES","").split(",")))
             if requested and tag not in requested:continue
+            if raw_mode and action=="fm-plain":
+                print("SKIP RAW_URI out-fm-plain: two real Qt clients use the private document portal",flush=True)
+                continue
             if not raw_mode and action=="mixed":
                 print("SKIP QT_PORTAL in-mixed: Qt exports local URLs only; use actual raw URI sender",flush=True)
                 continue
@@ -240,12 +253,14 @@ try:
             body=(tag+" synthetic exact bytes\n").encode();origin.write_bytes(body)
             fmready=points/f"{tag}-fm.json";peerready=root/f"{tag}-peer.json";result=root/f"{tag}-result.json"
             recover=tag=="in-move" and not raw_mode
+            ordinary=action in ("plain","fm-plain")
+            fm_peer=action=="fm-plain"
             caseenv=dict(clientenv)
-            if recover or (raw_mode and action=="mixed"):
+            if recover or ordinary or (raw_mode and action=="mixed"):
                 # Capture both actual wire clients even in a full matrix,
                 # but no trace for unrelated cases or helper processes.
                 caseenv["WAYLAND_DEBUG"]="client"
-            plan={"ready":str(fmready),"kind":"source" if outgoing else ("blank-transit" if recover else "blank"),
+            plan={"ready":str(fmready),"kind":("blank" if ordinary else "source") if outgoing else ("blank-transit" if recover else "blank"),
                   "names":[name] if outgoing else [],"tag":f"MYFM_{tag}"}
             fmenv=dict(caseenv,MYFM_PRIVATE_DND_PLAN=json.dumps(plan))
             failure=root/f"{tag}-failed-batch"
@@ -258,18 +273,40 @@ try:
                 wire=origin.as_uri()+"\r\n"
                 if action=="mixed":wire+="https://example.invalid/unsupported.txt\r\n"
                 value.write_bytes(wire.encode("ascii"))
-            extproc,extid=new_client([peer,root,peerready,result,value,
-                f"EXTERNAL_{tag}","receive" if outgoing else "send","move" if action=="fail-copy" else action],caseenv,f"{tag}-external",peerready)
+            if fm_peer:
+                peerready=points/f"{tag}-second-fm.json"
+                extproc,extid=new_client([app,dst,"--dnd-points-test"],
+                    dict(caseenv,MYFM_PRIVATE_DND_PLAN=json.dumps({"ready":str(peerready),"kind":"blank",
+                        "names":[],"tag":f"EXTERNAL_{tag}"})),f"{tag}-external",peerready)
+            else:
+                peer_action="copy" if ordinary else "move" if action=="fail-copy" else action
+                extproc,extid=new_client([peer,root,peerready,result,value,
+                    f"EXTERNAL_{tag}","receive" if outgoing else "send",peer_action],caseenv,f"{tag}-external",peerready)
             source_id,target_id=(fmid,extid) if outgoing else (extid,fmid)
             ipc("focus",id=source_id)
             fmkey="source" if outgoing else "target"
-            specs=((fmid,fmready,(fmkey,"transit") if recover else (fmkey,)),
-                   (extid,peerready,("point",)))
+            peerkey="target" if fm_peer else "point"
+            fmkeys=(fmkey,"transit") if recover else ((fmkey,"target") if outgoing and ordinary else (fmkey,))
+            specs=((fmid,fmready,fmkeys),(extid,peerready,(peerkey,)))
             rects,mapped_points=settled_geometry(specs)
-            a,b=mapped_points[fmid,fmkey],mapped_points[extid,"point"]
+            a,b=mapped_points[fmid,fmkey],mapped_points[extid,peerkey]
             transit=mapped_points[fmid,"transit"] if recover else None
-            print(f"NATIVE_GEOMETRY {tag} {rects} source={a if outgoing else b} target={b if outgoing else a} transit={transit}",flush=True)
-            drag(a if outgoing else b,b if outgoing else a,action,transit,rects,specs,source_id,target_id)
+            clear_at=mapped_points[fmid,"target"] if outgoing and ordinary else None
+            print(f"NATIVE_GEOMETRY {tag} {rects} source={a if outgoing else b} target={b if outgoing else a} transit={transit} clear_at={clear_at}",flush=True)
+            drag(a if outgoing else b,b if outgoing else a,action,transit,rects,specs,source_id,target_id,clear_at=clear_at)
+            if fm_peer:
+                wait(lambda:expected.is_file() and expected.read_bytes()==body,"second MyFM exact copy",20)
+                assert origin.read_bytes()==body,"ordinary Copy removed or altered source"
+                source=(root/f"{tag}-fm.log").read_text(errors="replace")
+                target=(root/f"{tag}-external.log").read_text(errors="replace")
+                assert re.search(r"wl_data_source[#@]\d+\.set_actions\(1\)",source),source
+                assert ".dnd_finished()" in source,source
+                assert re.search(r"wl_data_device[#@]\d+\.drop\(\)",target),target
+                assert re.search(r"wl_data_offer[#@]\d+\.finish\(\)",target),target
+                print("NATIVE_WAYLAND_EXTERNAL QT_PORTAL out-fm-plain PASS unmodified click-to-drag, second MyFM exact copy",flush=True)
+                stop(extproc);stop(fmproc)
+                wait(lambda:fmid not in windows() and extid not in windows(),"previous windows removed")
+                continue
             r=wait(lambda:readjson(result),f"{tag} external actual drop/drag-exec")
             # External transfers are deliberately copy-only at an async
             # boundary. Shift must not misreport success as Move, which
@@ -340,6 +377,14 @@ try:
                 print("NATIVE_WAYLAND_EXTERNAL IN_MOVE_INVALID_TRANSIT_RECOVERED Copy|Move -> Copy",flush=True)
             mode_label="RAW_URI" if raw_mode else "QT_PORTAL"
             outcome="worker failure" if action=="fail-copy" else ("rejection" if rejected else ("exact URI/readback" if raw_mode and outgoing else "exact copy"))
+            if ordinary:
+                source_tag=f"{tag}-fm" if outgoing else f"{tag}-external"
+                target_tag=f"{tag}-external" if outgoing else f"{tag}-fm"
+                source=(root/f"{source_tag}.log").read_text(errors="replace")
+                target=(root/f"{target_tag}.log").read_text(errors="replace")
+                assert re.search(r"wl_data_source[#@]\d+\.set_actions\([13]\)",source),source
+                assert ".dnd_finished()" in source,source
+                assert re.search(r"wl_data_device[#@]\d+\.drop\(\)",target),target
             print(f"NATIVE_WAYLAND_EXTERNAL {mode_label} {tag} PASS truthful action, source retained, {outcome}",flush=True)
             stop(extproc);stop(fmproc)
             wait(lambda:fmid not in windows() and extid not in windows(),"previous windows removed")
