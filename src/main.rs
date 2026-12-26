@@ -571,36 +571,70 @@ fn owned_copy_io(child:&std::process::Child)->Option<(u64,u64)>{
     let text=fs::read_to_string(format!("/proc/{}/io",child.id())).ok()?;
     parse_copy_io(&text)
 }
+// Exact unreaped direct child only. A pidfd's exit readiness removes the
+// fixed 30ms tail (especially noticeable across many small files) without
+// shortening the actual byte-reporting cadence. Restricted/older kernels
+// retain the bounded fallback, and Child remains the sole status reaper.
+struct CopyChildWait {
+    pidfd:Option<std::os::fd::OwnedFd>,
+}
+fn copy_wait_timeout_ms(delay:std::time::Duration)->i32 {
+    // Round UP so the last fractional millisecond does not busy-poll.
+    let rounding=if delay.subsec_nanos()%1_000_000==0 {0}else{1};
+    delay.as_millis().saturating_add(rounding).min(i32::MAX as u128) as i32
+}
+impl CopyChildWait {
+    fn new(child:&std::process::Child)->Self {
+        use std::os::fd::{FromRawFd,OwnedFd};
+        let raw=unsafe{libc::syscall(libc::SYS_pidfd_open,child.id(),0)};
+        Self{pidfd:(raw>=0).then(||unsafe{OwnedFd::from_raw_fd(raw as i32)})}
+    }
+    // Return true only on actual exit readiness. A deadline or signal
+    // interruption returns to try_wait; do not reap/signal from poll.
+    fn until(&mut self,deadline:std::time::Instant)->bool {
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration,Instant};
+        let delay=deadline.saturating_duration_since(Instant::now());
+        if delay.is_zero(){return false;}
+        if let Some(fd)=self.pidfd.as_ref(){
+            let mut event=libc::pollfd{fd:fd.as_raw_fd(),events:libc::POLLIN,revents:0};
+            let result=unsafe{libc::poll(&mut event,1,copy_wait_timeout_ms(delay))};
+            if result>0&&event.revents&(libc::POLLERR|libc::POLLNVAL)==0
+                &&event.revents&(libc::POLLIN|libc::POLLHUP)!=0 {return true;}
+            if result==0||(result<0&&io::Error::last_os_error().kind()==io::ErrorKind::Interrupted) {return false;}
+            // Invalid/unexpected fd readiness: retain the old direct Child
+            // fallback. Recompute remaining time after any blocked poll.
+            self.pidfd=None;
+        }
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(30)));
+        false
+    }
+}
 fn wait_unknown_copy(child:&mut std::process::Child,control:&task_control::Control)->Result<std::process::ExitStatus,String>{
-    use std::os::fd::{AsRawFd,FromRawFd,OwnedFd};
     use std::time::{Duration,Instant};
-    // An exit-ready pidfd avoids delaying quick copies by the reporting
-    // interval. Older/restricted kernels retain the bounded child wait.
-    let raw=unsafe{libc::syscall(libc::SYS_pidfd_open,child.id(),0)};
-    let mut pidfd=(raw>=0).then(||unsafe{OwnedFd::from_raw_fd(raw as i32)});
-    let mut next=Instant::now();let mut previous=None;let mut reporting=true;
+    let mut wait=CopyChildWait::new(child);
+    let mut next=Instant::now();let mut previous=None;
     loop{
         if let Some(status)=child.try_wait().map_err(|e|e.to_string())?{return Ok(status);}
         let now=Instant::now();
-        if reporting&&now>=next{
+        if now>=next{
             if let Some(io)=owned_copy_io(child).filter(|io|Some(*io)!=previous){
-                reporting=control.send_line(format_args!("task-io {} {}",io.0,io.1));
+                if !control.send_line(format_args!("task-io {} {}",io.0,io.1)) {
+                    // Reporting owner is gone. Preserve ordinary in-flight
+                    // item semantics; no periodic wake or additional /proc
+                    // reads are useful while awaiting its terminal status.
+                    return child.wait().map_err(|e|e.to_string());
+                }
                 previous=Some(io);
             }
             next=now+Duration::from_secs(1);
         }
-        if let Some(fd)=pidfd.as_ref(){
-            let mut event=libc::pollfd{fd:fd.as_raw_fd(),events:libc::POLLIN,revents:0};
-            let delay=next.saturating_duration_since(Instant::now()).as_millis().clamp(1,1000) as i32;
-            let result=unsafe{libc::poll(&mut event,1,if reporting{delay}else{1000})};
-            if (result<0&&io::Error::last_os_error().kind()!=io::ErrorKind::Interrupted)||(result>0&&event.revents&(libc::POLLERR|libc::POLLNVAL)!=0){
-                pidfd=None;
-            }
-        }else{std::thread::sleep(Duration::from_millis(30));}
+        wait.until(next);
     }
 }
 fn wait_transfer(child:&mut std::process::Child,dst:&Path,interval:Option<std::time::Duration>,mut progress:impl FnMut(&Path),io_control:Option<&task_control::Control>)->Result<std::process::ExitStatus,String>{
     let status=if let Some(interval)=interval {
+        let mut wait=CopyChildWait::new(child);
         let mut next_report=std::time::Instant::now();
         loop {
             if let Some(status)=child.try_wait().map_err(|e|e.to_string())? {break status;}
@@ -608,7 +642,7 @@ fn wait_transfer(child:&mut std::process::Child,dst:&Path,interval:Option<std::t
                 progress(dst);
                 next_report=std::time::Instant::now()+interval;
             }
-            std::thread::sleep(std::time::Duration::from_millis(30));
+            wait.until(next_report);
         }
     } else if let Some(control)=io_control {
         return wait_unknown_copy(child,control);
@@ -618,6 +652,55 @@ fn wait_transfer(child:&mut std::process::Child,dst:&Path,interval:Option<std::t
         child.wait().map_err(|e|e.to_string())?
     };
     Ok(status)
+}
+#[cfg(test)]
+mod copy_child_wait_tests {
+    use super::*;
+    use std::{io::Write,process::{Command,Stdio},time::{Duration,Instant}};
+    #[test]
+    fn copy_wait_rounds_up_and_bounds_poll_timeout() {
+        assert_eq!(copy_wait_timeout_ms(Duration::ZERO),0);
+        assert_eq!(copy_wait_timeout_ms(Duration::from_nanos(1)),1);
+        assert_eq!(copy_wait_timeout_ms(Duration::from_millis(30)),30);
+        assert_eq!(copy_wait_timeout_ms(Duration::from_micros(30_001)),31);
+        assert_eq!(copy_wait_timeout_ms(Duration::MAX),i32::MAX);
+    }
+    #[test]
+    fn copy_wait_uses_owned_pidfd_exit_readiness_and_exact_status() {
+        let mut child=Command::new("/usr/bin/bash").args(["-c","read -r line; exit 7"])
+            .stdin(Stdio::piped()).spawn().unwrap();
+        let mut waiter=CopyChildWait::new(&child);
+        let supported=waiter.pidfd.is_some();
+        drop(child.stdin.take());
+        let deadline=Instant::now()+Duration::from_secs(5);
+        let ready=loop {
+            if waiter.until(deadline){break true;}
+            if waiter.pidfd.is_none()||Instant::now()>=deadline{break false;}
+        };
+        let status=child.wait().unwrap();
+        if supported {
+            assert!(ready,"owned pidfd did not report its actual child exit");
+            println!("MYFM_COPY_PIDFD_EXIT_READY");
+        } else {
+            assert!(!ready);
+            println!("MYFM_COPY_PIDFD_UNAVAILABLE_FALLBACK");
+        }
+        assert_eq!(status.code(),Some(7));
+        let mut fallback=CopyChildWait{pidfd:None};
+        assert!(!fallback.until(Instant::now()));
+    }
+    #[test]
+    fn copy_wait_known_reporting_reaps_without_waiting_for_next_report() {
+        let mut child=Command::new("/usr/bin/bash").args(["-c","read -r line; test \"$line\" = continue; exit $?"])
+            .stdin(Stdio::piped()).spawn().unwrap();
+        let mut input=child.stdin.take();let mut reports=0;
+        let target=Path::new("synthetic-progress-target");
+        let result=wait_transfer(&mut child,target,Some(Duration::from_secs(5)),|path|{
+            assert_eq!(path,target);reports+=1;
+            if let Some(mut writer)=input.take(){writer.write_all(b"continue\n").unwrap();}
+        },None).unwrap();
+        assert!(result.success());assert_eq!(reports,1);
+    }
 }
 fn batch(op: &str, dest: &str, paths: &[String]) -> Result<(), String> {batch_impl(op,dest,paths,false,None)}
 fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_control::Control>)->Result<(),String>{
