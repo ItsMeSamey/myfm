@@ -3612,7 +3612,7 @@ public:
    };
   }
   const auto originalTab=activeTab;auto phase=std::make_shared<int>(0);auto selected=std::make_shared<bool>(false);
-  auto clipboardReported=std::make_shared<int>(-1);
+  auto clipboardReported=std::make_shared<int>(-1);auto clipboardNavigated=std::make_shared<bool>(false);
   auto*timer=new QTimer(this);timer->setInterval(50);auto ticks=std::make_shared<int>(0);
   connect(timer,&QTimer::timeout,this,[=,this]{
    if(++*ticks>(plan["clipboardTest"].toBool()?1800:600)){qApp->exit(89);return;}
@@ -3623,6 +3623,17 @@ public:
     QFile f(count?clipboardReady+"."+QString::number(count):clipboardReady);
     if(!f.open(QIODevice::WriteOnly|QIODevice::NewOnly)||f.write("owner-active\n")!=13){qApp->exit(93);return;}
     *clipboardReported=count;
+   }
+   // Observe actual source navigation via the Places click. No test
+   // code changes the current route or clipboard ownership itself.
+   if(!clipboardReady.isEmpty()&&kind=="sidebar"&&!*clipboardNavigated&&
+      path==destination&&!path.startsWith("mtp:/")&&stableRows()&&!mtpBusy&&
+      cooperativeMtpClipboard&&ownsCooperativeMtpClipboard(cooperativeMtpClipboard)&&
+      cooperativeMtpClipboard->transport&&cooperativeMtpClipboard->transport->accepting()&&
+      !cooperativeMtpClipboard->transport->active()){
+    QFile f(clipboardReady+".navigated");
+    if(!f.open(QIODevice::WriteOnly|QIODevice::NewOnly)||f.write("owner-navigated\n")!=16){qApp->exit(93);return;}
+    *clipboardNavigated=true;
    }
    if(!stableRows()||!view||!view->isVisible()||(path.startsWith("mtp:/")&&!mtpListed()))return;
    if(view==grid&&(!grid->acceptDrops()||!grid->viewport()->acceptDrops()||grid->dragEnabled()||grid->movement()!=QListView::Static)){

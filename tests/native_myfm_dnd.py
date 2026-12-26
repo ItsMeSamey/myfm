@@ -453,8 +453,9 @@ os.execv(real,[real,*a])
                 src_env=client_env(case,"source",mtp=True)
                 src_env.update(MYFM_MTP_TREE_UI_TEST="1",WAYLAND_DEBUG="client")
                 source_receipt=case/"source-task.json";ready=case/"clipboard-owner"
-                a=launch(case,"mtp:/99/1/3/4",src_env,"source","source",["alpha.txt","RemoteTree"],
-                         task_receipt=source_receipt,task_count=2,clipboard_ready=ready)
+                source_home=pathlib.Path(src_env["HOME"])
+                a=launch(case,"mtp:/99/1/3/4",src_env,"source","sidebar",["alpha.txt","RemoteTree"],
+                         destination=source_home,task_receipt=source_receipt,task_count=2,clipboard_ready=ready)
                 audit=case/"mtp-audit.jsonl"
                 def events():
                     if not audit.exists():return []
@@ -498,9 +499,21 @@ os.execv(real,[real,*a])
                     assert t==dict(state=4,done=2,total=2,notify=False,error=""),t
                     wait(lambda:owner_idle(n),"source lease and real worker idle, permission still current")
                     pins_retained()
-                    assert not any(target.glob(".myfm-mtp-*"))
+                    def stages_retired():
+                        assert a[0].poll() is None and all(entry[0].poll() is None for entry in receivers)
+                        return not any(target.glob(".myfm-mtp-*"))
+                    wait(stages_retired,"exact private MTP stage retirement while all clients alive")
                     wire=(root/(case.name+"-receiver-app-"+str(n)+".log")).read_text(errors="replace")
                     assert re.search(r'wl_data_offer#[0-9]+\.receive\("application/x-myfm-mtp-clipboard-copy-v1",',wire),wire[-4000:]
+                    if n==1:
+                        # Real sidebar click commits a local source route
+                        # between pastes. The clipboard remains attached
+                        # to the prior pinned worker, not the current tab.
+                        d.ipc("focus",id=a[1]);x,y=d.geometry(a,"target")
+                        d.ipc("pointer",x=x,y=y);d.ipc("button",code=272,pressed=True);d.ipc("button",code=272,pressed=False)
+                        wait(lambda:contents(pathlib.Path(str(ready)+".navigated"),b"owner-navigated\n"),
+                             "source navigated to real Home with same active clipboard")
+                        pins_retained()
                 # The exact old source tickets are released only when a
                 # real ordinary Ctrl+C replaces the MTP clipboard.
                 ordinary_env=client_env(case,"ordinary");ordinary_env["WAYLAND_DEBUG"]="client"
@@ -521,7 +534,7 @@ os.execv(real,[real,*a])
                 assert len(gets)==4 and sum(e["op"]=="get" and e["object"]==41 and e["result"]=="ok" for e in gets)==2 and sum(e["op"]=="get-tree" and e["object"]==60 and e["result"]=="ok" for e in gets)==2,rows
                 assert not any(e.get("op") in ("delete","delete-tree","put","put-tree","unexpected-stateless") for e in rows),rows
                 assert all(entry[0].poll() is None for entry in [a,*receivers,ordinary]) and src.read_bytes()==data
-                print("NATIVE_MTP_CLIPBOARD_REPEAT_PASS exact source ownership, two native pastes, one worker, pins retained until replacement",flush=True)
+                print("NATIVE_MTP_CLIPBOARD_REPEAT_PASS exact source ownership, two native pastes across source navigation, one worker, pins retained until replacement",flush=True)
                 d.stop(a,*receivers,ordinary)
             elif name=="mtp-in":
                 src.rename(local/"upload-a.txt");src=local/"upload-a.txt"
