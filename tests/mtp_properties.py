@@ -47,6 +47,7 @@ with tempfile.TemporaryDirectory(dir=ROOT/".tmp",prefix="mtp-properties-") as di
         # ordinary listed file without rescanning, then foreground navigate.
         ticket=w.pin(43)
         w.call("unpin",object_uri(43),ticket=ticket)
+        w.call("scan",STORAGE)
         w.call("scan",OTHER)
         value=step(w,token)
         assert value["done"] and value["complete"] and (value["items"],value["apparent"],value["unknown"],value["skipped"])==(4,"22",0,0),value
