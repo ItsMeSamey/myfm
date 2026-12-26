@@ -702,9 +702,15 @@ mod copy_child_wait_tests {
         assert!(result.success());assert_eq!(reports,1);
     }
 }
+mod local_link;
+mod drop_ingress;
 fn batch(op: &str, dest: &str, paths: &[String]) -> Result<(), String> {batch_impl(op,dest,paths,false,None)}
 fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_control::Control>)->Result<(),String>{
+    batch_impl_admitted(op,dest,paths,bytes,control,None)
+}
+fn batch_impl_admitted(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_control::Control>,drop:Option<&drop_ingress::Drop>)->Result<(),String>{
     if control.is_some_and(|c| !c.boundary()) { return Ok(()); }
+    if let Some(drop)=drop {drop.check_all()?;}
     let delete_ids: Option<Vec<String>>=if op=="delete" && !dest.is_empty() {
         let ids:Vec<String>=serde_json::from_str(dest).map_err(|_|"Invalid deletion identities")?;
         if ids.len()!=paths.len() || ids.iter().any(String::is_empty) {return Err("Invalid deletion identities".into());}
@@ -733,9 +739,18 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
             // records; the GUI distinguishes acknowledged cancellation.
             break;
         }
+        if let Some(drop)=drop {
+            if let Err(e)=drop.check_one(i) {
+                // Retain earlier item failures and receipts. This item never
+                // started; leave progress at the previous attempted item.
+                errors.push(format!("{p}: {e}"));
+                break;
+            }
+        }
         let mut cancelled_copy=false;
         let mut actual_target=None;
         let mut attempted_target=None;
+        let mut link_identity=None;
         let result = match op {
             "copy" | "move" => {
                 let src = Path::new(p);
@@ -784,6 +799,12 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
                     None => Err("Invalid source".into()),
                 }
             }
+            "link" => match drop {
+                Some(admitted)=>local_link::create(Path::new(p),Path::new(dest),
+                        admitted.destination_identity(),admitted.source_identity(i),&mut attempted_target)
+                    .map(|(target,identity)|{actual_target=Some(target);link_identity=Some(identity);}),
+                None=>Err("Link requires an admitted local drop".into()),
+            },
             "trash" => {
                 if bytes {
                     match trash::move_record(p) {
@@ -836,6 +857,11 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
                 }
             }
         }
+        if success && bytes && op == "link" {
+            if let (Some(link),Some(identity))=(actual_target.as_ref(),link_identity.as_ref()) {
+                println!("undo-copy {}",json!({"from":link.to_string_lossy(),"identity":identity}));
+            }
+        }
         if !success&&bytes {
             // GNU cp/mv may leave partial destination data (or change the
             // cross-device move source) before reporting failure. No undo,
@@ -849,6 +875,7 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
         }
         if success&&bytes { match op {
             "copy"|"move"=>{if op=="move"{println!("changed {}",json!({"path":p,"recursive":true}));}if let Some(target)=actual_target.as_ref(){println!("changed {}",json!({"path":target.to_string_lossy(),"recursive":true}));}},
+            "link"=>{if let Some(target)=actual_target.as_ref(){println!("changed {}",json!({"path":target.to_string_lossy(),"recursive":false}));}},
             "trash"|"delete"=>println!("changed {}",json!({"path":p,"recursive":true})),
             _=>{},
         }}
@@ -1069,6 +1096,11 @@ fn main() -> ExitCode {
             "batch" => batch(arg(2)?, arg(3)?, &a[4..]),
             "batch-progress" => batch_impl(arg(2)?,arg(3)?,&a[4..],true,None),
             "batch-task" => batch_impl(arg(2)?,arg(3)?,&a[4..],true,Some(&task_control::Control::start())),
+            "drop-batch-task" => {
+                if a.len()!=2 {return Err("Unexpected drop arguments".into());}
+                let drop=drop_ingress::Drop::read_stdin()?;
+                batch_impl_admitted(&drop.op,&drop.dest,&drop.paths,true,Some(&task_control::Control::start()),Some(&drop))
+            },
             "identity" => {
                 println!("{}", undo::identity(Path::new(arg(2)?))?);
                 Ok(())
