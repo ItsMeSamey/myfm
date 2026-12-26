@@ -3,6 +3,7 @@
 import ctypes
 import os
 import fcntl
+import json
 import pathlib
 import signal
 import subprocess
@@ -118,8 +119,22 @@ for command in ("cancel", "eof", "resume", "death", "ancestor", "replace", "miss
                         # prove retirement: no clean receipt/publication and
                         # neither the empty original private stage nor the
                         # displaced payload may be removed or substituted.
-                        assert "task-phase retiring-copy" in out
-                        assert "1 1" not in out.splitlines()
+                        lines = out.splitlines()
+                        # The numeric item receipt counts processed attempts,
+                        # not successful publications. A failed attempted
+                        # item still emits 1/1 after exact invalidation, but
+                        # does not advance confirmed bytes or generate undo.
+                        assert lines.count("1 1") == 1, out
+                        assert "task-phase retiring-copy" in lines, out
+                        assert "task-phase finalizing" in lines, out
+                        assert "task-scope final-item" in lines, out
+                        assert lines.index("task-phase retiring-copy") < lines.index("task-phase finalizing") < lines.index("1 1") < lines.index("task-scope final-item"), out
+                        assert not any(x.startswith(("undo ", "undo-copy ", "move-consumed ")) for x in lines), out
+                        changes = [json.loads(x[8:]) for x in lines if x.startswith("changed ")]
+                        assert changes == [{"path": str(dest / "src"), "recursive": True}], out
+                        byte_receipts = [x.split() for x in lines if x.startswith("bytes ")]
+                        if byte_receipts:
+                            assert byte_receipts[-1][1] == "0" and int(byte_receipts[-1][2]) > 0, out
                         assert not payload.exists() and not payload.is_symlink()
                         assert stage.is_dir() and receipt(stage) == stage_identity
                         assert (stage.stat().st_mode & 0o777) == 0o700
