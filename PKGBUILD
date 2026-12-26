@@ -2,7 +2,7 @@
 pkgname=itsmesamey.myfm
 conflicts=('myfm')
 pkgver=0.1.0
-pkgrel=53
+pkgrel=54
 pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
@@ -26,6 +26,7 @@ check(){
  python tests/operation_tasks.py "$startdir/target/release/myfm-core"
  python tests/unknown_copy_progress.py "$startdir/target/release/myfm-core"
  python tests/controlled_regular_copy.py "$startdir/target/release/myfm-core"
+ TMPDIR="$sandbox" python tests/controlled_directory.py "$startdir/target/release/myfm-core"
  c++ -std=c++20 -fPIC tests/task_panel.cpp -o "$sandbox/task_panel" $(pkg-config --cflags --libs Qt6Widgets Qt6DBus)
  "$sandbox/task_panel"
  c++ -std=c++20 -fPIC tests/no_external_picker.cpp -o "$sandbox/no_external_picker" $(pkg-config --cflags --libs Qt6Core gio-2.0)
