@@ -131,7 +131,9 @@ for command in ("cancel", "eof", "resume", "death", "ancestor", "replace", "miss
                         assert lines.index("task-phase retiring-copy") < lines.index("task-phase finalizing") < lines.index("1 1") < lines.index("task-scope final-item"), out
                         assert not any(x.startswith(("undo ", "undo-copy ", "move-consumed ")) for x in lines), out
                         changes = [json.loads(x[8:]) for x in lines if x.startswith("changed ")]
-                        assert changes == [{"path": str(dest / "src"), "recursive": True}], out
+                        # A failed owned staging attempt invalidates the
+                        # parent scope (the residual stage may be there).
+                        assert changes == [{"path": str(dest), "recursive": True}], out
                         byte_receipts = [x.split() for x in lines if x.startswith("bytes ")]
                         if byte_receipts:
                             assert byte_receipts[-1][1] == "0" and int(byte_receipts[-1][2]) > 0, out
