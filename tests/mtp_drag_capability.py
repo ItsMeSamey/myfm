@@ -20,7 +20,7 @@ subprocess.run([binary, "--pure"], check=True, timeout=4)
 class Child:
     def __init__(self, *args):
         self.proc = subprocess.Popen([binary, *args], stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         self.buffer = bytearray()
         self.select = selectors.DefaultSelector()
         self.select.register(self.proc.stdout, selectors.EVENT_READ)
@@ -42,8 +42,8 @@ class Child:
             assert len(self.buffer) <= 32768
 
     def send(self, command):
-        self.proc.stdin.write(command + b"\n")
-        self.proc.stdin.flush()
+        data = command + b"\n"
+        assert self.proc.stdin.write(data) == len(data), "short fixture command"
 
     def finish(self):
         rc = self.proc.wait(timeout=7)
@@ -58,8 +58,15 @@ class Child:
                 self.proc.kill()
                 self.proc.wait(timeout=2)
         self.select.close()
-        for f in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
-            f.close()
+        # A rejected peer can terminate between poll() and a command. Only
+        # that expected owned stdin EPIPE is harmless; don't mask receipt
+        # assertions or leave the other child alive during cleanup.
+        try:
+            self.proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        self.proc.stdout.close()
+        self.proc.stderr.close()
 
 
 def exchange(mode, action, early=False):
@@ -117,10 +124,14 @@ def exchange(mode, action, early=False):
             assert outcome and outcome.startswith(b"REJECTED"), outcome
         src.finish()
         target.finish()
+        print("MTP_HANDSHAKE_CASE", mode, "copy-first" if early else "request-first",
+              outcome.decode("ascii", errors="replace"), flush=True)
     finally:
-        if target:
-            target.close()
-        src.close()
+        try:
+            if target:
+                target.close()
+        finally:
+            src.close()
 
 
 exchange("valid", b"COPY")
