@@ -253,9 +253,10 @@ impl Stage<'_> {
         result
     }
     fn retire_inner(&mut self) -> Result<(), String> {
-        // Refuse to walk a tree displaced from its private stage. No
-        // fallback search by name, even when this leaves private residue.
-        if self.pinned_tree.is_some() {
+        // Refuse to remove a controlled payload displaced from its private
+        // stage (or a stage made nonprivate). No fallback search by name,
+        // even when this leaves private residue.
+        if self.pinned_tree.is_some() || self.cleanup_control.is_some() {
             self.checked_name()?;
         }
         // Only remove an attempted payload from our pinned private directory.
@@ -893,6 +894,39 @@ mod controlled_tests {
             assert!(!held.owner.test_command(Intent::Run,3));
             assert!(matches!(held.finish().unwrap(),ControlledCopy::Cancelled));
             assert!(!dst.exists()&&src.exists());no_stages(&dest);
+        }
+    }
+    #[test]
+    fn controlled_regular_stage_mutation_refuses_payload_cleanup() {
+        for displaced in [false,true] {
+            let t=Temp::new();let source=t.0.join("source");let dest=t.0.join("dest");
+            fs::create_dir(&source).unwrap();fs::create_dir(&dest).unwrap();
+            let src=source.join("sparse.bin");let dst=dest.join("sparse.bin");sparse(&src);
+            let held=Held::start(&t.0,&src,&dst,true);
+            held.pause(1);
+            let stage=fs::read_dir(&dest).unwrap().map(|p|p.unwrap().path())
+                .find(|p|p.file_name().unwrap().as_bytes().starts_with(b".myfm-copy-")).unwrap();
+            let original=if displaced {
+                let moved=t.0.join("displaced");
+                fs::rename(&stage,&moved).unwrap();
+                fs::create_dir(&stage).unwrap();
+                fs::write(stage.join("sentinel"),b"independent").unwrap();
+                moved
+            }else{
+                fs::set_permissions(&stage,fs::Permissions::from_mode(0o755)).unwrap();
+                stage.clone()
+            };
+            assert!(held.owner.test_command(Intent::Cancel,2));
+            let expected=if displaced {"stage identity changed"}else{"no longer private"};
+            assert!(matches!(held.finish(),Err(e) if e.contains(expected)));
+            assert!(!dst.exists());
+            check_copy(&src,&original.join("payload"));
+            if displaced {
+                assert_eq!(fs::read(stage.join("sentinel")).unwrap(),b"independent");
+            }else{
+                assert_eq!(fs::metadata(&stage).unwrap().mode()&0o777,0o755);
+                fs::set_permissions(&stage,fs::Permissions::from_mode(0o700)).unwrap();
+            }
         }
     }
     #[test]
