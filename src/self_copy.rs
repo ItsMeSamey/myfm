@@ -160,6 +160,7 @@ struct Stage<'a> {
     dir: File,
     name: OsString,
     owns_payload: bool,
+    retired: bool,
 }
 impl<'a> Stage<'a> {
     fn new(parent: &'a File) -> Result<Self, String> {
@@ -200,43 +201,51 @@ impl<'a> Stage<'a> {
             dir: handle,
             name,
             owns_payload: false,
+            retired: false,
         })
     }
     fn payload(&self) -> PathBuf {
         fd_path(&self.dir).join("payload")
     }
 }
-impl Drop for Stage<'_> {
-    fn drop(&mut self) {
-        // Only remove a payload from our verified private stage once this
-        // worker attempted its creation. Reuse the descriptor-relative,
-        // identity/mount-checked remover on failure; never cross into a
-        // replacement mount or follow copied symlinks during cleanup.
+impl Stage<'_> {
+    fn retire(&mut self) -> Result<(), String> {
+        if self.retired { return Ok(()); }
+        // Only remove an attempted payload from our pinned private directory.
+        // The identity/mount-checked remover does not follow copied symlinks.
         let payload = self.payload();
         if self.owns_payload {
-            if let Ok(meta) = fs::symlink_metadata(&payload) {
-                let expected = format!(
-                    "{}:{}:{}:{}:{}:{}",
-                    meta.dev(),
-                    meta.ino(),
-                    meta.ctime(),
-                    meta.ctime_nsec(),
-                    meta.size(),
-                    meta.mode()
-                );
-                if let Err(e) = super::delete::remove_checked(&payload, Some(&expected)) {
-                    eprintln!("Unable to remove private copy stage: {e}");
-                    return;
+            match fs::symlink_metadata(&payload) {
+                Ok(meta) => {
+                    let expected = format!(
+                        "{}:{}:{}:{}:{}:{}", meta.dev(), meta.ino(), meta.ctime(),
+                        meta.ctime_nsec(), meta.size(), meta.mode());
+                    super::delete::remove_checked(&payload, Some(&expected))?;
                 }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.to_string()),
             }
+            self.owns_payload = false;
         }
         let named = fd_path(self.parent).join(&self.name);
-        if let (Ok(current), Ok(original)) = (fs::symlink_metadata(&named), self.dir.metadata()) {
-            if current.is_dir() && same_inode(&current, &original) {
-                if let Err(e) = fs::remove_dir(&named) {
-                    eprintln!("Unable to remove private copy stage: {e}");
-                }
-            }
+        let current = fs::symlink_metadata(&named).map_err(|e| e.to_string())?;
+        let original = self.dir.metadata().map_err(|e| e.to_string())?;
+        if !current.is_dir() || !same_inode(&current, &original) {
+            return Err("Private copy stage identity changed".into());
+        }
+        fs::remove_dir(&named).map_err(|e| e.to_string())?;
+        self.retired = true;
+        Ok(())
+    }
+
+    // Without proof the child has stopped writing, preserve the private
+    // directory and report failure rather than unlinking active data.
+    fn preserve(&mut self) { self.retired = true; }
+}
+impl Drop for Stage<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.retire() {
+            eprintln!("Unable to remove private copy stage: {e}");
         }
     }
 }
@@ -359,4 +368,417 @@ pub(super) fn duplicate(
         }
     }
     Err("No unused copy name within the supported numbering range".into())
+}
+
+// Only a single sufficiently large regular-file copy takes this path.
+// The existing kernel-assisted coreutils transfer is retained. An extra
+// sibling directory for every small copy would needlessly mutate metadata.
+const CONTROLLED_MIN_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) enum ControlledCopy {
+    NotApplicable,
+    Published(PathBuf),
+    Cancelled,
+}
+
+enum ChildResult {
+    Completed(std::process::ExitStatus),
+    Cancelled,
+}
+
+fn end_child(child: &mut std::process::Child) -> io::Result<()> {
+    if child.try_wait()?.is_none() {
+        match child.kill() {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
+            Err(e) => return Err(e),
+        }
+        child.wait()?;
+    }
+    Ok(())
+}
+
+fn signal_owned(child: &std::process::Child, signal: libc::c_int) -> io::Result<()> {
+    // The unreaped direct child owns this PID even if it has just exited.
+    // No other wait/reaper runs in this worker; never signal a process group.
+    if unsafe { libc::kill(child.id() as libc::pid_t, signal) } == 0 { Ok(()) }
+    else {
+        let e=io::Error::last_os_error();
+        if e.raw_os_error()==Some(libc::ESRCH) { Ok(()) } else { Err(e) }
+    }
+}
+
+// The caller must reap/retire the owned child before touching its stage on
+// every error path. Do not acknowledge Pause until the kernel's stopped
+// child receipt, even when a disk syscall delays the stop.
+fn wait_staged_child(child: &mut std::process::Child, control: &super::task_control::Control,
+                     payload: &Path, interval: Option<Duration>,
+                     mut progress: impl FnMut(&Path)) -> io::Result<ChildResult> {
+    use super::task_control::Command as Intent;
+    let mut next_report=std::time::Instant::now();
+    loop {
+        if let Some(status)=child.try_wait()? { return Ok(ChildResult::Completed(status)); }
+        match control.requested() {
+            Intent::Cancel => { end_child(child)?; return Ok(ChildResult::Cancelled); }
+            Intent::Pause => {
+                signal_owned(child,libc::SIGSTOP)?;
+                loop {
+                    if let Some(status)=child.try_wait()? { return Ok(ChildResult::Completed(status)); }
+                    if control.requested()==Intent::Cancel {
+                        end_child(child)?;return Ok(ChildResult::Cancelled);
+                    }
+                    // Consume only stop events; Child remains the sole
+                    // owner/reaper of terminal exit status. WNOHANG keeps
+                    // the control reader responsive during slow I/O.
+                    let mut info:libc::siginfo_t=unsafe { std::mem::zeroed() };
+                    let rc=unsafe { libc::waitid(libc::P_PID,child.id(),&mut info,
+                                                libc::WSTOPPED|libc::WNOHANG) };
+                    if rc<0 {
+                        let e=io::Error::last_os_error();
+                        if e.kind()==io::ErrorKind::Interrupted { continue; }
+                        // Exit can race this stop-only wait. Do not signal a
+                        // reaped PID; Child's receipt resolves that race.
+                        if let Some(status)=child.try_wait()? { return Ok(ChildResult::Completed(status)); }
+                        return Err(e);
+                    }
+                    if unsafe { info.si_pid() } != 0 {
+                        if unsafe { info.si_pid() } != child.id() as libc::pid_t {
+                            return Err(io::Error::new(io::ErrorKind::InvalidData,"Unexpected copy child stop receipt"));
+                        }
+                        if !control.staged_boundary() {
+                            end_child(child)?;return Ok(ChildResult::Cancelled);
+                        }
+                        // Even if Resume superseded Pause before SIGSTOP
+                        // took effect, release only this confirmed child.
+                        signal_owned(child,libc::SIGCONT)?;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            Intent::Run => {}
+        }
+        if interval.is_some_and(|_|std::time::Instant::now()>=next_report) {
+            progress(payload);
+            next_report=std::time::Instant::now()+interval.unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub(super) fn controlled_regular(
+    src:&Path,dst:&Path,interval:Option<Duration>,attempted:&mut Option<PathBuf>,
+    control:&super::task_control::Control,progress:impl FnMut(&Path),
+)->Result<ControlledCopy,String> {
+    // Fixed system coreutils executable: the controlled child is the copy
+    // itself, never a shell/launcher with unknown descendants.
+    controlled_regular_with(src,dst,interval,attempted,control,progress,Command::new("/usr/bin/cp"))
+}
+fn controlled_regular_with(
+    src:&Path,dst:&Path,interval:Option<Duration>,attempted:&mut Option<PathBuf>,
+    control:&super::task_control::Control,progress:impl FnMut(&Path),mut cmd:Command,
+)->Result<ControlledCopy,String> {
+    if !fs::symlink_metadata(src).is_ok_and(|m|m.is_file()&&m.len()>=CONTROLLED_MIN_BYTES) {
+        return Ok(ControlledCopy::NotApplicable);
+    }
+    let name=src.file_name().ok_or("Invalid source")?;
+    let target_name=dst.file_name().ok_or("Invalid destination")?;
+    let source_path=parent(src);
+    let target_path=parent(dst);
+    let source_parent=dir(source_path,false).map_err(|e|e.to_string())?;
+    let target_parent=dir(target_path,false).map_err(|e|e.to_string())?;
+    let source_identity=source_parent.metadata().map_err(|e|e.to_string())?;
+    let target_identity=target_parent.metadata().map_err(|e|e.to_string())?;
+    let source=fd_path(&source_parent).join(name);
+    let initial=fs::symlink_metadata(&source).map_err(|e|e.to_string())?;
+    if !initial.is_file() || initial.len()<CONTROLLED_MIN_BYTES {
+        return Err("Source changed before copying".into());
+    }
+    let duplicate=same_inode(&source_identity,&target_identity)&&name==target_name;
+    let names=if duplicate {
+        let limit=unsafe { libc::fpathconf(target_parent.as_raw_fd(),libc::_PC_NAME_MAX) };
+        let max_len=usize::try_from(limit).ok().filter(|&n|n>0).unwrap_or(255);
+        let names=CopyName::new(name,false,max_len);
+        names.candidate(names.first)?;
+        Some(names)
+    } else {
+        match fs::symlink_metadata(fd_path(&target_parent).join(target_name)) {
+            Err(e) if e.kind()==io::ErrorKind::NotFound => {}
+            Ok(_)=>return Err(format!("Destination exists: {}",dst.display())),
+            Err(e)=>return Err(e.to_string()),
+        }
+        None
+    };
+    // The preexisting task boundary was before selecting the item. Once
+    // this scope is announced, only a clean, retired stage may report
+    // cancellation. Deliberate Copy commits remain irreversible.
+    println!("task-scope current-copy");
+    let _=std::io::Write::flush(&mut std::io::stdout());
+    if !control.staged_boundary() {
+        control.staged_cancelled();
+        return Ok(ControlledCopy::Cancelled);
+    }
+    *attempted=Some(target_path.to_owned());
+    let mut stage=Stage::new(&target_parent)?;
+    let payload=stage.payload();
+    match fs::symlink_metadata(&payload) {
+        Err(e) if e.kind()==io::ErrorKind::NotFound => {}
+        _=>return Err("Private copy stage payload is not empty".into()),
+    }
+    cmd.args(["-a","--reflink=auto","--update=none-fail","--no-target-directory","--"])
+       .arg(&source).arg(&payload);
+    let fds=[source_parent.as_raw_fd(),stage.dir.as_raw_fd()];
+    unsafe { cmd.pre_exec(move || {
+        for fd in fds {
+            let flags=libc::fcntl(fd,libc::F_GETFD);
+            if flags<0||libc::fcntl(fd,libc::F_SETFD,flags&!libc::FD_CLOEXEC)<0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }); }
+    if !control.staged_boundary() {
+        stage.retire()?;
+        control.staged_cancelled();
+        return Ok(ControlledCopy::Cancelled);
+    }
+    stage.owns_payload=true;
+    let mut child=cmd.spawn().map_err(|e|e.to_string())?;
+    let result=match wait_staged_child(&mut child,control,&payload,interval,progress) {
+        Ok(value)=>value,
+        Err(e)=>{
+            if let Err(cleanup)=end_child(&mut child) {
+                stage.preserve();
+                return Err(format!("Copy control failed: {e}; unable to reap copy child: {cleanup}; private stage retained"));
+            }
+            return Err(format!("Copy control failed: {e}"));
+        }
+    };
+    let status=match result {
+        ChildResult::Cancelled=>{
+            stage.retire()?;
+            control.staged_cancelled();
+            return Ok(ControlledCopy::Cancelled);
+        }
+        ChildResult::Completed(status)=>status,
+    };
+    if !status.success() || fs::symlink_metadata(&payload).is_err() {
+        return Err("Copy failed; destination not published".into());
+    }
+    let copied=super::delete::open_child(&stage.dir,OsStr::new("payload"))?;
+    let copied_identity=copied.metadata().map_err(|e|e.to_string())?;
+    if !copied_identity.is_file() || copied_identity.len()!=initial.len() {
+        return Err("Copy stage is not the expected regular file".into());
+    }
+    // A fast copy may have completed before the stop request. Check the
+    // current intent before any publication and on every collision retry.
+    // Once renameat2 succeeds, a later Cancel cannot undo the commit.
+    let (first,last)=names.as_ref().map_or((1,1),|n|(n.first,MAX_COPIES));
+    for n in first..=last {
+        let candidate=match &names {Some(names)=>names.candidate(n)?,None=>target_name.to_owned()};
+        let target=CString::new(candidate.as_bytes()).map_err(|e|e.to_string())?;
+        let publication=loop {
+            if !control.staged_boundary() {
+                stage.retire()?;
+                control.staged_cancelled();
+                return Ok(ControlledCopy::Cancelled);
+            }
+            if stamp(&fs::symlink_metadata(&source).map_err(|e|e.to_string())?)!=stamp(&initial)
+                || !fs::metadata(source_path).is_ok_and(|m|same_inode(&m,&source_identity))
+                || !fs::metadata(target_path).is_ok_and(|m|same_inode(&m,&target_identity))
+                || !fs::symlink_metadata(&payload).is_ok_and(|m|stamp(&m)==stamp(&copied_identity)) {
+                return Err("Source or destination changed while copying; refusing to publish".into());
+            }
+            if let Some(result)=control.staged_commit(||{
+                if unsafe { libc::renameat2(stage.dir.as_raw_fd(),c"payload".as_ptr(),
+                                            target_parent.as_raw_fd(),target.as_ptr(),libc::RENAME_NOREPLACE) }==0 {
+                    Ok(())
+                } else { Err(io::Error::last_os_error()) }
+            }) { break result; }
+        };
+        match publication {
+            Ok(())=>{
+                stage.owns_payload=false;
+                let actual=target_path.join(candidate);
+                if !fs::metadata(target_path).is_ok_and(|m|same_inode(&m,&target_identity))
+                  || !fs::symlink_metadata(&actual).is_ok_and(|m|same_inode(&m,&copied_identity)) {
+                    return Err("Copy was published in the original directory but its path changed; refresh before retrying".into());
+                }
+                // Commit already occurred. Cleanup failure cannot imply that no
+                // destination exists; Drop will report the exceptional residue.
+                return Ok(ControlledCopy::Published(actual));
+            }
+            Err(e)=>{
+                if !matches!(e.raw_os_error(),Some(libc::EEXIST|libc::ENOTEMPTY)) {
+                    return Err(format!("Cannot atomically publish the copy without overwriting: {e}"));
+                }
+                if names.is_none() { return Err(format!("Destination exists: {}",dst.display())); }
+            }
+        }
+    }
+    Err("No unused copy name within the supported numbering range".into())
+}
+
+#[cfg(test)]
+mod controlled_tests {
+    use super::*;
+    use super::super::task_control::{Command as Intent,Control};
+    use std::{io::{Read,Seek,SeekFrom,Write},thread,time::Instant};
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new()->Self {
+            let mut raw=CString::new(std::env::temp_dir().join("myfm-controlled-copy-XXXXXX").as_os_str().as_bytes()).unwrap().into_bytes_with_nul();
+            assert!(!unsafe { libc::mkdtemp(raw.as_mut_ptr().cast()) }.is_null());
+            Self(PathBuf::from(OsString::from_vec(unsafe { CStr::from_ptr(raw.as_ptr().cast()) }.to_bytes().to_vec())))
+        }
+    }
+    impl Drop for Temp {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+
+    fn wait(mut predicate:impl FnMut()->bool) {
+        let until=Instant::now()+Duration::from_secs(8);
+        while !predicate() {
+            assert!(Instant::now()<until,"controlled fixture timed out");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    fn sparse(path:&Path) {
+        let mut f=File::create(path).unwrap();
+        f.write_all(b"begin").unwrap();
+        f.seek(SeekFrom::Start(CONTROLLED_MIN_BYTES-4)).unwrap();
+        f.write_all(b"tail").unwrap();
+        fs::set_permissions(path,fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    use std::os::unix::fs::PermissionsExt;
+    fn check_copy(source:&Path,target:&Path) {
+        let a=fs::metadata(source).unwrap();let b=fs::metadata(target).unwrap();
+        assert_eq!(a.len(),b.len());assert_eq!(a.mode(),b.mode());
+        assert_eq!((a.mtime(),a.mtime_nsec()),(b.mtime(),b.mtime_nsec()));
+        if a.blocks()<2048 {assert!(b.blocks()<2048,"sparse file inflated");}
+        let mut left=File::open(source).unwrap();let mut right=File::open(target).unwrap();
+        let (mut a,mut b)=([0u8;65536],[0u8;65536]);
+        loop {let n=left.read(&mut a).unwrap();right.read_exact(&mut b[..n]).unwrap();
+            assert_eq!(&a[..n],&b[..n]);if n==0 { break; }}
+    }
+    fn no_stages(path:&Path) {
+        assert!(!fs::read_dir(path).unwrap().any(|p|p.unwrap().file_name().as_bytes().starts_with(b".myfm-copy-")));
+    }
+
+    // Only the test binary can substitute a child. This shell uses builtins
+    // while held. For the post-copy gate the real cp has already exited;
+    // the controlled child has no descendants when Pause/Cancel is tested.
+    struct Held {
+        owner:Control,
+        worker:Option<thread::JoinHandle<Result<ControlledCopy,String>>>,
+        marker:PathBuf,
+        gate:PathBuf,
+    }
+    impl Held {
+        fn start(root:&Path,source:&Path,target:&Path,after_copy:bool)->Self {
+            let (owner,control)=Control::test_pair();
+            let marker=root.join("child-ready");let gate=root.join("child-gate");
+            let c=CString::new(gate.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(),0o600) },0);
+            let mut cmd=Command::new("/bin/sh");
+            let script=if after_copy {
+                r#"marker=$1; gate=$2; shift 2; /usr/bin/cp "$@" || exit; printf '%s\n' "$$" >> "$marker"; read line < "$gate""#
+            }else{
+                r#"marker=$1; gate=$2; shift 2; printf '%s\n' "$$" >> "$marker"; read line < "$gate"; exec /usr/bin/cp "$@""#
+            };
+            cmd.args(["-c",script,"fixture"]).arg(&marker).arg(&gate);
+            let (source,target)=(source.to_owned(),target.to_owned());
+            let worker=thread::spawn(move||controlled_regular_with(&source,&target,Some(Duration::from_millis(50)),
+                &mut None,&control,|_|{},cmd));
+            let held=Self{owner,worker:Some(worker),marker,gate};
+            wait(||fs::read_to_string(&held.marker).ok().is_some_and(|s|s.trim().parse::<u32>().is_ok()));
+            held
+        }
+        fn pid(&self)->u32 {fs::read_to_string(&self.marker).unwrap().trim().parse().unwrap()}
+        fn pause(&self,epoch:u64){
+            assert!(self.owner.test_command(Intent::Pause,epoch));
+            wait(||fs::read_to_string(format!("/proc/{}/status",self.pid())).ok()
+                .is_some_and(|s|s.lines().any(|line|line.starts_with("State:")&&line.split_whitespace().nth(1)==Some("T"))));
+            wait(||self.owner.test_pause_ack(epoch));
+        }
+        fn release(&self){
+            let mut writer=None;
+            wait(||{
+                writer=OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&self.gate).ok();
+                writer.is_some()
+            });
+            writer.unwrap().write_all(b"continue\n").unwrap();
+        }
+        fn finish(mut self)->Result<ControlledCopy,String> {
+            wait(||self.worker.as_ref().unwrap().is_finished());
+            let result=self.worker.take().unwrap().join().unwrap();
+            assert_eq!(fs::read_to_string(&self.marker).unwrap().lines().count(),1,"copy was restarted");
+            result
+        }
+    }
+    impl Drop for Held {
+        fn drop(&mut self){
+            if let Some(worker)=self.worker.take(){
+                self.owner.test_command(Intent::Cancel,u64::MAX);
+                let _=worker.join();
+            }
+        }
+    }
+
+    #[test]
+    fn paused_owned_copy_resumes_and_preserves_sparse_metadata() {
+        let t=Temp::new();let source=t.0.join("source");let dest=t.0.join("dest");
+        fs::create_dir(&source).unwrap();fs::create_dir(&dest).unwrap();
+        let src=source.join("sparse.bin");let dst=dest.join("sparse.bin");sparse(&src);
+        let held=Held::start(&t.0,&src,&dst,false);
+        held.pause(1);
+        assert!(!dst.exists());
+        assert!(!held.owner.test_command(Intent::Run,1));
+        assert!(held.owner.test_command(Intent::Run,2));
+        held.release();
+        assert!(matches!(held.finish().unwrap(),ControlledCopy::Published(p) if p==dst));
+        check_copy(&src,&dst);no_stages(&dest);
+    }
+    #[test]
+    fn cancel_stopped_child_and_completed_payload_retires_exact_stage() {
+        for after_copy in [false,true] {
+            let t=Temp::new();let source=t.0.join("source");let dest=t.0.join("dest");
+            fs::create_dir(&source).unwrap();fs::create_dir(&dest).unwrap();
+            let src=source.join("sparse.bin");let dst=dest.join("sparse.bin");sparse(&src);
+            let held=Held::start(&t.0,&src,&dst,after_copy);
+            held.pause(1);
+            assert!(held.owner.test_command(Intent::Cancel,2));
+            assert!(!held.owner.test_command(Intent::Run,3));
+            assert!(matches!(held.finish().unwrap(),ControlledCopy::Cancelled));
+            assert!(!dst.exists()&&src.exists());no_stages(&dest);
+        }
+    }
+    #[test]
+    fn late_collision_never_overwrites_or_recopies_same_folder() {
+        for duplicate in [false,true] {
+            let t=Temp::new();let source=t.0.join("source");let dest=if duplicate{source.clone()}else{t.0.join("dest")};
+            fs::create_dir(&source).unwrap();if !duplicate {fs::create_dir(&dest).unwrap();}
+            let src=source.join("sparse.bin");let dst=dest.join("sparse.bin");sparse(&src);
+            let held=Held::start(&t.0,&src,&dst,true);
+            let collision=if duplicate{dest.join("sparse (copy).bin")}else{dst.clone()};
+            fs::write(&collision,b"independent").unwrap();
+            held.release();
+            let result=held.finish();
+            assert_eq!(fs::read(&collision).unwrap(),b"independent");
+            if duplicate {
+                let published=dest.join("sparse (copy 2).bin");
+                assert!(matches!(result.unwrap(),ControlledCopy::Published(p) if p==published));
+                check_copy(&src,&published);
+            } else {assert!(result.is_err());}
+            no_stages(&dest);
+        }
+    }
+    #[test]
+    fn cancellation_admission_precedes_commit_but_never_undoes_commit() {
+        let (owner,worker)=Control::test_pair();
+        assert!(owner.test_command(Intent::Pause,1));
+        assert_eq!(worker.staged_commit(|| panic!("paused commit")),None::<()>);
+        assert!(owner.test_command(Intent::Run,2));
+        assert_eq!(worker.staged_commit(|| 7),Some(7));
+        assert!(owner.test_command(Intent::Cancel,3));
+        assert_eq!(worker.staged_commit(|| panic!("cancelled commit")),None::<()>);
+    }
 }

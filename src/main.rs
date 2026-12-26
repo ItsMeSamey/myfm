@@ -598,6 +598,7 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
             // records; the GUI distinguishes acknowledged cancellation.
             break;
         }
+        let mut cancelled_copy=false;
         let mut actual_target=None;
         let mut attempted_target=None;
         let result = match op {
@@ -608,7 +609,8 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
                         let tracker=trackers.get(i);
                         let interval=tracker.filter(|_|total>0).map(ProgressTracker::interval);
                         let mut last_report=None;
-                        transfer_progress_attempt(src,&Path::new(dest).join(n),op=="move",interval,&mut attempted_target,|target|{
+                        let dst=Path::new(dest).join(n);
+                        let mut progress=|target:&Path|{
                             if let Some(tracker)=tracker.filter(|_|total>0){
                                 let current=done+tracker.current(target);
                                 if last_report!=Some(current){
@@ -617,7 +619,18 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
                                     last_report=Some(current);
                                 }
                             }
-                        }).map(|target|{actual_target=Some(target);})
+                        };
+                        if let Some(control)=control.filter(|_|op=="copy"&&paths.len()==1) {
+                            match self_copy::controlled_regular(src,&dst,interval,&mut attempted_target,control,&mut progress) {
+                                Ok(self_copy::ControlledCopy::Published(target))=>{actual_target=Some(target);Ok(())}
+                                Ok(self_copy::ControlledCopy::Cancelled)=>{cancelled_copy=true;Ok(())}
+                                Ok(self_copy::ControlledCopy::NotApplicable)=>
+                                    transfer_progress_attempt(src,&dst,false,interval,&mut attempted_target,progress).map(|target|{actual_target=Some(target);}),
+                                Err(e)=>Err(e),
+                            }
+                        } else {
+                            transfer_progress_attempt(src,&dst,op=="move",interval,&mut attempted_target,progress).map(|target|{actual_target=Some(target);})
+                        }
                     },
                     None => Err("Invalid source".into()),
                 }
@@ -638,6 +651,17 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
             "delete" => delete::remove_checked(Path::new(p),delete_ids.as_ref().map(|ids|ids[i].as_str())),
             _ => Err("Unknown operation".into()),
         };
+        if cancelled_copy {
+            // The staged child was reaped and its private destination
+            // retired; no item/undo receipt can be emitted. Any transient
+            // directory/usage observation must still be invalidated.
+            if let Some(target)=attempted_target.as_ref(){
+                println!("changed {}",json!({"path":target.to_string_lossy(),"recursive":true}));
+            }
+            if total>0 { println!("bytes {} {}",done,total); }
+            let _=io::stdout().flush();
+            break;
+        }
         let success=result.is_ok();
         if let Err(e) = result {
             errors.push(format!("{p}: {e}"));

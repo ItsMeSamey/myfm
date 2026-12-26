@@ -129,12 +129,12 @@ private:
  static bool active(State state){
   return state==State::Running||state==State::Pausing||state==State::Paused||state==State::Cancelling;
  }
- static QString stateText(State state){
+ static QString stateText(State state,bool currentCopy=false){
   switch(state){
    case State::Running:return tr("Running");
-   case State::Pausing:return tr("Pausing after current item");
+   case State::Pausing:return currentCopy?tr("Pausing current copy"):tr("Pausing after current item");
    case State::Paused:return tr("Paused");
-   case State::Cancelling:return tr("Cancelling after current item");
+   case State::Cancelling:return currentCopy?tr("Cancelling current copy safely"):tr("Cancelling after current item");
    case State::Completed:return tr("Completed");
    case State::Failed:return tr("Failed");
    case State::Cancelled:return tr("Cancelled");
@@ -263,7 +263,7 @@ private:
   if(!r.initialized||r.lastState!=t.state){rowIcon(r,t.state);r.lastState=t.state;}
   r.initialized=true;r.wasPause=t.canPause;r.wasCancel=t.canCancel;
   const auto count=progressText(t);
-  const auto fullState=t.state==State::Cancelling&&!t.cancelText.isEmpty()?t.cancelText:stateText(t.state);
+  const auto fullState=t.state==State::Cancelling&&!t.cancelText.isEmpty()?t.cancelText:stateText(t.state,t.currentCopyControl);
   assign(r.title,t.title);const auto status=shortState(t.state);
   if(r.state->text()!=status)r.state->setText(status);if(r.state->toolTip()!=fullState)r.state->setToolTip(fullState);
   assign(r.summary,running?QString():joined({t.error,count,t.detail}));

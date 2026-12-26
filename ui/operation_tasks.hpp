@@ -18,7 +18,7 @@ public:
  enum class State {Running,Pausing,Paused,Cancelling,Completed,Failed,Cancelled};
  struct Task {
   quint64 id=0; QString title,detail,error,unit; State state=State::Running;
-  quint64 done=0,total=0; bool canPause=false,canCancel=false; QString activity,cancelText;quint64 controlEpoch=0;bool notifyCompletion=true;
+  quint64 done=0,total=0; bool canPause=false,canCancel=false; QString activity,cancelText;quint64 controlEpoch=0;bool notifyCompletion=true,currentCopyControl=false;
  };
  // Zero means membership/order changed; otherwise only that row changed.
  std::function<void(quint64)> changed;
@@ -51,6 +51,7 @@ public:
   auto*t=find(id);if(!t||finished(t->state)||!handler)return;
   customCancels.insert(id,std::move(handler));t->canCancel=true;t->cancelText=std::move(text);emitChanged(id);
  }
+ void currentCopyScope(quint64 id){auto*t=find(id);if(t&&!finished(t->state)&&controls.contains(id)&&!t->currentCopyControl){t->currentCopyControl=true;emitChanged(id);}}
  void pause(quint64 id){auto*t=find(id);if(t&&t->canPause&&t->state==State::Running&&send(id,"pause")){t=find(id);if(t&&!finished(t->state)){t->state=State::Pausing;emitChanged(id);}}}
  void resume(quint64 id){auto*t=find(id);if(t&&t->canPause&&(t->state==State::Pausing||t->state==State::Paused)&&send(id,"resume")){t=find(id);if(t&&!finished(t->state)){t->state=State::Running;emitChanged(id);}}}
  void cancel(quint64 id){

@@ -3001,10 +3001,12 @@ public:
   const auto trashPayload=trashTransfer&&QApplication::clipboard()->mimeData()?QApplication::clipboard()->mimeData()->data(trashClipboardMime):QByteArray();
   const auto transferClipboardGeneration=clipboardGeneration;
   const auto clipboardUrls=clipboardMove&&QApplication::clipboard()->mimeData()?QApplication::clipboard()->mimeData()->urls():QList<QUrl>();
-  auto readProgress=[p,task,byteMode,recorded,consumed,this]{
+  const bool currentCopyEligible=op=="copy"&&paths.size()==1;
+  auto readProgress=[p,task,byteMode,recorded,consumed,currentCopyEligible,this]{
 
    while(p->canReadLine()){
     auto raw=p->readLine().trimmed();
+    if(raw=="task-scope current-copy"){if(currentCopyEligible)operationTasks.currentCopyScope(task);continue;}
     if(raw.startsWith("task-state ")){operationTasks.acknowledge(task,raw.mid(11));continue;}
     if(raw.startsWith("move-consumed ")){bool ok=false;auto item=raw.mid(14).toInt(&ok);if(ok&&item>=0)consumed->insert(item);continue;}
     if(raw.startsWith("trash-consumed ")){bool ok=false;auto item=raw.mid(15).toInt(&ok);if(ok&&item>=0)consumed->insert(item);continue;}

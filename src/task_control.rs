@@ -6,7 +6,7 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Command {
+pub(super) enum Command {
     Run,
     Pause,
     Cancel,
@@ -16,9 +16,15 @@ enum Command {
 struct State {
     command: Command,
     epoch: u64,
+    #[cfg(test)]
+    reported_pause: Option<u64>,
 }
 
 impl State {
+    fn new(command:Command,epoch:u64)->Self {
+        Self{command,epoch,#[cfg(test)] reported_pause:None}
+    }
+
     fn advance(&mut self, command: Command, epoch: u64) -> bool {
         // Cancellation is irreversible; an old or repeated command cannot
         // supersede a newer intent, even if that intent has not been observed
@@ -26,7 +32,7 @@ impl State {
         if self.command == Command::Cancel || epoch <= self.epoch {
             return false;
         }
-        *self = Self { command, epoch };
+        self.command=command;self.epoch=epoch;
         true
     }
 }
@@ -103,7 +109,7 @@ fn owner_lost(shared: &Shared) {
 impl Control {
     pub fn start() -> Self {
         let shared = Arc::new((
-            Mutex::new(State { command: Command::Run, epoch: 0 }),
+            Mutex::new(State::new(Command::Run,0)),
             Condvar::new(),
         ));
         let worker = shared.clone();
@@ -137,6 +143,55 @@ impl Control {
         })
     }
 
+    // Inspect without acknowledging an in-flight Pause. Only the owned
+    // child's confirmed stop (or a reaped child before publication) can
+    // report Paused. A clean Cancel receipt is deferred until stage removal.
+    pub(super) fn requested(&self) -> Command {
+        self.0.0.lock().unwrap().command
+    }
+
+    pub(super) fn staged_boundary(&self) -> bool {
+        self.boundary_with(|state, epoch| {
+            if state != "cancelled" {
+                println!("task-state {state} {epoch}");
+                let _ = io::stdout().flush();
+            }
+        })
+    }
+
+    // Linearize the atomic publication against the reader's admitted
+    // intent. Every potentially slow proof is outside this lock; only the
+    // single no-replace rename is inside. If Pause/Cancel won, recheck.
+    pub(super) fn staged_commit<T>(&self, commit: impl FnOnce()->T) -> Option<T> {
+        let state=self.0.0.lock().unwrap();
+        let result=if state.command==Command::Run { Some(commit()) } else { None };
+        drop(state);
+        result
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_pair() -> (Self,Self) {
+        let shared=Arc::new((Mutex::new(State::new(Command::Run,0)),Condvar::new()));
+        (Self(shared.clone()),Self(shared))
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_command(&self,command:Command,epoch:u64)->bool {
+        apply(&self.0,command,epoch)
+    }
+    #[cfg(test)]
+    pub(super) fn test_pause_ack(&self,epoch:u64)->bool {
+        self.0.0.lock().unwrap().reported_pause==Some(epoch)
+    }
+
+
+    pub(super) fn staged_cancelled(&self) {
+        let state = *self.0.0.lock().unwrap();
+        assert_eq!(state.command, Command::Cancel);
+        println!("task-state cancelled {}", state.epoch);
+        let _ = io::stdout().flush();
+    }
+
     fn boundary_with(&self, mut report: impl FnMut(&str, u64)) -> bool {
         let (lock, changed) = &*self.0;
         let mut state = lock.lock().unwrap();
@@ -147,6 +202,8 @@ impl Control {
             // without starting an item or falsely reporting a resume.
             if reported_pause != Some(state.epoch) {
                 report("paused", state.epoch);
+                #[cfg(test)]
+                { state.reported_pause=Some(state.epoch); }
                 reported_pause = Some(state.epoch);
             }
             state = changed.wait(state).unwrap();
@@ -170,7 +227,7 @@ mod tests {
     use std::time::Duration;
 
     fn paused() -> Shared {
-        Arc::new((Mutex::new(State { command: Command::Pause, epoch: 1 }), Condvar::new()))
+        Arc::new((Mutex::new(State::new(Command::Pause,1)), Condvar::new()))
     }
 
     #[test]
