@@ -3,7 +3,7 @@
 The FM25 mock is reused with test-only virtual deep trees, mutations and
 native failure controls. No real USB device is discovered or opened.
 """
-import json, os, pathlib, subprocess, tempfile, time
+import json, os, pathlib, subprocess, tempfile, time, sys
 from mtp_rw import ROOT, ENDPOINT, STORAGE, OWNED, RO, Worker, decode_rows, object_uri
 
 NESTED = object_uri(14)
@@ -224,11 +224,117 @@ def download_safety(work,library):
     print("MTP_TREE_COPY_ONLY_SOURCE_MUTATION_CANCEL_ATOMIC_NOREPLACE_STAGE_IDENTITY",flush=True)
 
 
+def directory_receipt(path):
+    st=path.stat()
+    return f"{st.st_dev}:{st.st_ino}"
+
+
+def download_destination_receipts(work,library):
+    expected={"nested-keep.bin":b"keep","top.bin":b"top-bytes","Deep/deep.bin":b"deep-data"}
+    with TreeCase(work,library) as c:
+        w=c.w;w.visit();tree_ticket=w.pin(14);file_ticket=w.pin(43)
+        # Both explicit receipts retain ordinary copy/readback and the
+        # existing no-overwrite rule. A legacy client omitting both is
+        # still supported, but any supplied malformed value is rejected.
+        for op,uri,ticket,leaf,stage_leaf in (
+                ("get-tree",NESTED,tree_ticket,"folder","tree.part"),
+                ("get",object_uri(43),file_ticket,"file.bin","payload.part")):
+            parent=w.home/("positive-"+op);parent.mkdir()
+            stage_dir=parent/".myfm-mtp-real";stage_dir.mkdir(mode=0o700)
+            dest=parent/leaf;stage=stage_dir/stage_leaf
+            identities=dict(parentIdentity=directory_receipt(parent),stageIdentity=directory_receipt(stage_dir))
+            for field,value in (("parentIdentity",None),("parentIdentity","01:2"),
+                                ("stageIdentity",123),("stageIdentity","1:2:3")):
+                before=sum(x.startswith("get-attempt") for x in w.audit())
+                args=dict(identities);args[field]=value
+                error=w.call(op,uri,ticket=ticket,path=str(dest),stage=str(stage),status=1,**args)
+                assert b"Invalid MTP directory identity receipt" in error,error
+                assert not dest.exists() and not stage.exists()
+                assert sum(x.startswith("get-attempt") for x in w.audit())==before
+            reply=w.call(op,uri,ticket=ticket,path=str(dest),stage=str(stage),**identities)
+            assert not stage.exists()
+            if op=="get-tree":
+                assert counts(json.loads(reply))==TOTAL
+                assert {str(p.relative_to(dest)):p.read_bytes() for p in dest.rglob("*") if p.is_file()}==expected
+            else:
+                assert len(reply.decode().split(":"))==6 and dest.read_bytes()==b"existing"
+            before=sum(x.startswith("get-attempt") for x in w.audit())
+            w.call(op,uri,ticket=ticket,path=str(dest),stage=str(stage),status=1,**identities)
+            assert sum(x.startswith("get-attempt") for x in w.audit())==before and not stage.exists()
+        legacy=w.home/"legacy";stage=c.stage("legacy-receipt")
+        reply=w.call("get-tree",NESTED,ticket=tree_ticket,path=str(legacy),stage=str(stage))
+        assert counts(json.loads(reply))==TOTAL and not stage.exists()
+        assert {str(p.relative_to(legacy)):p.read_bytes() for p in legacy.rglob("*") if p.is_file()}==expected
+        assert not attempts(w.audit()),w.audit()
+
+    # Replace the exact destination or stage after a controller captured
+    # its receipt but before a worker begins. Retain decoys and originals;
+    # no native file transfer or stage payload creation is admitted.
+    for op,uri,handle,stage_leaf in (("get-tree",NESTED,14,"tree.part"),
+                                      ("get",object_uri(43),43,"payload.part")):
+        with TreeCase(work,library) as c:
+            w=c.w;w.visit();ticket=w.pin(handle)
+            for change in ("parent","private"):
+                parent=w.home/change;parent.mkdir()
+                private=parent/".myfm-mtp-selected";private.mkdir(mode=0o700)
+                dest=parent/"destination";stage=private/stage_leaf
+                parent_id=directory_receipt(parent);stage_id=directory_receipt(private)
+                if change=="parent":
+                    held=w.home/"parent-held";parent.rename(held);parent.mkdir()
+                    private.mkdir(mode=0o700)
+                    # Isolate the stale parent check even with a valid
+                    # replacement private directory receipt.
+                    stage_id=directory_receipt(private)
+                    original=held/".myfm-mtp-selected"
+                else:
+                    original=parent/"private-held";private.rename(original);private.mkdir(mode=0o700)
+                sentinel=private/"untouched";sentinel.write_bytes(b"independent")
+                before=sum(x.startswith("get-attempt") for x in w.audit())
+                error=w.call(op,uri,ticket=ticket,path=str(dest),stage=str(stage),status=1,
+                             parentIdentity=parent_id,stageIdentity=stage_id)
+                expected_error=b"destination directory changed" if change=="parent" else b"staging directory changed"
+                assert expected_error in error,error
+                assert sum(x.startswith("get-attempt") for x in w.audit())==before
+                assert not dest.exists() and not stage.exists() and not list(original.iterdir())
+                assert sentinel.read_bytes()==b"independent"
+            assert not attempts(w.audit()),w.audit()
+
+    # Replacement after native transfer begins cannot turn a pinned
+    # descriptor to a detached old directory into a successful visible
+    # publication. The caller still owns the exact failed private tree.
+    for change in ("parent","private"):
+        with TreeCase(work,library,"wait-tree-get") as c:
+            w=c.w; w.visit(); ticket=w.pin(14)
+            parent=w.home/"selected";parent.mkdir()
+            private=parent/".myfm-mtp-selected";private.mkdir(mode=0o700)
+            dest=parent/"destination";stage=private/"tree.part"
+            ident=w.send("get-tree",NESTED,ticket=ticket,path=str(dest),stage=str(stage),
+                         parentIdentity=directory_receipt(parent),stageIdentity=directory_receipt(private),progress=True)
+            c.marker("tree get-wait")
+            if change=="parent":
+                held=w.home/"selected-held";parent.rename(held);parent.mkdir()
+                private.mkdir(mode=0o700);original=held/".myfm-mtp-selected"
+                assert not (held/"destination").exists()
+            else:
+                original=parent/"private-held";private.rename(original);private.mkdir(mode=0o700)
+            sentinel=private/"untouched";sentinel.write_bytes(b"independent")
+            c.release.touch();error,_=w.terminal(ident,1)
+            assert b"No partial destination was published" in error and b"directory changed" in error,error
+            assert not dest.exists() and not stage.exists() and sentinel.read_bytes()==b"independent"
+            assert (original/"tree.part").is_dir(),"failed original private tree not retained"
+            if change=="parent":assert not (held/"destination").exists()
+            assert not attempts(w.audit()),w.audit()
+    print("MTP_DESTINATION_RECEIPTS exact file/tree, legacy, malformed/stale preflight, held parent/private rejection, no overwrite/source deletion",flush=True)
+
 def main():
     (ROOT/".tmp").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT/".tmp",prefix="mtp-tree-fixture-") as directory:
         work=pathlib.Path(directory);library=work/"tree-device.so"
         subprocess.run(["cc","-shared","-fPIC",str(ROOT/"tests/fixtures/mtp_tree_mock.c"),"-o",str(library)],check=True)
+        if sys.argv[1:]==["--destination-receipts-only"]:
+            download_destination_receipts(work,library);return
+        assert not sys.argv[1:]
+        download_destination_receipts(work,library)
         plans_and_delete(work,library)
         preflight_and_partial(work,library)
         upload_and_roundtrip(work,library)

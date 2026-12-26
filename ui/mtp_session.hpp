@@ -20,6 +20,22 @@ public:
  std::function<void()> sessionClosed;
  OperationTasks* operationTasks=nullptr;
  quint64 groupedTask=0; // Window owns the complete user-operation lifecycle.
+ // A directory receipt is captured for a destination, not inferred
+ // from a later same-name path. The native worker rechecks the opened
+ // directory before writing; this also fences each future transfer item.
+ static QString directoryIdentity(const QString&path){struct stat st{};if(!path.startsWith('/')||path.contains(QChar(0))||QFile::decodeName(QFile::encodeName(path))!=path||::stat(QFile::encodeName(path).constData(),&st)!=0||!S_ISDIR(st.st_mode))return {};return QString("%1:%2").arg(qulonglong(st.st_dev)).arg(qulonglong(st.st_ino));}
+ class DirectoryPin{
+  int fd=-1;QString receipt;
+ public:
+  explicit DirectoryPin(const QString&path){
+   if(!path.startsWith('/')||path.contains(QChar(0))||QFile::decodeName(QFile::encodeName(path))!=path)return;fd=::open(QFile::encodeName(path).constData(),O_PATH|O_DIRECTORY|O_CLOEXEC);
+   struct stat st{};if(fd>=0&&::fstat(fd,&st)==0&&S_ISDIR(st.st_mode))receipt=QString("%1:%2").arg(qulonglong(st.st_dev)).arg(qulonglong(st.st_ino));
+  }
+  ~DirectoryPin(){if(fd>=0)::close(fd);}
+  DirectoryPin(const DirectoryPin&)=delete;DirectoryPin&operator=(const DirectoryPin&)=delete;
+  const QString& identity()const{return receipt;}
+  bool matches(const QString&path)const{return !receipt.isEmpty()&&directoryIdentity(path)==receipt;}
+ };
  static QString endpoint(const QString&uri){if(!uri.startsWith("mtp:/"))return {};const auto p=uri.split('/');if(p.size()<3)return {};bool busOk=false,devOk=false;const auto bus=p[1].toUInt(&busOk),dev=p[2].toUInt(&devOk);return busOk&&devOk&&bus&&dev?QStringLiteral("mtp:/%1/%2").arg(bus).arg(dev):QString();}
  explicit MtpSession(QString binary,QWidget*parent):QObject(parent),core(std::move(binary)),window(parent){
   idle.setSingleShot(true);idle.setInterval(30000);connect(&idle,&QTimer::timeout,this,[this]{if(!wanted&&!clipboardHeld&&!dragHeld&&!active&&!queued&&unpins.isEmpty())closeGracefully();});
@@ -77,18 +93,23 @@ public:
  }
  void leave(){wanted=false;armIdle();}
  void retire(){retired=true;idle.stop();unpins.clear();clipboardHeld=false;dragHeld=false;watch.blockSignals(true);if(queued)discard(*queued);queued.reset();if(active){hideProgress(*active);if(process)process->terminate();}else if(process)process->closeWriteChannel();}
- void request(QString op,QString uri,QString path,Done done,Failed failed,QString ticket={},bool confirm=false,bool cancellable=false,Done listingBatch={},quint64 listingOwner=0,QString routeToken={}){
+ void request(QString op,QString uri,QString path,Done done,Failed failed,QString ticket={},bool confirm=false,bool cancellable=false,Done listingBatch={},quint64 listingOwner=0,QString routeToken={},QString expectedParent={}){
   if(retired)return;const auto mount=endpoint(uri);if(mount.isEmpty()){if(failed)failed("Invalid MTP endpoint");return;}
   const bool transfer=op!="scan";if(transfer&&((active&&active->op!="unpin")||queued)){if(failed)failed("An MTP operation is already in progress");return;}
   Request r{++serial,std::move(op),std::move(uri),std::move(path),{},std::move(ticket),{},{},std::move(done),std::move(failed),{},false,confirm,cancellable,std::move(listingBatch),listingOwner};
   r.routeToken=std::move(routeToken);
   if(r.listingBatch&&r.uri!=mount&&(r.routeToken.isEmpty()||r.routeToken!=token())){fail(r,"MTP folder belongs to a previous session — open the device root");return;}
-  if(r.op=="get"||r.op=="get-tree"){const QFileInfo dest(r.path);if(!dest.isAbsolute()||dest.fileName().isEmpty()){fail(r,"Invalid local destination");return;}if(r.op=="get-tree"){
-    r.treeStage=std::make_unique<TreeStage>(dest.absolutePath()+"/.myfm-mtp-XXXXXX");
-    if(!r.treeStage->valid()){fail(r,"Cannot pin private tree staging directory");return;}
-    r.stage=r.treeStage->dir.filePath("tree.part");
-   }else{r.stageDir=std::make_unique<TreeStage>(dest.absolutePath()+"/.myfm-mtp-XXXXXX");if(!r.stageDir->valid()||r.stageDir->identity().isEmpty()){fail(r,"Cannot pin private download staging directory");return;}r.stage=r.stageDir->dir.filePath("payload.part");}}
   if(transfer&&!matches(mount)){fail(r,"MTP session expired; open the device again");return;}
+  if(r.op=="get"||r.op=="get-tree"){const QFileInfo dest(r.path);if(!dest.isAbsolute()||dest.fileName().isEmpty()){fail(r,"Invalid local destination");return;}
+   r.parentPin=std::make_unique<DirectoryPin>(dest.absolutePath());
+   if(!r.parentPin->matches(dest.absolutePath())||(!expectedParent.isEmpty()&&expectedParent!=r.parentPin->identity())){fail(r,"Download destination directory changed");return;}
+   if(r.op=="get-tree"){
+    r.treeStage=std::make_unique<TreeStage>(dest.absolutePath()+"/.myfm-mtp-XXXXXX");
+    if(!r.treeStage->valid()||r.treeStage->identity().isEmpty()){fail(r,"Cannot pin private tree staging directory");return;}
+    r.stage=r.treeStage->dir.filePath("tree.part");
+   }else{r.stageDir=std::make_unique<TreeStage>(dest.absolutePath()+"/.myfm-mtp-XXXXXX");if(!r.stageDir->valid()||r.stageDir->identity().isEmpty()){fail(r,"Cannot pin private download staging directory");return;}r.stage=r.stageDir->dir.filePath("payload.part");}
+   if(!r.parentPin->matches(dest.absolutePath())){fail(r,"Download destination directory changed");return;}
+  }
   wanted=true;idle.stop();
   if(queued){if(queued->op!="scan"){fail(r,"Finish or cancel the current MTP transfer");return;}auto old=std::move(*queued);queued.reset();fail(old,"MTP folder request superseded");}
   if(process&&currentMount!=mount&&active&&active->op!="unpin"&&(active->op!="scan"||!active->listingBatch)){fail(r,"Finish or cancel the current MTP operation before switching devices");return;}
@@ -126,7 +147,7 @@ private:
   }
   ~TreeStage(){if(root>=0)::close(root);}
  };
- struct Request{quint64 id;QString op,uri,path,stage,ticket;std::unique_ptr<TreeStage> stageDir;std::unique_ptr<TreeStage> treeStage;Done done;Failed failed;QPointer<QProgressDialog> progress;bool cancelled,confirm,cancellable;Done listingBatch;quint64 listingOwner=0;quint64 task=0;bool grouped=false;QString routeToken;};
+ struct Request{quint64 id;QString op,uri,path,stage,ticket;std::unique_ptr<TreeStage> stageDir;std::unique_ptr<TreeStage> treeStage;Done done;Failed failed;QPointer<QProgressDialog> progress;bool cancelled,confirm,cancellable;Done listingBatch;quint64 listingOwner=0;quint64 task=0;bool grouped=false;QString routeToken;std::unique_ptr<DirectoryPin> parentPin;};
  QString core,currentMount,sessionToken,latestListingUri;quint64 latestListing=0;QWidget*window;QProcess*process=nullptr;QFileSystemWatcher watch;QTimer idle;QByteArray buffer,diagnostics;quint64 serial=0;bool ready=false,closing=false,broken=false,lostNotified=false,wanted=false,retired=false,clipboardHeld=false,dragHeld=false,readListingStopping=false;
  std::optional<Request> active,queued;QList<QPair<QString,QString>> unpins;
  static constexpr quint32 maxFrame=64u*1024u*1024u;
@@ -170,7 +191,7 @@ private:
   if(!r.task&&(r.cancellable||(r.op!="scan"&&r.op!="pin"&&r.op!="unpin"&&r.op!="cancel-tree-plan"))){
    const auto label=r.op=="put"||r.op=="get"?QStringLiteral("Transferring file…"):r.op=="put-tree"||r.op=="get-tree"?QStringLiteral("Transferring folder…"):r.op=="delete-tree"?QStringLiteral("Deleting device tree…"):r.op=="plan-delete-tree"?QStringLiteral("Checking device folder…"):r.op=="scan"?QStringLiteral("Checking destination…"):QStringLiteral("Updating device…");
    auto*d=new QProgressDialog(label,"Cancel",0,0,window);d->setWindowModality(Qt::NonModal);d->setMinimumDuration(250);d->setAutoClose(false);d->setAutoReset(false);d->setValue(0);r.progress=d;auto id=r.id;connect(d,&QProgressDialog::canceled,this,[this,id]{if(active&&active->id==id){active->cancelled=true;abort("MTP transfer cancelled");}});}
-  QJsonObject request{{"id",qint64(r.id)},{"op",r.op},{"uri",r.uri},{"path",r.path},{"stage",r.stage}};if(r.stageDir)request.insert("stageIdentity",r.stageDir->identity());if(r.listingBatch)request.insert("listing",true);if(!r.ticket.isEmpty())request.insert("ticket",r.ticket);if(r.op=="get"||r.op=="put"||r.op=="get-tree"||r.op=="put-tree"||r.op=="delete-tree")request.insert("progress",true);if(r.op=="delete-tree"&&r.confirm)request.insert("confirm",true);auto line=QJsonDocument(request).toJson(QJsonDocument::Compact)+'\n';if(process->write(line)!=line.size())abort("MTP session input failed");
+  QJsonObject request{{"id",qint64(r.id)},{"op",r.op},{"uri",r.uri},{"path",r.path},{"stage",r.stage}};if(r.stageDir)request.insert("stageIdentity",r.stageDir->identity());else if(r.treeStage)request.insert("stageIdentity",r.treeStage->identity());if(r.parentPin)request.insert("parentIdentity",r.parentPin->identity());if(r.listingBatch)request.insert("listing",true);if(!r.ticket.isEmpty())request.insert("ticket",r.ticket);if(r.op=="get"||r.op=="put"||r.op=="get-tree"||r.op=="put-tree"||r.op=="delete-tree")request.insert("progress",true);if(r.op=="delete-tree"&&r.confirm)request.insert("confirm",true);auto line=QJsonDocument(request).toJson(QJsonDocument::Compact)+'\n';if(process->write(line)!=line.size())abort("MTP session input failed");
  }
  void receive(){
   while(process&&buffer.size()>=16){const auto*p=reinterpret_cast<const uchar*>(buffer.constData());auto id=qFromLittleEndian<quint64>(p);auto status=qFromLittleEndian<quint32>(p+8);auto size=qFromLittleEndian<quint32>(p+12);if(size>maxFrame||status>4||(status==3&&size!=16)||(status==4&&size<4)){abort("Invalid MTP worker response");return;}if(buffer.size()<qsizetype(16)+size)return;auto payload=buffer.mid(16,size);buffer.remove(0,16+qsizetype(size));

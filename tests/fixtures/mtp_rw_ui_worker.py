@@ -305,6 +305,9 @@ try:
                 audit(**event,result="rejected");frame(request,1,b"stale tree ticket");continue
             dest=local(path);stage=local(req["stage"])
             assert stage.parent.parent==dest.parent and stage.name=="tree.part" and stage.parent.name.startswith(".myfm-mtp-") and not dest.exists()
+            stage_stat=stage.parent.stat();parent_stat=dest.parent.stat()
+            assert req.get("stageIdentity")==f"{stage_stat.st_dev}:{stage_stat.st_ino}",event
+            assert req.get("parentIdentity")==f"{parent_stat.st_dev}:{parent_stat.st_ino}",event
             stage.mkdir(mode=0o700)
             if tree_fail:
                 (stage/"partial.bin").write_bytes(b"partial fixture")
@@ -332,9 +335,10 @@ try:
                 assert not flags&1 and token is not None, event
                 dest=local(path);stage=local(req["stage"])
                 assert stage.parent.parent==dest.parent and stage.name=="payload.part" and stage.parent.name.startswith(".myfm-mtp-")
-                with stage.open("xb") as out:out.write(data)
-                st_root=stage.parent.stat()
+                st_root=stage.parent.stat();parent_stat=dest.parent.stat()
                 assert req.get("stageIdentity")==f"{st_root.st_dev}:{st_root.st_ino}",event
+                assert req.get("parentIdentity")==f"{parent_stat.st_dev}:{parent_stat.st_ino}",event
+                with stage.open("xb") as out:out.write(data)
                 stage_change=os.environ.get("MYFM_MTP_REGULAR_STAGE_CHANGE","")
                 if stage_change:
                     assert stage_change in ("payload","root")

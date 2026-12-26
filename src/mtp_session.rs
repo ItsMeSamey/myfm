@@ -499,6 +499,24 @@ struct RegularStage {
 fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     a.dev()==b.dev() && a.ino()==b.ino() && (a.mode()&libc::S_IFMT)==(b.mode()&libc::S_IFMT)
 }
+// Optional exact directory receipts are carried as decimal strings.
+// A supplied malformed receipt is never treated as an absent legacy field.
+#[derive(Clone, Copy)]
+struct DirectoryIdentity { dev:u64, ino:u64 }
+impl DirectoryIdentity {
+    fn parse(value:Option<&Value>)->Result<Option<Self>,(u32,String)> {
+        let Some(value)=value else{return Ok(None);};
+        let invalid=||rejected("Invalid MTP directory identity receipt");
+        let text=value.as_str().filter(|s|s.len()<=41).ok_or_else(invalid)?;
+        let (dev,ino)=text.split_once(':').ok_or_else(invalid)?;
+        let (dev,ino)=(dev.parse::<u64>().map_err(|_|invalid())?,ino.parse::<u64>().map_err(|_|invalid())?);
+        if text!=format!("{dev}:{ino}") {return Err(invalid());}
+        Ok(Some(Self{dev,ino}))
+    }
+    fn matches(self,meta:&fs::Metadata)->bool {
+        meta.is_dir()&&meta.dev()==self.dev&&meta.ino()==self.ino
+    }
+}
 fn regular_stamp(m:&fs::Metadata)->(u64,u64,u32,u64,i64,i64){
     (m.dev(),m.ino(),m.mode(),m.size(),m.mtime(),m.mtime_nsec())
 }
@@ -507,7 +525,7 @@ fn fd_dir(path: &Path) -> Result<File, (u32,String)> {
         .open(path).map_err(|e| rejected(e.to_string()))
 }
 impl RegularStage {
-    fn create(dest: &Path, stage: &Path, expected_root: Option<&str>) -> Result<Self,(u32,String)> {
+    fn create(dest: &Path, stage: &Path, expected_root: Option<DirectoryIdentity>, expected_parent: Option<DirectoryIdentity>) -> Result<Self,(u32,String)> {
         let private=stage.parent().ok_or_else(||rejected("Invalid private download directory"))?;
         if !dest.is_absolute() || !stage.is_absolute() || dest==stage || private.parent()!=dest.parent()
             || !private.file_name().is_some_and(|n|n.as_bytes().starts_with(b".myfm-mtp-"))
@@ -517,11 +535,15 @@ impl RegularStage {
         let dest_parent=dest.parent().ok_or_else(||rejected("Missing destination parent"))?;
         let canonical=dest_parent.canonicalize().map_err(|e|rejected(e.to_string()))?;
         let parent=fd_dir(&canonical)?;
+        let parent_meta=parent.metadata().map_err(|e|rejected(e.to_string()))?;
+        if expected_parent.is_some_and(|id|!id.matches(&parent_meta)){
+            return Err(rejected("Download destination directory changed"));
+        }
         let private_name=private.file_name().ok_or_else(||rejected("Invalid stage name"))?;
         let private_fd=crate::delete::open_child(&parent,private_name).map_err(rejected)?;
         let meta=private_fd.metadata().map_err(|e|rejected(e.to_string()))?;
         if !meta.is_dir() || meta.uid()!=unsafe{libc::geteuid()} || meta.mode()&0o077!=0
-            || expected_root.is_some_and(|id|id!=format!("{}:{}",meta.dev(),meta.ino())) {
+            || expected_root.is_some_and(|id|!id.matches(&meta)) {
             return Err(rejected("Download staging directory changed or is not private"));
         }
         // Do not trust an apparent ENOENT caused by an inaccessible parent.
@@ -616,8 +638,8 @@ impl Drop for RegularStage {
 fn rejected(s: impl Into<String>) -> (u32, String) {
     (ERROR, s.into())
 }
-fn download(device: &Device, ids: &[u32], expected: u64, dest: &Path, stage: &Path, expected_root:Option<&str>, receipt:Option<&Receipt>, progress: Option<&mut Progress<'_>>) -> Result<Option<String>, (u32, String)> {
-    let mut stage=RegularStage::create(dest,stage,expected_root)?;
+fn download(device: &Device, ids: &[u32], expected: u64, dest: &Path, stage: &Path, expected_root:Option<DirectoryIdentity>, expected_parent:Option<DirectoryIdentity>, receipt:Option<&Receipt>, progress: Option<&mut Progress<'_>>) -> Result<Option<String>, (u32, String)> {
+    let mut stage=RegularStage::create(dest,stage,expected_root,expected_parent)?;
     device.request_checked(ids[2],ids[3],1,stage.file.as_raw_fd(),None,0,receipt.map_or(ROOT,|r|r.parent),receipt,progress)?;
     let completed=stage.file.metadata().map_err(|e|rejected(e.to_string()))?;
     let actual=completed.len();
@@ -864,7 +886,10 @@ pub fn run(mount: &str) -> Result<(), String> {
                     }
                     let mut progress=Progress{id,out:&mut out,last:None,failed:false};
                     Ok(Reply::Json(tree::download_tree(&device,receipt,Path::new(path),
-                        Path::new(request["stage"].as_str().unwrap_or("")),wants_progress.then_some(&mut progress))?))
+                        Path::new(request["stage"].as_str().unwrap_or("")),
+                        DirectoryIdentity::parse(request.get("stageIdentity"))?,
+                        DirectoryIdentity::parse(request.get("parentIdentity"))?,
+                        wants_progress.then_some(&mut progress))?))
                 }
                 "put-tree" if admission.allowed_put(&ids) => {
                     let mut progress=Progress{id,out:&mut out,last:None,failed:false};
@@ -892,7 +917,9 @@ pub fn run(mount: &str) -> Result<(), String> {
                     };
                     let mut progress=Progress{id,out:&mut out,last:None,failed:false};
                     let identity=download(&device,&ids,expected,Path::new(path),
-                        Path::new(request["stage"].as_str().unwrap_or("")),request["stageIdentity"].as_str(),receipt.as_ref(),
+                        Path::new(request["stage"].as_str().unwrap_or("")),
+                        DirectoryIdentity::parse(request.get("stageIdentity"))?,
+                        DirectoryIdentity::parse(request.get("parentIdentity"))?,receipt.as_ref(),
                         wants_progress.then_some(&mut progress))?;
                     Ok(identity.map_or(Reply::Empty,Reply::Identity))
                 }
@@ -972,7 +999,7 @@ mod regular_stage_tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&private,fs::Permissions::from_mode(0o700)).unwrap();
             let dest=parent.join("target.bin");
-            let mut stage=RegularStage::create(&dest,&private.join("payload.part"),None).unwrap();
+            let mut stage=RegularStage::create(&dest,&private.join("payload.part"),None,None).unwrap();
             stage.file.write_all(b"test").unwrap();stage.file.sync_all().unwrap();
             let completed=stage.file.metadata().unwrap();stage.publish(&completed).unwrap();
             File::open(format!("/proc/self/fd/{}",stage.parent.as_raw_fd())).unwrap().sync_all().unwrap();

@@ -767,9 +767,18 @@ struct LocalTreeStage {
     root: File,
     destination_name: CString,
     stage_name: CString,
+    parent_path: PathBuf,
+    private_name: String,
 }
 impl LocalTreeStage {
-    fn create(dest: &Path, stage: &Path) -> Result<Self> {
+    fn open_parent(path:&Path)->Result<File>{
+        let name=CString::new(path.as_os_str().as_bytes())
+            .map_err(|_|rejected("Invalid destination parent path"))?;
+        open_path(libc::AT_FDCWD,&name,
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            NO_MAGICLINKS | NO_SYMLINKS)
+    }
+    fn create(dest: &Path, stage: &Path, expected_stage:Option<DirectoryIdentity>, expected_parent:Option<DirectoryIdentity>) -> Result<Self> {
         if !dest.is_absolute() || !stage.is_absolute() {
             return Err(rejected(
                 "Tree download destination and stage must be absolute paths",
@@ -794,22 +803,20 @@ impl LocalTreeStage {
                 .and_then(|n| n.to_str())
                 .ok_or_else(|| rejected("Invalid tree destination name"))?,
         )?;
-        let parent_c = CString::new(parent.as_os_str().as_bytes())
-            .map_err(|_| rejected("Invalid destination parent path"))?;
-        let destination_parent = open_path(
-            libc::AT_FDCWD,
-            &parent_c,
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            NO_MAGICLINKS | NO_SYMLINKS,
-        )?;
+        let destination_parent=Self::open_parent(parent)?;
+        let parent_meta=destination_parent.metadata().map_err(|e|rejected(e.to_string()))?;
+        if expected_parent.is_some_and(|id|!id.matches(&parent_meta)){
+            return Err(rejected("Tree download destination directory changed"));
+        }
         let private_name = private_path
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| rejected("Invalid private stage directory"))?;
         let private = child_fd(&destination_parent, private_name)?;
         let meta = private.metadata().map_err(|e| rejected(e.to_string()))?;
-        if !meta.is_dir() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
-            return Err(rejected("Tree staging directory is not private"));
+        if !meta.is_dir() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() }
+            || expected_stage.is_some_and(|id|!id.matches(&meta)) {
+            return Err(rejected("Tree staging directory changed or is not private"));
         }
         // Reject an existing destination before doing remote I/O. Final
         // publication is still atomic NOREPLACE, not this advisory check.
@@ -842,19 +849,39 @@ impl LocalTreeStage {
         // The caller owns the private sibling QTemporaryDir and cleans it
         // on any error/cancel. The worker must never recursively erase an
         // untrusted pathname or publish any partial directory.
-        Ok(Self {
+        let result=Self {
             destination_parent,
             private,
             root,
             destination_name: dest_name,
             stage_name,
-        })
+            parent_path:parent.to_path_buf(),
+            private_name:private_name.to_owned(),
+        };
+        result.verify_visible(false)?;
+        Ok(result)
+    }
+    // The transfer owns descriptors, but its completion promise refers
+    // to the user's visible destination path. Refuse a replaced parent
+    // or private stage even if the old, detached descriptor still works.
+    fn verify_visible(&self,published:bool)->Result<()> {
+        let changed=||rejected("Tree download destination or private staging directory changed");
+        let parent=Self::open_parent(&self.parent_path).map_err(|_|changed())?;
+        if !same_local_dir(stamp(&parent)?,stamp(&self.destination_parent)?) {return Err(changed());}
+        let private=child_fd(&parent,&self.private_name).map_err(|_|changed())?;
+        let meta=private.metadata().map_err(|_|changed())?;
+        if meta.uid()!=unsafe{libc::geteuid()} || meta.mode()&0o077!=0
+            || !same_local_dir(LocalStamp::from(&meta),stamp(&self.private)?) {return Err(changed());}
+        let current=(if published{
+            child_fd(&parent,self.destination_name.to_str().map_err(|_|changed())?)
+        }else{child_fd(&private,"tree.part")}).map_err(|_|changed())?;
+        if !same_local_dir(stamp(&current)?,stamp(&self.root)?) {
+            return Err(rejected("Tree download staging or published root changed"));
+        }
+        Ok(())
     }
     fn publish(&self, published: &mut bool) -> Result<()> {
-        let current = child_fd(&self.private, "tree.part")?;
-        if !same_local_dir(stamp(&current)?, stamp(&self.root)?) {
-            return Err(rejected("Private download staging root changed"));
-        }
+        self.verify_visible(false)?;
         if unsafe {
             libc::renameat2(
                 self.private.as_raw_fd(),
@@ -871,9 +898,10 @@ impl LocalTreeStage {
             )));
         }
         *published = true;
+        self.verify_visible(true)?;
         sync_dir(&self.destination_parent)?;
         sync_dir(&self.private)?;
-        Ok(())
+        self.verify_visible(true)
     }
 }
 fn same_local_dir(a: LocalStamp, b: LocalStamp) -> bool {
@@ -922,6 +950,8 @@ pub(super) fn download_tree(
     root: Receipt,
     dest: &Path,
     stage: &Path,
+    expected_stage:Option<DirectoryIdentity>,
+    expected_parent:Option<DirectoryIdentity>,
     mut progress: Option<&mut Progress<'_>>,
 ) -> Result<Value> {
     let plan = plan_snapshot(device, root, 0, 0)?;
@@ -931,7 +961,7 @@ pub(super) fn download_tree(
         remote_name(node)?;
     }
     revalidate_plan(device, &plan)?;
-    let stage = LocalTreeStage::create(dest, stage)?;
+    let stage = LocalTreeStage::create(dest, stage, expected_stage, expected_parent)?;
     let mut local = Vec::new();
     local
         .try_reserve_exact(plan.nodes.len())
@@ -1066,7 +1096,7 @@ pub(super) fn download_tree(
         Ok(counts)
     })();
     result.map_err(|(status,reason)|{
-        let state=if published {"The complete directory was published, but final durability could not be confirmed; verify the destination before retrying."}
+        let state=if published {"The complete directory was published, but its final visible identity or durability could not be confirmed; verify the destination before retrying."}
             else {"No partial destination was published; the caller owns the private staging tree for cleanup."};
         (status,format!("MTP tree download stopped after {} files and {} folders in private staging. {state} {reason}",done.files,done.folders))
     })
