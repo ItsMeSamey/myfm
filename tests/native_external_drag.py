@@ -175,7 +175,7 @@ with fixture_dir() as tmp:
                         assert mount.name == "files" and mount.parent.parent == pathlib.Path(env["XDG_RUNTIME_DIR"]), records
                         assert os.path.ismount(mount), "streaming unexpectedly fell back to staging"
                         assert all(pathlib.Path(r["path"]).parent == mount for r in records)
-                        assert not list(pathlib.Path(env["TMPDIR"]).glob("myfm-drag-*")), "streaming staged files"
+                        assert not any(list(pathlib.Path(env[k]).glob("myfm-drag-*")) for k in ("TMPDIR","XDG_RUNTIME_DIR")), "streaming staged files"
                     else:
                         assert pathlib.Path(records[0]["path"]).parent.parent == pathlib.Path(env["TMPDIR"])
                     assert all(pathlib.Path(r["path"]).exists() for r in records), "lease released too early"

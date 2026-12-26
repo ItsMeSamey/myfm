@@ -998,6 +998,9 @@ fn staging(dest: &Path) -> Result<Stage, String> {
 fn staging_in(parent: &Path) -> Result<Stage, String> {
     let parent = parent.canonicalize().map_err(|e| e.to_string())?;
     let parent_handle=open_directory(&parent)?;
+    staging_in_pinned(parent,parent_handle)
+}
+fn staging_in_pinned(parent:PathBuf,parent_handle:File)->Result<Stage,String>{
     let mut pattern=CString::new(fd_path(&parent_handle).join(".myfm-extract-XXXXXX").as_os_str().as_bytes())
         .map_err(|_|"Invalid destination")?.into_bytes_with_nul();
     if unsafe{libc::mkdtemp(pattern.as_mut_ptr().cast())}.is_null(){return Err(io::Error::last_os_error().to_string());}
@@ -1287,8 +1290,41 @@ fn archive_copy_cancellation_distinguishes_publication_receipts(){
 /// Copy sibling virtual archive entries in one streaming pass. Only final
 /// destination-filesystem staging is used, not exported temporary copies.
 pub fn transfer_paste(dest: &Path, rows: &[String]) -> Result<(), String> {
+    transfer_group(dest,rows,None).map(|_| ())
+}
+// Fallback external drag exports are one group of siblings into a private
+// pre-pinned directory. The GUI advertises no local paths until this
+// entire group has returned a successful, bounded receipt.
+struct ExportBudget<'a>{bytes:u64,nodes:usize,root:&'a str}
+fn checked_export_parent(path:&Path,expected:&str)->Result<(PathBuf,File),String>{
+    let named=fs::symlink_metadata(path).map_err(|e|e.to_string())?;
+    let canonical=path.canonicalize().map_err(|e|e.to_string())?;
+    let fd=open_directory(&canonical)?;
+    let meta=fd.metadata().map_err(|e|e.to_string())?;
+    if !path.is_absolute()||!named.is_dir()||!same_inode(&named,&meta)||
+       meta.uid()!=unsafe{libc::geteuid()}||meta.mode()&0o077!=0||
+       format!("{}:{}",meta.dev(),meta.ino())!=expected{
+        return Err("Private archive export directory changed".into());
+    }
+    if fs::read_dir(fd_path(&fd)).map_err(|e|e.to_string())?.next().is_some(){
+        return Err("Private archive export directory is not empty".into());
+    }
+    Ok((canonical,fd))
+}
+fn add_export_nodes(nodes:&mut usize,amount:usize,limit:usize)->Result<(),String>{
+    *nodes=nodes.checked_add(amount).filter(|n|*n<=limit).ok_or("Archive export entry limit reached")?;
+    Ok(())
+}
+fn transfer_group(dest: &Path, rows: &[String],export:Option<ExportBudget<'_>>) -> Result<(u64,usize), String> {
     use serde_json::{Value, json};
-    let dest = dest.canonicalize().map_err(|e| e.to_string())?;
+    let (dest,export_parent)=if let Some(spec)=&export{
+        if rows.is_empty()||rows.len()>64||spec.nodes==0||
+           rows.iter().any(|row|row.len()>64*1024)||rows.iter().map(String::len).sum::<usize>()>512*1024{
+            return Err("Invalid archive export selection or entry limit".into());
+        }
+        let (dest,fd)=checked_export_parent(dest,spec.root)?;
+        (dest,Some(fd))
+    }else{(dest.canonicalize().map_err(|e|e.to_string())?,None)};
     if !dest.is_dir() || rows.is_empty() { return Err("Choose a local destination folder".into()); }
     struct Item { dir: bool, seen: bool, handle:Option<File> }
     let mut items: BTreeMap<String, Item> = BTreeMap::new();
@@ -1314,6 +1350,7 @@ pub fn transfer_paste(dest: &Path, rows: &[String]) -> Result<(), String> {
         } else { source = Some((loc, identity.to_owned())); }
         if items.contains_key(&name) { return Err("Duplicate archive clipboard entry".into()); }
         if dest.join(&name).symlink_metadata().is_ok() {
+            if export.is_some(){return Err(format!("{name}: Destination exists"));}
             errors.push(format!("{name}: Destination exists"));
         } else { items.insert(name, Item {dir, seen:false, handle:None}); }
     }
@@ -1328,12 +1365,25 @@ pub fn transfer_paste(dest: &Path, rows: &[String]) -> Result<(), String> {
         .try_clone().map_err(|e| e.to_string())?;
     check_transfer_source(&loc, &identity, &pinned)?;
     for nested in &loc.nested { reader = reader.nested(nested)?; }
-    let stage = staging(&dest.join(items.keys().next().unwrap()))?;
+    // For export, only the already verified private directory fd can
+    // create staging. A renamed/substituted display path cannot redirect
+    // the output to a different inode.
+    if export.is_some(){check_cancel()?;}
+    let stage = if let Some(parent)=export_parent{
+        let meta=parent.metadata().map_err(|e|e.to_string())?;
+        let current=fs::symlink_metadata(&dest).map_err(|e|e.to_string())?;
+        if !current.is_dir()||!same_inode(&current,&meta)||meta.uid()!=unsafe{libc::geteuid()}||
+           meta.mode()&0o077!=0||fs::read_dir(fd_path(&parent)).map_err(|e|e.to_string())?.next().is_some(){
+            return Err("Private archive export directory changed or is not empty".into());
+        }
+        staging_in_pinned(dest.clone(),parent)?
+    }else {staging(&dest.join(items.keys().next().unwrap()))?};
     let prefix = if loc.member.is_empty() { String::new() } else { format!("{}/", loc.member) };
     let mut explicit_dirs = HashSet::new();
     let mut parent_seen = false;
     let mut scratch = vec![0; BLOCK];
-    let mut remaining = MAX_EXTRACT_BYTES.min(available(&fd_path(&stage.1)));
+    let initial=export.as_ref().map_or(MAX_EXTRACT_BYTES,|spec|spec.bytes).min(available(&fd_path(&stage.1)));
+    let mut remaining=initial;
     let mut nodes = 0usize;
     while let Some(h) = reader.next()? {
         if h.regular && (h.path == loc.member || below(&loc.member, &h.path)) {
@@ -1351,6 +1401,10 @@ pub fn transfer_paste(dest: &Path, rows: &[String]) -> Result<(), String> {
             if !subpath.is_empty() || !h.regular || item.seen {
                 return Err(format!("{name}: duplicate archive member or file/directory conflict"));
             }
+            if let Some(spec)=&export{
+                add_export_nodes(&mut nodes,1,spec.nodes)?;
+                if h.size>remaining{return Err("Archive export size limit reached".into());}
+            }
             item.seen = true;
             let mut file=member_file(&stage.1,Path::new(name))?;
             remaining -= reader.copy(&mut file,&mut scratch,remaining.min(MAX_MEMBER_BYTES))?;
@@ -1358,12 +1412,20 @@ pub fn transfer_paste(dest: &Path, rows: &[String]) -> Result<(), String> {
         } else {
             if subpath.is_empty() && !h.dir { return Err(format!("{name}: archive directory changed type")); }
             if !item.seen {
+                if let Some(spec)=&export{add_export_nodes(&mut nodes,1,spec.nodes)?;}
                 item.handle=Some(new_dir(&stage.1,std::ffi::OsStr::new(name))?);
                 item.seen=true;
             }
             let root=item.handle.as_ref().ok_or("Missing staged archive directory")?;
-            nodes = nodes.checked_add(rest.split('/').count()).filter(|n| *n <= MAX_MEMBERS)
-                .ok_or("Archive clipboard entry limit reached")?;
+            if let Some(spec)=&export{
+                // Same conservative per-selected-directory bound as the
+                // legacy individual export, including implicit parents.
+                if !subpath.is_empty(){add_export_nodes(&mut nodes,subpath.split('/').count(),spec.nodes)?;}
+                if h.regular&&h.size>remaining{return Err("Archive export size limit reached".into());}
+            }else{
+                nodes = nodes.checked_add(rest.split('/').count()).filter(|n| *n <= MAX_MEMBERS)
+                    .ok_or("Archive clipboard entry limit reached")?;
+            }
             if h.dir {
                 directory_chain(root,Path::new(subpath))?;
                 if !explicit_dirs.insert(h.path) { return Err("Duplicate archive directory".into()); }
@@ -1379,33 +1441,59 @@ pub fn transfer_paste(dest: &Path, rows: &[String]) -> Result<(), String> {
     }
     reader.finish()?;
     check_transfer_source(&loc, &identity, &pinned)?;
+    if export.is_some()&&items.values().any(|item|!item.seen){
+        return Err("Archive export selection is missing".into());
+    }
     let total = items.len();
     let mut published=0usize;
     let mut publication_uncertain=false;
+    // Bounded (64 selections) export retains each exact publication fd
+    // until the final whole-group receipt, not just the last item.
+    let mut exported=Vec::new();
     for (i, (name, item)) in items.into_iter().enumerate() {
         if let Err(error)=check_cancel(){
             return Err(archive_transfer_cancel_error(published,publication_uncertain,error));
         }
+        if export.is_some(){check_transfer_source(&loc,&identity,&pinned)?;}
         let target = dest.join(&name);
         if !item.seen { errors.push(format!("{name}: Archive member not found")); }
         else {
             match stage.publish_entry(&stage.1,std::ffi::OsStr::new(&name),item.handle.ok_or("Missing staged archive item")?,&target) {
-                Err(e)=>{publication_uncertain=true;errors.push(format!("{name}: {e}"));}
+                Err(e)=>{
+                    if export.is_some(){return Err(format!("{name}: {e}"));}
+                    publication_uncertain=true;errors.push(format!("{name}: {e}"));
+                }
                 Ok(receipt)=>{
                     published+=1;
-                    println!("changed {}", json!({"path":target,"recursive":true}));
-                    if !item.dir {
-                        if let Some(id)=receipt.undo_identity(){
-                            println!("undo-copy {}", json!({"from":target,"identity":id}));
+                    if export.is_none(){
+                        println!("changed {}", json!({"path":target,"recursive":true}));
+                        if !item.dir {
+                            if let Some(id)=receipt.undo_identity(){
+                                println!("undo-copy {}", json!({"from":target,"identity":id}));
+                            }
                         }
-                    }
+                    }else{exported.push(receipt);}
                 }
             }
         }
-        println!("{} {}", i+1, total);
-        let _ = io::stdout().flush();
+        if export.is_none(){
+            println!("{} {}", i+1, total);
+            let _ = io::stdout().flush();
+        }
     }
-    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
+    if export.is_some(){
+        check_cancel()?;
+        if exported.len()!=total{return Err("Incomplete archive export publication".into());}
+        for receipt in &exported{receipt.verify()?;}
+        check_transfer_source(&loc,&identity,&pinned)?;
+    }
+    if errors.is_empty() { Ok((initial-remaining,nodes)) } else { Err(errors.join("\n")) }
+}
+pub fn export_group(dest:&Path,rows:&[String],bytes:u64,nodes:usize,root:&str)->Result<(),String>{
+    let (written,count)=transfer_group(dest,rows,Some(ExportBudget{
+        bytes:bytes.min(512*1024*1024),nodes:nodes.min(10_000),root}))?;
+    println!("{written} {count}");
+    Ok(())
 }
 
 // A drag only promises a local, read-only copy. Bound the entire group at the

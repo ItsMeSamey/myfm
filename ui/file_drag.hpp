@@ -4,10 +4,13 @@
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <functional>
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <utility>
 #include <sys/stat.h>
+#include <sys/vfs.h>
+#include <linux/magic.h>
 #include <sys/socket.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -215,7 +218,22 @@ protected:
 // paths. Keep accepted exports for asynchronous consumers without eviction
 // while in use. No periodic timer, permanent cache, or unbounded extraction.
 struct DragLease {
-    QTemporaryDir dir{QDir(QDir::tempPath()).filePath("myfm-drag-XXXXXX")};
+    // A private runtime tmpfs avoids SSD staging for the bounded formats
+    // which cannot stream. Fall back to the system temp directory only
+    // when a suitable runtime filesystem is unavailable.
+    static QString runtimeRam(){
+        const auto path=QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+        if(path.isEmpty()||!QDir::isAbsolutePath(path))return {};
+        const auto native=QFile::encodeName(path);
+        const int fd=::open(native.constData(),O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        if(fd<0)return {};
+        struct stat st{};struct statfs fs{};
+        const bool safe=::fstat(fd,&st)==0&&S_ISDIR(st.st_mode)&&st.st_uid==::geteuid()&&!(st.st_mode&077)&&
+                        ::fstatfs(fd,&fs)==0&&fs.f_type==TMPFS_MAGIC;
+        ::close(fd);return safe?path:QString();
+    }
+    QString ramRoot=runtimeRam();
+    QTemporaryDir dir{QDir(ramRoot.isEmpty()?QDir::tempPath():ramRoot).filePath("myfm-drag-XXXXXX")};
     QString core;
     int root=-1;
     bool cleanupAttempted=false;
@@ -226,6 +244,14 @@ struct DragLease {
         // mount. Hold the original inode and delegate all removal to core.
         dir.setAutoRemove(false);
         if(dir.isValid())root=::open(QFile::encodeName(dir.path()).constData(),O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    }
+    QString exportIdentity()const{
+        struct stat held{},named{};struct statfs fs{};
+        if(root<0||::fstat(root,&held)!=0||::lstat(QFile::encodeName(dir.path()).constData(),&named)!=0||
+           !S_ISDIR(named.st_mode)||named.st_uid!=::geteuid()||(named.st_mode&077)||
+           held.st_dev!=named.st_dev||held.st_ino!=named.st_ino||
+           (!ramRoot.isEmpty()&&(::fstatfs(root,&fs)!=0||fs.f_type!=TMPFS_MAGIC)))return {};
+        return QString("%1:%2").arg(qulonglong(held.st_dev)).arg(qulonglong(held.st_ino));
     }
     QStringList cleanupArgs() const {
         struct stat old{},now{};
@@ -290,7 +316,7 @@ public:
         for(const auto&lease:retained){used+=lease->used;nodes+=lease->nodes;}
         if(used>=quota||nodes>=nodeQuota)return {};
         auto lease=std::make_shared<DragLease>(core);
-        if(!lease->dir.isValid()||lease->root<0)return {};
+        if(!lease->dir.isValid()||lease->exportIdentity().isEmpty())return {};
         lease->budget=quota-used;lease->nodeBudget=nodeQuota-nodes;
         preparing=true;return lease;
     }
@@ -448,8 +474,8 @@ class ArchiveDragJob final : public QObject {
     QPointer<ArchiveStreamLease> stream;
     QByteArray payload;
     QProcess worker;
-    int next=0;
     bool cancelled=false,done=false;
+    QString destinationIdentity;
     std::function<bool()> stillHeld;
     std::function<Qt::DropAction(const QList<QUrl>&)> deliver;
     std::function<void(QString)> failed;
@@ -462,20 +488,22 @@ class ArchiveDragJob final : public QObject {
         if(lease)DragLeases::instance()->finish(std::move(lease),accepted);
         deleteLater();
     }
-    void runNext(){
+    void runGroup(){
         if(cancelled||!stillHeld||!stillHeld()){cancelled=true;finish();return;}
-        if(next==items.size()){finish();return;}
-        const auto&item=items.at(next);
-        const auto dest=lease->dir.filePath(item.name);
-        worker.start(core,{"archive-export",item.uri,dest,item.directory?"directory":"file",
-            QString::number(lease->budget-lease->used),QString::number(lease->nodeBudget-lease->nodes),item.identity});
+        destinationIdentity=lease->exportIdentity();
+        const auto rows=QJsonDocument::fromJson(payload).array();
+        if(destinationIdentity.isEmpty()||rows.size()!=items.size()){finish("Archive export selection or directory changed");return;}
+        QStringList args{"archive-export-group",lease->dir.path(),QString::number(lease->budget),
+            QString::number(lease->nodeBudget),destinationIdentity};
+        for(const auto&row:rows)args<<QString::fromUtf8(QJsonDocument(row.toObject()).toJson(QJsonDocument::Compact));
+        worker.start(core,args);
     }
     void fallback(){
         stream.clear();
         if(cancelled||!stillHeld||!stillHeld()){cancelled=true;finish();return;}
         lease=DragLeases::instance()->begin(core);
         if(!lease){finish("Archive drag storage is busy or full; use Extract for large transfers");return;}
-        runNext();
+        runGroup();
     }
 public:
     ArchiveDragJob(QString program,QList<ArchiveDragItem> exports,QByteArray metadata,
@@ -491,12 +519,27 @@ public:
             bool bytesOk=false,nodesOk=false;
             const auto bytes=output.value(0).toULongLong(&bytesOk);
             const auto nodes=output.value(1).toInt(&nodesOk);
-            if(output.size()!=2||!bytesOk||!nodesOk||nodes<=0||bytes>lease->budget-lease->used||nodes>lease->nodeBudget-lease->nodes){
+            if(!lease||output.size()!=2||!bytesOk||!nodesOk||nodes<=0||bytes>lease->budget||nodes>lease->nodeBudget||
+               lease->exportIdentity()!=destinationIdentity){
                 finish("Invalid archive export result");return;
             }
-            lease->used+=bytes;lease->nodes+=nodes;
-            urls.append(QUrl::fromLocalFile(lease->dir.filePath(items.at(next++).name)));
-            runNext();
+            // All paths must be real, exact-type exports below the pinned
+            // root. No partial selection is ever supplied to native DnD.
+            QSet<QString> expectedNames;
+            for(const auto&item:items){
+                const auto native=QFile::encodeName(item.name);struct stat st{};
+                if(item.name.isEmpty()||item.name=="."||item.name==".."||item.name.contains('/')||
+                   item.name.contains(QChar(0))||QFile::decodeName(native)!=item.name||
+                   ::fstatat(lease->root,native.constData(),&st,AT_SYMLINK_NOFOLLOW)!=0||st.st_uid!=::geteuid()||
+                   (item.directory?!S_ISDIR(st.st_mode):!S_ISREG(st.st_mode))){
+                    finish("Archive export changed before drag");return;
+                }
+                expectedNames.insert(item.name);urls.append(QUrl::fromLocalFile(lease->dir.filePath(item.name)));
+            }
+            const auto entries=QDir(lease->dir.path()).entryList(QDir::AllEntries|QDir::NoDotAndDotDot|QDir::Hidden|QDir::System);
+            const QSet<QString> actualNames(entries.cbegin(),entries.cend());
+            if(actualNames!=expectedNames||lease->exportIdentity()!=destinationIdentity){finish("Archive export directory changed before drag");return;}
+            lease->used=bytes;lease->nodes=nodes;finish();
         });
         connect(&worker,&QProcess::errorOccurred,this,[this](QProcess::ProcessError error){
             if(error==QProcess::FailedToStart)finish(worker.errorString());
@@ -512,6 +555,12 @@ public:
     }
     void start(){
         const auto owner=QPointer<ArchiveDragJob>(this);
+        // The optional native index explicitly rejects nested archives.
+        // Do not spawn a streaming helper or create an empty mount for a
+        // format already known to require bounded export.
+        if(std::any_of(items.cbegin(),items.cend(),[](const ArchiveDragItem&item){return item.uri.count(QStringLiteral("!/"))>1;})){
+            fallback();return;
+        }
         stream=ArchiveStreamLease::begin(core,payload,
             [owner](QString mount){if(!owner)return;for(const auto&item:owner->items)
                 owner->urls.append(QUrl::fromLocalFile(QDir(mount).filePath(item.name)));
@@ -522,7 +571,11 @@ public:
     void cancel(){
         if(done)return;
         cancelled=true;
-        if(worker.state()!=QProcess::NotRunning)worker.kill();
-        else finish();
+        if(worker.state()!=QProcess::NotRunning){
+            // Let libarchive unwind its staged tree on cooperative
+            // SIGTERM; a stuck private child is still bounded.
+            worker.terminate();
+            QTimer::singleShot(5000,this,[this]{if(cancelled&&worker.state()!=QProcess::NotRunning)worker.kill();});
+        }else finish();
     }
 };

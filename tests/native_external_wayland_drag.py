@@ -8,6 +8,8 @@ pointer/button/key events in the private compositor.
 """
 import json
 import hashlib
+import io
+import zipfile
 import os
 from pathlib import Path
 import re
@@ -97,6 +99,7 @@ app=install/"build/myfm"
 subprocess.run(["cp","--reflink=auto",gui,app],check=True)
 script=install/"target/release/myfm-core"
 script.write_text("#!/bin/sh\ncase \"$1\" in devices|mtp*) printf '[]\\n'; exit 0;; esac\n"
+                  "case \"$1\" in archive-export|archive-export-group|archive-vfs) if [ -n \"$MYFM_TEST_ARCHIVE_GROUP_AUDIT\" ]; then printf '%s\\n' \"$1\" >> \"$MYFM_TEST_ARCHIVE_GROUP_AUDIT\"; fi;; esac\n"
                   "case \"$1\" in batch|batch-task|batch-progress) if [ -n \"$MYFM_TEST_FAIL_BATCH\" ]; then "
                   "printf '%s\\n' \"$@\" > \"$MYFM_TEST_FAIL_BATCH\"; "
                   "echo synthetic-transfer-refusal >&2; exit 42; fi;; esac\n"
@@ -188,7 +191,7 @@ try:
         # "plain" is the normal user gesture. A source with a fixture-
         # selected row is first clicked on a proved blank point, making
         # the next actual press responsible for selecting the dragged file.
-        mod=None if action in ("plain","fm-plain") else 29 if action in ("copy","mixed") else 42
+        mod=None if action in ("plain","fm-plain","archive-nested") else 29 if action in ("copy","mixed") else 42
         before=stats()["drags"]
         def unchanged():
             actual={ident:tuple(w["rect"]) for ident,w in windows().items()}
@@ -251,10 +254,13 @@ try:
     points=root/"points"
     points.mkdir(mode=0o700)
     for outgoing in (True,False):
-        for action in (("copy","move","move-only","plain","fm-plain") if outgoing else ("copy","move","move-only","mixed","fail-copy","plain")):
+        for action in (("copy","move","move-only","plain","fm-plain","archive-nested") if outgoing else ("copy","move","move-only","mixed","fail-copy","plain")):
             tag=("out-" if outgoing else "in-")+action
             requested=set(filter(None,os.environ.get("MYFM_TEST_EXTERNAL_CASES","").split(",")))
             if requested and tag not in requested:continue
+            if action=="archive-nested" and (not raw_mode or tag not in requested):
+                print("SKIP out-archive-nested: explicit private RAM raw URI qualification",flush=True)
+                continue
             if raw_mode and action=="fm-plain":
                 print("SKIP RAW_URI out-fm-plain: two real Qt clients use the private document portal",flush=True)
                 continue
@@ -265,22 +271,42 @@ try:
             src.mkdir();dst.mkdir()
             name="external % 日本語.txt"
             origin=src/name;expected=dst/name
-            body=(tag+" synthetic exact bytes\n").encode();origin.write_bytes(body)
+            body=(tag+" synthetic exact bytes\n").encode()
+            archive_case=action=="archive-nested"
+            archive_names=["alpha %.txt","folder","second 日本語.txt"]
+            archive_audit=root/f"{tag}-archive-audit"
+            location=src if outgoing else dst
+            if archive_case:
+                assert subprocess.check_output(["stat","-f","-c","%T",runtime]).strip()==b"tmpfs","native archive fallback fixture requires private RAM runtime"
+                outer=src/"outer %!.zip";inner=io.BytesIO()
+                with zipfile.ZipFile(inner,"w",compression=zipfile.ZIP_DEFLATED) as z:
+                    z.writestr("deep/alpha %.txt",b"alpha")
+                    z.writestr("deep/folder/sub/child.txt",b"nested")
+                    z.writestr("deep/folder/empty/","")
+                    z.writestr("deep/second 日本語.txt",b"second")
+                with zipfile.ZipFile(outer,"w") as z:z.writestr("dir/inner !.zip",inner.getvalue())
+                original_archive=hashlib.sha256(outer.read_bytes()).hexdigest()
+                enc=lambda s:urllib.parse.quote(str(s),safe="")
+                location="archive:/"+enc(outer)+"!/"+enc("dir/inner !.zip")+"!/"+enc("deep")
+            else:origin.write_bytes(body)
             fmready=points/f"{tag}-fm.json";peerready=root/f"{tag}-peer.json";result=root/f"{tag}-result.json"
             recover=tag=="in-move" and not raw_mode
             ordinary=action in ("plain","fm-plain")
             fm_peer=action=="fm-plain"
             caseenv=dict(clientenv)
-            if recover or ordinary or (raw_mode and action=="mixed"):
+            if recover or ordinary or archive_case or (raw_mode and action=="mixed"):
                 # Capture both actual wire clients even in a full matrix,
                 # but no trace for unrelated cases or helper processes.
                 caseenv["WAYLAND_DEBUG"]="client"
             plan={"ready":str(fmready),"kind":("blank" if ordinary else "source") if outgoing else ("blank-transit" if recover else "blank"),
-                  "names":[name] if outgoing else [],"tag":f"MYFM_{tag}"}
+                  "names":archive_names if archive_case else [name] if outgoing else [],"tag":f"MYFM_{tag}"}
             fmenv=dict(caseenv,MYFM_PRIVATE_DND_PLAN=json.dumps(plan))
             failure=root/f"{tag}-failed-batch"
             if action=="fail-copy":fmenv["MYFM_TEST_FAIL_BATCH"]=str(failure)
-            fmproc,fmid=new_client([app,src if outgoing else dst,"--dnd-points-test"],
+            if archive_case:
+                fmenv["MYFM_TEST_ARCHIVE_GROUP_AUDIT"]=str(archive_audit)
+                fmenv["MYFM_TEST_DISABLE_STREAM_DRAG"]="1"
+            fmproc,fmid=new_client([app,location,"--dnd-points-test"],
                 fmenv,f"{tag}-fm",fmready)
             value=dst if outgoing else origin
             if raw_mode and not outgoing:
@@ -294,7 +320,7 @@ try:
                     dict(caseenv,MYFM_PRIVATE_DND_PLAN=json.dumps({"ready":str(peerready),"kind":"blank",
                         "names":[],"tag":f"EXTERNAL_{tag}"})),f"{tag}-external",peerready)
             else:
-                peer_action="copy" if ordinary else "move" if action=="fail-copy" else action
+                peer_action="copy" if ordinary or archive_case else "move" if action=="fail-copy" else action
                 extproc,extid=new_client([peer,root,peerready,result,value,
                     f"EXTERNAL_{tag}","receive" if outgoing else "send",peer_action],caseenv,f"{tag}-external",peerready)
             source_id,target_id=(fmid,extid) if outgoing else (extid,fmid)
@@ -318,6 +344,30 @@ try:
                 wait(lambda:fmid not in windows() and extid not in windows(),"previous windows removed")
                 continue
             r=wait(lambda:readjson(result),f"{tag} external actual drop/drag-exec")
+            if archive_case:
+                assert r["action"]==1 and r["has-uris"] and r["offered"]==1,r
+                raw=Path(str(result)+".uris").read_bytes().decode("ascii")
+                uris=[line for line in raw.splitlines() if line and not line.startswith("#")]
+                paths=[]
+                for uri in uris:
+                    parsed=urllib.parse.urlsplit(uri)
+                    assert parsed.scheme=="file" and not parsed.netloc and not parsed.query and not parsed.fragment,uri
+                    paths.append(Path(urllib.parse.unquote(parsed.path)))
+                assert len(paths)==3 and {x.name for x in paths}==set(archive_names),paths
+                export=paths[0].parent
+                assert export.parent==runtime and export.name.startswith("myfm-drag-") and all(x.parent==export for x in paths),paths
+                assert set(x.name for x in export.iterdir())==set(archive_names)
+                assert (export/"alpha %.txt").read_bytes()==b"alpha"
+                assert (export/"folder/sub/child.txt").read_bytes()==b"nested"
+                assert (export/"folder/empty").is_dir() and not list((export/"folder/empty").iterdir())
+                assert (export/"second 日本語.txt").read_bytes()==b"second"
+                assert hashlib.sha256(outer.read_bytes()).hexdigest()==original_archive
+                assert archive_audit.read_text()=="archive-export-group\n",archive_audit.read_text()
+                finished_wire(root/f"{tag}-fm.log",root/f"{tag}-external.log","1",target_finishes=True)
+                print("NATIVE_WAYLAND_RAW_ARCHIVE_GROUP_PASS one grouped native worker, exact nested file/folder bytes, real private RAM URIs, original retained",flush=True)
+                stop(extproc);stop(fmproc)
+                wait(lambda:fmid not in windows() and extid not in windows(),"previous windows removed")
+                continue
             # External transfers are deliberately copy-only at an async
             # boundary. Shift must not misreport success as Move, which
             # could cause an unrelated source app to delete its only copy.
