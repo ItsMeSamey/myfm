@@ -425,7 +425,16 @@ os.execv(real,[real,*a])
                     assert {(e["op"],e["object"],e["result"]) for e in gets}=={("get",41,"ok"),("get-tree",60,"ok")} and len(gets)==2,rows
                 else:assert not gets,rows
                 assert not any(e.get("op") in ("delete","delete-tree","put","put-tree","unexpected-stateless") for e in rows),rows
-                assert not list(target.glob(".myfm-mtp-*"))
+                # TreeStage::cleanup dispatches an identity-checked
+                # detached native delete helper. The terminal task and
+                # unpin receipts can precede its actual empty-stage
+                # retirement; require that retirement while both live
+                # clients still own the operation, not after teardown.
+                def stages_retired():
+                    assert a[0].poll() is None and b[0].poll() is None
+                    return not any(target.glob(".myfm-mtp-*"))
+                wait(stages_retired,"exact private MTP staging retirement")
+                print("NATIVE_MTP_STAGE_RETIREMENT",name,"PASS live clients",flush=True)
                 d.stop(a,b)
             elif name=="mtp-in":
                 src.rename(local/"upload-a.txt");src=local/"upload-a.txt"
