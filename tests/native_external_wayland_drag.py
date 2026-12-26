@@ -73,6 +73,21 @@ def readjson(path):
     try:return json.loads(path.read_text())
     except (OSError,ValueError):return None
 
+def finished_wire(source_path,target_path,source_actions,target_finishes=False):
+    # The peer can publish exact bytes inside its drop callback before
+    # Qt's native finish request/response has reached the client logs.
+    # Keep the real protocol receipt, but wait boundedly for its delivery.
+    def complete():
+        source=source_path.read_text(errors="replace")
+        target=target_path.read_text(errors="replace")
+        if (re.search(r"wl_data_source[#@]\d+\.set_actions\("+source_actions+r"\)",source)
+                and ".dnd_finished()" in source
+                and re.search(r"wl_data_device[#@]\d+\.drop\(\)",target)
+                and (not target_finishes or re.search(r"wl_data_offer[#@]\d+\.finish\(\)",target))):
+            return True
+        return False
+    wait(complete,"ordinary actual native drop/finish protocol receipt",4)
+
 # No actual device discovery or mutations. Only local file operations inside
 # the writeable test tree; outer bwrap binds everything else read-only.
 install=root/"install"
@@ -297,12 +312,7 @@ try:
             if fm_peer:
                 wait(lambda:expected.is_file() and expected.read_bytes()==body,"second MyFM exact copy",20)
                 assert origin.read_bytes()==body,"ordinary Copy removed or altered source"
-                source=(root/f"{tag}-fm.log").read_text(errors="replace")
-                target=(root/f"{tag}-external.log").read_text(errors="replace")
-                assert re.search(r"wl_data_source[#@]\d+\.set_actions\(1\)",source),source
-                assert ".dnd_finished()" in source,source
-                assert re.search(r"wl_data_device[#@]\d+\.drop\(\)",target),target
-                assert re.search(r"wl_data_offer[#@]\d+\.finish\(\)",target),target
+                finished_wire(root/f"{tag}-fm.log",root/f"{tag}-external.log","1",target_finishes=True)
                 print("NATIVE_WAYLAND_EXTERNAL QT_PORTAL out-fm-plain PASS unmodified click-to-drag, second MyFM exact copy",flush=True)
                 stop(extproc);stop(fmproc)
                 wait(lambda:fmid not in windows() and extid not in windows(),"previous windows removed")
@@ -380,11 +390,7 @@ try:
             if ordinary:
                 source_tag=f"{tag}-fm" if outgoing else f"{tag}-external"
                 target_tag=f"{tag}-external" if outgoing else f"{tag}-fm"
-                source=(root/f"{source_tag}.log").read_text(errors="replace")
-                target=(root/f"{target_tag}.log").read_text(errors="replace")
-                assert re.search(r"wl_data_source[#@]\d+\.set_actions\([13]\)",source),source
-                assert ".dnd_finished()" in source,source
-                assert re.search(r"wl_data_device[#@]\d+\.drop\(\)",target),target
+                finished_wire(root/f"{source_tag}.log",root/f"{target_tag}.log","1" if outgoing else "3",target_finishes=True)
             print(f"NATIVE_WAYLAND_EXTERNAL {mode_label} {tag} PASS truthful action, source retained, {outcome}",flush=True)
             stop(extproc);stop(fmproc)
             wait(lambda:fmid not in windows() and extid not in windows(),"previous windows removed")
