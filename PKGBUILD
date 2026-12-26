@@ -117,5 +117,12 @@ package(){
  # Same source notices cover the shared disk-usage implementation without
  # pulling the standalone TUI executable or its dependencies into MyFM.
  install -Dm644 packaging/ldu-notices/LICENSE-LDU "$pkgdir/usr/share/licenses/$pkgname/LICENSE-LDU"
- bash packaging/install-rust-notice.sh "$pkgdir/usr/share/licenses/$pkgname"
+ bash packaging/install-rust-notice.sh "$pkgdir/usr/share/licenses/$pkgname" || return 1
+ # A reused, exact older UI static library may carry a different Rust
+ # standard-library notice. Fresh builds use only the current compiler notice.
+ if [[ -n "${MYFM_REUSED_UI_NOTICE:-}" ]];then
+  [[ -f "$MYFM_REUSED_UI_NOTICE" && ! -L "$MYFM_REUSED_UI_NOTICE" && $(stat -c %s "$MYFM_REUSED_UI_NOTICE") == 1172 ]] || return 1
+  printf '%s  %s\n' f55e6d106c501e0e18b3653a22f33cfcd3fa3afaafcb3988017ab8b697bdf43e target/release/libmyfm_ui.a 8433d35adc83e79d0ed72c853f28d814f66588970faa5fa65da3161667075a42 "$MYFM_REUSED_UI_NOTICE" | sha256sum --strict -c - || return 1
+  install -Dm644 "$MYFM_REUSED_UI_NOTICE" "$pkgdir/usr/share/licenses/$pkgname/RUST-STDLIB-REUSED-UI-COPYRIGHT.html.gz" || return 1
+ fi
 }
