@@ -12,6 +12,8 @@ import tempfile
 
 MIB = 1024 * 1024
 MODULE = Path("native/applications/myfm")
+SHARED = frozenset((Path("qt/include/smallthingz/icon_theme.hpp"),
+                    Path("qt/include/smallthingz/LICENSE-myted")))
 
 
 def require(ok, message):
@@ -36,7 +38,7 @@ def read_lock(lock):
 
 def snapshot(data, commit):
     # Validate the entire exact archive, including global names/types and
-    # expanded metadata bounds. Materialize only MyFM's canonical module;
+    # expanded metadata bounds. Materialize only MyFM's canonical module and exact shared dependencies;
     # unrelated app/Kotlin source must not become duplicated cache files.
     with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz:
         raw = bounded(gz, 64 * MIB)
@@ -62,7 +64,7 @@ def snapshot(data, commit):
                     and item.sparse is None and 0 <= item.size <= 16 * MIB,
                     "expected regular UI file")
             all_files.add(rel)
-            if rel.is_relative_to(MODULE):
+            if rel.is_relative_to(MODULE) or rel in SHARED:
                 content = tar.extractfile(item).read()
                 require(len(content) == item.size, "truncated UI module file")
                 files[rel] = content
@@ -71,6 +73,7 @@ def snapshot(data, commit):
     require(all(MODULE / name in files for name in
                 ("LICENSE", "main.cpp", "myfm.pri", "chrome_metrics.hpp")),
             "incomplete MyFM UI module")
+    require(SHARED.issubset(files), "incomplete MyFM shared UI dependencies")
     return files
 
 

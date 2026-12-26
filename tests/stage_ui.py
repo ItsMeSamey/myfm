@@ -21,6 +21,8 @@ FILES = {
     MODULE + "myfm.pri": b"fixture qmake",
     MODULE + "chrome_metrics.hpp": b"fixture metrics",
     MODULE + "tests/a.cpp": b"fixture test",
+    "qt/include/smallthingz/icon_theme.hpp": b"fixture shared resolver",
+    "qt/include/smallthingz/LICENSE-myted": b"fixture shared license",
 }
 
 
@@ -81,12 +83,13 @@ def pkg_lock(directory):
 with tempfile.TemporaryDirectory(prefix="myfm-stage-ui-") as tmp:
     private = Path(tmp)
     cache = private / "cache"
-    a, b, c = "a" * 40, "b" * 40, "c" * 40
+    a, b, c, d = "a" * 40, "b" * 40, "c" * 40, "d" * 40
     # Full verified archive includes unrelated app code but only the
     # canonical selected module can be materialized.
     lock, path, digest = install_inputs(private, a, archive(a, {
         **FILES, "native/applications/other/other.cpp": b"other A",
         "kotlin/ui/View.kt": b"kotlin A",
+        "qt/include/smallthingz/unrelated.hpp": b"unrelated A",
     }))
     assert stage_ui.read_lock(lock) == (a, digest)
     shell = pkg_lock(private)
@@ -101,6 +104,7 @@ with tempfile.TemporaryDirectory(prefix="myfm-stage-ui-") as tmp:
     lock, second, second_digest = install_inputs(private, b, archive(b, {
         **FILES, "native/applications/other/other.cpp": b"other B",
         "kotlin/ui/View.kt": b"kotlin B",
+        "qt/include/smallthingz/unrelated.hpp": b"unrelated B",
     }))
     assert second_digest != digest
     assert stage_ui.stage(lock, second, cache) == root
@@ -114,6 +118,17 @@ with tempfile.TemporaryDirectory(prefix="myfm-stage-ui-") as tmp:
     assert changed_root != root and (changed_root / (MODULE + "main.cpp")).read_bytes() == b"changed frontend"
     assert (root / (MODULE + "main.cpp")).read_bytes() == FILES[MODULE + "main.cpp"]
     assert set(cache.iterdir()) == {root, changed_root}
+    shared_changed = dict(FILES)
+    header = "qt/include/smallthingz/icon_theme.hpp"
+    shared_changed[header] = b"changed shared resolver"
+    lock, fourth, _ = install_inputs(private, d, archive(d, shared_changed))
+    shared_root = stage_ui.stage(lock, fourth, cache)
+    assert shared_root not in (root, changed_root)
+    assert (shared_root / header).read_bytes() == shared_changed[header]
+    assert (root / header).read_bytes() == FILES[header]
+    assert set(cache.iterdir()) == {root, changed_root, shared_root}
+    print("MYFM_STAGE_SHARED_INPUT_DIGEST_PASS", flush=True)
+    lock, third, _ = install_inputs(private, c, archive(c, changed))
     (changed_root / (MODULE + "main.cpp")).write_bytes(b"bad cache")
     altered = fingerprint(cache)
     rejects(lambda: stage_ui.stage(lock, third, cache))
@@ -160,4 +175,10 @@ with tempfile.TemporaryDirectory(prefix="myfm-stage-ui-") as tmp:
     lock, bad_path, _ = install_inputs(private, b, archive(b, incomplete))
     rejects(lambda: stage_ui.stage(lock, bad_path, cache))
     assert fingerprint(cache) == altered
+    for required in ("qt/include/smallthingz/icon_theme.hpp", "qt/include/smallthingz/LICENSE-myted"):
+        incomplete = dict(FILES)
+        del incomplete[required]
+        lock, bad_path, _ = install_inputs(private, b, archive(b, incomplete))
+        rejects(lambda: stage_ui.stage(lock, bad_path, cache))
+        assert fingerprint(cache) == altered
     print("MYFM_STAGE_GLOBAL_ARCHIVE_PATH_AND_TYPE_VALIDATION_PASS", flush=True)
