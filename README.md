@@ -9,9 +9,26 @@ Features include asynchronous directory loading, MIME-aware Breeze icons, thumbn
 Requires a Rust toolchain, Qt 6 Widgets/Concurrent, `qmake6`, a C/C++ compiler, `libmtp` and `libarchive`. Standard integrations use `udisksctl`, `gio`, coreutils and `bsdtar`; FFmpeg and pdftoppm are optional for media thumbnails. The Rust dependency cache must be populated because `build.sh` builds offline.
 
 ```sh
+# Use Python 3.9+ and the immutable source archive specified by ui.lock.
+pin=$(python3 scripts/stage_ui.py --print-lock)
+commit=${pin%% *}
+digest=${pin#* }
+archive="smallthingz-ui-$commit.tar.gz"
+if [[ ! -f "$archive" ]]; then
+  curl --disable --proto '=https' --proto-redir '=https' --fail --location \
+    --connect-timeout 10 --max-time 120 --max-filesize 33554432 \
+    "https://codeload.github.com/SmallThingz/ui/tar.gz/$commit" -o "$archive"
+fi
+printf '%s  %s\n' "$digest" "$archive" | sha256sum --check -
 ./build.sh
 ./build/myfm
 ```
+
+For an offline build, use the exact archive path via `SMALLTHINGZ_UI_ARCHIVE`.
+Only the canonical MyFM module is staged after full archive validation.
+The cache and qmake object directory are keyed by module content, so
+unrelated shared-repository changes do not rewrite or rebuild identical
+MyFM frontend source. No checked-in duplicate or fallback UI is kept.
 
 `target/release/myfm-core` is the Rust worker used by the Qt executable.
 

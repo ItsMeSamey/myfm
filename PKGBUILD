@@ -2,21 +2,44 @@
 pkgname=itsmesamey.myfm
 conflicts=('myfm')
 pkgver=0.1.0
-pkgrel=54
+pkgrel=55
 pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
 license=('MIT')
 depends=('qt6-base' 'qt6-svg' 'libmtp' 'libarchive' 'glibc' 'libgcc' 'libstdc++' 'coreutils' 'util-linux' 'glib2' 'xdg-utils' 'udisks2' 'systemd' 'xz' 'gzip' 'bzip2' 'zstd' 'hicolor-icon-theme')
 makedepends=('rust' 'gcc' 'make' 'binutils' 'pkgconf')
-checkdepends=('python')
+makedepends+=(python)
 optdepends=('breeze-icons: KDE Breeze MIME and folder icons' 'ffmpeg: video thumbnails' 'poppler: PDF thumbnails' 'itsmesamey.myterm: default terminal integration' 'polkit: optional native administrator deletion authorization' 'fuse3: optional archive drag streaming; must also be available when building')
 options=('!debug' '!lto')
-source=()
-sha256sums=()
-build(){ cd "$startdir"; cargo build --locked --offline --release -p myfm-core -p myfm-ui; mkdir -p build; cd build; qmake6 ../myfm.pro; make; }
+# Read exactly two validated data lines. Never source/evaluate ui.lock.
+_ui_lock="${startdir:-$PWD}/ui.lock"
+[[ -f "$_ui_lock" && ! -L "$_ui_lock" && $(stat -c %s "$_ui_lock") == 128 ]] || return 1
+mapfile -t _ui_lock_lines < "$_ui_lock" || return 1
+[[ ${#_ui_lock_lines[@]} == 2 && ${_ui_lock_lines[0]} =~ ^_ui_commit=([a-f0-9]{40})$ ]] || return 1
+_ui_commit="${BASH_REMATCH[1]}"
+[[ ${_ui_lock_lines[1]} =~ ^_ui_sha256=([a-f0-9]{64})$ ]] || return 1
+_ui_sha256="${BASH_REMATCH[1]}"
+printf '_ui_commit=%s\n_ui_sha256=%s\n' "$_ui_commit" "$_ui_sha256" | cmp -s - "$_ui_lock" || return 1
+unset _ui_lock _ui_lock_lines
+_ui_archive="smallthingz-ui-$_ui_commit.tar.gz"
+source=("$_ui_archive::https://codeload.github.com/SmallThingz/ui/tar.gz/$_ui_commit")
+sha256sums=("$_ui_sha256")
+noextract=("$_ui_archive")
+_stage_myfm_ui(){
+ SMALLTHINGZ_UI=$(python3 scripts/stage_ui.py --archive "$srcdir/$_ui_archive" --cache "$srcdir/ui-cache") || return 1
+ export SMALLTHINGZ_UI
+}
+build(){
+ cd "$startdir" || return 1
+ _stage_myfm_ui || return 1
+ cargo build --locked --offline --release -p myfm-core -p myfm-ui; mkdir -p build; cd build; qmake6 ../myfm.pro; make; }
 check(){
- cd "$startdir"; mkdir -p .tmp
+ cd "$startdir" || return 1
+ _stage_myfm_ui || return 1
+ local frontend="$SMALLTHINGZ_UI/native/applications/myfm"
+ mkdir -p .tmp
+ python3 -B tests/stage_ui.py
  cargo test --locked --offline -p myfm-core -p myfm-ui -p myfm-usage
  local sandbox; sandbox=$(mktemp -d "$startdir/.tmp/pkg-test.XXXXXX")
  # Never inherit host Wayland/GTK theme plugins in the offscreen checks.
@@ -27,8 +50,10 @@ check(){
  python tests/unknown_copy_progress.py "$startdir/target/release/myfm-core"
  python tests/controlled_regular_copy.py "$startdir/target/release/myfm-core"
  TMPDIR="$sandbox" python tests/controlled_directory.py "$startdir/target/release/myfm-core"
- c++ -std=c++20 -fPIC tests/task_panel.cpp -o "$sandbox/task_panel" $(pkg-config --cflags --libs Qt6Widgets Qt6DBus)
+ c++ -std=c++20 -fPIC "$frontend/tests/task_panel.cpp" -o "$sandbox/task_panel" $(pkg-config --cflags --libs Qt6Widgets Qt6DBus)
  "$sandbox/task_panel"
+ c++ -std=c++20 -fPIC "$frontend/tests/drag_lease_retirement.cpp" -o "$sandbox/drag-lease-retirement" $(pkg-config --cflags --libs Qt6Widgets Qt6Concurrent Qt6Network)
+ TMPDIR="$sandbox" python3 -B tests/drag_lease_retirement.py "$startdir/target/release/myfm-core" "$sandbox/drag-lease-retirement"
  c++ -std=c++20 -fPIC tests/no_external_picker.cpp -o "$sandbox/no_external_picker" $(pkg-config --cflags --libs Qt6Core gio-2.0)
  "$sandbox/no_external_picker"
  # Bounded cooperative-copy receipt policy, with explicit opt-in to native
@@ -49,7 +74,7 @@ check(){
  fi
  # Current-directory thumbnail receipt/event fencing and exact empty
  # stage parent/leaf cleanup, both using only private synthetic files.
- c++ -std=c++20 -fPIC tests/thumbnail_invalidation.cpp -o "$sandbox/thumbnail-invalidation" $(pkg-config --cflags --libs Qt6Core)
+ c++ -std=c++20 -fPIC "$frontend/tests/thumbnail_invalidation.cpp" -o "$sandbox/thumbnail-invalidation" $(pkg-config --cflags --libs Qt6Core)
  c++ -std=c++20 -fPIC tests/mtp_stage_cleanup.cpp -o "$sandbox/mtp-stage-cleanup" $(pkg-config --cflags --libs Qt6Core)
  TMPDIR="$sandbox" "$sandbox/thumbnail-invalidation"
  TMPDIR="$sandbox" "$sandbox/mtp-stage-cleanup"

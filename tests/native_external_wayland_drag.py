@@ -43,6 +43,9 @@ env=dict(os.environ,HOME=str(root/"home"),XDG_RUNTIME_DIR=str(runtime),
 for key in ("DISPLAY","WAYLAND_DISPLAY","WAYLAND_SOCKET","QT_QPA_PLATFORMTHEME","QT_STYLE_OVERRIDE","XAUTHORITY","WAYLAND_DEBUG"):
     env.pop(key,None)
 raw_mode=os.environ.get("MYFM_TEST_RAW_URI_PEER")=="1"
+archive_late_open=os.environ.get("MYFM_TEST_ARCHIVE_LATE_OPEN")=="1"
+if archive_late_open:
+    assert raw_mode and os.environ.get("MYFM_TEST_EXTERNAL_CASES")=="out-archive-nested"
 trace_in_move=os.environ.get("MYFM_TEST_TRACE_IN_MOVE")=="1"
 if trace_in_move:
     assert not raw_mode and (not os.environ.get("MYFM_TEST_EXTERNAL_CASES") or "in-move" in os.environ["MYFM_TEST_EXTERNAL_CASES"].split(","))
@@ -100,6 +103,9 @@ subprocess.run(["cp","--reflink=auto",gui,app],check=True)
 script=install/"target/release/myfm-core"
 script.write_text("#!/bin/sh\ncase \"$1\" in devices|mtp*) printf '[]\\n'; exit 0;; esac\n"
                   "case \"$1\" in archive-export|archive-export-group|archive-vfs) if [ -n \"$MYFM_TEST_ARCHIVE_GROUP_AUDIT\" ]; then printf '%s\\n' \"$1\" >> \"$MYFM_TEST_ARCHIVE_GROUP_AUDIT\"; fi;; esac\n"
+                  "case \"$1\" in archive-retire-leases) if [ -n \"$MYFM_TEST_ARCHIVE_RETIRE_AUDIT\" ]; then "
+                  "printf '%s\\n' \"$1\" >> \"$MYFM_TEST_ARCHIVE_RETIRE_AUDIT\"; "
+                  "exec "+shlex.quote(str(core))+" \"$@\" >> \"$MYFM_TEST_ARCHIVE_RETIRE_AUDIT\" 2>&1; fi;; esac\n"
                   "case \"$1\" in batch|batch-task|batch-progress) if [ -n \"$MYFM_TEST_FAIL_BATCH\" ]; then "
                   "printf '%s\\n' \"$@\" > \"$MYFM_TEST_FAIL_BATCH\"; "
                   "echo synthetic-transfer-refusal >&2; exit 42; fi;; esac\n"
@@ -275,6 +281,7 @@ try:
             archive_case=action=="archive-nested"
             archive_names=["alpha %.txt","folder","second 日本語.txt"]
             archive_audit=root/f"{tag}-archive-audit"
+            retirement_audit=root/f"{tag}-archive-retire-audit"
             location=src if outgoing else dst
             if archive_case:
                 assert subprocess.check_output(["stat","-f","-c","%T",runtime]).strip()==b"tmpfs","native archive fallback fixture requires private RAM runtime"
@@ -306,6 +313,8 @@ try:
             if archive_case:
                 fmenv["MYFM_TEST_ARCHIVE_GROUP_AUDIT"]=str(archive_audit)
                 fmenv["MYFM_TEST_DISABLE_STREAM_DRAG"]="1"
+                if archive_late_open:
+                    fmenv["MYFM_TEST_ARCHIVE_RETIRE_AUDIT"]=str(retirement_audit)
             fmproc,fmid=new_client([app,location,"--dnd-points-test"],
                 fmenv,f"{tag}-fm",fmready)
             value=dst if outgoing else origin
@@ -356,6 +365,19 @@ try:
                 assert len(paths)==3 and {x.name for x in paths}==set(archive_names),paths
                 export=paths[0].parent
                 assert export.parent==runtime and export.name.startswith("myfm-drag-") and all(x.parent==export for x in paths),paths
+                if archive_late_open:
+                    # The real raw drop already finished. Let the actual WM
+                    # send xdg_toplevel.close; wait for clean process exit,
+                    # never signal the GUI or touch an unrelated process.
+                    # Do not read any URI content before source retirement.
+                    finished_wire(root/f"{tag}-fm.log",root/f"{tag}-external.log","1",target_finishes=True)
+                    ipc("close",id=fmid)
+                    wait(lambda:fmproc.poll() is not None,"source graceful close",10)
+                    assert fmproc.returncode==0,fmproc.returncode
+                    wait(lambda:fmid not in windows(),"source window removed")
+                    wait(lambda:retirement_audit.is_file() and
+                         retirement_audit.read_text()=="archive-retire-leases\nARCHIVE_RETIRE_ADMITTED 1\n",
+                         "real core admitted retained archive export after source exit",8)
                 assert set(x.name for x in export.iterdir())==set(archive_names)
                 assert (export/"alpha %.txt").read_bytes()==b"alpha"
                 assert (export/"folder/sub/child.txt").read_bytes()==b"nested"
@@ -365,6 +387,13 @@ try:
                 assert archive_audit.read_text()=="archive-export-group\n",archive_audit.read_text()
                 finished_wire(root/f"{tag}-fm.log",root/f"{tag}-external.log","1",target_finishes=True)
                 print("NATIVE_WAYLAND_RAW_ARCHIVE_GROUP_PASS one grouped native worker, exact nested file/folder bytes, real private RAM URIs, original retained",flush=True)
+                if archive_late_open:
+                    print("NATIVE_WAYLAND_RAW_ARCHIVE_SOURCE_EXIT_LATE_OPEN_PASS graceful source close, real core admission, exact URI bytes first read after exit",flush=True)
+                # The accepted production lease retains its real 30-minute
+                # deadline; the outer private PID namespace retires its
+                # synthetic cleanup helper. Expiry is covered by the
+                # independent short-deadline owner fixture, not accelerated
+                # in the actual application.
                 stop(extproc);stop(fmproc)
                 wait(lambda:fmid not in windows() and extid not in windows(),"previous windows removed")
                 continue

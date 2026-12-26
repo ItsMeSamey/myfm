@@ -1,6 +1,7 @@
 mod access;
 mod properties;
 mod archive;
+mod archive_retire;
 mod rename;
 mod search;
 mod fuzzy;
@@ -802,6 +803,10 @@ fn main() -> ExitCode {
             "archive-extract" => {archive::cancellation();archive::extract(arg(2)?,Path::new(arg(3)?))},
             "archive-extract-here" => {archive::cancellation();let mode=arg(4)?;if mode!="keep"&&mode!="trash"{return Err("Invalid extraction mode".into());}archive::extract_here(arg(2)?,Path::new(arg(3)?),mode=="trash",a.get(5).map(String::as_str))},
             "archive-export" => {archive::cancellation();archive::export(arg(2)?,Path::new(arg(3)?),arg(4)?,arg(5)?.parse().map_err(|_| "Invalid archive export byte budget")?,arg(6)?.parse().map_err(|_| "Invalid archive export entry budget")?,arg(7)?)},
+            "archive-retire-leases" => {
+                if a.len() != 3 {return Err("Invalid archive retirement arguments".into());}
+                archive_retire::run(arg(2)?)
+            }
             "archive-export-group" => {
                 archive::cancellation();
                 let root=arg(5)?;

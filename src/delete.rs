@@ -5,6 +5,7 @@ use std::{
     fs,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
+    time::Instant,
 };
 fn mount_path(field: &[u8]) -> PathBuf {
     let mut bytes = Vec::with_capacity(field.len());
@@ -114,6 +115,45 @@ fn verify_current(
     }
     Ok(())
 }
+// Controlled copy-stage cleanup has a finite deadline. Delayed archive
+// exports additionally cap descendants at the original export quota.
+// Ordinary explicit deletion retains its existing unbounded policy. A
+// syscall itself can block; check deadlines between checked operations,
+// never claim the recursive walk is atomic.
+enum CleanupLimit {
+    CopyStage,
+    Archive { remaining: usize },
+}
+struct CleanupBudget {
+    limit: CleanupLimit,
+    deadline: Instant,
+}
+impl CleanupBudget {
+    fn check(&self) -> Result<(), String> {
+        if Instant::now() >= self.deadline {
+            return Err(match &self.limit {
+                CleanupLimit::CopyStage => "Private copy-stage cleanup deadline reached",
+                CleanupLimit::Archive { .. } => "Archive export cleanup deadline exceeded; residual preserved",
+            }.into());
+        }
+        Ok(())
+    }
+    fn visit(&mut self, depth: usize) -> Result<(), String> {
+        self.check()?;
+        // The private archive root itself is not an exported node.
+        if depth > 0 {
+            if let CleanupLimit::Archive { remaining } = &mut self.limit {
+                *remaining = remaining.checked_sub(1)
+                    .ok_or("Archive export cleanup entry quota exceeded; residual preserved")?;
+            }
+        }
+        Ok(())
+    }
+}
+fn check_budget(budget:Option<&CleanupBudget>)->Result<(),String>{
+    if let Some(budget)=budget{budget.check()?;}
+    Ok(())
+}
 // Return the kernel unlink result separately from identity/admission
 // failures. Only a genuine ENOTEMPTY/EEXIST may enter recursive traversal.
 fn unlink_current(
@@ -121,9 +161,12 @@ fn unlink_current(
     name: &OsStr,
     expected: &fs::Metadata,
     exact: bool,
+    budget:Option<&CleanupBudget>,
 ) -> Result<std::io::Result<()>, String> {
     use std::os::fd::AsRawFd;
+    check_budget(budget)?;
     verify_current(parent, name, expected, exact)?;
+    check_budget(budget)?;
     let name = std::ffi::CString::new(name.as_bytes()).map_err(|e| e.to_string())?;
     let flags = if expected.is_dir() { libc::AT_REMOVEDIR } else { 0 };
     Ok(if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } == 0 {
@@ -137,9 +180,9 @@ fn remove_child(
     name: &OsStr,
     expected: &fs::Metadata,
     depth: usize,
-    deadline: Option<std::time::Instant>,
+    mut budget:Option<&mut CleanupBudget>,
 ) -> Result<(), String> {
-    check_cleanup_deadline(deadline)?;
+    if let Some(budget)=budget.as_deref_mut(){budget.visit(depth)?;}
     if depth > 512 {
         return Err("Folder nesting exceeds safe traversal depth".into());
     }
@@ -156,7 +199,7 @@ fn remove_child(
         // permissions, not by permission to enumerate or enter the target.
         // Try the atomic rmdir after exact no-follow identity checks. A
         // genuine non-empty result is the only reason to walk contents.
-        match unlink_current(parent, name, &meta, true)? {
+        match unlink_current(parent, name, &meta, true,budget.as_deref())? {
             Ok(()) => return Ok(()),
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) => {}
             Err(e) => return Err(e.to_string()),
@@ -165,30 +208,53 @@ fn remove_child(
         // not start walking its pinned descriptor if its selected parent
         // name now resolves to a different object. The final unlink also
         // verifies identity; no pathname test makes arbitrary races atomic.
+        check_budget(budget.as_deref())?;
         verify_current(parent, name, &meta, false)?;
+        check_budget(budget.as_deref())?;
         // This traversal uses opened parent descriptors. Each next child is
         // independently checked by the kernel for mount crossings, including
         // same-device bind mounts, even if mounts change after preflight.
         for entry in fs::read_dir(held_path(&child))
             .map_err(|e| format!("Cannot enumerate non-empty folder: {e}"))?
         {
+            check_budget(budget.as_deref())?;
             let entry = entry.map_err(|e| e.to_string())?;
             let current = entry.metadata().map_err(|e| e.to_string())?;
-            remove_child(&child, &entry.file_name(), &current, depth + 1, deadline)?;
+            remove_child(&child, &entry.file_name(), &current, depth + 1,budget.as_deref_mut())?;
         }
     }
     // Recursive traversal may change a directory's ctime/size, but its
     // original inode and type must still match the selected name.
-    check_cleanup_deadline(deadline)?;
-    unlink_current(parent, name, &meta, false)?.map_err(|e| e.to_string())
+    unlink_current(parent, name, &meta, false,budget.as_deref())?.map_err(|e| e.to_string())
 }
-// A deadline is checked between filesystem operations. A kernel syscall
-// itself may take longer; no asynchronous unlink or unsafe cancellation.
-fn check_cleanup_deadline(deadline: Option<std::time::Instant>) -> Result<(), String> {
-    if deadline.is_some_and(|until| std::time::Instant::now() >= until) {
-        return Err("Private copy-stage cleanup deadline reached".into());
+// A bounded accepted archive export can hold its selected directory and
+// parent open across a delayed retirement. The checked traversal still
+// refuses mounts and revalidates every selected child; no path reopen
+// substitutes a new owner for the actual selected root.
+pub(crate) fn remove_pinned_private_directory(
+    parent: &fs::File,
+    name: &OsStr,
+    expected: &fs::Metadata,
+    deadline:Instant,
+) -> Result<(), String> {
+    // Count exported descendants, not the private container: same quota
+    // as DragLeases::nodeQuota and the grouped native archive export.
+    remove_pinned_private_directory_with_limit(parent,name,expected,deadline,10_000)
+}
+fn remove_pinned_private_directory_with_limit(
+    parent: &fs::File,
+    name: &OsStr,
+    expected: &fs::Metadata,
+    deadline:Instant,
+    remaining:usize,
+) -> Result<(), String> {
+    if !expected.is_dir() || expected.uid() != unsafe { libc::geteuid() }
+        || expected.mode() & 0o7777 != 0o700
+    {
+        return Err("Not an owned private export directory".into());
     }
-    Ok(())
+    let mut budget=CleanupBudget{limit:CleanupLimit::Archive{remaining},deadline};
+    remove_child(parent, name, expected, 0,Some(&mut budget))
 }
 pub fn remove(path: &Path) -> Result<(), String> {
     if !path.is_absolute() || path.file_name().is_none() {
@@ -200,12 +266,12 @@ pub fn remove_checked(path: &Path, expected: Option<&str>) -> Result<(), String>
     remove_checked_impl(path, expected, None)
 }
 pub(crate) fn remove_checked_until(path: &Path, expected: Option<&str>,
-                                  deadline: std::time::Instant) -> Result<(), String> {
-    remove_checked_impl(path, expected, Some(deadline))
+                                  deadline: Instant) -> Result<(), String> {
+    remove_checked_impl(path, expected, Some(CleanupBudget{limit:CleanupLimit::CopyStage,deadline}))
 }
 fn remove_checked_impl(path: &Path, expected: Option<&str>,
-                       deadline: Option<std::time::Instant>) -> Result<(), String> {
-    check_cleanup_deadline(deadline)?;
+                       mut budget: Option<CleanupBudget>) -> Result<(), String> {
+    check_budget(budget.as_ref())?;
     if !path.is_absolute() || path.file_name().is_none() {
         return Err("Refusing invalid delete path".into());
     }
@@ -238,7 +304,7 @@ fn remove_checked_impl(path: &Path, expected: Option<&str>,
         path.file_name().ok_or("Invalid filename")?,
         &meta,
         0,
-        deadline,
+        budget.as_mut(),
     )
     .map_err(|e| with_hint(path, e))
 }
@@ -258,6 +324,55 @@ mod tests {
         remove_checked_until(&root, Some(&identity),
             std::time::Instant::now()+std::time::Duration::from_secs(5)).unwrap();
         assert!(!root.exists());
+    }
+    #[test]
+    fn copy_stage_cleanup_budget_has_no_archive_entry_quota() {
+        let mut budget=CleanupBudget {
+            limit:CleanupLimit::CopyStage,
+            deadline:Instant::now()+std::time::Duration::from_secs(5),
+        };
+        // Controlled local directory copies may validly exceed the separate
+        // archive-export admission quota. This probes policy without I/O.
+        for _ in 0..=10_000 { budget.visit(1).unwrap(); }
+        budget.deadline=Instant::now();
+        assert!(budget.visit(1).unwrap_err().contains("Private copy-stage cleanup deadline reached"));
+    }
+    #[test]
+    fn archive_private_cleanup_enforces_descendant_quota_and_deadline(){
+        use std::os::unix::fs::{DirBuilderExt,OpenOptionsExt};
+        use std::time::Duration;
+        let base=std::env::current_dir().unwrap().join(".tmp")
+            .join(format!("archive-retire-budget-{}",std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let parent=fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_PATH|libc::O_DIRECTORY|libc::O_CLOEXEC).open(&base).unwrap();
+        let target=base.join("myfm-drag-Budget");
+        fs::DirBuilder::new().mode(0o700).create(&target).unwrap();
+        fs::create_dir(target.join("nested")).unwrap();
+        fs::write(target.join("nested/one"),b"one").unwrap();
+        fs::write(target.join("two"),b"two").unwrap();
+        fs::write(base.join("outside"),b"unrelated").unwrap();
+        let meta=fs::symlink_metadata(&target).unwrap();
+        let name=target.file_name().unwrap();
+        let expired=remove_pinned_private_directory_with_limit(&parent,name,&meta,Instant::now(),3);
+        assert!(expired.unwrap_err().contains("deadline exceeded"));
+        assert!(target.join("nested/one").is_file()&&target.join("two").is_file());
+        let limited=remove_pinned_private_directory_with_limit(&parent,name,&meta,Instant::now()+Duration::from_secs(5),1);
+        assert!(limited.unwrap_err().contains("entry quota exceeded"));
+        assert!(target.is_dir());
+        assert!(target.join("nested/one").exists()||target.join("two").exists());
+        assert_eq!(fs::read(base.join("outside")).unwrap(),b"unrelated");
+        // Rebuild a separate exact tree; the private root does not count,
+        // so three descendants exactly exhaust the budget and retire.
+        let valid=base.join("myfm-drag-Exact3");
+        fs::DirBuilder::new().mode(0o700).create(&valid).unwrap();
+        fs::create_dir(valid.join("nested")).unwrap();
+        fs::write(valid.join("nested/one"),b"one").unwrap();
+        fs::write(valid.join("two"),b"two").unwrap();
+        remove_pinned_private_directory_with_limit(&parent,valid.file_name().unwrap(),
+            &fs::symlink_metadata(&valid).unwrap(),Instant::now()+Duration::from_secs(5),3).unwrap();
+        assert!(!valid.exists()&&target.exists());
+        std::fs::remove_dir_all(base).unwrap();
     }
     #[test]
     fn guarded_delete_preserves_replacement_and_symlink_target() {
