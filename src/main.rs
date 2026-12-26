@@ -766,7 +766,10 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
                                 }
                             }
                         };
-                        if let Some(control)=control.filter(|_|op=="copy"&&paths.len()==1) {
+                        // Each eligible copy has its own private staged child;
+                        // earlier committed items are never rolled back. Tiny/
+                        // unsupported types retain the ordinary safe boundary.
+                        if let Some(control)=control.filter(|_|op=="copy") {
                             match self_copy::controlled_copy(src,&dst,interval,&mut attempted_target,control,&mut progress) {
                                 Ok(self_copy::ControlledCopy::Published(target))=>{actual_target=Some(target);Ok(())}
                                 Ok(self_copy::ControlledCopy::Cancelled)=>{cancelled_copy=true;Ok(())}
@@ -851,6 +854,16 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
         }}
         if bytes&&total>0{println!("bytes {} {}",done,total);}
         println!("{} {}", i + 1, paths.len());
+        if op=="copy" {
+            if let Some(control)=control {
+                // Publish the scope transition only after this item's exact
+                // success/failure/invalidation and progress receipts. A
+                // late Cancel after commit preserves that item and stops at
+                // the next boundary, never a clean cancellation of it.
+                let scope=if i+1<paths.len(){"item-boundary"}else{"final-item"};
+                control.send_line(format_args!("task-scope {scope}"));
+            }
+        }
         let _ = io::stdout().flush();
     }
     if errors.is_empty() {
