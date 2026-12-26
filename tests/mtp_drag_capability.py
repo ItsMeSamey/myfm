@@ -75,7 +75,7 @@ def exchange(mode, action, early=False):
         target = Child("--target", offer, mode)
         start = target.line()
         if mode == "badsource":
-            assert start and start.startswith(b"TARGET_REJECTED"), start
+            assert start == b"TARGET_REJECTED MTP source identity changed", start
         else:
             assert start == b"CONNECTED", start
         if mode in ("valid", "disconnect") and not early:
@@ -103,6 +103,16 @@ def exchange(mode, action, early=False):
         if mode == "valid":
             assert outcome == b"ADMITTED " + str(target.proc.pid).encode(), outcome
             assert target.line() == b"DONE"
+        elif mode in ("silent", "partial"):
+            assert outcome == b"REJECTED MTP drag handshake expired", outcome
+            assert target.line() == b"DISCONNECTED", "expired peer was not disconnected"
+        elif mode == "disconnect":
+            assert outcome in (b"REJECTED MTP drag receiver disconnected",
+                               b"REJECTED MTP drag receiver failed"), outcome
+        elif mode == "ignore":
+            assert outcome == b"REJECTED Native MTP drag did not finish as Copy", outcome
+        elif mode == "badnonce":
+            assert outcome == b"REJECTED MTP drag capability refused", outcome
         else:
             assert outcome and outcome.startswith(b"REJECTED"), outcome
         src.finish()
