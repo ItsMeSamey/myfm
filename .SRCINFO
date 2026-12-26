@@ -36,10 +36,10 @@ pkgbase = itsmesamey.myfm
 	optdepends = polkit: optional native administrator deletion authorization
 	optdepends = fuse3: optional archive drag streaming; must also be available when building
 	conflicts = myfm
-	noextract = smallthingz-ui-8383e4d6087bfb0bad594d3a129bf9b8c8a9cbf7.tar.gz
+	noextract = smallthingz-ui-da3050a77b6dfc420685c614610b7ad171a2fc0a.tar.gz
 	options = !debug
 	options = !lto
-	source = smallthingz-ui-8383e4d6087bfb0bad594d3a129bf9b8c8a9cbf7.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/8383e4d6087bfb0bad594d3a129bf9b8c8a9cbf7
-	sha256sums = 61858a1ffa129e0ad19c03401ec70e37fe72b49165ff7f780a51c1fe5a33dddf
+	source = smallthingz-ui-da3050a77b6dfc420685c614610b7ad171a2fc0a.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/da3050a77b6dfc420685c614610b7ad171a2fc0a
+	sha256sums = a58a8b86d8b53efa827be43b7f3ed7003eaeb06dc6ff12071569a4ded233ea33
 
 pkgname = itsmesamey.myfm

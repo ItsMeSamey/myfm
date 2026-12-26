@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Real external Qt Wayland URI-list copy/move in both directions.
+"""Real external Qt Wayland URI-list drag and explicit local drop choices.
 
 Requires isolated bwrap runtime (no physical devices/network/user bus), exact
 package GUI/core, private nested MyWM, Weston, and the small compiled peer.
-The MyFM test hook reports widget coordinates only; all drag events are native
-pointer/button/key events in the private compositor.
+The MyFM test hook reports coordinates/modal focus only; all drag and chooser
+events are native pointer/button/key events in the private compositor.
+A separate exact hold first-cross diagnostic requires the explicitly private
+absent-portal bus and checks real target action, rendered icon elements,
+wire icon/transfer, and exact bytes. It never retries another portal or device
+path; a release before native admission is a separate rejected gesture.
 """
 import json
 import hashlib
@@ -43,19 +47,39 @@ env=dict(os.environ,HOME=str(root/"home"),XDG_RUNTIME_DIR=str(runtime),
 for key in ("DISPLAY","WAYLAND_DISPLAY","WAYLAND_SOCKET","QT_QPA_PLATFORMTHEME","QT_STYLE_OVERRIDE","XAUTHORITY","WAYLAND_DEBUG"):
     env.pop(key,None)
 raw_mode=os.environ.get("MYFM_TEST_RAW_URI_PEER")=="1"
+no_portal=os.environ.get("MYFM_TEST_NO_PORTAL")=="1"
+controlled_portal=os.environ.get("MYFM_TEST_CONTROLLED_PORTAL")=="1"
+assert no_portal==controlled_portal and not (no_portal and raw_mode)
+first_cross=os.environ.get("MYFM_TEST_FIRST_CROSSING","")
+first_case=os.environ.get("MYFM_TEST_EXTERNAL_CASES","")
+if first_cross:
+    # Rapid release before a native start is a distinct legitimate stale
+    # serial rejection, not a successful drag requirement.
+    assert first_cross=="hold" and first_case in ("out-plain","out-fm-plain") and controlled_portal
 archive_late_open=os.environ.get("MYFM_TEST_ARCHIVE_LATE_OPEN")=="1"
 if archive_late_open:
     assert raw_mode and os.environ.get("MYFM_TEST_EXTERNAL_CASES")=="out-archive-nested"
 trace_in_move=os.environ.get("MYFM_TEST_TRACE_IN_MOVE")=="1"
+assert not first_cross or (not trace_in_move and not archive_late_open)
 if trace_in_move:
     assert not raw_mode and (not os.environ.get("MYFM_TEST_EXTERNAL_CASES") or "in-move" in os.environ["MYFM_TEST_EXTERNAL_CASES"].split(","))
 portal=None
-if not raw_mode:
+if not raw_mode and not no_portal:
     portal=PrivateDocumentPortal(root,env,os.environ["MYFM_TEST_PARENT_PID_NS"],os.environ["MYFM_TEST_PARENT_MNT_NS"])
     env.update(DBUS_SESSION_BUS_ADDRESS=portal.env["DBUS_SESSION_BUS_ADDRESS"],
                DBUS_SYSTEM_BUS_ADDRESS=portal.env["DBUS_SYSTEM_BUS_ADDRESS"])
 else:
-    assert not Path("/dev/fuse").exists(),"Raw URI fixture does not need FUSE"
+    assert not Path("/dev/fuse").exists(),"Raw/controlled absent portal fixture does not need FUSE"
+    if controlled_portal:
+        addr=os.environ["DBUS_SESSION_BUS_ADDRESS"]
+        assert addr.startswith("unix:path=/tmp/") and ";" not in addr and os.environ["DBUS_SYSTEM_BUS_ADDRESS"]=="unix:path=/run/no-system"
+        # The outer private runner has already verified the isolated bus.
+        # Recheck absent service, not a replacement portal or host bus.
+        socket_path=Path(addr.split(",",1)[0].removeprefix("unix:path="))
+        assert socket_path.resolve()==socket_path and socket_path.is_socket()
+        check=subprocess.run(["/usr/bin/busctl","--address="+addr,"call","org.freedesktop.DBus","/org/freedesktop/DBus","org.freedesktop.DBus","NameHasOwner","s","org.freedesktop.portal.Documents"],check=True,capture_output=True,text=True,timeout=5)
+        assert check.stdout.strip()=="b false"
+        env.update(DBUS_SESSION_BUS_ADDRESS=addr)
 processes=[]
 logs=[]
 def launch(args,childenv,tag):
@@ -106,6 +130,9 @@ script.write_text("#!/bin/sh\ncase \"$1\" in devices|mtp*) printf '[]\\n'; exit 
                   "case \"$1\" in archive-retire-leases) if [ -n \"$MYFM_TEST_ARCHIVE_RETIRE_AUDIT\" ]; then "
                   "printf '%s\\n' \"$1\" >> \"$MYFM_TEST_ARCHIVE_RETIRE_AUDIT\"; "
                   "exec "+shlex.quote(str(core))+" \"$@\" >> \"$MYFM_TEST_ARCHIVE_RETIRE_AUDIT\" 2>&1; fi;; esac\n"
+                  "case \"$1\" in drop-batch-task) if [ -n \"$MYFM_TEST_FAIL_BATCH\" ]; then "
+                  "IFS= read -r receipt || exit 43; printf '%s\\n%s\\n' \"$1\" \"$receipt\" > \"$MYFM_TEST_FAIL_BATCH\"; "
+                  "echo synthetic-transfer-refusal >&2; exit 42; fi;; esac\n"
                   "case \"$1\" in batch|batch-task|batch-progress) if [ -n \"$MYFM_TEST_FAIL_BATCH\" ]; then "
                   "printf '%s\\n' \"$@\" > \"$MYFM_TEST_FAIL_BATCH\"; "
                   "echo synthetic-transfer-refusal >&2; exit 42; fi;; esac\n"
@@ -197,7 +224,7 @@ try:
         # "plain" is the normal user gesture. A source with a fixture-
         # selected row is first clicked on a proved blank point, making
         # the next actual press responsible for selecting the dragged file.
-        mod=None if action in ("plain","fm-plain","archive-nested") else 29 if action in ("copy","mixed") else 42
+        mod=None if action in ("plain","fm-plain","archive-nested","choose-move","choose-link","choose-cancel") else 29 if action in ("copy","mixed") else 42
         before=stats()["drags"]
         def unchanged():
             actual={ident:tuple(w["rect"]) for ident,w in windows().items()}
@@ -212,6 +239,52 @@ try:
             assert stats()["drags"]==before and not stats()["drag_active"], "blank click initiated drag"
         move(sx);time.sleep(.12)
         unchanged()
+        if first_cross:
+            # One first movement crosses the actual source surface boundary.
+            # No synthetic intra-source threshold motion, target nudge, or
+            # progress wait before an immediate physical button release.
+            assert clear_at is not None and action in ("plain", "fm-plain") and mod is None and transit is None
+            start=stats();assert start["drags"]==before and not start["drag_active"]
+            icon_before=start["drag_icon_frames"]
+            assert abs(sx[0]-tx[0])+abs(sx[1]-tx[1]) >= 48
+            final=geometry_sample(specs)
+            assert final and final[0]==rects and final[1][source_id,"source"]==sx
+            receiver_keys=next(keys for ident,_,keys in specs if ident==target_id)
+            assert final[1][target_id,receiver_keys[0]]==tx
+            assert_hit(rects,source_id,sx);assert_hit(rects,target_id,tx)
+            down=False
+            press_ns=press_end_ns=move_start_ns=move_end_ns=release_start_ns=release_end_ns=None
+            try:
+                press_ns=time.monotonic_ns();down=True;button(True);press_end_ns=time.monotonic_ns()
+                move_start_ns=time.monotonic_ns();move(tx);move_end_ns=time.monotonic_ns()
+                wait(lambda:(v if (v:=stats())["drags"]==before+1 and v["drag_active"] and v["drag_icon_frames"]>icon_before else None),"first-cross native drag and rendered icon")
+                # Real source Copy action follows target acceptance. Do not
+                # inject another motion to help find the current target.
+                source_log=root/f"{first_case}-fm.log"
+                wait(lambda:source_log.is_file() and re.search(r"wl_data_source[#@]\d+\.action\(1\)",source_log.read_text(errors="replace")),"first-cross actual target Copy action")
+                time.sleep(.30)
+                unchanged()
+                final=geometry_sample(specs)
+                assert final and final[0]==rects and final[1][target_id,receiver_keys[0]]==tx
+                current=stats()
+                assert current["drag_active"] and current["drag_icon_frames"]>icon_before
+                print("FIRST_CROSS_ICON_RENDERED",icon_before,current["drag_icon_frames"],flush=True)
+                release_start_ns=time.monotonic_ns();button(False);down=False;release_end_ns=time.monotonic_ns()
+                # Wait for the actual admission AND retirement, not merely
+                # an initially idle compositor before dispatching the move.
+                after=wait(lambda:(v if (v:=stats())["drags"]==before+1 and not v["drag_active"] else None),"first-cross native admission+retirement")
+                # A target MyFM intentionally opens its drop-choice modal;
+                # that can change the post-release layout. The independent
+                # peer still requires unchanged geometry after release.
+                if first_case=="out-plain":unchanged()
+            except BaseException:
+                if down and stats()["drag_active"]:
+                    key(1,True);key(1,False)
+                raise
+            finally:
+                if down:button(False)
+                print("FIRST_CROSS_POINTER_TIMING",json.dumps(dict(mode=first_cross,press_ns=press_ns,press_end_ns=press_end_ns,move_start_ns=move_start_ns,move_end_ns=move_end_ns,release_start_ns=release_start_ns,release_end_ns=release_end_ns),sort_keys=True),flush=True)
+            return
         button(True)
         try:
             # Initiate without modifiers so MyFM treats the initial click
@@ -254,16 +327,54 @@ try:
             button(False)
             if mod is not None:key(mod,False)
         wait(lambda:not stats()["drag_active"],"native drag retirement")
+    def verify_held_ghost(tag,origin,expected,body):
+        if not first_cross:return
+        assert tag==first_case and origin.is_file() and expected.is_file()
+        assert origin.read_bytes()==expected.read_bytes()==body
+        import hashlib
+        receipt={}
+        for label,file in (("source",origin),("destination",expected)):
+            value=file.read_bytes()
+            receipt[label]={"names":sorted(x.name for x in file.parent.iterdir()),"size":len(value),"sha256":hashlib.sha256(value).hexdigest(),"exact":value==body}
+        proof=root/f"{tag}-ghost-byte-receipt.json"
+        with proof.open("x") as stream:json.dump(receipt,stream,sort_keys=True)
+        subprocess.run([sys.executable,"-I","-B",str(Path(__file__).with_name("verify_drag_icon.py")),
+            str(root/f"{tag}-fm.log"),str(root/f"{tag}-external.log"),str(proof),"--tag",tag],check=True,timeout=10)
+        print("NATIVE_FIRST_CROSSING_PASS",first_cross,tag,"real wire finish and exact retained/copy bytes",flush=True)
+
+    def choose_drop(ready,name):
+        def active_choice():
+            state=readjson(ready)
+            return state if state and state.get("active") else None
+        state=wait(active_choice,"actual active local drop chooser")
+        assert state["default"]=="localDropCancel" and name in state["enabled"],state
+        # No private magic auto-approval. Real keyboard focus must reach
+        # the exact enabled choice (including Cancel), not a guessed index.
+        for _ in range(8):
+            if state["focused"]==name:break
+            previous=state["focused"]
+            key(15,True);key(15,False) # Tab
+            def advanced():
+                next_state=active_choice()
+                return next_state if next_state and next_state["focused"]!=previous else None
+            state=wait(advanced,"native chooser focus advance",2)
+        assert state["focused"]==name,(name,state)
+        key(57,True);key(57,False) # Space activates the exact focused button
+        print(f"NATIVE_DROP_CHOICE {name} real keyboard focus and activation",flush=True)
+
     # The guarded native test entry requires the readiness file's parent
     # to be a strict descendant of the fixture root. Keep these receipts
     # outside both visible source and destination trees.
     points=root/"points"
     points.mkdir(mode=0o700)
     for outgoing in (True,False):
-        for action in (("copy","move","move-only","plain","fm-plain","archive-nested") if outgoing else ("copy","move","move-only","mixed","fail-copy","plain")):
+        for action in (("copy","move","move-only","plain","fm-plain","archive-nested") if outgoing else ("copy","move","move-only","mixed","fail-copy","plain","choose-move","choose-link","choose-cancel")):
             tag=("out-" if outgoing else "in-")+action
             requested=set(filter(None,os.environ.get("MYFM_TEST_EXTERNAL_CASES","").split(",")))
             if requested and tag not in requested:continue
+            if action.startswith("choose-") and (not raw_mode or tag not in requested):
+                print(f"SKIP {tag}: explicit private raw-URI chooser operation",flush=True)
+                continue
             if action=="archive-nested" and (not raw_mode or tag not in requested):
                 print("SKIP out-archive-nested: explicit private RAM raw URI qualification",flush=True)
                 continue
@@ -298,15 +409,17 @@ try:
             else:origin.write_bytes(body)
             fmready=points/f"{tag}-fm.json";peerready=root/f"{tag}-peer.json";result=root/f"{tag}-result.json"
             recover=tag=="in-move" and not raw_mode
-            ordinary=action in ("plain","fm-plain")
+            ordinary=action in ("plain","fm-plain","choose-move","choose-link","choose-cancel")
             fm_peer=action=="fm-plain"
             caseenv=dict(clientenv)
             if recover or ordinary or archive_case or (raw_mode and action=="mixed"):
                 # Capture both actual wire clients even in a full matrix,
                 # but no trace for unrelated cases or helper processes.
                 caseenv["WAYLAND_DEBUG"]="client"
+            choice_ready=points/f"{tag}-choice.json"
             plan={"ready":str(fmready),"kind":("blank" if ordinary else "source") if outgoing else ("blank-transit" if recover else "blank"),
                   "names":archive_names if archive_case else [name] if outgoing else [],"tag":f"MYFM_{tag}"}
+            if not outgoing:plan["choiceReady"]=str(choice_ready)
             fmenv=dict(caseenv,MYFM_PRIVATE_DND_PLAN=json.dumps(plan))
             failure=root/f"{tag}-failed-batch"
             if action=="fail-copy":fmenv["MYFM_TEST_FAIL_BATCH"]=str(failure)
@@ -327,7 +440,7 @@ try:
                 peerready=points/f"{tag}-second-fm.json"
                 extproc,extid=new_client([app,dst,"--dnd-points-test"],
                     dict(caseenv,MYFM_PRIVATE_DND_PLAN=json.dumps({"ready":str(peerready),"kind":"blank",
-                        "names":[],"tag":f"EXTERNAL_{tag}"})),f"{tag}-external",peerready)
+                        "names":[],"tag":f"EXTERNAL_{tag}","choiceReady":str(choice_ready)})),f"{tag}-external",peerready)
             else:
                 peer_action="copy" if ordinary or archive_case else "move" if action=="fail-copy" else action
                 extproc,extid=new_client([peer,root,peerready,result,value,
@@ -345,9 +458,12 @@ try:
             print(f"NATIVE_GEOMETRY {tag} {rects} source={a if outgoing else b} target={b if outgoing else a} transit={transit} clear_at={clear_at}",flush=True)
             drag(a if outgoing else b,b if outgoing else a,action,transit,rects,specs,source_id,target_id,clear_at=clear_at)
             if fm_peer:
+                assert not expected.exists() and origin.read_bytes()==body,"no mutation before explicit Copy"
+                choose_drop(choice_ready,"localDropCopy")
                 wait(lambda:expected.is_file() and expected.read_bytes()==body,"second MyFM exact copy",20)
                 assert origin.read_bytes()==body,"ordinary Copy removed or altered source"
                 finished_wire(root/f"{tag}-fm.log",root/f"{tag}-external.log","1",target_finishes=True)
+                verify_held_ghost(tag,origin,expected,body)
                 print("NATIVE_WAYLAND_EXTERNAL QT_PORTAL out-fm-plain PASS unmodified click-to-drag, second MyFM exact copy",flush=True)
                 stop(extproc);stop(fmproc)
                 wait(lambda:fmid not in windows() and extid not in windows(),"previous windows removed")
@@ -401,14 +517,20 @@ try:
             # boundary. Shift must not misreport success as Move, which
             # could cause an unrelated source app to delete its only copy.
             rejected=action in ("move-only","mixed")
+            if not outgoing and not rejected:
+                assert r["action"]==1 and not expected.exists() and not expected.is_symlink() and origin.read_bytes()==body,(tag,r)
+                choice={"choose-move":"localDropMove","choose-link":"localDropLink","choose-cancel":"localDropCancel"}.get(action,"localDropCopy")
+                choose_drop(choice_ready,choice)
             if action=="fail-copy":
-                assert r["action"] in (0,1),(tag,r)
+                assert r["action"]==1,(tag,r)
                 # Prove that the real target admitted a COPY worker and
                 # that its deterministic refusal did not promise Move.
                 wait(lambda:failure.is_file() and failure.read_text().endswith("\n"),"failing copy worker invoked")
                 args=failure.read_text().splitlines()
-                assert args[0] in ("batch","batch-task","batch-progress") and args[1]=="copy",args
-                assert str(dst) in args and str(origin) in args,args
+                assert len(args)==2 and args[0]=="drop-batch-task",args
+                receipt=json.loads(args[1])
+                assert receipt["op"]=="copy" and receipt["destination"]["path"]==str(dst),receipt
+                assert [row["path"] for row in receipt["sources"]]==[str(origin)],receipt
             else:
                 assert r["action"]==(0 if rejected else 1),(tag,r)
             if outgoing and action=="move-only":
@@ -426,15 +548,20 @@ try:
                     assert Path(r["source"])==origin and Path(r["destination"])==expected,(tag,r)
                     uri=r["uri-list"].strip()
                     assert Path(urllib.parse.unquote(urllib.parse.urlsplit(uri).path))==origin,(tag,r)
-            if rejected or action=="fail-copy":
+            if rejected or action=="fail-copy" or action=="choose-cancel":
                 # No source-side deletion or destination mutation after
                 # rejection or asynchronous copy-worker failure. Leave
                 # the source unchanged even after the event loop settles.
                 time.sleep(.5)
-                assert not expected.exists(),(tag,expected)
+                assert not expected.exists() and not expected.is_symlink(),(tag,expected)
+                if rejected and not outgoing:assert not choice_ready.exists(),"rejected offer displayed a chooser"
             elif not (raw_mode and outgoing):
                 wait(lambda:expected.is_file() and expected.read_bytes()==body,f"{tag} transferred exact bytes",20)
-            assert origin.is_file() and origin.read_bytes()==body,(tag,origin)
+            if action=="choose-link":
+                assert expected.is_symlink() and os.readlink(expected)==str(origin),(tag,expected)
+            if action=="choose-move":
+                assert not origin.exists() and not origin.is_symlink(),(tag,origin)
+            else:assert origin.is_file() and origin.read_bytes()==body,(tag,origin)
             if raw_mode and action=="mixed":
                 # Prove the receiver saw the actual offered raw URI bytes:
                 # otherwise an unrelated canceled drag could look like a
@@ -464,13 +591,17 @@ try:
                            and f"{offer}.finish()" in target for offer in recovered),(recovered,accepts)
                 assert re.search(r"wl_data_device[#@]\d+\.drop\(\)",target),target
                 print("NATIVE_WAYLAND_EXTERNAL IN_MOVE_INVALID_TRANSIT_RECOVERED Copy|Move -> Copy",flush=True)
-            mode_label="RAW_URI" if raw_mode else "QT_PORTAL"
-            outcome="worker failure" if action=="fail-copy" else ("rejection" if rejected else ("exact URI/readback" if raw_mode and outgoing else "exact copy"))
+            mode_label="RAW_URI" if raw_mode else ("QT_CONTROLLED_PORTAL" if controlled_portal else "QT_PORTAL")
+            outcome="worker failure" if action=="fail-copy" else ("rejection" if rejected else
+                {"choose-cancel":"explicit Cancel","choose-link":"exact Link","choose-move":"explicit Move"}.get(action,
+                    "exact URI/readback" if raw_mode and outgoing else "exact copy"))
             if ordinary:
                 source_tag=f"{tag}-fm" if outgoing else f"{tag}-external"
                 target_tag=f"{tag}-external" if outgoing else f"{tag}-fm"
                 finished_wire(root/f"{source_tag}.log",root/f"{target_tag}.log","1" if outgoing else "3",target_finishes=True)
-            print(f"NATIVE_WAYLAND_EXTERNAL {mode_label} {tag} PASS truthful action, source retained, {outcome}",flush=True)
+            verify_held_ghost(tag,origin,expected,body)
+            source_outcome="source moved by explicit app operation" if action=="choose-move" else "source retained"
+            print(f"NATIVE_WAYLAND_EXTERNAL {mode_label} {tag} PASS truthful action, {source_outcome}, {outcome}",flush=True)
             stop(extproc);stop(fmproc)
             wait(lambda:fmid not in windows() and extid not in windows(),"previous windows removed")
 finally:
