@@ -246,6 +246,43 @@ int main(int argc,char**argv){
  const auto failedSend=tasks.begin("Copy",{},1,"items",&absent,true);tasks.pause(failedSend);tasks.cancel(failedSend);
  CHECK(tasks.row(failedSend)->state==OperationTasks::State::Running&&tasks.row(failedSend)->controlEpoch==0);
  finish(failedSend,false,"Worker unavailable");
+ // Unknown single-directory progress stays indeterminate and reports
+ // process I/O explicitly, never an invented completed-byte total.
+ const auto unknown=tasks.begin("Copy files","Private destination",1,"items",&worker,true);
+ tasks.transferPhase(unknown,"preparing",true,false);app.processEvents();
+ auto*unknownRow=getRow(unknown);CHECK(unknownRow);
+ auto*unknownBar=unknownRow->findChild<QProgressBar*>("taskProgress");CHECK(unknownBar&&unknownBar->maximum()==0&&tasks.row(unknown)->total==0);
+ const auto initialActivity=tasks.row(unknown)->activity;tasks.transferIo(unknown,"123 456");
+ CHECK(tasks.row(unknown)->activity==initialActivity);
+ tasks.transferPhase(unknown,"copy-unknown",true,false);
+ tasks.transferIo(unknown,"123 456");
+ const auto ioText=tasks.row(unknown)->activity;
+ CHECK(ioText.contains("process I/O")&&ioText.contains("total unknown")&&unknownBar->maximum()==0);
+ tasks.transferIo(unknown,"0123 456");tasks.transferIo(unknown,"123 456 extra");
+ CHECK(tasks.row(unknown)->activity==ioText&&tasks.row(unknown)->done==0&&tasks.row(unknown)->total==0);
+ tasks.transferPhase(unknown,"finalizing",true,false);
+ tasks.transferIo(unknown,"999 999");CHECK(tasks.row(unknown)->activity=="Finalizing result");
+ tasks.progress(unknown,1,1,"items");
+ button->menu()->hide();app.processEvents();finish(unknown,true);
+ CHECK(!tasks.active()&&button->accessibleName()=="Tasks"&&tasks.row(unknown)->activity.isEmpty()&&tasks.row(unknown)->state==OperationTasks::State::Completed);
+ button->menu()->popup(button->mapToGlobal(QPoint(0,button->height())));app.processEvents();
+ unknownRow=getRow(unknown);CHECK(unknownRow&&!unknownRow->findChild<QProgressBar*>("taskProgress")->isVisible());
+ // Multiple items retain their completed-item count when the current
+ // item's byte total is unknown.
+ const auto multi=tasks.begin("Copy files",{},3,"items",&worker,true);
+ tasks.progress(multi,1,3,"items");tasks.transferPhase(multi,"copy-unknown",false,false);tasks.transferIo(multi,"123 456");
+ CHECK(tasks.row(multi)->done==1&&tasks.row(multi)->total==3);
+ finish(multi,false,"Synthetic boundary stop");
+ // A destroyed worker owner without terminal receipt retires the row
+ // once as Failed. Destruction after a real finish is a no-op.
+ int ownerLosses=0;auto*lostWorker=new QProcess;
+ const auto ownerTask=tasks.begin("Copy files",{},1,"items",lostWorker,true);
+ tasks.watchOwner(ownerTask,lostWorker,[&]{++ownerLosses;finish(ownerTask,false,"Worker ended without receipt");});
+ delete lostWorker;CHECK(ownerLosses==1&&!tasks.active()&&tasks.row(ownerTask)->state==OperationTasks::State::Failed&&button->accessibleName()=="Tasks");
+ auto*doneWorker=new QProcess;const auto doneOwnerTask=tasks.begin("Copy files",{},1,"items",doneWorker,true);
+ tasks.watchOwner(doneOwnerTask,doneWorker,[&]{++ownerLosses;finish(doneOwnerTask,false,"Invalid late callback");});
+ finish(doneOwnerTask,true);delete doneWorker;
+ CHECK(ownerLosses==1&&tasks.row(doneOwnerTask)->state==OperationTasks::State::Completed&&!tasks.active());
  // Compact completed rows and actual overflowing scrollbar in a narrow
  // window with a larger system font. Use a bounded synthetic history;
  // no file tasks/process creation beyond the harmless cat above.

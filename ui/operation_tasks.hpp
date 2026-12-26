@@ -8,6 +8,7 @@
 #include <QByteArray>
 #include <QPointer>
 #include <QProcess>
+#include <QLocale>
 #include <functional>
 #include <limits>
 
@@ -18,7 +19,7 @@ public:
  enum class State {Running,Pausing,Paused,Cancelling,Completed,Failed,Cancelled};
  struct Task {
   quint64 id=0; QString title,detail,error,unit; State state=State::Running;
-  quint64 done=0,total=0; bool canPause=false,canCancel=false; QString activity,cancelText;quint64 controlEpoch=0;bool notifyCompletion=true,currentCopyControl=false,unexpectedControlStop=false;
+  quint64 done=0,total=0; bool canPause=false,canCancel=false; QString activity,cancelText;quint64 controlEpoch=0;bool notifyCompletion=true,currentCopyControl=false,unexpectedControlStop=false;QByteArray transferPhase;
  };
  // Zero means membership/order changed; otherwise only that row changed.
  std::function<void(quint64)> changed;
@@ -47,6 +48,43 @@ public:
   t->done=done;t->total=total;t->unit=std::move(unit);emitChanged(id);
  }
  void activity(quint64 id,QString text){auto*t=find(id);if(t&&!finished(t->state)&&t->activity!=text){t->activity=std::move(text);emitChanged(id);}}
+ // Fixed worker phase protocol, never a guessed file-byte percentage.
+ // A single unknown item gets an indeterminate bar; multi-item counts
+ // continue to describe completed items, not the current directory.
+ void transferPhase(quint64 id,const QByteArray&phase,bool single,bool moving){
+  auto*t=find(id);if(!t||finished(t->state)||!controls.contains(id))return;
+  QString text;
+  if(phase=="preparing")text=moving?tr("Preparing move"):tr("Preparing copy");
+  else if(phase==(moving?"move-known":"copy-known"))text=moving?tr("Moving"):tr("Copying");
+  else if(phase==(moving?"move-unknown":"copy-unknown"))text=moving?tr("Moving (total unknown)"):tr("Copying (total unknown)");
+  else if(phase=="finalizing")text=tr("Finalizing result");
+  else return;
+  const bool unknown=single&&(phase=="preparing"||phase.endsWith("-unknown"));
+  if(t->transferPhase==phase&&t->activity==text&&(!unknown||(!t->done&&!t->total)))return;
+  t->transferPhase=phase;t->activity=std::move(text);
+  if(unknown){t->done=0;t->total=0;t->unit=QStringLiteral("items");}
+  emitChanged(id);
+ }
+ void transferIo(quint64 id,const QByteArray&wire){
+  auto*t=find(id);if(!t||finished(t->state)||!controls.contains(id)||
+      (t->transferPhase!="copy-unknown"&&t->transferPhase!="move-unknown"))return;
+  const auto values=wire.split(' ');if(values.size()!=2)return;
+  bool a=false,b=false;const auto read=values[0].toULongLong(&a),written=values[1].toULongLong(&b);
+  if(!a||!b||QByteArray::number(read)!=values[0]||QByteArray::number(written)!=values[1])return;
+  const auto amount=[](quint64 n){return n<=quint64(std::numeric_limits<qint64>::max())?
+    QLocale().formattedDataSize(qint64(n)):QString::number(n)+QStringLiteral(" B");};
+  const auto prefix=t->transferPhase=="copy-unknown"?tr("Copying (total unknown)"):tr("Moving (total unknown)");
+  activity(id,tr("%1 · process I/O read %2, wrote %3").arg(prefix,amount(read),amount(written)));
+ }
+ // A native QObject owner disappearing without a terminal receipt is
+ // not a successful or cleanly cancelled task. Let the owning operation
+ // release its admission and preserve any already received results.
+ void watchOwner(quint64 id,QObject*owner,std::function<void()> lost){
+  auto*t=find(id);if(!t||finished(t->state)||!owner||!lost)return;
+  connect(owner,&QObject::destroyed,this,[this,id,lost=std::move(lost)]{
+   const auto*t=find(id);if(t&&!finished(t->state))lost();
+  });
+ }
  void setCancelHandler(quint64 id,std::function<bool()> handler,QString text){
   auto*t=find(id);if(!t||finished(t->state)||!handler)return;
   customCancels.insert(id,std::move(handler));t->canCancel=true;t->cancelText=std::move(text);emitChanged(id);
@@ -98,7 +136,7 @@ public:
   if(controlled&&acknowledged&&!success&&error.isEmpty())error=tr("File operation failed while cancelling");
   t->state=wasCancelled?State::Cancelled:success&&!t->unexpectedControlStop?State::Completed:State::Failed;
   t->error=std::move(error);if(t->state==State::Completed&&t->total)t->done=t->total;
-  t->canPause=t->canCancel=false;t->activity.clear();controls.remove(id);customCancels.remove(id);
+  t->canPause=t->canCancel=false;t->activity.clear();t->transferPhase.clear();controls.remove(id);customCancels.remove(id);
   // Recent history is ordered by actual completion, not admission. A
   // long-running old task must not disappear the moment it finishes.
   auto result=*t;const auto index=t-tasks.data();tasks.removeAt(index);tasks.append(result);--activeCount_;

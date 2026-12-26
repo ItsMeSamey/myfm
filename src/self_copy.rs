@@ -258,6 +258,7 @@ pub(super) fn duplicate(
     interval: Option<Duration>,
     attempted: &mut Option<PathBuf>,
     mut progress: impl FnMut(&Path),
+    io_control:Option<&super::task_control::Control>,
 ) -> Result<Option<PathBuf>, String> {
     let Some(name) = src.file_name() else {
         return Ok(None);
@@ -322,7 +323,10 @@ pub(super) fn duplicate(
     }
     stage.owns_payload = true;
     let child = cmd.spawn().map_err(|e| e.to_string())?;
-    let status = super::wait_transfer(child, &payload, interval, &mut progress)?;
+    let status = match super::wait_transfer(child, &payload, interval, &mut progress,io_control){
+        Ok(status)=>status,
+        Err(error)=>{stage.preserve();return Err(format!("Copy child retirement could not be proved: {error}; private stage retained"));}
+    };
     if !status.success() || fs::symlink_metadata(&payload).is_err() {
         return Err("Copy failed; original not overwritten".into());
     }

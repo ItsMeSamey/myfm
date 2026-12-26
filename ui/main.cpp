@@ -3125,10 +3125,14 @@ public:
   const auto transferClipboardGeneration=clipboardGeneration;
   const auto clipboardUrls=clipboardMove&&QApplication::clipboard()->mimeData()?QApplication::clipboard()->mimeData()->urls():QList<QUrl>();
   const bool currentCopyEligible=op=="copy"&&paths.size()==1;
-  auto readProgress=[p,task,byteMode,recorded,consumed,currentCopyEligible,this]{
+  const bool transferActivity=op=="copy"||op=="move";
+  const bool singleTransfer=paths.size()==1,movingTransfer=op=="move";
+  auto readProgress=[p,task,byteMode,recorded,consumed,currentCopyEligible,transferActivity,singleTransfer,movingTransfer,this]{
 
    while(p->canReadLine()){
     auto raw=p->readLine().trimmed();
+    if(raw.startsWith("task-phase ")){if(transferActivity)operationTasks.transferPhase(task,raw.mid(11),singleTransfer,movingTransfer);continue;}
+    if(raw.startsWith("task-io ")){if(transferActivity)operationTasks.transferIo(task,raw.mid(8));continue;}
     if(raw=="task-scope current-copy"){if(currentCopyEligible)operationTasks.currentCopyScope(task);continue;}
     if(raw.startsWith("task-state ")){operationTasks.acknowledge(task,raw.mid(11));continue;}
     if(raw.startsWith("move-consumed ")){bool ok=false;auto item=raw.mid(14).toInt(&ok);if(ok&&item>=0)consumed->insert(item);continue;}
@@ -3167,6 +3171,22 @@ public:
    }
   };
   connect(p,&QProcess::readyReadStandardOutput,this,readProgress);
+  operationTasks.watchOwner(task,p,[=,this]{
+   if(shuttingDown)return;
+   // This runs only for a still-active registry row, never after the
+   // normal finished/FailedToStart path. No worker/pid is touched here.
+   batchActive=false;
+   if(op=="move"||op=="copy"||op=="trash"||op=="trash-clipboard-copy"||op=="archive-clipboard-copy")undoMoves+=*recorded;
+   if(dest.startsWith('/')){invalidate(dest);if(usageSession)usageSession->invalidate(dest,true);}
+   if(op=="move"||op=="trash"||op=="delete")for(const auto&source:paths)if(source.startsWith('/')){
+    invalidate(source);invalidate(QFileInfo(source).absolutePath());if(usageSession)usageSession->invalidate(source,true);
+   }
+   const auto error=tr("File operation worker ended without a terminal receipt; refresh before retrying");
+   operationTasks.finish(task,false,error);
+   if(!activeUsage())refresh();else queueUsageDeviceRefresh();
+   if(op.startsWith("trash"))queueTrashIcon();
+   showOperationError(error);
+  });
   connect(p,&QProcess::finished,this,[=,this](int code,QProcess::ExitStatus exitStatus){
    readProgress();
    batchActive=false;

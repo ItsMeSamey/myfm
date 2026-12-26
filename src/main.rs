@@ -502,11 +502,11 @@ fn transfer(src: &Path, dst: &Path, moving: bool) -> Result<(), String> {
     transfer_progress(src, dst, moving, None, |_| {}).map(|_|())
 }
 fn transfer_progress(src: &Path,dst:&Path,moving:bool,interval:Option<std::time::Duration>,progress:impl FnMut(&Path))->Result<PathBuf,String>{
-    transfer_progress_attempt(src,dst,moving,interval,&mut None,progress)
+    transfer_progress_attempt(src,dst,moving,interval,&mut None,progress,None)
 }
 // Only mark a potentially affected path once a mutating stage/child may
 // have been attempted. Failure never implies that nothing was written.
-fn transfer_progress_attempt(src: &Path,dst:&Path,moving:bool,interval:Option<std::time::Duration>,attempted:&mut Option<PathBuf>,mut progress:impl FnMut(&Path))->Result<PathBuf,String>{
+fn transfer_progress_attempt(src: &Path,dst:&Path,moving:bool,interval:Option<std::time::Duration>,attempted:&mut Option<PathBuf>,mut progress:impl FnMut(&Path),io_control:Option<&task_control::Control>)->Result<PathBuf,String>{
     // cp -a and mv operate on the link itself, not its referent.
     // Only real source directories can recursively contain the destination.
     if fs::symlink_metadata(src).is_ok_and(|m| m.is_dir())
@@ -534,7 +534,7 @@ fn transfer_progress_attempt(src: &Path,dst:&Path,moving:bool,interval:Option<st
     }
     if fs::symlink_metadata(dst).is_ok() {
         if !moving {
-            if let Some(target)=self_copy::duplicate(src,dst,interval,attempted,&mut progress)? {
+            if let Some(target)=self_copy::duplicate(src,dst,interval,attempted,&mut progress,io_control)? {
                 return Ok(target);
             }
         }
@@ -542,7 +542,7 @@ fn transfer_progress_attempt(src: &Path,dst:&Path,moving:bool,interval:Option<st
     }
     let child=cmd.arg("--").arg(src).arg(dst).spawn().map_err(|e|e.to_string())?;
     *attempted=Some(dst.to_owned());
-    let status=wait_transfer(child,dst,interval,progress)?;
+    let status=wait_transfer(child,dst,interval,progress,io_control)?;
     if !status.success()
         || !dst.symlink_metadata().is_ok()
         || (moving && src.symlink_metadata().is_ok())
@@ -551,7 +551,54 @@ fn transfer_progress_attempt(src: &Path,dst:&Path,moving:bool,interval:Option<st
     }
     Ok(dst.to_owned())
 }
-fn wait_transfer(mut child:std::process::Child,dst:&Path,interval:Option<std::time::Duration>,mut progress:impl FnMut(&Path))->Result<std::process::ExitStatus,String>{
+// Process I/O counters are kernel-reported operations, not bytes of a
+// directory completed. Reflinks/sparse copies and metadata can differ.
+fn parse_copy_io(text:&str)->Option<(u64,u64)>{
+    let mut read=None;let mut written=None;
+    for line in text.lines(){
+        if let Some(value)=line.strip_prefix("rchar: "){
+            if read.is_some(){return None;}read=Some(value.parse::<u64>().ok()?);
+        }else if let Some(value)=line.strip_prefix("wchar: "){
+            if written.is_some(){return None;}written=Some(value.parse::<u64>().ok()?);
+        }
+    }
+    Some((read?,written?))
+}
+fn owned_copy_io(child:&std::process::Child)->Option<(u64,u64)>{
+    // The Child remains the only reaper. Until try_wait/wait reaps it, the
+    // kernel cannot reuse this PID; never enumerate any other process.
+    let text=fs::read_to_string(format!("/proc/{}/io",child.id())).ok()?;
+    parse_copy_io(&text)
+}
+fn wait_unknown_copy(mut child:std::process::Child,control:&task_control::Control)->Result<std::process::ExitStatus,String>{
+    use std::os::fd::{AsRawFd,FromRawFd,OwnedFd};
+    use std::time::{Duration,Instant};
+    // An exit-ready pidfd avoids delaying quick copies by the reporting
+    // interval. Older/restricted kernels retain the bounded child wait.
+    let raw=unsafe{libc::syscall(libc::SYS_pidfd_open,child.id(),0)};
+    let mut pidfd=(raw>=0).then(||unsafe{OwnedFd::from_raw_fd(raw as i32)});
+    let mut next=Instant::now();let mut previous=None;let mut reporting=true;
+    loop{
+        if let Some(status)=child.try_wait().map_err(|e|e.to_string())?{return Ok(status);}
+        let now=Instant::now();
+        if reporting&&now>=next{
+            if let Some(io)=owned_copy_io(&child).filter(|io|Some(*io)!=previous){
+                reporting=control.send_line(format_args!("task-io {} {}",io.0,io.1));
+                previous=Some(io);
+            }
+            next=now+Duration::from_secs(1);
+        }
+        if let Some(fd)=pidfd.as_ref(){
+            let mut event=libc::pollfd{fd:fd.as_raw_fd(),events:libc::POLLIN,revents:0};
+            let delay=next.saturating_duration_since(Instant::now()).as_millis().clamp(1,1000) as i32;
+            let result=unsafe{libc::poll(&mut event,1,if reporting{delay}else{1000})};
+            if (result<0&&io::Error::last_os_error().kind()!=io::ErrorKind::Interrupted)||(result>0&&event.revents&(libc::POLLERR|libc::POLLNVAL)!=0){
+                pidfd=None;
+            }
+        }else{std::thread::sleep(Duration::from_millis(30));}
+    }
+}
+fn wait_transfer(mut child:std::process::Child,dst:&Path,interval:Option<std::time::Duration>,mut progress:impl FnMut(&Path),io_control:Option<&task_control::Control>)->Result<std::process::ExitStatus,String>{
     let status=if let Some(interval)=interval {
         let mut next_report=std::time::Instant::now();
         loop {
@@ -562,6 +609,8 @@ fn wait_transfer(mut child:std::process::Child,dst:&Path,interval:Option<std::ti
             }
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
+    } else if let Some(control)=io_control {
+        return wait_unknown_copy(child,control);
     } else {
         // No byte progress is possible or requested: wait directly rather
         // than imposing a 30ms poll round-trip on every fast rename.
@@ -578,6 +627,7 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
         Some(ids)
     } else {None};
     let (trackers,total)=if bytes&&(op=="copy"||op=="move"){
+        if let Some(c)=control{c.send_line(format_args!("task-phase preparing"));}
         let target_dev=fs::metadata(dest).ok().map(|m|m.dev());
         let mut budget=ProgressBudget::default();
         let mut cancelled=false;
@@ -592,6 +642,7 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
     }else{(Vec::new(),0)};
     let mut done=0u64;
     let mut errors = Vec::new();
+    if total>0{if let Some(c)=control{c.send_line(format_args!("bytes 0 {}",total));}}
     for (i, p) in paths.iter().enumerate() {
         if control.is_some_and(|c| !c.boundary()) {
             // Preserve previous item errors and already emitted undo/clipboard
@@ -608,6 +659,14 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
                     Some(n) => {
                         let tracker=trackers.get(i);
                         let interval=tracker.filter(|_|total>0).map(ProgressTracker::interval);
+                        let io_control=control.filter(|_|interval.is_none());
+                        if let Some(c)=control{
+                            let phase=match (op,interval.is_some()){
+                                ("copy",true)=>"copy-known",("copy",false)=>"copy-unknown",
+                                ("move",true)=>"move-known",_=>"move-unknown",
+                            };
+                            c.send_line(format_args!("task-phase {phase}"));
+                        }
                         let mut last_report=None;
                         let dst=Path::new(dest).join(n);
                         let mut progress=|target:&Path|{
@@ -628,11 +687,11 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
                                 Ok(self_copy::ControlledCopy::Published(target))=>{actual_target=Some(target);Ok(())}
                                 Ok(self_copy::ControlledCopy::Cancelled)=>{cancelled_copy=true;Ok(())}
                                 Ok(self_copy::ControlledCopy::NotApplicable)=>
-                                    transfer_progress_attempt(src,&dst,false,interval,&mut attempted_target,progress).map(|target|{actual_target=Some(target);}),
+                                    transfer_progress_attempt(src,&dst,false,interval,&mut attempted_target,progress,io_control).map(|target|{actual_target=Some(target);}),
                                 Err(e)=>Err(e),
                             }
                         } else {
-                            transfer_progress_attempt(src,&dst,op=="move",interval,&mut attempted_target,progress).map(|target|{actual_target=Some(target);})
+                            transfer_progress_attempt(src,&dst,op=="move",interval,&mut attempted_target,progress,io_control).map(|target|{actual_target=Some(target);})
                         }
                     },
                     None => Err("Invalid source".into()),
@@ -654,6 +713,7 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
             "delete" => delete::remove_checked(Path::new(p),delete_ids.as_ref().map(|ids|ids[i].as_str())),
             _ => Err("Unknown operation".into()),
         };
+        if op=="copy"||op=="move"{if let Some(c)=control{c.send_line(format_args!("task-phase finalizing"));}}
         if cancelled_copy {
             // The staged child was reaped and its private destination
             // retired; no item/undo receipt can be emitted. Any transient
@@ -982,6 +1042,14 @@ mod progress_planning_tests {
     }
     impl Drop for Fixture {
         fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}
+    }
+    #[test]
+    fn unknown_copy_process_io_parser_is_exact(){
+        assert_eq!(parse_copy_io("rchar: 123\nwchar: 456\nread_bytes: 0\n"),Some((123,456)));
+        assert_eq!(parse_copy_io("rchar: 0\nwchar: 0\n"),Some((0,0)));
+        for text in ["rchar: 1\n","rchar: 1\nrchar: 2\nwchar: 3\n","rchar: 18446744073709551616\nwchar: 1\n","rchar: -1\nwchar: 1\n"]{
+            assert_eq!(parse_copy_io(text),None,"{text}");
+        }
     }
     #[test]
     fn progress_planning_bounds_empty_dirs_depth_and_names() {
