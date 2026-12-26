@@ -24,6 +24,7 @@ using MtpDragCapability::sendFrame;
 inline constexpr auto maxFrame=MtpDragCapability::maxFrame;
 inline constexpr int maxItems=MtpDragCapability::maxItems;
 inline constexpr int handshakeMs=MtpDragCapability::handshakeMs;
+inline constexpr char mime[]="application/x-myfm-mtp-clipboard-copy-v1";
 inline constexpr char addressPrefix[]="myfm-mtp-clipboard-v1-";
 
 struct Offer{

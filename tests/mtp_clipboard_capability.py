@@ -86,6 +86,22 @@ def eof(conn):
     try:assert conn.recv(1024)==b""
     except ConnectionResetError:pass
 
+s,offer=source("inert")
+try:
+    t=target(offer)
+    try:rejected(t)
+    finally:t.close()
+    s.send(b"ACTIVATE");assert s.until(b"ACTIVATED")==b"ACTIVATED"
+    assert not any(line.startswith(b"ADMITTED ") for line in s.lines)
+    t=target(offer,"/synthetic/after-activation")
+    try:
+        success(t);assert s.until(b"ADMITTED 1 ")==b"ADMITTED 1 /synthetic/after-activation"
+        assert s.until(b"RELEASED 1")==b"RELEASED 1"
+    finally:t.close()
+    s.send(b"QUIT");s.finish()
+    print("MTP_CLIPBOARD_CASE inert_listen_then_activate PASS",flush=True)
+finally:s.close()
+
 s,offer=source()
 try:
     for lease,dest in ((1,"/synthetic/one"),(2,"/synthetic/two")):
@@ -174,4 +190,4 @@ try:
     finally:t.close()
 finally:s.close()
 
-print("MTP_CLIPBOARD_ABSTRACT_TRANSPORT_PASS repeat replay peer silent partial revoke pending active receiver loss",flush=True)
+print("MTP_CLIPBOARD_ABSTRACT_TRANSPORT_PASS inert activation repeat replay peer silent partial revoke pending active receiver loss",flush=True)

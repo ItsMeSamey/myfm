@@ -11,7 +11,7 @@ static void line(const QByteArray&text){std::fwrite(text.constData(),1,size_t(te
 static int pure(){
  const auto offer=C::Offer::create(2);
  if(!offer.valid()||!C::Offer::decode(offer.wire())||C::Offer::create(0).valid()||C::Offer::create(129).valid())return 1;
- if(D::Offer::decode(offer.wire())||C::Offer::decode(D::Offer::create(2).wire())||C::Offer::decode(offer.wire()+" "))return 2;
+ if(QByteArrayView(C::mime)==QByteArrayView(D::mime)||D::Offer::decode(offer.wire())||C::Offer::decode(D::Offer::create(2).wire())||C::Offer::decode(offer.wire()+" "))return 2;
  const QString a(64,'a'),b(64,'b'),c(64,'c');const D::Peer own{::getpid(),::geteuid()};
  const D::Request base{offer.nonce,"/synthetic/destination","1:2",::getpid()};
  const C::ChallengedRequest first{base,a},second{base,b};
@@ -20,7 +20,8 @@ static int pure(){
  C::Gate gate(offer);
  if(gate.begin(a,true)||gate.activate(false)||!gate.activate(true)||gate.activate(true))return 4;
  if(gate.begin(a,false)||!gate.begin(a,true)||gate.begin(b,true)||
-    gate.admit(first,{::getpid()+1,::geteuid()},true)||gate.admit(first,own,false)||!gate.admit(first,own,true))return 5;
+    gate.admit(first,{::getpid()+1,::geteuid()},true)||
+    gate.admit(first,{::getpid(),uid_t(::geteuid()^1u)},true)||gate.admit(first,own,false)||!gate.admit(first,own,true))return 5;
  if(!gate.active()||gate.begin(b,true)||!gate.release()||gate.release()||!gate.begin(b,true)||gate.admit(first,own,true)||!gate.admit(second,own,true))return 6;
  gate.revoke();
  if(gate.accepting()||!gate.retired()||!gate.active()||!gate.release()||gate.begin(c,true)||gate.activate(true))return 7;
@@ -29,8 +30,8 @@ static int pure(){
  if(pending.pending()||pending.admit(first,own,true)||pending.active()||pending.begin(c,true))return 9;
  line("MTP_CLIPBOARD_POLICY_PASS fresh challenge repeated copy exact peer irreversible revoke active lease");return 0;
 }
-static int source(QCoreApplication&app,bool hold){
- bool owned=true;
+static int source(QCoreApplication&app,bool hold,bool inert){
+ bool owned=!inert;
  struct Work{quint64 lease=0;QPointer<D::SourceTask> channel;bool done=false,closed=false;};
  std::shared_ptr<Work> active;QPointer<C::Source> listener;
  const auto cleanup=[&](std::shared_ptr<Work> work){
@@ -58,7 +59,7 @@ static int source(QCoreApplication&app,bool hold){
   if(!hold)QTimer::singleShot(0,&app,[&,work]{finish(work);});
  },&app);
  const auto offer=listener->listen();
- if(offer.isEmpty()||!listener->activate()){delete listener.data();return 30;}
+ if(offer.isEmpty()||(!inert&&!listener->activate())){delete listener.data();return 30;}
  line("OFFER "+offer);
  QByteArray commands;
  QSocketNotifier input(STDIN_FILENO,QSocketNotifier::Read);
@@ -68,7 +69,8 @@ static int source(QCoreApplication&app,bool hold){
   commands.append(bytes,n);if(commands.size()>256){app.exit(38);return;}
   for(qsizetype end=commands.indexOf('\n');end>=0;end=commands.indexOf('\n')){
    const auto command=commands.left(end);commands.remove(0,end+1);
-   if(command=="REVOKE"){owned=false;listener->revoke();line("REVOKED");}
+   if(command=="ACTIVATE"){if(!inert||owned){app.exit(43);return;}owned=true;if(!listener->activate()){app.exit(44);return;}line("ACTIVATED");}
+   else if(command=="REVOKE"){owned=false;listener->revoke();line("REVOKED");}
    else if(command=="FINISH"){if(!hold||!active){app.exit(39);return;}finish(active);}
    else if(command=="QUIT"){if(active){app.exit(40);return;}app.exit(0);}
    else{app.exit(41);return;}
@@ -100,8 +102,8 @@ int main(int argc,char**argv){
  QCoreApplication app(argc,argv);
  if(argc==2&&QByteArray(argv[1])=="--pure")return pure();
  if(argc==3&&QByteArray(argv[1])=="--source"){
-  const QByteArray mode(argv[2]);if(mode!="repeat"&&mode!="hold")return 99;
-  return source(app,mode=="hold");
+  const QByteArray mode(argv[2]);if(mode!="repeat"&&mode!="hold"&&mode!="inert")return 99;
+  return source(app,mode=="hold",mode=="inert");
  }
  if(argc==5&&QByteArray(argv[1])=="--target")return target(app,argv[2],QString::fromUtf8(argv[3]),QString::fromUtf8(argv[4]));
  // Canonical raw request emitter for adversarial replay tests. No socket
