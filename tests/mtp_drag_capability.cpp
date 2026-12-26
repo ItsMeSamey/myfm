@@ -204,7 +204,8 @@ static int taskSource(QCoreApplication& app,const QString& mode){
  },[&](QString why){line("UNEXPECTED "+why.toUtf8());app.exit(60);});
  const auto offer=server.listen();if(offer.isEmpty())return 61;line("OFFER "+offer.toBase64());
  server.nativeFinished(Qt::CopyAction);
- QTimer::singleShot(12000,&app,[&]{app.exit(62);});return app.exec();
+ QTimer::singleShot(12000,&app,[&]{app.exit(62);});
+ const auto result=app.exec();if(task)delete task.data();return result;
 }
 static int taskTarget(QCoreApplication& app,const QByteArray& encoded,const QString& mode){
  auto offer=Offer::decode(QByteArray::fromBase64(encoded));if(!offer)return 63;
@@ -238,7 +239,8 @@ static int taskTarget(QCoreApplication& app,const QByteArray& encoded,const QStr
   task->start();
  },[&](QString why){line("UNEXPECTED "+why.toUtf8());app.exit(67);},&app);
  QTimer::singleShot(0,&app,[&]{if(connection)connection->start();});
- QTimer::singleShot(12000,&app,[&]{app.exit(68);});return app.exec();
+ QTimer::singleShot(12000,&app,[&]{app.exit(68);});
+ const auto result=app.exec();if(task)delete task.data();if(connection)delete connection.data();return result;
 }
 int main(int argc,char**argv){
  QCoreApplication app(argc,argv);

@@ -252,11 +252,14 @@ public:
   admissionDeadline.start(handshakeMs);consume();
  }
  bool cancel(){
-  if(terminal||state.finished()||cancelSent||!state.accepted())return false;
+  if(terminal||state.finished()||cancelSent||!state.accepted()||!pendingFailure.isEmpty())return false;
+  // Socket writes may synchronously signal loss/reenter an owner callback.
+  // Consume this single cancellation intent before sending it.
+  cancelSent=true;
   QPointer<TargetTask> guard(this);const auto sent=sendFrame(socket,"CANCEL");
   if(!guard||terminal||!pendingFailure.isEmpty())return false;
   if(!sent){fail("MTP copy cancellation could not be delivered; verify destination");return false;}
-  cancelSent=true;return true;
+  return true;
  }
  bool admitted()const{return state.accepted();}
  bool lost()const{return failedTransport;}
