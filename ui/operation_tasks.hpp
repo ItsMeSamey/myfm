@@ -65,15 +65,18 @@ public:
   const auto separator=state.indexOf(' ');if(separator<0)return;
   const auto command=state.left(separator),rawEpoch=state.mid(separator+1);bool ok=false;
   const auto epoch=rawEpoch.toULongLong(&ok);
-  if(!ok||rawEpoch!=QByteArray::number(epoch)||epoch!=t->controlEpoch)return;
-  if(command=="paused"&&epoch&&t->state==State::Pausing){t->state=State::Paused;emitChanged(id);}
-  else if(command=="cancelled"){
-   // EOF can stop a native worker at its current epoch (including zero)
-   // without a user Cancel. A clean receipt requires the current explicit
-   // Cancel intent; unsolicited owner loss is not a successful operation.
-   if(epoch&&t->state==State::Cancelling)cancelled.insert(id);
+  if(!ok||rawEpoch!=QByteArray::number(epoch)||epoch>t->controlEpoch)return;
+  if(command=="cancelled"){
+   // Unlike Pause/Resume, the worker's stop receipt is terminal and
+   // irreversible. Owner EOF can retain an older admitted epoch while
+   // the GUI has already queued another command. Neither that stale stop
+   // nor an unsolicited matching stop proves the current user Cancel.
+   if(epoch&&epoch==t->controlEpoch&&t->state==State::Cancelling)cancelled.insert(id);
    else t->unexpectedControlStop=true;
+   return;
   }
+  if(epoch!=t->controlEpoch)return;
+  if(command=="paused"&&epoch&&t->state==State::Pausing){t->state=State::Paused;emitChanged(id);}
   // Running is already the GUI's intent after a successful Resume write.
   // Never apply an acknowledgement from a superseded Pause or Resume.
  }

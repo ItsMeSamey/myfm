@@ -214,10 +214,15 @@ int main(int argc,char**argv){
  CHECK(tasks.rows().last().state==OperationTasks::State::Completed&&notifications.size()==expectedNotifications);
  const auto uncertain=tasks.begin("Archive");tasks.setCancelHandler(uncertain,[]{return true;},"Cancelling safely");tasks.cancel(uncertain);finish(uncertain,false,"Output published; original retained");
  CHECK(tasks.rows().last().state==OperationTasks::State::Failed&&notifications.size()==expectedNotifications);
- // A stale or untagged worker cancellation must not mark completion as
- // cancelled; a failed send must not advance the epoch or GUI intent.
+ // A well-framed stale terminal stop is irreversible, not a stale
+ // Pause/Resume presentation ACK. Preserve it as an unconfirmed stop.
  const auto stale=tasks.begin("Copy",{},1,"items",&worker,true);tasks.pause(stale);tasks.cancel(stale);
- tasks.acknowledge(stale,"cancelled 1");tasks.acknowledge(stale,"cancelled");tasks.acknowledgeCancellation(stale);finish(stale,true);
+ tasks.acknowledge(stale,"cancelled 1");finish(stale,true);
+ CHECK(tasks.rows().last().state==OperationTasks::State::Failed&&!tasks.rows().last().error.isEmpty());
+ // Future, malformed and untagged receipts cannot invent a stop.
+ const auto invalid=tasks.begin("Copy",{},1,"items",&worker,true);tasks.pause(invalid);tasks.cancel(invalid);
+ tasks.acknowledge(invalid,"cancelled 3");tasks.acknowledge(invalid,"cancelled 02");
+ tasks.acknowledge(invalid,"cancelled");tasks.acknowledgeCancellation(invalid);finish(invalid,true);
  CHECK(tasks.rows().last().state==OperationTasks::State::Completed&&notifications.size()==expectedNotifications);
  // A worker may acknowledge a later Cancel but exit nonzero because
  // earlier items failed. The row/error/progress stay Failed, not Cancelled.
