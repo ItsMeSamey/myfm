@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Focused real core batch-task test; synthetic files, no desktop or notifications."""
+import json
 import os
 import pathlib
 import queue
@@ -22,7 +23,7 @@ def wait_for(predicate, timeout=8):
         time.sleep(0.01)
 
 
-def exercise(mode, cancel):
+def exercise(mode, cancel, prior_failure=False):
     with tempfile.TemporaryDirectory(prefix="task-control-", dir=ROOT) as work:
         root = pathlib.Path(work)
         src, dst, bins = (root / name for name in ("source", "dest", "bin"))
@@ -31,6 +32,9 @@ def exercise(mode, cancel):
         names = ("first", "second", "third")
         for name in names:
             (src / name).write_text(name)
+        if prior_failure:
+            assert mode=="copy" and cancel
+            (dst/names[0]).write_text("independent")
         marker, gate = root / "started", root / "gate"
         os.mkfifo(gate)
         tool = "mv" if mode == "move" else "cp"
@@ -45,7 +49,7 @@ def exercise(mode, cancel):
             f'exec /usr/bin/{tool} "$@"\n'
         )
         wrapper.chmod(0o700)
-        env = dict(os.environ, PATH=f"{bins}:/usr/bin", TASK_FIRST=str(src / "first"),
+        env = dict(os.environ, PATH=f"{bins}:/usr/bin", TASK_FIRST=str(src / (names[1] if prior_failure else names[0])),
                    TASK_MARKER=str(marker), TASK_GATE=str(gate))
         proc = subprocess.Popen(
             [CORE, "batch-task", mode, str(dst), *(str(src / name) for name in names)],
@@ -53,8 +57,13 @@ def exercise(mode, cancel):
             env=env, text=True, start_new_session=True,
         )
         lines = queue.Queue()
-        reader = threading.Thread(target=lambda: [lines.put(line.strip()) for line in proc.stdout],
-                                  daemon=True)
+        received=[]
+        def consume():
+            for line in proc.stdout:
+                line=line.strip()
+                received.append(line)
+                lines.put(line)
+        reader = threading.Thread(target=consume,daemon=True)
         reader.start()
 
         def command(text):
@@ -78,6 +87,20 @@ def exercise(mode, cancel):
             with gate.open("w") as pipe:
                 pipe.write("continue\n")
             await_line("task-state cancelled 1" if cancel else "task-state paused 1")
+            if prior_failure:
+                assert proc.wait(timeout=8)!=0
+                error=proc.stderr.read()
+                reader.join(timeout=1)
+                assert "Destination exists:" in error and str(src/"first") in error,error
+                assert (dst/"first").read_text()=="independent"
+                assert (dst/"second").read_text()=="second"
+                assert not (dst/"third").exists()
+                assert all((src/n).read_text()==n for n in names)
+                undo=[json.loads(x[10:]) for x in received if x.startswith("undo-copy ")]
+                assert [x["from"] for x in undo]==[str(dst/"second")],received
+                changes=[json.loads(x[8:]) for x in received if x.startswith("changed ")]
+                assert changes==[dict(path=str(dst/"second"),recursive=True)],received
+                return
             assert (dst / "first").read_text() == "first"
             assert not (dst / "second").exists()
             assert (src / "second").exists()
@@ -106,4 +129,5 @@ def exercise(mode, cancel):
 
 exercise("copy", False)
 exercise("move", True)
-print("OPERATION_TASK_BOUNDARY PASS copy pause/resume; move cancel retains untouched sources")
+exercise("copy", True, prior_failure=True)
+print("OPERATION_TASK_BOUNDARY PASS copy pause/resume; move cancel retains untouched sources; acknowledged cancel preserves prior failure and exact partial receipts")

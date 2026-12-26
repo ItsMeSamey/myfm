@@ -18,7 +18,7 @@ public:
  enum class State {Running,Pausing,Paused,Cancelling,Completed,Failed,Cancelled};
  struct Task {
   quint64 id=0; QString title,detail,error,unit; State state=State::Running;
-  quint64 done=0,total=0; bool canPause=false,canCancel=false; QString activity,cancelText;quint64 controlEpoch=0;bool notifyCompletion=true,currentCopyControl=false;
+  quint64 done=0,total=0; bool canPause=false,canCancel=false; QString activity,cancelText;quint64 controlEpoch=0;bool notifyCompletion=true,currentCopyControl=false,unexpectedControlStop=false;
  };
  // Zero means membership/order changed; otherwise only that row changed.
  std::function<void(quint64)> changed;
@@ -67,7 +67,13 @@ public:
   const auto epoch=rawEpoch.toULongLong(&ok);
   if(!ok||rawEpoch!=QByteArray::number(epoch)||epoch!=t->controlEpoch)return;
   if(command=="paused"&&epoch&&t->state==State::Pausing){t->state=State::Paused;emitChanged(id);}
-  else if(command=="cancelled")cancelled.insert(id);
+  else if(command=="cancelled"){
+   // EOF can stop a native worker at its current epoch (including zero)
+   // without a user Cancel. A clean receipt requires the current explicit
+   // Cancel intent; unsolicited owner loss is not a successful operation.
+   if(epoch&&t->state==State::Cancelling)cancelled.insert(id);
+   else t->unexpectedControlStop=true;
+  }
   // Running is already the GUI's intent after a successful Resume write.
   // Never apply an acknowledgement from a superseded Pause or Resume.
  }
@@ -78,8 +84,16 @@ public:
  }
  bool finish(quint64 id,bool success,QString error={}){
   auto*t=find(id);if(!t||finished(t->state))return false;
-  const bool wasCancelled=cancelled.remove(id)>0;
-  t->state=wasCancelled?State::Cancelled:success?State::Completed:State::Failed;
+  const bool acknowledged=cancelled.remove(id)>0;
+  const bool controlled=controls.contains(id);
+  // Native batch-task/trash-delete-task exits successfully for a clean
+  // safe-boundary Cancel. A nonzero exit means a prior item failed, or
+  // cancellation itself failed. Do not hide those errors. Virtual archive
+  // and MTP have their own explicitly confirmed nonzero cancellation.
+  const bool wasCancelled=acknowledged&&(!controlled||success)&&!t->unexpectedControlStop;
+  if(t->unexpectedControlStop&&error.isEmpty())error=tr("File operation stopped after losing its control connection");
+  if(controlled&&acknowledged&&!success&&error.isEmpty())error=tr("File operation failed while cancelling");
+  t->state=wasCancelled?State::Cancelled:success&&!t->unexpectedControlStop?State::Completed:State::Failed;
   t->error=std::move(error);if(t->state==State::Completed&&t->total)t->done=t->total;
   t->canPause=t->canCancel=false;t->activity.clear();controls.remove(id);customCancels.remove(id);
   // Recent history is ordered by actual completion, not admission. A

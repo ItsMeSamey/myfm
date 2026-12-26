@@ -174,7 +174,7 @@ int main(int argc,char**argv){
   worker.waitForReadyRead(100);commands+=worker.readAllStandardOutput();
  }
  CHECK(commands==expected);
- tasks.acknowledge(id,"cancelled 5");finish(id,false,"Partial result: 1 item copied");
+ tasks.acknowledge(id,"cancelled 5");finish(id,true,"Partial result: 1 item copied");
  CHECK(notifications.size()==expectedNotifications&&bar->value()==250&&!bar->isVisible()&&!pause->isVisible()&&!cancel->isVisible()&&state->text().contains("Cancelled"));
  tasks.finish(id,false,"duplicate completion");CHECK(notifications.size()==expectedNotifications);
  if(!notifications.isEmpty())CHECK(!notifications.first().contains("/private/path"));
@@ -219,6 +219,23 @@ int main(int argc,char**argv){
  const auto stale=tasks.begin("Copy",{},1,"items",&worker,true);tasks.pause(stale);tasks.cancel(stale);
  tasks.acknowledge(stale,"cancelled 1");tasks.acknowledge(stale,"cancelled");tasks.acknowledgeCancellation(stale);finish(stale,true);
  CHECK(tasks.rows().last().state==OperationTasks::State::Completed&&notifications.size()==expectedNotifications);
+ // A worker may acknowledge a later Cancel but exit nonzero because
+ // earlier items failed. The row/error/progress stay Failed, not Cancelled.
+ const auto failedThenCancel=tasks.begin("Copy",{},3,"items",&worker,true);
+ tasks.progress(failedThenCancel,2,3,"items");tasks.cancel(failedThenCancel);
+ tasks.acknowledge(failedThenCancel,"cancelled 1");
+ finish(failedThenCancel,false,"First destination already exists");
+ CHECK(tasks.row(failedThenCancel)->state==OperationTasks::State::Failed&&tasks.row(failedThenCancel)->done==2&&
+       tasks.row(failedThenCancel)->error=="First destination already exists");
+ // Owner EOF's epoch can exactly match the latest intent (or zero). It
+ // cannot label a task user-cancelled; even a clean worker exit is Failed.
+ const auto lost=tasks.begin("Copy",{},2,"items",&worker,true);
+ tasks.acknowledge(lost,"cancelled 0");finish(lost,true);
+ CHECK(tasks.row(lost)->state==OperationTasks::State::Failed&&!tasks.row(lost)->error.isEmpty());
+ const auto lostPaused=tasks.begin("Copy",{},2,"items",&worker,true);
+ tasks.pause(lostPaused);tasks.acknowledge(lostPaused,"paused 1");
+ tasks.acknowledge(lostPaused,"cancelled 1");finish(lostPaused,true);
+ CHECK(tasks.row(lostPaused)->state==OperationTasks::State::Failed&&!tasks.row(lostPaused)->error.isEmpty());
  QProcess absent;
  const auto failedSend=tasks.begin("Copy",{},1,"items",&absent,true);tasks.pause(failedSend);tasks.cancel(failedSend);
  CHECK(tasks.row(failedSend)->state==OperationTasks::State::Running&&tasks.row(failedSend)->controlEpoch==0);

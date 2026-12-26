@@ -3054,6 +3054,11 @@ public:
       error.trimmed()==QStringLiteral("Archive operation cancelled"))operationTasks.acknowledgeCancellation(task);
    if(archiveCopy){invalidate(dest);if(usageSession)usageSession->invalidate(dest,true);}
    const bool cancelled=operationTasks.finish(task,!code&&exitStatus==QProcess::NormalExit,error);
+   // A native worker may exit 0 after unexpected control-owner loss.
+   // The terminal task receipt, not just its exit code, owns this outcome.
+   const auto*terminalTask=operationTasks.row(task);
+   const bool taskFailed=terminalTask&&terminalTask->state==OperationTasks::State::Failed;
+   const auto taskError=taskFailed?terminalTask->error:error;
    p->deleteLater();
    if(op=="move"||op=="copy"||op=="trash"||op=="trash-clipboard-copy"||op=="archive-clipboard-copy"){
     undoMoves+=*recorded;
@@ -3084,7 +3089,7 @@ public:
    }
    if(!activeUsage()){if(!archiveCopy||path==dest)refresh();}else queueUsageDeviceRefresh();
    if(op=="trash-delete-checked")queueTrashIcon();
-   if((code||exitStatus!=QProcess::NormalExit)&&!cancelled)showOperationError(error);
+   if((code||exitStatus!=QProcess::NormalExit||taskFailed)&&!cancelled)showOperationError(taskError);
   });
   connect(p,&QProcess::errorOccurred,this,[=,this](QProcess::ProcessError e){
    if(e==QProcess::FailedToStart){
