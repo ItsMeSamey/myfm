@@ -3453,8 +3453,6 @@ protected:
   return batch(moving?"move":"copy",dest,files,false,true)?accept():reject();
  }
  void clearDestinationDropFeedback(){
-  if(grid)grid->setDestinationDropPane(false);
-  if(list)static_cast<SelectionBandTree*>(list)->setDestinationDropPane(false);
   if(gridDelegate)gridDelegate->setDropTarget({});
   if(sidebarDelegate)sidebarDelegate->setDropTarget({});
   if(tabs)static_cast<CompactTabs*>(tabs)->setDropTarget(-1);
@@ -3508,12 +3506,9 @@ protected:
   const bool accepted=admitDestinationDrop(e,dest,commit);
   // Clear the previous region on every target transition, including
   // invalid gaps. Delegates only repaint when the highlight actually changes.
-  const bool highlight=accepted&&!commit;
-  // A blank/non-folder row means the current directory, not no target.
-  // Trash's open viewport is also a whole-pane destination. Keep this
-  // independent of native rubber-band selection and the existing row tint.
-  if(grid)grid->setDestinationDropPane(highlight&&filePane&&!folder.isValid());
-  if(list)static_cast<SelectionBandTree*>(list)->setDestinationDropPane(highlight&&trashPane);
+  // Accepted blank/current-directory/Trash drops remain valid without
+  // coloring the whole pane. Only an actual folder, Places entry or tab
+  // has a target-specific indicator. The selection rectangle is separate.
   if(gridDelegate)gridDelegate->setDropTarget(accepted&&!commit&&filePane?folder:QModelIndex());
   if(sidebarDelegate)sidebarDelegate->setDropTarget(accepted&&!commit&&sidePane?sideTarget:QModelIndex());
   if(tabs)static_cast<CompactTabs*>(tabs)->setDropTarget(accepted&&!commit&&tabPane?tabTarget:-1);
@@ -3877,14 +3872,14 @@ public:
    if((!names.isEmpty()&&!hasSource)||(kind!="source"&&!hasTarget))return;
    if(!dropProof.isEmpty()&&view==grid&&hasTarget){
     // Opt-in, on-request pixel observation only. The fixture never sets
-    // hover state or synthesizes an event. Sample the actual square
-    // viewport paint after the real native gesture reaches/clears it.
+    // hover state or synthesizes an event. A blank accepted destination
+    // retains its ordinary viewport paint through a real native drag.
     const auto local=grid->viewport()->mapFrom(this,target);
     if(grid->indexAt(local).isValid()){qApp->exit(93);return;}
     for(const auto&phase:QStringList{"baseline","active","clear"}){
      const QFileInfo request(dropProof+"."+phase+".request");
      const auto output=dropProof+"."+phase+".json";
-     if(!request.exists()||QFileInfo::exists(output)||grid->destinationDropPane()!=(phase=="active"))continue;
+     if(!request.exists()||QFileInfo::exists(output))continue;
      if(!request.isFile()||request.isSymLink()||QFileInfo(output).isSymLink()){qApp->exit(93);return;}
      const auto image=grid->viewport()->grab(QRect(local,QSize(1,1))).toImage();
      if(image.isNull()){qApp->exit(93);return;}

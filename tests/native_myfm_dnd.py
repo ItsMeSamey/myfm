@@ -184,6 +184,7 @@ class Desktop:
                 self.ipc("pointer",x=ox+(tx-ox)*i//12,y=oy+(ty-oy)*i//12)
                 time.sleep(.025)
             time.sleep(.55)
+            if feedback:assert self.stats()["drag_active"],"blank feedback sampled after drag retired"
             active=sample("active") if feedback else None
             if cancel:
                 self.ipc("key",code=1,pressed=True)
@@ -194,14 +195,9 @@ class Desktop:
         wait(lambda:not self.stats()["drag_active"],"native drag retirement")
         if feedback:
             clear=sample("clear")
-            def rgb(value):return tuple(bytes.fromhex(value.removeprefix("#")))
             assert baseline["point"]==active["point"]==clear["point"],(baseline,active,clear)
-            base,accent,shown=map(rgb,(baseline["pixel"],active["accent"],active["pixel"]))
-            expected=tuple(round((b*223+a*32)/255) for b,a in zip(base,accent))
-            assert any(abs(a-b)>2 for a,b in zip(base,shown)),(base,shown)
-            assert all(abs(a-b)<=2 for a,b in zip(shown,expected)),(baseline,active,expected)
-            assert clear["pixel"]==baseline["pixel"],(baseline,clear)
-            print("NATIVE_DROP_PANE_VISUAL_PASS accepted square palette tint and clear on cancellation",flush=True)
+            assert baseline["pixel"]==active["pixel"]==clear["pixel"],(baseline,active,clear)
+            print("NATIVE_BLANK_DESTINATION_UNTINTED_PASS unchanged blank pixel through real drag",flush=True)
 
     def chord(self, client, code, *, blank=False):
         self.ipc("focus",id=client[1])
@@ -306,8 +302,13 @@ os.execv(real,[real,*a])
                 env=client_env(case,"app")
                 proof=case/"drop-feedback"
                 a=launch(case,local,env,"app","blank",[src.name],drop_proof=proof)
-                d.drag(a,a,ctrl=True,cancel=True,feedback=proof)
-                assert set(p.name for p in local.iterdir())=={src.name} and src.read_bytes()==data
+                # A successful native same-directory Ctrl-copy proves
+                # this was an accepted blank destination, not a rejected
+                # drag whose absence of tint would be trivial.
+                d.drag(a,a,ctrl=True,feedback=proof)
+                duplicate=local/"drag source (copy).txt"
+                wait(lambda:contents(duplicate,data),"accepted untinted native blank drop")
+                assert set(p.name for p in local.iterdir())=={src.name,duplicate.name} and src.read_bytes()==data
                 d.stop(a)
             elif name in ("local-self-copy","local-self-noop"):
                 env=client_env(case,"app")
