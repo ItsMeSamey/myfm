@@ -183,6 +183,19 @@ class Desktop:
             if modifier:self.ipc("key",code=modifier,pressed=False)
         wait(lambda:not self.stats()["drag_active"],"native drag retirement")
 
+    def chord(self, client, code, *, blank=False):
+        self.ipc("focus",id=client[1])
+        if blank:
+            x,y=self.geometry(client,"target")
+            self.ipc("pointer",x=x,y=y)
+            self.ipc("button",code=272,pressed=True)
+            self.ipc("button",code=272,pressed=False)
+        self.ipc("key",code=29,pressed=True)
+        try:
+            self.ipc("key",code=code,pressed=True)
+            self.ipc("key",code=code,pressed=False)
+        finally:self.ipc("key",code=29,pressed=False)
+
     def stop(self, *clients):
         for entry in clients:
             proc=entry[0]
@@ -234,10 +247,10 @@ os.execv(real,[real,*a])
                          ("XDG_CACHE_HOME","cache"),("XDG_STATE_HOME","state"),("TMPDIR","tmp")):
             target=p/name;target.mkdir(mode=0o700);env[key]=str(target)
         return env
-    def launch(case, location, env, sub, kind, names=(), destination="", label="", task_receipt=""):
+    def launch(case, location, env, sub, kind, names=(), destination="", label="", task_receipt="", task_count=1, clipboard_ready=""):
         tag=case.name+"-"+sub
         return d.client(exe, str(location), env, dict(ready=str(case/(sub+".json")),kind=kind,
-                           tag=tag,names=list(names),destination=str(destination),label=label,taskReceipt=str(task_receipt)))
+                           tag=tag,names=list(names),destination=str(destination),label=label,taskReceipt=str(task_receipt),taskReceiptCount=task_count,clipboardReady=str(clipboard_ready),clipboardTest=case.name=="mtp-clipboard-repeat"))
     def file(path, data):
         path.write_bytes(data);return path
     def contents(path,data):
@@ -436,6 +449,80 @@ os.execv(real,[real,*a])
                 wait(stages_retired,"exact private MTP staging retirement")
                 print("NATIVE_MTP_STAGE_RETIREMENT",name,"PASS live clients",flush=True)
                 d.stop(a,b)
+            elif name=="mtp-clipboard-repeat":
+                src_env=client_env(case,"source",mtp=True)
+                src_env.update(MYFM_MTP_TREE_UI_TEST="1",WAYLAND_DEBUG="client")
+                source_receipt=case/"source-task.json";ready=case/"clipboard-owner"
+                a=launch(case,"mtp:/99/1/3/4",src_env,"source","source",["alpha.txt","RemoteTree"],
+                         task_receipt=source_receipt,task_count=2,clipboard_ready=ready)
+                audit=case/"mtp-audit.jsonl"
+                def events():
+                    if not audit.exists():return []
+                    try:return [json.loads(line) for line in audit.read_text().splitlines()]
+                    except json.JSONDecodeError:return []
+                def receipt(path):
+                    if not path.is_file():return None
+                    try:return json.loads(path.read_text())
+                    except json.JSONDecodeError:return None
+                def owner_idle(n):
+                    assert a[0].poll() is None
+                    path=ready if n==0 else pathlib.Path(str(ready)+"."+str(n))
+                    return contents(path,b"owner-active\n")
+                def pins_retained():
+                    rows=events()
+                    assert sum(e.get("op")=="open" for e in rows)==1,rows
+                    assert sum(e.get("op")=="pin" for e in rows)==2,rows
+                    assert not any(e.get("op")=="unpin" for e in rows),rows
+                d.chord(a,46) # physical Ctrl+C
+                wait(lambda:owner_idle(0),"exact owned clipboard publication including active listener")
+                pins_retained()
+                def source_offer():
+                    wire=(root/(case.name+"-source.log")).read_text(errors="replace")
+                    return re.search(r'wl_data_source#[0-9]+\.offer\("application/x-myfm-mtp-clipboard-copy-v1"\)',wire) and re.search(r'wl_data_device#[0-9]+\.set_selection\(',wire) and not re.search(r'wl_data_source#[0-9]+\.offer\("text/uri-list"\)',wire)
+                wait(source_offer,"actual native versioned clipboard publication without URI")
+                receivers=[]
+                for n in (1,2):
+                    target=case/("receiver-"+str(n));target.mkdir()
+                    target_receipt=case/("receiver-"+str(n)+"-task.json")
+                    env=client_env(case,"receiver-app-"+str(n))
+                    env["WAYLAND_DEBUG"]="client"
+                    b=launch(case,target,env,"receiver-app-"+str(n),"blank",task_receipt=target_receipt)
+                    receivers.append(b)
+                    d.chord(b,47,blank=True) # physical Ctrl+V
+                    wait(lambda:contents(target/"alpha.txt",b"alpha") and
+                         contents(target/"RemoteTree/nested/child.txt",b"tree-child"),"exact copied file and tree")
+                    expected_source=source_receipt if n==1 else pathlib.Path(str(source_receipt)+".2")
+                    s=wait(lambda:receipt(expected_source),"source terminal receipt")
+                    t=wait(lambda:receipt(target_receipt),"recipient terminal receipt")
+                    assert s==dict(state=4,done=2,total=2,notify=True,error=""),s
+                    assert t==dict(state=4,done=2,total=2,notify=False,error=""),t
+                    wait(lambda:owner_idle(n),"source lease and real worker idle, permission still current")
+                    pins_retained()
+                    assert not any(target.glob(".myfm-mtp-*"))
+                    wire=(root/(case.name+"-receiver-app-"+str(n)+".log")).read_text(errors="replace")
+                    assert re.search(r'wl_data_offer#[0-9]+\.receive\("application/x-myfm-mtp-clipboard-copy-v1",',wire),wire[-4000:]
+                # The exact old source tickets are released only when a
+                # real ordinary Ctrl+C replaces the MTP clipboard.
+                ordinary_env=client_env(case,"ordinary");ordinary_env["WAYLAND_DEBUG"]="client"
+                ordinary=launch(case,local,ordinary_env,"ordinary","source",[src.name])
+                d.chord(ordinary,46)
+                def ordinary_offer():
+                    wire=(root/(case.name+"-ordinary.log")).read_text(errors="replace")
+                    return re.search(r'wl_data_source#[0-9]+\.offer\("text/uri-list"\)',wire) and not re.search(r'wl_data_source#[0-9]+\.offer\("application/x-myfm-mtp-clipboard-copy-v1"\)',wire)
+                wait(ordinary_offer,"ordinary clipboard replacement offered real file URI")
+                def released():
+                    rows=events();pins=[e for e in rows if e.get("op")=="pin"]
+                    unpins=[e for e in rows if e.get("op")=="unpin"]
+                    return len(pins)==len(unpins)==2 and {e["issued"] for e in pins}=={e["ticket"] for e in unpins}
+                wait(released,"clipboard ownership replacement retires exact MTP pins")
+                rows=events()
+                assert sum(e.get("op")=="open" for e in rows)==1,rows
+                gets=[e for e in rows if e.get("op") in ("get","get-tree")]
+                assert len(gets)==4 and sum(e["op"]=="get" and e["object"]==41 and e["result"]=="ok" for e in gets)==2 and sum(e["op"]=="get-tree" and e["object"]==60 and e["result"]=="ok" for e in gets)==2,rows
+                assert not any(e.get("op") in ("delete","delete-tree","put","put-tree","unexpected-stateless") for e in rows),rows
+                assert all(entry[0].poll() is None for entry in [a,*receivers,ordinary]) and src.read_bytes()==data
+                print("NATIVE_MTP_CLIPBOARD_REPEAT_PASS exact source ownership, two native pastes, one worker, pins retained until replacement",flush=True)
+                d.stop(a,*receivers,ordinary)
             elif name=="mtp-in":
                 src.rename(local/"upload-a.txt");src=local/"upload-a.txt"
                 a=launch(case,local,client_env(case,"source"),"source","source",[src.name])
@@ -467,7 +554,7 @@ def main():
     parser.add_argument("--cases",nargs="+",default=["local-folder","local-cross","local-sidebar","local-tab",
                                                         "local-move","local-cancel","local-self-copy","local-self-noop","local-descendant","local-special",
                                                         "local-trash","archive-sidebar","archive-sidebar-invalid","archive-cross","trash-out","mtp-out","mtp-in",
-                                                        "mtp-cooperative-copy","mtp-cooperative-conflict","mtp-cooperative-cancel"])
+                                                        "mtp-cooperative-copy","mtp-cooperative-conflict","mtp-cooperative-cancel","mtp-clipboard-repeat"])
     a=parser.parse_args()
     if a.inside:
         assert a.parent_pid_ns and os.readlink("/proc/self/ns/pid")!=a.parent_pid_ns

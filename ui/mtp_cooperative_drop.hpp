@@ -12,7 +12,7 @@
  struct CooperativeMtpIncoming{
   QString dest;quint64 task=0;int total=0;bool finished=false;
   std::unique_ptr<MtpSession::DirectoryPin> parent;
-  QPointer<MtpDragCapability::Target> transport;QPointer<MtpDragCapability::TargetTask> channel;
+  QPointer<QObject> transport;QPointer<MtpDragCapability::TargetTask> channel;
  };
  QHash<quint64,std::shared_ptr<CooperativeMtpIncoming>> cooperativeMtpIncoming;
 
@@ -122,22 +122,22 @@
   if(work->channel)work->channel->deleteLater();
   if(work->transport)work->transport->deleteLater();
  }
- bool receiveCooperativeMtpDrop(const QByteArray& data,const QString& dest){
-  const auto offer=MtpDragCapability::Offer::decode(data);
-  if(!offer||cooperativeMtpIncoming.size()>=8||!MtpDragCapability::destinationPath(dest))return false;
-  auto work=std::make_shared<CooperativeMtpIncoming>();work->dest=dest;work->total=offer->items;
+ template<class Target,class Offer>
+ bool receiveCooperativeMtp(const Offer& offer,const QString& dest){
+  if(cooperativeMtpIncoming.size()>=8||!MtpDragCapability::destinationPath(dest))return false;
+  auto work=std::make_shared<CooperativeMtpIncoming>();work->dest=dest;work->total=offer.items;
   work->parent=std::make_unique<MtpSession::DirectoryPin>(dest);
   if(!work->parent->matches(dest)||::faccessat(AT_FDCWD,QFile::encodeName(dest).constData(),W_OK|X_OK,AT_EACCESS)!=0)return false;
-  // A native Drop is already committed to this route. This task mirrors
-  // the source's real operation and never opens a USB device itself.
+  // Actual Drop or explicit Paste. This mirror never opens a USB
+  // device itself; the old source's exact pinned worker is authoritative.
   work->task=operationTasks.begin(QStringLiteral("Copy from device"),dest,work->total,QStringLiteral("items"),nullptr,false,false);
   if(!work->task)return false;
   cooperativeMtpIncoming.insert(work->task,work);operationTasks.activity(work->task,"Waiting for source");
   QPointer<Window> owner(this);
-  work->transport=new MtpDragCapability::Target(*offer,dest,work->parent->identity(),[owner,work](QLocalSocket* socket){
+  auto*transport=new Target(offer,dest,work->parent->identity(),[owner,work](QLocalSocket* socket){
    if(!owner||owner->shuttingDown||work->finished)return;
    if(!work->parent->matches(work->dest)){
-    socket->abort();owner->completeCooperativeMtpIncoming(work,false,false,0,"Drop destination directory changed");return;
+    socket->abort();owner->completeCooperativeMtpIncoming(work,false,false,0,"Copy destination directory changed");return;
    }
    work->channel=new MtpDragCapability::TargetTask(socket,work->total,[owner,work](MtpDragCapability::Reply reply){
     if(!owner||owner->shuttingDown||work->finished)return;
@@ -155,8 +155,16 @@
   },[owner,work](QString error){
    if(owner&&!owner->shuttingDown)owner->completeCooperativeMtpIncoming(work,false,false,0,std::move(error));
   },this);
-  work->transport->start();
+  work->transport=transport;transport->start();
   return !work->finished;
+ }
+ bool receiveCooperativeMtpDrop(const QByteArray& data,const QString& dest){
+  const auto offer=MtpDragCapability::Offer::decode(data);
+  return offer&&receiveCooperativeMtp<MtpDragCapability::Target>(*offer,dest);
+ }
+ bool receiveCooperativeMtpClipboard(const QByteArray& data,const QString&dest){
+  const auto offer=MtpClipboardCapability::Offer::decode(data);
+  return offer&&receiveCooperativeMtp<MtpClipboardCapability::Target>(*offer,dest);
  }
  void retireCooperativeMtp(){
   // Logical Window retirement precedes destruction of its C++ members.

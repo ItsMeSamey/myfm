@@ -8,6 +8,7 @@
 #include "thumbnail_invalidation.hpp"
 #include "mtp_session.hpp"
 #include "mtp_drag_task.hpp"
+#include "mtp_clipboard_capability.hpp"
 #include "sharp_style.hpp"
 #include "thin_scroll.hpp"
 #include "visual_admission.hpp"
@@ -2789,6 +2790,7 @@ class Window:public QMainWindow{
  static constexpr const char* trashClipboardMime="application/x-myfm-trash-items+json";
  #include "mtp_operations.hpp"
  #include "mtp_cooperative_drop.hpp"
+ #include "mtp_cooperative_clipboard.hpp"
  quint64 clipboardGeneration=0;
  void setTrashClipboard(const QJsonArray&rows,bool moving){
   auto*m=new QMimeData;
@@ -2851,8 +2853,16 @@ class Window:public QMainWindow{
   job(args,[this,moving,request](QByteArray b){if(shuttingDown||request!=clipboardGeneration)return;auto rows=QJsonDocument::fromJson(b).array();if(rows.isEmpty()){showOperationError("Cannot prepare Trash selection");return;}setTrashClipboard(rows,moving);});
  }
  void copyClipboard(bool moving){auto*m=new QMimeData;QList<QUrl> urls;for(auto p:clipboardPaths)urls<<QUrl::fromLocalFile(p);m->setUrls(urls);QByteArray data=moving?"cut":"copy";for(auto u:urls)data+="\n"+u.toEncoded();m->setData("x-special/gnome-copied-files",data);m->setData("application/x-kde-cutselection",moving?"1":"0");QApplication::clipboard()->setMimeData(m);}
- void pasteClipboard(){if(!stableRows()||trashBrowsePath(path))return;auto*m=QApplication::clipboard()->mimeData();if(!compatiblePaste(path,m))return;bool moving=clipboardMoving(m);
-  if(m->hasFormat(mtpClipboardMime)){downloadMtpPayload(m->data(mtpClipboardMime),path);return;}
+ void pasteClipboard(){if(!stableRows()||trashBrowsePath(path))return;auto*m=QApplication::clipboard()->mimeData();if(!compatiblePaste(path,m))return;
+  if(m->hasFormat(mtpClipboardMime)||m->hasFormat(MtpClipboardCapability::mime)){
+   if(ownsMtpClipboardObject(m)){downloadMtpPayload(ownedMtpClipboard,path);return;}
+   const auto dest=path;const auto nav=generation;
+   const auto capability=m->data(MtpClipboardCapability::mime);
+   if(shuttingDown||generation!=nav||path!=dest||!stableRows())return;
+   if(!receiveCooperativeMtpClipboard(capability,dest))showOperationError("Device clipboard source unavailable or busy");
+   return;
+  }
+  const bool moving=clipboardMoving(m);
   if(m->hasFormat(archiveClipboardMime)){pasteArchiveSelection(m->data(archiveClipboardMime),path);return;}
   if(m->hasFormat(trashClipboardMime)){if(!path.startsWith('/')){showOperationError("Choose a local destination outside Trash");return;}auto rows=QJsonDocument::fromJson(m->data(trashClipboardMime)).array();QStringList paths;for(const auto&value:rows)paths<<QString::fromUtf8(QJsonDocument(value.toObject()).toJson(QJsonDocument::Compact));if(paths.isEmpty()){showOperationError("Invalid Trash clipboard selection");return;}batch(moving?"trash-clipboard-move":"trash-clipboard-copy",path,paths);return;}
   auto paths=localClipboardFiles(m);if(!paths.isEmpty())batch(moving?"move":"copy",path,paths,moving);
@@ -3575,7 +3585,16 @@ public:
   const auto ready=plan["ready"].toString(),kind=plan["kind"].toString(),destination=plan["destination"].toString(),label=plan["label"].toString();
   const auto names=plan["names"].toArray();const auto initial=QCoreApplication::arguments().value(1);
   const auto tag=plan["tag"].toString();
-  const auto taskReceipt=plan["taskReceipt"].toString();
+  const auto taskReceipt=plan["taskReceipt"].toString(),clipboardReady=plan["clipboardReady"].toString();
+  const int taskReceiptCount=plan["taskReceiptCount"].toInt(1);
+  if(taskReceiptCount<1||taskReceiptCount>2){qApp->exit(93);return;}
+  if(!clipboardReady.isEmpty()){
+   const auto fixture=QDir(qEnvironmentVariable("MYFM_PRIVATE_DND_ROOT")).canonicalPath();
+   const QFileInfo file(clipboardReady);
+   if(fixture.isEmpty()||!QDir(file.absolutePath()).canonicalPath().startsWith(fixture+"/")||
+      file.exists()||file.isSymLink()||!file.isAbsolute()){qApp->exit(93);return;}
+  }
+  auto taskReceiptsSeen=std::make_shared<int>(0);
   if(!taskReceipt.isEmpty()){
    const auto fixture=QDir(qEnvironmentVariable("MYFM_PRIVATE_DND_ROOT")).canonicalPath();
    const QFileInfo file(taskReceipt);
@@ -3583,17 +3602,28 @@ public:
       file.exists()||file.isSymLink()||!file.isAbsolute()){qApp->exit(93);return;}
    // Private native fixture only: record the actual operation registry's
    // terminal state, never synthesize a drop or operation callback.
-   operationTasks.terminal=[taskReceipt](const OperationTasks::Task&t){
+   operationTasks.terminal=[taskReceipt,taskReceiptCount,taskReceiptsSeen](const OperationTasks::Task&t){
     if(t.title!="Copy from device")return;
     const auto record=QJsonDocument(QJsonObject{{"state",int(t.state)},{"done",qint64(t.done)},{"total",qint64(t.total)},
        {"notify",t.notifyCompletion},{"error",t.error}}).toJson(QJsonDocument::Compact);
-    QFile f(taskReceipt);if(!f.open(QIODevice::WriteOnly|QIODevice::NewOnly)||f.write(record)!=record.size())qApp->exit(93);
+    const auto seen=++*taskReceiptsSeen;if(seen>taskReceiptCount){qApp->exit(93);return;}
+    QFile f(seen==1?taskReceipt:taskReceipt+"."+QString::number(seen));
+    if(!f.open(QIODevice::WriteOnly|QIODevice::NewOnly)||f.write(record)!=record.size())qApp->exit(93);
    };
   }
   const auto originalTab=activeTab;auto phase=std::make_shared<int>(0);auto selected=std::make_shared<bool>(false);
+  auto clipboardReported=std::make_shared<int>(-1);
   auto*timer=new QTimer(this);timer->setInterval(50);auto ticks=std::make_shared<int>(0);
   connect(timer,&QTimer::timeout,this,[=,this]{
-   if(++*ticks>600){qApp->exit(89);return;}
+   if(++*ticks>(plan["clipboardTest"].toBool()?1800:600)){qApp->exit(89);return;}
+   if(!clipboardReady.isEmpty()&&*clipboardReported<*taskReceiptsSeen&&!mtpBusy&&cooperativeMtpClipboard&&
+      ownsCooperativeMtpClipboard(cooperativeMtpClipboard)&&cooperativeMtpClipboard->transport&&
+      cooperativeMtpClipboard->transport->accepting()&&!cooperativeMtpClipboard->transport->active()){
+    const auto count=*taskReceiptsSeen;
+    QFile f(count?clipboardReady+"."+QString::number(count):clipboardReady);
+    if(!f.open(QIODevice::WriteOnly|QIODevice::NewOnly)||f.write("owner-active\n")!=13){qApp->exit(93);return;}
+    *clipboardReported=count;
+   }
    if(!stableRows()||!view||!view->isVisible()||(path.startsWith("mtp:/")&&!mtpListed()))return;
    if(view==grid&&(!grid->acceptDrops()||!grid->viewport()->acceptDrops()||grid->dragEnabled()||grid->movement()!=QListView::Static)){
     fprintf(stderr,"NATIVE_DND_BAD_GRID_TARGET_FLAGS\n");qApp->exit(91);return;
@@ -4634,7 +4664,7 @@ public:
  // process, even after the sidebar and C++ member state have been destroyed.
  void retire(){
   cancelArchiveDrag();
-  if(shuttingDown)return;setCloseAfterOperations(false);nativeDestinationGesture=false;clearDestinationDropFeedback();shuttingDown=true;retireCooperativeMtp();operationTasks.shutdown();QApplication::clipboard()->disconnect(this);for(auto&t:tabStates)if(t.usage)t.usage->retire();if(usageSession)usageSession->retire();if(mtp)mtp->retire();++generation;++trashIconGeneration;model.retire();if(gridDelegate)gridDelegate->retire();if(list)static_cast<TrashDelegate*>(list->itemDelegate())->retire();
+  if(shuttingDown)return;setCloseAfterOperations(false);nativeDestinationGesture=false;clearDestinationDropFeedback();shuttingDown=true;retireCooperativeMtpClipboard();retireCooperativeMtp();operationTasks.shutdown();QApplication::clipboard()->disconnect(this);for(auto&t:tabStates)if(t.usage)t.usage->retire();if(usageSession)usageSession->retire();if(mtp)mtp->retire();++generation;++trashIconGeneration;model.retire();if(gridDelegate)gridDelegate->retire();if(list)static_cast<TrashDelegate*>(list->itemDelegate())->retire();
   for(auto*t:{&sessionTimer,&gestureTimer,&gridLayoutTimer,&themeDelay,&debounce,&deviceDelay,&usageDelay,&trashIconDelay})t->stop();
   for(auto*t:findChildren<QTimer*>())t->stop();watcher.blockSignals(true);trashWatcher.blockSignals(true);themeWatcher.blockSignals(true);
   const auto children=findChildren<QProcess*>();

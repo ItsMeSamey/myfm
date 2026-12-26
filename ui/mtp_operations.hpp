@@ -8,6 +8,9 @@
  QString mtpListingPath,mtpListingToken,mtpFlagsToken,mtpReleaseToken;
  QHash<QString,quint32> mtpStorageFlags;
  QByteArray ownedMtpClipboard,ownedMtpDrag;
+ QPointer<QMimeData> ownedMtpClipboardObject;
+ bool mtpClipboardPublishing=false,mtpClipboardOwnershipProven=false;
+ enum class MtpCooperativeOrigin { Drag, Clipboard };
  QJsonArray mtpDeferredRelease;
  struct MtpRowsWork{QString token,origin;quint64 generation=0;QJsonArray rows;int next=0;bool clipboardIntent=false;};
  // Optional copy-only receipts. The native worker and source Window
@@ -69,18 +72,47 @@
   if(!mtpBusy){mtp->releaseTickets(token,rows);return;}
   if(mtpReleaseToken!=token){mtpDeferredRelease={};mtpReleaseToken=token;}for(const auto&v:rows)mtpDeferredRelease.append(v);
  }
+ bool ownsMtpClipboardObject(const QMimeData*m)const{
+  return m&&ownedMtpClipboardObject&&m==ownedMtpClipboardObject.data()&&!ownedMtpClipboard.isEmpty()&&
+         (!mtpClipboardOwnershipProven||QApplication::clipboard()->ownsClipboard());
+ }
  void syncMtpClipboard(){
-  if(!mtp)return;const auto*m=QApplication::clipboard()->mimeData();const auto data=m?m->data(mtpClipboardMime):QByteArray();
-  if(!ownedMtpClipboard.isEmpty()&&data!=ownedMtpClipboard){const auto old=QJsonDocument::fromJson(ownedMtpClipboard).object();ownedMtpClipboard.clear();releaseMtpRows(old["session"].toString(),old["rows"].toArray());}
-  const auto current=admittedMtpPayload(data);mtp->retainClipboard(current["session"].toString());
+  if(!mtp||mtpClipboardPublishing||ownedMtpClipboard.isEmpty())return;
+  auto*clipboard=QApplication::clipboard();
+  // Never fetch remote MTP data during clipboard-change notifications.
+  // Exact in-process MIME object identity is stronger than equal bytes,
+  // which can be restored later by another application/history manager.
+  if(!ownsMtpClipboardObject(clipboard->mimeData())){
+   revokeCooperativeMtpClipboard();
+   const auto old=QJsonDocument::fromJson(ownedMtpClipboard).object();
+   ownedMtpClipboard.clear();ownedMtpClipboardObject.clear();
+   releaseMtpRows(old["session"].toString(),old["rows"].toArray());mtp->retainClipboard({});return;
+  }
+  if(clipboard->ownsClipboard())mtpClipboardOwnershipProven=true;else revokeCooperativeMtpClipboard();
+  mtp->retainClipboard(admittedMtpPayload(ownedMtpClipboard)["session"].toString());
  }
  void invalidateMtpClipboard(){
   if(!mtp||ownedMtpClipboard.isEmpty()||!admittedMtpPayload(ownedMtpClipboard).isEmpty())return;
-  const auto*m=QApplication::clipboard()->mimeData();const bool own=m&&m->data(mtpClipboardMime)==ownedMtpClipboard;ownedMtpClipboard.clear();if(own)QApplication::clipboard()->clear();
+  auto*clipboard=QApplication::clipboard();
+  const bool own=ownsMtpClipboardObject(clipboard->mimeData());
+  revokeCooperativeMtpClipboard();ownedMtpClipboard.clear();ownedMtpClipboardObject.clear();
+  mtp->retainClipboard({});if(own)clipboard->clear();
  }
- bool beginMtpWork(){
-  if(mtpBusy||batchActive||!mtp||mtp->token().isEmpty()||mtp->busy()||!stableRows()){showOperationError("Finish the current operation or reopen the MTP device");return false;}
-  cancelInlineRename();mtpBusy=true;return true;
+ void publishMtpClipboardObject(QMimeData*m){
+  QPointer<Window> owner(this);ownedMtpClipboardObject=m;
+  mtpClipboardPublishing=true;mtpClipboardOwnershipProven=false;QApplication::clipboard()->setMimeData(m);
+  if(!owner)return;
+  // Some in-process-only Qt platforms do not expose native clipboard
+  // ownership. Preserve legacy local paste there, but a publication
+  // once proven natively owned cannot fall back after losing ownership.
+  mtpClipboardOwnershipProven=QApplication::clipboard()->ownsClipboard();
+  mtpClipboardPublishing=false;syncMtpClipboard();
+ }
+ bool beginMtpWork(bool detachedClipboard=false){
+  if(mtpBusy||batchActive||!mtp||mtp->token().isEmpty()||mtp->busy()||(!detachedClipboard&&!stableRows())){showOperationError("Finish the current operation or reopen the MTP device");return false;}
+  // A verified remote Paste uses already pinned source objects. It
+  // does not depend on (or cancel an editor in) the source's current tab.
+  if(!detachedClipboard)cancelInlineRename();mtpBusy=true;return true;
  }
  void beginMtpTask(QString title,QString detail,quint64 total,bool stoppable=true){
   mtpCancelPending=mtpCancelledClean=false;
@@ -127,8 +159,14 @@
   const auto request=++clipboardGeneration;
   pinMtpRows(rows,[this,moving,request](QString token,QJsonArray rows){
    if(request!=clipboardGeneration){releaseMtpRows(token,rows);endMtpWork();return;}
+   revokeCooperativeMtpClipboard();
    const auto old=QJsonDocument::fromJson(ownedMtpClipboard).object();releaseMtpRows(old["session"].toString(),old["rows"].toArray());
-   ownedMtpClipboard=mtpPayload(token,rows,moving);auto*m=new QMimeData;m->setData(mtpClipboardMime,ownedMtpClipboard);m->setData("application/x-kde-cutselection",moving?"1":"0");clipboardPaths.clear();copied.clear();cut=moving;QApplication::clipboard()->setMimeData(m);
+   ownedMtpClipboard=mtpPayload(token,rows,moving);auto*m=new QMimeData;m->setData(mtpClipboardMime,ownedMtpClipboard);m->setData("application/x-kde-cutselection",moving?"1":"0");
+   if(!moving)prepareCooperativeMtpClipboard(m,token,rows.size());
+   clipboardPaths.clear();copied.clear();cut=moving;
+   QPointer<Window> owner(this);publishMtpClipboardObject(m);
+   if(!owner||shuttingDown)return;
+   if(!moving)activateCooperativeMtpClipboard();
    endMtpWork(false,{},QString("%1 %2 device item(s)").arg(moving?"Cut":"Copied").arg(rows.size()));
   },true);
  }
@@ -139,9 +177,14 @@
  static bool clipboardMoving(const QMimeData*m){return m&&(m->data("application/x-kde-cutselection")=="1"||m->data("x-special/gnome-copied-files").startsWith("cut\n"));}
  bool compatiblePaste(const QString&dest,const QMimeData*m)const{
   if(!m||mtpBusy||activeUsage())return false;
-  if(dest.startsWith("mtp:/"))return mtpValidDestination(dest)&&!clipboardMoving(m)&&!m->hasFormat(mtpClipboardMime)&&!m->hasFormat(archiveClipboardMime)&&!m->hasFormat(trashClipboardMime)&&!localClipboardFiles(m,true).isEmpty();
+  if(dest.startsWith("mtp:/"))return mtpValidDestination(dest)&&!clipboardMoving(m)&&!m->hasFormat(mtpClipboardMime)&&!m->hasFormat(MtpClipboardCapability::mime)&&!m->hasFormat(archiveClipboardMime)&&!m->hasFormat(trashClipboardMime)&&!localClipboardFiles(m,true).isEmpty();
   if(!dest.startsWith('/')||::faccessat(AT_FDCWD,QFile::encodeName(dest).constData(),W_OK|X_OK,AT_EACCESS)!=0)return false;
-  if(m->hasFormat(mtpClipboardMime))return !admittedMtpPayload(m->data(mtpClipboardMime)).isEmpty();
+  if(m->hasFormat(mtpClipboardMime)||m->hasFormat(MtpClipboardCapability::mime)){
+   if(ownsMtpClipboardObject(m))return !admittedMtpPayload(ownedMtpClipboard).isEmpty();
+   // Menus inspect format availability only. A real Paste authenticates
+   // the current source and pins its exact local destination.
+   return m->hasFormat(MtpClipboardCapability::mime);
+  }
   for(const auto*type:{archiveClipboardMime,trashClipboardMime})if(m->hasFormat(type)){auto rows=QJsonDocument::fromJson(m->data(type)).array();if(rows.isEmpty())return false;for(const auto&v:rows)if(!v.isObject()||v.toObject().isEmpty())return false;return true;}
   return !localClipboardFiles(m).isEmpty();
  }
@@ -149,7 +192,7 @@
   if(!work->moving||!work->ownedCut||!mtp||mtp->token()!=work->token||clipboardGeneration!=work->clipboardReceipt||
      ownedMtpClipboard!=work->payload)return;
   const auto*m=QApplication::clipboard()->mimeData();
-  if(!m||m->data(mtpClipboardMime)!=work->payload||!clipboardMoving(m))return;
+  if(!ownsMtpClipboardObject(m)||!clipboardMoving(m))return;
   // Confirmed moved items, and a current deletion without a success
   // receipt, must never be automatically offered for another move.
   // All later untouched sources still own their original live tickets.
@@ -161,10 +204,10 @@
   // Update ownership before the clipboard dataChanged callback. Otherwise
   // syncMtpClipboard would release ALL old tickets, including this suffix.
   clipboardPaths.clear();copied.clear();cut=!remaining.isEmpty();
-  if(remaining.isEmpty()){ownedMtpClipboard.clear();QApplication::clipboard()->clear();return;}
+  if(remaining.isEmpty()){ownedMtpClipboard.clear();ownedMtpClipboardObject.clear();mtp->retainClipboard({});QApplication::clipboard()->clear();return;}
   ownedMtpClipboard=mtpPayload(work->token,remaining,true);
   auto*next=new QMimeData;next->setData(mtpClipboardMime,ownedMtpClipboard);next->setData("application/x-kde-cutselection","1");
-  QApplication::clipboard()->setMimeData(next);
+  publishMtpClipboardObject(next);
  }
  void finishMtpGet(const std::shared_ptr<MtpGetWork>&work,QString error={}){
   reconcileMtpCutClipboard(work);
@@ -218,7 +261,8 @@
   },[this,work](QString error){finishMtpGet(work,error);},ticket,false,false,{},0,{},work->parent->identity());
  }
  bool downloadMtpPayload(const QByteArray&data,const QString&dest,bool forceCopy=false,
-                         const QString&expectedParent={},std::shared_ptr<MtpGetReceipts> receipts={}){
+                         const QString&expectedParent={},std::shared_ptr<MtpGetReceipts> receipts={},
+                         MtpCooperativeOrigin cooperativeOrigin=MtpCooperativeOrigin::Drag){
   const auto reject=[&](QString error,bool show=true){
    if(show)showOperationError(error);
    if(receipts&&receipts->finished)receipts->finished(false,false,0,std::move(error));
@@ -226,10 +270,13 @@
   };
   const auto admitted=admittedMtpPayload(data);
   if(admitted.isEmpty())return reject("Device clipboard selection expired or incompatible destination");
-  // This optional route is only for the exact source-owned drag; it is
-  // never a way to authorize an arbitrary payload or a source deletion.
+  // Only a source-owned authenticated Copy can supply this parent
+  // receipt. Clipboard admission additionally requires exact current
+  // clipboard ownership; a drag receipt can never authorize Cut.
   if((receipts||!expectedParent.isEmpty())&&(!receipts||expectedParent.isEmpty()||!forceCopy||
-      data!=ownedMtpDrag||admitted["moving"].toBool()))return reject("Invalid cooperative MTP copy admission");
+      admitted["moving"].toBool()||
+      (cooperativeOrigin==MtpCooperativeOrigin::Drag?data!=ownedMtpDrag:!currentCooperativeMtpClipboard(data))))
+   return reject("Invalid cooperative MTP copy admission");
   auto parent=std::make_unique<MtpSession::DirectoryPin>(dest);
   if(!parent->matches(dest)||(!expectedParent.isEmpty()&&parent->identity()!=expectedParent))
    return reject("Download destination directory changed");
@@ -244,12 +291,12 @@
   }
   const auto requestGeneration=generation;const auto origin=path;
   const auto clipboardReceipt=clipboardGeneration;
-  const auto*clipboard=QApplication::clipboard()->mimeData();
-  const bool ownedCut=moving&&ownedMtpClipboard==data&&clipboard&&clipboard->data(mtpClipboardMime)==data&&clipboardMoving(clipboard);
+  const auto*clipboard=moving?QApplication::clipboard()->mimeData():nullptr;
+  const bool ownedCut=moving&&ownedMtpClipboard==data&&ownsMtpClipboardObject(clipboard)&&clipboardMoving(clipboard);
   if(moving){if(!mtpMoveRows(rows)){showOperationError("Cannot safely move this selection");return false;}QMessageBox confirm(QMessageBox::Warning,"Move from device",QString("Copy %1 file(s) here and permanently remove their device originals only after verified downloads? Device deletion cannot be undone.").arg(rows.size()),QMessageBox::Yes|QMessageBox::Cancel,this);confirm.setDefaultButton(QMessageBox::Cancel);confirm.setTextFormat(Qt::PlainText);if(confirm.exec()!=QMessageBox::Yes||generation!=requestGeneration||path!=origin||admittedMtpPayload(data).isEmpty()||
     (ownedCut&&clipboardGeneration!=clipboardReceipt))return false;}
   if(!parent->matches(dest))return reject("Download destination directory changed");
-  if(!beginMtpWork())return reject("Finish the current operation or reopen the MTP device",false);
+  if(!beginMtpWork(receipts&&cooperativeOrigin==MtpCooperativeOrigin::Clipboard))return reject("Finish the current operation or reopen the MTP device",false);
   auto work=std::make_shared<MtpGetWork>();work->token=admitted["session"].toString();work->dest=dest;work->parent=std::move(parent);work->rows=rows;work->moving=moving;work->ownedCut=ownedCut;work->clipboardReceipt=clipboardReceipt;work->payload=data;work->receipts=std::move(receipts);
   beginMtpTask(moving?QStringLiteral("Move from device"):QStringLiteral("Copy from device"),dest,rows.size());
   if(work->receipts){
