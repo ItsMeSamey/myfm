@@ -7,6 +7,16 @@ with tempfile.TemporaryDirectory(dir=ROOT/'.tmp',prefix='mtp-nav-ui-') as direct
     r=subprocess.run([work/'build/myfm','mtp:/99/1','--mtp-nav-ui-test'],env=env,capture_output=True,text=True,timeout=45)
     assert r.returncode==0 and 'MTP_NAV PASS' in r.stderr and 'MTP_DISCOVERY_INDEPENDENT PASS' in r.stderr and 'BLOCK_DISCOVERY_SNAPSHOT PASS' in r.stderr,(r.returncode,r.stderr,audit.read_text() if audit.exists() else 'no audit')
     events=[json.loads(line) for line in audit.read_text().splitlines()]
+    marker="MTP_NAV_CLOSED_QUEUED_OWNER_PASS held listing receipt preserved before foreground return"
+    assert r.stderr.splitlines().count(marker)==1,(r.stderr,events)
+    close_events=[(e.get("phase"),e.get("uri")) for e in events if e["op"]=="nav-close-queued-owner"]
+    assert close_events==[("held","mtp:/99/1/3/4"),("released","mtp:/99/1/3/4")],events
+    print("MTP_NAV_CLOSED_QUEUED_OWNER_AUDIT PASS exact private barrier",flush=True)
+    marker="MTP_NAV_DEPARTED_QUEUED_OWNER_PASS held listing receipt preserved on same-tab local navigation"
+    assert r.stderr.splitlines().count(marker)==1,(r.stderr,events)
+    depart_events=[(e.get("phase"),e.get("uri")) for e in events if e["op"]=="nav-depart-queued-owner"]
+    assert depart_events==[("held","mtp:/99/1/3/4"),("released","mtp:/99/1/3/4")],events
+    print("MTP_NAV_DEPARTED_QUEUED_OWNER_AUDIT PASS exact private barrier",flush=True)
     assert [e['label'] for e in events if e['op']=='hotplug-probe']==['Before synthetic hotplug','After synthetic hotplug'],events
     # Exact one native probe per independent explicit refresh and no
     # accidental second USB session even when the block job fails.

@@ -283,7 +283,20 @@ try:
                     else:sys.exit(98)
                 listing=[(name,len(data),flags,obj) for obj,(name,data,flags) in entries.items() if obj != 51]
                 if nav_mode and req.get("listing"):
-                    frame(request,4,rows(listing[:1]));time.sleep(.55)
+                    frame(request,4,rows(listing[:1]))
+                    gate=next((kind for kind in ("close","depart") if
+                               (fixture/f"{kind}-queued-listing-arm").exists() and
+                               not (fixture/f"{kind}-queued-listing-ready").exists()),None)
+                    if gate:
+                        ready=fixture/f"{gate}-queued-listing-ready"
+                        with ready.open("x") as marker: marker.write("exact private streamed listing held")
+                        audit(op=f"nav-{gate}-queued-owner",phase="held",uri=uri)
+                        deadline=time.monotonic()+8
+                        while not (fixture/f"{gate}-queued-listing-release").exists():
+                            if time.monotonic()>=deadline: raise SystemExit(98)
+                            time.sleep(.01)
+                        audit(op=f"nav-{gate}-queued-owner",phase="released",uri=uri)
+                    else: time.sleep(.55)
                     frame(request,4,rows(listing[1:]))
                 latest=owned;frame(request,0,rows(listing))
             elif uri == readonly:
