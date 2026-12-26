@@ -1,6 +1,6 @@
 // Synthetic process-bound Linux abstract AF_UNIX handshake. No MyFM
 // Window, USB worker, file copy, user session or filesystem socket.
-#include "../ui/mtp_drag_capability.hpp"
+#include "../ui/mtp_drag_task.hpp"
 #include <QCoreApplication>
 #include <QJsonArray>
 #include <QSocketNotifier>
@@ -40,6 +40,30 @@ static int pure(){
  SingleFrame longFrame;if(longFrame.append(QByteArray(maxFrame+2,'x')))return 15;
  line("MTP_DRAG_POLICY_PASS exact syntax bounded frame same UID PID nonce native Copy one-use");
  return 0;
+}
+static int taskPolicy(){
+ const Reply accepted{ReplyKind::Accepted,0,2,false,false,{}};
+ const Reply one{ReplyKind::Progress,1,2,false,false,{}};
+ const Reply two{ReplyKind::Progress,2,2,false,false,{}};
+ const Reply finished{ReplyKind::Finished,2,2,true,false,{}};
+ const Reply refused{ReplyKind::Finished,0,2,false,false,"Unavailable"};
+ const Reply cancelled{ReplyKind::Finished,1,2,false,true,"Stopped"};
+ ReplyState state(2);
+ if(state.admit(one)||state.admit(finished)||!state.admit(accepted)||state.admit(accepted)||
+    !state.admit(one)||state.admit(one)||!state.admit(two)||state.admit(one)||
+    !state.admit(finished)||state.admit(finished)||state.done()!=2)return 40;
+ ReplyState deny(2);if(!deny.admit(refused)||deny.accepted()||!deny.finished())return 41;
+ ReplyState stop(2);if(stop.admit(cancelled)||!stop.admit(accepted)||!stop.admit(one)||!stop.admit(cancelled)||!stop.finished())return 42;
+ if(Reply{ReplyKind::Finished,2,2,false,true,"Stopped"}.valid()||
+    Reply{ReplyKind::Finished,1,2,true,false,{}}.valid()||
+    Reply::decode(accepted.wire()+" ")||Reply::decode(QByteArray(maxFrame+1,'x')))return 43;
+ ReplyFrames frames;ReplyState stream(2);
+ auto apply=[&](const Reply& reply){return stream.admit(reply);};
+ auto wire=accepted.wire()+'\n'+one.wire()+'\n'+two.wire()+'\n'+finished.wire()+'\n';
+ if(!frames.append(wire.left(9),apply)||frames.empty()||!frames.append(wire.mid(9),apply)||
+    !frames.empty()||!stream.finished()||frames.append(finished.wire()+'\n',apply))return 44;
+ ReplyFrames huge;if(huge.append(QByteArray(maxFrame+2,'x'),apply))return 45;
+ line("MTP_TASK_POLICY_PASS admission monotonic progress refusal cancellation exact terminal bounded frames");return 0;
 }
 static int source(QCoreApplication& app){
  Source* sourcePtr=nullptr;
@@ -124,9 +148,80 @@ static int target(QCoreApplication& app,const QByteArray& encoded,const QString&
  QTimer::singleShot(0,&app,[&]{target.start();});
  QTimer::singleShot(10000,&app,[&]{app.exit(34);});return app.exec();
 }
+static int taskSource(QCoreApplication& app,const QString& mode){
+ QPointer<SourceTask> task;bool completed=false;
+ Source server(2,[&](Request request,QLocalSocket* socket){
+  if(request.destination!="/synthetic/target"||request.identity!="0:12"){app.exit(50);return;}
+  if(mode=="badreceipt"||mode=="noack"){
+   QObject::connect(socket,&QLocalSocket::disconnected,&app,[&]{app.exit(0);});
+   if(mode=="badreceipt"){
+    const Reply ok{ReplyKind::Accepted,0,2,false,false,{}};
+    const Reply impossible{ReplyKind::Progress,1,3,false,false,{}};
+    if(!sendFrame(socket,ok.wire())||!sendFrame(socket,impossible.wire())){app.exit(51);return;}
+    socket->flush();
+   }
+   return;
+  }
+  task=new SourceTask(socket,2,[&]{
+   if(mode!="cancel"||completed){app.exit(52);return;}
+   completed=true;line("TASK_SOURCE_CANCELLED 1");
+   if(!task->finished(false,true,1,"Stopped"))app.exit(53);
+  },[&]{
+   if((mode=="lost"||mode=="badcancel")&&!completed){
+    completed=true;
+    if(!task||!task->progress(2)||!task->finished(true,false,2,{})){app.exit(54);return;}
+    line("TASK_SOURCE_COMPLETED_AFTER_LOSS 2");app.exit(0);
+   }else app.exit(completed?0:55);
+  },&app);
+  task->start();
+  if(mode=="refuse"){
+   completed=true;line("TASK_SOURCE_REFUSED 0");
+   if(!task->finished(false,false,0,"Target changed"))app.exit(56);
+   return;
+  }
+  if(!task->accepted()||!task->progress(1)){app.exit(57);return;}
+  if(mode=="success"){
+   if(!task->progress(2)){app.exit(58);return;}
+   completed=true;line("TASK_SOURCE_COMPLETED 2");
+   if(!task->finished(true,false,2,{}))app.exit(59);
+  }
+ },[&](QString why){line("UNEXPECTED "+why.toUtf8());app.exit(60);});
+ const auto offer=server.listen();if(offer.isEmpty())return 61;line("OFFER "+offer.toBase64());
+ server.nativeFinished(Qt::CopyAction);
+ QTimer::singleShot(12000,&app,[&]{app.exit(62);});return app.exec();
+}
+static int taskTarget(QCoreApplication& app,const QByteArray& encoded,const QString& mode){
+ auto offer=Offer::decode(QByteArray::fromBase64(encoded));if(!offer)return 63;
+ QPointer<TargetTask> task;
+ Target connection(*offer,"/synthetic/target","0:12",[&](QLocalSocket* socket){
+  task=new TargetTask(socket,2,[&,socket](Reply reply){
+   if(reply.kind==ReplyKind::Accepted){line("TASK_ACCEPTED");return;}
+   if(reply.kind==ReplyKind::Progress){
+    line("TASK_PROGRESS "+QByteArray::number(reply.done));
+    if(mode=="cancel"&&reply.done==1){if(!task->cancel()||task->cancel())app.exit(64);}
+    if(mode=="lost"&&reply.done==1)socket->abort();
+    if(mode=="badcancel"&&reply.done==1){if(socket->write("CANCELX\n")!=8)app.exit(69);socket->flush();}
+    return;
+   }
+   if(mode=="success"&&reply.success&&reply.done==2)line("TASK_FINISHED_SUCCESS 2");
+   else if(mode=="cancel"&&reply.cancelled&&reply.done==1)line("TASK_FINISHED_CANCELLED 1");
+   else if(mode=="refuse"&&!reply.success&&!reply.cancelled&&reply.done==0&&!task->admitted())line("TASK_FINISHED_REFUSED 0");
+   else {app.exit(65);return;}
+   app.exit(0);
+  },[&](QString error,int done){
+   if(mode!="lost"&&mode!="badcancel"&&mode!="badreceipt"&&mode!="noack"){app.exit(66);return;}
+   line("TASK_LOST "+QByteArray::number(done)+" "+error.toUtf8());app.exit(0);
+  },&app);
+  task->start();
+ },[&](QString why){line("UNEXPECTED "+why.toUtf8());app.exit(67);});
+ QTimer::singleShot(0,&app,[&]{connection.start();});
+ QTimer::singleShot(12000,&app,[&]{app.exit(68);});return app.exec();
+}
 int main(int argc,char**argv){
  QCoreApplication app(argc,argv);
- if(argc==2&&QByteArray(argv[1])=="--pure")return pure();
+ if(argc==2&&QByteArray(argv[1])=="--pure"){const auto ret=pure();return ret?ret:taskPolicy();}
+ if(argc==3&&QByteArray(argv[1])=="--task-source")return taskSource(app,QString::fromLatin1(argv[2]));
+ if(argc==4&&QByteArray(argv[1])=="--task-target")return taskTarget(app,argv[2],QString::fromLatin1(argv[3]));
  if(argc==2&&QByteArray(argv[1])=="--source")return source(app);
  if(argc==4&&QByteArray(argv[1])=="--target")return target(app,argv[2],QString::fromLatin1(argv[3]));
  return 99;

@@ -143,3 +143,69 @@ exchange("badsource", b"COPY")
 exchange("silent", b"COPY")
 exchange("partial", b"COPY")
 print("MTP_DRAG_ABSTRACT_HANDSHAKE_PASS request-before-copy copy-before-request ignore wrong-nonce staged-disconnect peer-pid silent-expiry partial-expiry")
+
+
+def task_exchange(mode, expected_source, expected_target):
+    src = Child("--task-source", mode)
+    target = None
+    try:
+        line = src.line()
+        assert line and line.startswith(b"OFFER "), line
+        target = Child("--task-target", line.split(b" ", 1)[1], mode)
+        for wanted in expected_target:
+            observed = target.line()
+            assert observed == wanted, (mode, wanted, observed)
+        if expected_source:
+            observed = src.line()
+            assert observed == expected_source, (mode, observed)
+        src.finish()
+        target.finish()
+        print("MTP_TASK_CASE", mode, "PASS", flush=True)
+    finally:
+        try:
+            if target:
+                target.close()
+        finally:
+            src.close()
+
+
+task_exchange("success", b"TASK_SOURCE_COMPLETED 2", [
+    b"TASK_ACCEPTED", b"TASK_PROGRESS 1", b"TASK_PROGRESS 2", b"TASK_FINISHED_SUCCESS 2"])
+task_exchange("cancel", b"TASK_SOURCE_CANCELLED 1", [
+    b"TASK_ACCEPTED", b"TASK_PROGRESS 1", b"TASK_FINISHED_CANCELLED 1"])
+task_exchange("refuse", b"TASK_SOURCE_REFUSED 0", [b"TASK_FINISHED_REFUSED 0"])
+task_exchange("lost", b"TASK_SOURCE_COMPLETED_AFTER_LOSS 2", [
+    b"TASK_ACCEPTED", b"TASK_PROGRESS 1",
+    b"TASK_LOST 1 MTP copy result unavailable; verify destination before retrying"])
+task_exchange("badcancel", b"TASK_SOURCE_COMPLETED_AFTER_LOSS 2", [
+    b"TASK_ACCEPTED", b"TASK_PROGRESS 1",
+    b"TASK_LOST 1 MTP copy result unavailable; verify destination before retrying"])
+
+def bad_receipt():
+    src = Child("--task-source", "badreceipt")
+    target = None
+    try:
+        line = src.line()
+        assert line and line.startswith(b"OFFER "), line
+        target = Child("--task-target", line.split(b" ", 1)[1], "badreceipt")
+        observed = target.line()
+        # The source can coalesce the invalid frame with Accepted, or
+        # Accepted may have been processed in a separate event.
+        if observed == b"TASK_ACCEPTED":
+            observed = target.line()
+        assert observed == b"TASK_LOST 0 Invalid MTP copy receipt; verify destination before retrying", observed
+        src.finish()
+        target.finish()
+        print("MTP_TASK_CASE badreceipt PASS", flush=True)
+    finally:
+        try:
+            if target:
+                target.close()
+        finally:
+            src.close()
+
+
+bad_receipt()
+task_exchange("noack", None, [
+    b"TASK_LOST 0 MTP source did not acknowledge the drop; verify destination before retrying"])
+print("MTP_DRAG_TASK_CHANNEL_PASS exact progress cancellation refusal source continues after receiver loss malformed cancel/receipt admission expiry", flush=True)
