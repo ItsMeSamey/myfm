@@ -8,7 +8,7 @@ from ui_mtp_rw_mock import ROOT,prepare
 
 
 def exercise(work,fail):
-    fixture,audit,env=prepare(work,{"MYFM_MTP_TREE_UI_TEST":"1","MYFM_MTP_TREE_UI_FAIL":"1" if fail else "0"})
+    fixture,audit,env=prepare(work,{"MYFM_MTP_TREE_UI_TEST":"1","MYFM_MTP_TREE_UI_FAIL":"1" if fail else "0","MYFM_MTP_STAGE_CLEANUP_AUDIT":"1"})
     upload=fixture/"upload-tree";upload.mkdir();(upload/"inside").mkdir();(upload/"empty").mkdir()
     (upload/"inside/local.txt").write_bytes(b"local tree data")
     (fixture/"upload-single.txt").write_bytes(b"single local file")
@@ -25,11 +25,14 @@ def exercise(work,fail):
         assert len(failures)==1 and failures[0]["object"]==60,events
         assert not target.exists(),"partial destination published"
         stage=pathlib.Path(failures[0]["stage"]);assert not stage.parent.exists(),"private stage was not cleaned"
+        helpers=[e for e in events if e["op"]=="stage-cleanup-helper"]
+        assert len(helpers)==1 and pathlib.Path(helpers[0]["path"])==stage.parent,helpers
         alpha=fixture/"download/alpha.txt"
         if alpha.exists():assert alpha.read_bytes()==b"alpha"
         assert not any(e["op"] in ("put-tree","put","delete-tree","delete") for e in events),events
         print("MTP_TREE_NATIVE_UI_FAILED_COPY_NO_PUBLICATION_PRIVATE_STAGE_CLEANED",flush=True)
         return
+    assert not any(e["op"]=="stage-cleanup-helper" for e in events),"empty published tree spawned recursive cleanup"
     assert len(ok("get-tree"))==1 and ok("get-tree")[0]["object"]==60,events
     assert ok("get-tree")[0]["counts"]=={"files":2,"folders":3,"bytes":13,"unknownSizes":0,"sourceUnknownSizes":0},events
     assert (target/"nested/child.txt").read_bytes()==b"tree-child"

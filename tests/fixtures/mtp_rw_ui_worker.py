@@ -137,6 +137,17 @@ if args == ["mtp-detect"]:
     print(json.dumps([{"label": label, "mount": endpoint}]))
     sys.exit(0)
 if args != ["mtp-session", endpoint]:
+    if os.environ.get("MYFM_MTP_STAGE_CLEANUP_AUDIT")=="1" and len(args)==4 and args[:2]==["batch","delete"]:
+        stage=local(args[3])
+        # Audit only the private download stage, not an unrelated
+        # ordinary local file operation. Keep the actual native helper.
+        if stage.parent==fixture/"download" and stage.name.startswith(".myfm-mtp-"):
+            identity=json.loads(args[2])
+            st=stage.lstat()
+            sec,ns=divmod(st.st_ctime_ns,10**9)
+            exact=f"{st.st_dev}:{st.st_ino}:{sec}:{ns}:{st.st_size}:{st.st_mode}"
+            assert identity==[exact],(identity,exact)
+            audit(op="stage-cleanup-helper",path=str(stage),identity=exact)
     if args and args[0] in ("open","open-with"):
         audit(op="unexpected-external-open",argv=args)
         sys.exit(92)

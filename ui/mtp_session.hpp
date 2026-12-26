@@ -131,14 +131,20 @@ private:
   QString identity()const{struct stat st{};if(root<0||::fstat(root,&st)!=0||!S_ISDIR(st.st_mode)||st.st_uid!=::geteuid()||(st.st_mode&077))return {};return QString("%1:%2").arg(qulonglong(st.st_dev)).arg(qulonglong(st.st_ino));}
   // Regular stage cleanup may remove only an empty exact directory.
   // If a killed worker left data, or a replacement appeared, retain it.
-  void cleanupEmpty(){
+  bool cleanupEmpty(){
    struct stat old{},now{};const auto path=QFile::encodeName(dir.path());
-   if(root<0||::fstat(root,&old)!=0||::lstat(path.constData(),&now)!=0||!S_ISDIR(now.st_mode)||old.st_dev!=now.st_dev||old.st_ino!=now.st_ino||now.st_uid!=::geteuid()||(now.st_mode&077))return;
-   ::rmdir(path.constData()); // no recursive cleanup, symlink follow or mount crossing
+   if(root<0||::fstat(root,&old)!=0||::lstat(path.constData(),&now)!=0||!S_ISDIR(now.st_mode)||old.st_dev!=now.st_dev||old.st_ino!=now.st_ino||now.st_uid!=::geteuid()||(now.st_mode&077))return false;
+   return ::rmdir(path.constData())==0; // no recursive cleanup, symlink follow or mount crossing
   }
   // The existing native delete worker verifies root identity and refuses
   // symlink/mount crossing. Qt recursive auto-removal cannot do that.
   void cleanup(const QString&core){
+   // A successful tree publication atomically moves its only child out
+   // of the private stage. Retire that exact empty root now, before
+   // notifying completion, instead of launching a recursive delete
+   // process for an empty directory. Partial trees still use the existing
+   // independently identity-checked native cleanup worker.
+   if(cleanupEmpty())return;
    struct stat old{},now{};const auto path=QFile::encodeName(dir.path());
    if(root<0||::fstat(root,&old)!=0||::lstat(path.constData(),&now)!=0||!S_ISDIR(now.st_mode)||old.st_dev!=now.st_dev||old.st_ino!=now.st_ino||now.st_uid!=::geteuid()||(now.st_mode&077))return;
    const auto id=QString("%1:%2:%3:%4:%5:%6").arg(qulonglong(now.st_dev)).arg(qulonglong(now.st_ino)).arg(qlonglong(now.st_ctim.tv_sec)).arg(qlonglong(now.st_ctim.tv_nsec)).arg(qlonglong(now.st_size)).arg(qlonglong(now.st_mode));
