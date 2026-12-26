@@ -10,7 +10,15 @@
  QByteArray ownedMtpClipboard,ownedMtpDrag;
  QJsonArray mtpDeferredRelease;
  struct MtpRowsWork{QString token,origin;quint64 generation=0;QJsonArray rows;int next=0;bool clipboardIntent=false;};
- struct MtpGetWork{QString token,dest;std::unique_ptr<MtpSession::DirectoryPin> parent;QJsonArray rows;int next=0;quint64 files=0,folders=0,clipboardReceipt=0;bool moving=false,ownedCut=false,deletePending=false;QByteArray payload;};
+ // Optional copy-only receipts. The native worker and source Window
+ // remain the sole owners of the operation; a recipient never submits
+ // remote object IDs or a filesystem mutation directly.
+ struct MtpGetReceipts{
+  std::function<bool()> started;
+  std::function<void(int)> progress;
+  std::function<void(bool,bool,int,QString)> finished;
+ };
+ struct MtpGetWork{QString token,dest;std::unique_ptr<MtpSession::DirectoryPin> parent;QJsonArray rows;int next=0;quint64 files=0,folders=0,clipboardReceipt=0;bool moving=false,ownedCut=false,deletePending=false;QByteArray payload;std::shared_ptr<MtpGetReceipts> receipts;};
  struct MtpPutWork{QString token,dest;QStringList paths;QList<bool> directories;int next=0;quint64 files=0,folders=0;};
  struct MtpTreeCounts{quint64 files=0,folders=0,bytes=0,unknown=0;};
  struct MtpDeleteWork{QString token;QJsonArray rows;QList<int> order;int preflight=0,next=0,planRow=-1;QString planToken;MtpTreeCounts planCounts,total;bool attempted=false;};
@@ -166,7 +174,15 @@
    const auto remaining=work->moving?(work->deletePending?QStringLiteral("current source removal unconfirmed; later sources were not removed"):QStringLiteral("remaining sources were not removed")):QStringLiteral("source files were not removed");
    error=QString("%1 — %2 of %3 complete; %4").arg(error).arg(work->next).arg(work->rows.size()).arg(remaining);
   }
-  const bool refreshDevice=work->moving;endMtpWork(refreshDevice,error,error.isEmpty()?QString("%1 %2 files and %3 folders (%4 selected items)").arg(work->moving?"Moved":"Downloaded").arg(work->files).arg(work->folders).arg(work->next):QString());
+  const bool refreshDevice=work->moving;
+  // Send the exact terminal receipt before the source task is retired.
+  // The active source task/close guard still owns the worker and tickets.
+  if(work->receipts&&work->receipts->finished){
+   const bool cancelled=mtpCancelledClean;QPointer<Window> owner(this);
+   work->receipts->finished(error.isEmpty()&&!cancelled,cancelled,work->next,error);
+   if(!owner||shuttingDown)return;
+  }
+  endMtpWork(refreshDevice,error,error.isEmpty()?QString("%1 %2 files and %3 folders (%4 selected items)").arg(work->moving?"Moved":"Downloaded").arg(work->files).arg(work->folders).arg(work->next):QString());
  }
  static QString mtpLocalIdentity(const QString&file){
   struct stat st{};if(::lstat(QFile::encodeName(file).constData(),&st)!=0||!S_ISREG(st.st_mode))return {};
@@ -187,7 +203,9 @@
    if(!work->moving){
     if(folder){auto counts=mtpTreeCounts(QJsonDocument::fromJson(reply).object());if(!counts){finishMtpGet(work,"Device returned an invalid folder completion report; verify the destination before retrying");return;}work->files+=counts->files;work->folders+=counts->folders;}
     else ++work->files;
-    ++work->next;mtpTaskProgress(work->next,work->rows.size());mtpGetNext(work);return;
+    ++work->next;mtpTaskProgress(work->next,work->rows.size());
+    if(work->receipts&&work->receipts->progress){QPointer<Window> owner(this);work->receipts->progress(work->next);if(!owner||shuttingDown)return;}
+    mtpGetNext(work);return;
    }
    // Source removal is a separate checked operation, and only follows a
    // successful no-clobber copy whose published inode still matches its
@@ -199,19 +217,30 @@
    mtp->request("delete",uri,{},[this,work](QByteArray){work->deletePending=false;++work->files;++work->next;mtpTaskProgress(work->next,work->rows.size());mtpGetNext(work);},[this,work](QString error){finishMtpGet(work,"Copy retained; device source removal could not be confirmed: "+error);},ticket);
   },[this,work](QString error){finishMtpGet(work,error);},ticket,false,false,{},0,{},work->parent->identity());
  }
- bool downloadMtpPayload(const QByteArray&data,const QString&dest,bool forceCopy=false){
+ bool downloadMtpPayload(const QByteArray&data,const QString&dest,bool forceCopy=false,
+                         const QString&expectedParent={},std::shared_ptr<MtpGetReceipts> receipts={}){
+  const auto reject=[&](QString error,bool show=true){
+   if(show)showOperationError(error);
+   if(receipts&&receipts->finished)receipts->finished(false,false,0,std::move(error));
+   return false;
+  };
   const auto admitted=admittedMtpPayload(data);
-  if(admitted.isEmpty()){showOperationError("Device clipboard selection expired or incompatible destination");return false;}
+  if(admitted.isEmpty())return reject("Device clipboard selection expired or incompatible destination");
+  // This optional route is only for the exact source-owned drag; it is
+  // never a way to authorize an arbitrary payload or a source deletion.
+  if((receipts||!expectedParent.isEmpty())&&(!receipts||expectedParent.isEmpty()||!forceCopy||
+      data!=ownedMtpDrag||admitted["moving"].toBool()))return reject("Invalid cooperative MTP copy admission");
   auto parent=std::make_unique<MtpSession::DirectoryPin>(dest);
-  if(!parent->matches(dest)){showOperationError("Device clipboard selection expired or incompatible destination");return false;}
+  if(!parent->matches(dest)||(!expectedParent.isEmpty()&&parent->identity()!=expectedParent))
+   return reject("Download destination directory changed");
   const auto rows=admitted["rows"].toArray();const bool moving=!forceCopy&&admitted["moving"].toBool();
   // Validate every top-level name and local collision before the first
   // write. Individual tree requests then preflight all descendants and
   // atomically publish complete roots; earlier completed roots are retained.
   QSet<QString> names;for(const auto&v:rows){const auto row=v.toObject();const auto name=row["name"].toString();const auto key=name.toCaseFolded();
-   if(!mtpName(name)||row["ticket"].toString().isEmpty()||names.contains(key)){showOperationError("Device selection contains invalid or colliding destination names");return false;}names.insert(key);
+   if(!mtpName(name)||row["ticket"].toString().isEmpty()||names.contains(key))return reject("Device selection contains invalid or colliding destination names");names.insert(key);
    struct stat st{};const auto target=QFile::encodeName(QDir(dest).filePath(name));
-   if(::lstat(target.constData(),&st)==0||errno!=ENOENT){showOperationError("A download destination already exists or cannot be checked; choose another folder");return false;}
+   if(::lstat(target.constData(),&st)==0||errno!=ENOENT)return reject("A download destination already exists or cannot be checked; choose another folder");
   }
   const auto requestGeneration=generation;const auto origin=path;
   const auto clipboardReceipt=clipboardGeneration;
@@ -219,8 +248,17 @@
   const bool ownedCut=moving&&ownedMtpClipboard==data&&clipboard&&clipboard->data(mtpClipboardMime)==data&&clipboardMoving(clipboard);
   if(moving){if(!mtpMoveRows(rows)){showOperationError("Cannot safely move this selection");return false;}QMessageBox confirm(QMessageBox::Warning,"Move from device",QString("Copy %1 file(s) here and permanently remove their device originals only after verified downloads? Device deletion cannot be undone.").arg(rows.size()),QMessageBox::Yes|QMessageBox::Cancel,this);confirm.setDefaultButton(QMessageBox::Cancel);confirm.setTextFormat(Qt::PlainText);if(confirm.exec()!=QMessageBox::Yes||generation!=requestGeneration||path!=origin||admittedMtpPayload(data).isEmpty()||
     (ownedCut&&clipboardGeneration!=clipboardReceipt))return false;}
-  if(!parent->matches(dest)){showOperationError("Download destination directory changed");return false;}
-  if(!beginMtpWork())return false;auto work=std::make_shared<MtpGetWork>();work->token=admitted["session"].toString();work->dest=dest;work->parent=std::move(parent);work->rows=rows;work->moving=moving;work->ownedCut=ownedCut;work->clipboardReceipt=clipboardReceipt;work->payload=data;beginMtpTask(moving?QStringLiteral("Move from device"):QStringLiteral("Copy from device"),dest,rows.size());mtpGetNext(work);return true;
+  if(!parent->matches(dest))return reject("Download destination directory changed");
+  if(!beginMtpWork())return reject("Finish the current operation or reopen the MTP device",false);
+  auto work=std::make_shared<MtpGetWork>();work->token=admitted["session"].toString();work->dest=dest;work->parent=std::move(parent);work->rows=rows;work->moving=moving;work->ownedCut=ownedCut;work->clipboardReceipt=clipboardReceipt;work->payload=data;work->receipts=std::move(receipts);
+  beginMtpTask(moving?QStringLiteral("Move from device"):QStringLiteral("Copy from device"),dest,rows.size());
+  if(work->receipts){
+   QPointer<Window> owner(this);
+   const bool admitted=work->receipts->started&&work->receipts->started();
+   if(!owner||shuttingDown)return false;
+   if(!admitted){finishMtpGet(work,"MTP recipient disconnected before copy admission");return false;}
+  }
+  mtpGetNext(work);return true;
  }
  void finishMtpPut(const std::shared_ptr<MtpPutWork>&work,QString error={}){
   if(!error.isEmpty())error=QString("%1 — %2 of %3 uploaded; unprocessed files were left unchanged").arg(error).arg(work->next).arg(work->paths.size());

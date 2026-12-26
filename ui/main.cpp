@@ -4027,6 +4027,66 @@ public:
   if(!until([&]{return path==fixture&&stableRows()&&model.match(model.index(0,0),Qt::DisplayRole,QStringLiteral("published.txt"),1,Qt::MatchExactly).size()==1;}))return 439;
   fprintf(stderr,"ARCHIVE_PARTIAL_RECONCILE PASS committed destination, failed Trash, retained source, invalidated inactive directory, fresh listing\n");return 0;
  }
+ int mtpCooperativeOwnerFixture(){
+  const auto root=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath();
+  const auto scratch=QDir(qEnvironmentVariable("MYFM_MTP_RW_TEST_DIR")).canonicalPath();
+  if(root.isEmpty()||scratch.isEmpty()||!scratch.startsWith(root+"/")||
+     QFileInfo(core).canonicalFilePath()!=root+"/target/release/myfm-core"||
+     QCoreApplication::arguments().value(1)!="mtp:/99/1"||qApp->platformName()!="offscreen")return 561;
+  const auto local=QDir(scratch).filePath("download"),stale=QDir(scratch).filePath("stale"),held=stale+".held";
+  if(!QFileInfo(local).isDir()||!QFileInfo(stale).isDir()||QFileInfo::exists(held))return 562;
+  auto until=[&](auto predicate){QElapsedTimer elapsed;elapsed.start();while(!predicate()&&elapsed.elapsed()<6000){QEventLoop wait;QTimer::singleShot(10,&wait,&QEventLoop::quit);wait.exec();}return predicate();};
+  auto find=[&](const QString&name){auto rows=model.match(model.index(0,0),Qt::DisplayRole,name,1,Qt::MatchExactly);return rows.isEmpty()?QModelIndex():rows.first();};
+  const QString mount="mtp:/99/1",storage=mount+"/3",folder=storage+"/4";
+  auto at=[&](const QString&uri){return path==uri&&mtpListed();};
+  if(!until([&]{return at(mount)&&find("Storage").isValid();}))return 563;
+  activate(find("Storage"));if(!until([&]{return at(storage)&&find("Owned").isValid();}))return 564;
+  activate(find("Owned"));if(!until([&]{return at(folder)&&find("alpha.txt").isValid()&&find("RemoteTree").isValid();}))return 565;
+  auto*selection=grid->selectionModel();selection->clearSelection();
+  for(const auto&name:{QStringLiteral("alpha.txt"),QStringLiteral("RemoteTree")}){
+   const auto i=find(name);if(!i.isValid())return 566;
+   selection->setCurrentIndex(i,QItemSelectionModel::NoUpdate);selection->select(i,QItemSelectionModel::Select);
+  }
+  const auto selected=mtpSelectionRows(true,false);if(selected.size()!=2)return 566;
+  struct Pinned{QString token;QJsonArray rows;};auto pinned=std::make_shared<Pinned>();
+  pinMtpRows(selected,[this,pinned](QString t,QJsonArray r){pinned->token=std::move(t);pinned->rows=std::move(r);endMtpWork();});
+  if(!until([&]{return !mtpBusy&&!pinned->token.isEmpty()&&pinned->rows.size()==2;})||mtp->token()!=pinned->token)return 567;
+  const auto token=pinned->token;const auto rows=pinned->rows;
+  // The real caller will set this only after a verified native press and
+  // Copy handshake. Here a synthetic pinned selection exercises the
+  // production copy helper and callback boundaries, without any drag MIME.
+  ownedMtpDrag=mtpPayload(token,rows,false);mtp->retainDrag(token);
+  struct Observed{int starts=0,terminals=0,done=-1;bool success=false,cancelled=false;QList<int> progress;QString error;};
+  auto observed=std::make_shared<Observed>();auto receipts=std::make_shared<MtpGetReceipts>();
+  receipts->started=[observed]{++observed->starts;return false;};
+  receipts->progress=[observed](int n){observed->progress.append(n);};
+  receipts->finished=[observed](bool ok,bool stop,int n,QString why){++observed->terminals;observed->success=ok;observed->cancelled=stop;observed->done=n;observed->error=std::move(why);};
+  MtpSession::DirectoryPin pin(stale);
+  if(!pin.matches(stale)||!QDir().rename(stale,held)||!QDir().mkdir(stale))return 568;
+  QFile sentinel(QDir(stale).filePath("sentinel"));if(!sentinel.open(QIODevice::WriteOnly)||sentinel.write("keep")!=4)return 568;sentinel.close();
+  if(downloadMtpPayload(ownedMtpDrag,stale,true,pin.identity(),receipts)||observed->starts||observed->terminals!=1||observed->done||observed->success||observed->cancelled||!observed->progress.isEmpty()||
+     !observed->error.contains("destination directory changed")||mtpBusy)return 569;
+  MtpSession::DirectoryPin destination(local);if(!destination.matches(local))return 570;
+  if(downloadMtpPayload(ownedMtpDrag,local,false,destination.identity(),receipts)||observed->starts||observed->terminals!=2||observed->done||observed->success||observed->cancelled||!observed->progress.isEmpty()||mtpBusy)return 571;
+  if(downloadMtpPayload(ownedMtpDrag,local,true,destination.identity(),receipts)||observed->starts!=1||observed->terminals!=3||observed->done||observed->success||observed->cancelled||!observed->progress.isEmpty()||
+     !observed->error.contains("recipient disconnected")||mtpBusy)return 572;
+  receipts->started=[observed]{++observed->starts;return true;};
+  if(!downloadMtpPayload(ownedMtpDrag,local,true,destination.identity(),receipts)||!until([&]{return observed->terminals==4&&!mtpBusy;}))return 573;
+  if(observed->starts!=2||!observed->success||observed->cancelled||observed->done!=2||!observed->error.isEmpty()||observed->progress!=QList<int>({1,2})||mtp->token()!=token)return 574;
+  ownedMtpDrag.clear();releaseMtpRows(token,rows);mtp->retainDrag({});
+  const auto audit=QFileInfo(qEnvironmentVariable("MYFM_MTP_RW_AUDIT")).canonicalFilePath();
+  if(audit.isEmpty()||!audit.startsWith(root+"/"))return 576;
+  QSet<QString> expected;for(const auto&v:rows)expected.insert(v.toObject()["ticket"].toString());
+  if(!until([&]{QFile f(audit);if(!f.open(QIODevice::ReadOnly)||f.size()>1048576)return false;
+    QSet<QString> released;for(const auto&line:f.readAll().split('\n')){const auto o=QJsonDocument::fromJson(line).object();if(o["op"]=="unpin")released.insert(o["ticket"].toString());}
+    return released==expected;
+  }))return 576;
+  const auto read=[](const QString&file){QFile f(file);return f.open(QIODevice::ReadOnly)?f.readAll():QByteArray();};
+  if(read(local+"/alpha.txt")!="alpha"||read(local+"/RemoteTree/nested/child.txt")!="tree-child"||
+     read(stale+"/sentinel")!="keep"||!QDir(held).entryList(QDir::AllEntries|QDir::NoDotAndDotDot).isEmpty())return 575;
+  fprintf(stderr,"MTP_COOPERATIVE_OWNER_PASS stale target force-copy refusal admission loss exact native regular/tree receipts\n");return 0;
+ }
+
  int mtpRwFixture(){
   const auto root=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath();
   const auto scratch=QDir(qEnvironmentVariable("MYFM_MTP_RW_TEST_DIR")).canonicalPath();
@@ -4804,7 +4864,7 @@ if(app.arguments().contains("--rename-ui-test")){
  if(!file.open(QIODevice::WriteOnly|QIODevice::NewOnly))return 13;
  file.write("inline rename acceptance");
 }
-if(app.arguments().contains("--mtp-rw-ui-test")||app.arguments().contains("--mtp-tree-ui-test")||app.arguments().contains("--mtp-nav-ui-test")||app.arguments().contains("--mtp-clipboard-routing-test")||app.arguments().contains("--mtp-fail-nav-ui-test")||app.arguments().contains("--mtp-cut-retention-ui-test")||app.arguments().contains("--mtp-read-retry-ui-test")){
+if(app.arguments().contains("--mtp-rw-ui-test")||app.arguments().contains("--mtp-tree-ui-test")||app.arguments().contains("--mtp-nav-ui-test")||app.arguments().contains("--mtp-clipboard-routing-test")||app.arguments().contains("--mtp-fail-nav-ui-test")||app.arguments().contains("--mtp-cut-retention-ui-test")||app.arguments().contains("--mtp-read-retry-ui-test")||app.arguments().contains("--mtp-cooperative-owner-test")){
  const auto root=QDir(QCoreApplication::applicationDirPath()+"/..").canonicalPath();
  const auto scratch=QDir(qEnvironmentVariable("MYFM_MTP_RW_TEST_DIR")).canonicalPath();
  QFile mock(root+"/target/release/myfm-core");
@@ -5389,6 +5449,7 @@ if(app.arguments().contains("--mtp-fail-nav-ui-test"))QTimer::singleShot(0,&w,[&
 if(app.arguments().contains("--mtp-route-session-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpRouteSessionFixture());});
 if(app.arguments().contains("--mtp-nav-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpNavigationFixture());});
 if(app.arguments().contains("--mtp-rw-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpRwFixture());});
+if(app.arguments().contains("--mtp-cooperative-owner-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpCooperativeOwnerFixture());});
 if(app.arguments().contains("--mtp-read-retry-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpReadRetryFixture());});
 if(app.arguments().contains("--mtp-cut-retention-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpCutRetentionFixture());});
 if(app.arguments().contains("--mtp-tree-ui-test"))QTimer::singleShot(0,&w,[&]{app.exit(w.mtpTreeUiFixture());});
