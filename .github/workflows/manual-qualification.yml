@@ -1,0 +1,9 @@
+name: Manual MyFM Arch qualification
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qualify:
+    uses: SmallThingz/ui/.github/workflows/public-arch-artifact.yml@6835558bbeb53d28054885231a54655fe851f01e
