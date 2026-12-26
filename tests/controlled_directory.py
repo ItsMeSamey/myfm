@@ -78,6 +78,21 @@ for command in ("cancel", "eof", "resume", "death", "ancestor", "replace", "miss
                     moved = base / "moved"
                     victim = dict(ancestor=dest, outer=stage).get(command, payload)
                     victim.rename(moved)
+                    if command == "missing":
+                        # The exact admitted payload was displaced while its
+                        # owned cp is confirmed stopped. No other process
+                        # should touch that displaced tree. Capture identity
+                        # and the small synthetic tree after our rename.
+                        def receipt(path):
+                            st = path.lstat()
+                            return st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid, st.st_size
+                        def tree_receipt(path):
+                            return [(str(x.relative_to(path)), receipt(x),
+                                     x.read_bytes() if x.is_file() else None)
+                                    for x in sorted(path.rglob("*"))]
+                        moved_identity = receipt(moved)
+                        moved_contents = tree_receipt(moved)
+                        stage_identity = receipt(stage)
                     if command != "missing":
                         victim.mkdir()
                         (victim / "sentinel").write_text("independent")
@@ -89,7 +104,7 @@ for command in ("cancel", "eof", "resume", "death", "ancestor", "replace", "miss
                     error = p.stderr.read()
                     expected = {"ancestor": "Source or destination changed",
                                 "replace": "Private copy tree replaced",
-                                "missing": "Private copy tree moved or missing",
+                                "missing": "Private copy-stage cleanup incomplete; possible residue at the original destination: Private copy payload moved or missing; cleanup unverified",
                                 "outer": "Private copy stage identity changed"}
                     assert expected[command] in error and "panicked" not in error, error
                     assert result != 0 and "task-state cancelled" not in out, (command, out)
@@ -98,6 +113,20 @@ for command in ("cancel", "eof", "resume", "death", "ancestor", "replace", "miss
                         assert not list(moved.iterdir())
                     if command != "missing":
                         assert (victim / "sentinel").read_text() == "independent"
+                    else:
+                        # Cancellation reaped the owned child but could not
+                        # prove retirement: no clean receipt/publication and
+                        # neither the empty original private stage nor the
+                        # displaced payload may be removed or substituted.
+                        assert "task-phase retiring-copy" in out
+                        assert "1 1" not in out.splitlines()
+                        assert not payload.exists() and not payload.is_symlink()
+                        assert stage.is_dir() and receipt(stage) == stage_identity
+                        assert (stage.stat().st_mode & 0o777) == 0o700
+                        assert not list(stage.iterdir())
+                        assert moved.is_dir() and receipt(moved) == moved_identity
+                        assert tree_receipt(moved) == moved_contents
+                        assert (src / "file").read_bytes() == b"x"
                     assert moved.is_dir()
                     continue
                 if command == "eof":
