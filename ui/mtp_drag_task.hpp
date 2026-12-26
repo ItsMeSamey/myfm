@@ -8,13 +8,15 @@
 
 namespace MtpDragCapability {
 enum class ReplyKind {Accepted,Progress,Finished};
+inline constexpr qsizetype maxErrorBytes=4096;
+static_assert(maxErrorBytes*6+1024<maxFrame);
 struct Reply {
  ReplyKind kind=ReplyKind::Finished;
  int done=0,total=0;
  bool success=false,cancelled=false;
  QString error;
  bool valid()const{
-  if(total<1||total>maxItems||done<0||done>total||error.toUtf8().size()>8192||error.contains(QChar(0)))return false;
+  if(total<1||total>maxItems||done<0||done>total||error.toUtf8().size()>maxErrorBytes||error.contains(QChar(0)))return false;
   switch(kind){
   case ReplyKind::Accepted:return done==0&&!success&&!cancelled&&error.isEmpty();
   case ReplyKind::Progress:return done>0&&!success&&!cancelled&&error.isEmpty();
@@ -151,6 +153,7 @@ public:
    connect(socket,&QLocalSocket::readyRead,this,[this]{consumeCancel();});
    connect(socket,&QLocalSocket::disconnected,this,[this]{closeTransport();});
    connect(socket,&QLocalSocket::errorOccurred,this,[this](auto){closeTransport();});
+   connect(socket,&QObject::destroyed,this,[this]{socket.clear();closeTransport();});
   }
   consumeCancel();
  }
@@ -159,7 +162,9 @@ public:
  bool finished(bool success,bool cancelled,int done,QString error){
   // The native task's failure text may include a large path. Bound the
   // receipt rather than allowing a failed notification to prevent finish.
-  error.remove(QChar(0));if(error.toUtf8().size()>8192)error=error.left(2048);
+  error.remove(QChar(0));if(error.size()>maxErrorBytes)error.truncate(maxErrorBytes);
+  while(error.toUtf8().size()>maxErrorBytes)error.truncate(error.size()/2);
+  if(!error.isEmpty()&&error.back().isHighSurrogate())error.chop(1);
   if(!success&&error.isEmpty())error="MTP copy failed";
   return send({ReplyKind::Finished,done,state.total(),success,cancelled,std::move(error)});
  }
@@ -171,38 +176,63 @@ class TargetTask final:public QObject {
  ReplyFrames incoming;
  QTimer admissionDeadline;
  bool started=false,terminal=false,cancelSent=false,failedTransport=false;
+ bool processing=false,readAgain=false;
+ int reportedDone=0;
+ QString pendingFailure;
  std::function<void(Reply)> report;
  std::function<void(QString,int)> failed;
  void fail(QString error){
   if(terminal)return;
+  if(processing){if(pendingFailure.isEmpty())pendingFailure=std::move(error);return;}
   terminal=true;failedTransport=true;admissionDeadline.stop();
-  const auto done=state.done();QPointer<TargetTask> guard(this);auto callback=std::move(failed);
+  QPointer<TargetTask> guard(this);auto callback=std::move(failed);
   if(socket){socket->disconnect(this);socket->abort();}
-  // Once the source may have admitted a copy, a lost channel is not
-  // permission to try the transfer again or to report success.
-  if(guard&&callback)callback(std::move(error),done);
+  // A lost result is not permission to repeat an already admitted copy.
+  if(guard&&callback)callback(std::move(error),reportedDone);
+ }
+ void transportLost(){
+  if(terminal)return;
+  if(pendingFailure.isEmpty())pendingFailure="MTP copy result unavailable; verify destination before retrying";
+  consume(); // drain a complete buffered terminal receipt before failure
  }
  void consume(){
-  if(terminal||!socket)return;
-  QList<Reply> messages;
-  while(socket&&socket->bytesAvailable()){
-   // Validate all currently queued receipts before delivering them to the
-   // Window. Callbacks may retire the owner and must not reenter decoding.
-   const auto bytes=socket->read(maxFrame+1);
-   if(bytes.isEmpty()||!incoming.append(bytes,[&](const Reply& reply){
-      if(!started||!state.admit(reply))return false;
-      messages.append(reply);return messages.size()<=maxItems+2;
-   })){fail("Invalid MTP copy receipt; verify destination before retrying");return;}
-   if(state.finished()&&!incoming.empty()){fail("Unexpected data after MTP copy completion");return;}
-  }
-  if(state.accepted()||state.finished())admissionDeadline.stop();
-  QPointer<TargetTask> guard(this);
-  const auto callback=report;
-  if(state.finished()){
-   terminal=true;if(socket){socket->disconnect(this);socket->disconnectFromServer();}
-   if(!guard)return;
-  }
-  if(callback)for(auto& reply:messages){callback(std::move(reply));if(!guard)return;}
+  if(terminal)return;
+  if(processing){readAgain=true;return;}
+  processing=true;QPointer<TargetTask> guard(this);
+  do{
+   readAgain=false;QList<Reply> messages;
+   while(socket&&socket->bytesAvailable()){
+    const auto bytes=socket->read(maxFrame+1);
+    if(!guard)return;
+    if(bytes.isEmpty()||!incoming.append(bytes,[&](const Reply& reply){
+       if(!state.admit(reply))return false;
+       messages.append(reply);return messages.size()<=maxItems+2;
+    })){processing=false;fail("Invalid MTP copy receipt; verify destination before retrying");return;}
+    if(state.finished()&&!incoming.empty()){processing=false;fail("Unexpected data after MTP copy completion");return;}
+   }
+   if(state.accepted()||state.finished())admissionDeadline.stop();
+   const bool finalInBatch=state.finished();
+   // A complete, validated terminal result wins over subsequent transport
+   // loss. Stop socket notifications before delivering this final batch.
+   if(finalInBatch&&socket)socket->disconnect(this);
+   const auto callback=report;
+   for(auto& reply:messages){
+    if(terminal||(!finalInBatch&&!pendingFailure.isEmpty()))break;
+    reportedDone=reply.done;
+    if(reply.kind==ReplyKind::Finished)terminal=true;
+    if(callback)callback(std::move(reply));
+    if(!guard)return;
+   }
+   if(finalInBatch){
+    processing=false;terminal=true;pendingFailure.clear();
+    if(socket)socket->disconnectFromServer();
+    return;
+   }
+   // No nested callback can deliver after failure. If it received more
+   // data, inspect that data first for a complete terminal receipt.
+  }while(!terminal&&(readAgain||(socket&&socket->bytesAvailable())));
+  processing=false;
+  if(!terminal&&!pendingFailure.isEmpty())fail(std::exchange(pendingFailure,QString{}));
  }
 public:
  TargetTask(QLocalSocket* peer,int count,std::function<void(Reply)> update,
@@ -216,18 +246,15 @@ public:
   if(started||terminal)return;started=true;
   if(!socket||socket->state()!=QLocalSocket::ConnectedState){fail("MTP source disconnected");return;}
   connect(socket,&QLocalSocket::readyRead,this,[this]{consume();});
-  const auto lost=[this]{
-   QPointer<TargetTask> guard(this);consume();
-   if(guard&&!terminal)fail("MTP copy result unavailable; verify destination before retrying");
-  };
-  connect(socket,&QLocalSocket::disconnected,this,lost);
-  connect(socket,&QLocalSocket::errorOccurred,this,[lost](auto){lost();});
+  connect(socket,&QLocalSocket::disconnected,this,[this]{transportLost();});
+  connect(socket,&QLocalSocket::errorOccurred,this,[this](auto){transportLost();});
+  connect(socket,&QObject::destroyed,this,[this]{socket.clear();transportLost();});
   admissionDeadline.start(handshakeMs);consume();
  }
  bool cancel(){
-  if(terminal||cancelSent||!state.accepted())return false;
+  if(terminal||state.finished()||cancelSent||!state.accepted())return false;
   QPointer<TargetTask> guard(this);const auto sent=sendFrame(socket,"CANCEL");
-  if(!guard||terminal)return false;
+  if(!guard||terminal||!pendingFailure.isEmpty())return false;
   if(!sent){fail("MTP copy cancellation could not be delivered; verify destination");return false;}
   cancelSent=true;return true;
  }

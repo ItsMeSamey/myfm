@@ -63,7 +63,10 @@ static int taskPolicy(){
  if(!frames.append(wire.left(9),apply)||frames.empty()||!frames.append(wire.mid(9),apply)||
     !frames.empty()||!stream.finished()||frames.append(finished.wire()+'\n',apply))return 44;
  ReplyFrames huge;if(huge.append(QByteArray(maxFrame+2,'x'),apply))return 45;
- line("MTP_TASK_POLICY_PASS admission monotonic progress refusal cancellation exact terminal bounded frames");return 0;
+ const Reply escaped{ReplyKind::Finished,0,2,false,false,QString(maxErrorBytes,QChar(1))};
+ const auto escapedWire=escaped.wire();const auto decoded=Reply::decode(escapedWire);
+ if(escapedWire.size()>maxFrame||!decoded||decoded->error!=escaped.error)return 46;
+ line("MTP_TASK_POLICY_PASS admission monotonic progress refusal cancellation exact terminal bounded frames escaped error");return 0;
 }
 static int source(QCoreApplication& app){
  Source* sourcePtr=nullptr;
@@ -150,6 +153,7 @@ static int target(QCoreApplication& app,const QByteArray& encoded,const QString&
 }
 static int taskSource(QCoreApplication& app,const QString& mode){
  QPointer<SourceTask> task;bool completed=false;
+ QSocketNotifier retirement(0,QSocketNotifier::Read);retirement.setEnabled(false);
  Source server(2,[&](Request request,QLocalSocket* socket){
   if(request.destination!="/synthetic/target"||request.identity!="0:12"){app.exit(50);return;}
   if(mode=="badreceipt"||mode=="noack"){
@@ -167,19 +171,31 @@ static int taskSource(QCoreApplication& app,const QString& mode){
    completed=true;line("TASK_SOURCE_CANCELLED 1");
    if(!task->finished(false,true,1,"Stopped"))app.exit(53);
   },[&]{
-   if((mode=="lost"||mode=="badcancel")&&!completed){
+   if((mode=="lost"||mode=="badcancel"||mode=="reenter-loss"||mode=="source-retire"||mode=="target-retire")&&!completed){
     completed=true;
-    if(!task||!task->progress(2)||!task->finished(true,false,2,{})){app.exit(54);return;}
+    if(!task||(mode!="reenter-loss"&&!task->progress(2))||!task->finished(true,false,2,{})){app.exit(54);return;}
     line("TASK_SOURCE_COMPLETED_AFTER_LOSS 2");app.exit(0);
    }else app.exit(completed?0:55);
   },&app);
   task->start();
-  if(mode=="refuse"){
+  if(mode=="refuse"||mode=="error-cap"){
    completed=true;line("TASK_SOURCE_REFUSED 0");
-   if(!task->finished(false,false,0,"Target changed"))app.exit(56);
+   if(!task->finished(false,false,0,mode=="error-cap"?QString(10000,QChar(1)):QStringLiteral("Target changed")))app.exit(56);
    return;
   }
   if(!task->accepted()||!task->progress(1)){app.exit(57);return;}
+  if(mode=="source-retire"){
+   // The parent waits for the target's first progress receipt before
+   // requesting source socket destruction; no timing guess.
+   QObject::connect(&retirement,&QSocketNotifier::activated,&app,[&,peer=QPointer<QLocalSocket>(socket)]{
+    char bytes[16];const auto n=::read(0,bytes,sizeof(bytes));
+    retirement.setEnabled(false);
+    if(n!=7||QByteArray(bytes,n)!="RETIRE\n"||!peer){app.exit(72);return;}
+    peer->deleteLater();
+   });
+   retirement.setEnabled(true);
+  }
+  if(mode=="reenter-loss"&&!task->progress(2)){app.exit(58);return;}
   if(mode=="success"){
    if(!task->progress(2)){app.exit(58);return;}
    completed=true;line("TASK_SOURCE_COMPLETED 2");
@@ -192,29 +208,36 @@ static int taskSource(QCoreApplication& app,const QString& mode){
 }
 static int taskTarget(QCoreApplication& app,const QByteArray& encoded,const QString& mode){
  auto offer=Offer::decode(QByteArray::fromBase64(encoded));if(!offer)return 63;
- QPointer<TargetTask> task;
- Target connection(*offer,"/synthetic/target","0:12",[&](QLocalSocket* socket){
+ QPointer<TargetTask> task;QPointer<Target> connection;
+ int progressCallbacks=0;
+ connection=new Target(*offer,"/synthetic/target","0:12",[&](QLocalSocket* socket){
   task=new TargetTask(socket,2,[&,socket](Reply reply){
    if(reply.kind==ReplyKind::Accepted){line("TASK_ACCEPTED");return;}
    if(reply.kind==ReplyKind::Progress){
-    line("TASK_PROGRESS "+QByteArray::number(reply.done));
+    ++progressCallbacks;line("TASK_PROGRESS "+QByteArray::number(reply.done));
     if(mode=="cancel"&&reply.done==1){if(!task->cancel()||task->cancel())app.exit(64);}
     if(mode=="lost"&&reply.done==1)socket->abort();
+    if(mode=="reenter-loss"&&reply.done==1){socket->abort();QCoreApplication::processEvents();}
+    if(mode=="target-retire"&&reply.done==1){connection->deleteLater();}
     if(mode=="badcancel"&&reply.done==1){if(socket->write("CANCELX\n")!=8)app.exit(69);socket->flush();}
     return;
    }
    if(mode=="success"&&reply.success&&reply.done==2)line("TASK_FINISHED_SUCCESS 2");
    else if(mode=="cancel"&&reply.cancelled&&reply.done==1)line("TASK_FINISHED_CANCELLED 1");
-   else if(mode=="refuse"&&!reply.success&&!reply.cancelled&&reply.done==0&&!task->admitted())line("TASK_FINISHED_REFUSED 0");
+   else if((mode=="refuse"||mode=="error-cap")&&!reply.success&&!reply.cancelled&&reply.done==0&&!task->admitted()){
+    if(mode=="error-cap"&&(reply.error.isEmpty()||reply.error.toUtf8().size()>maxErrorBytes||reply.error.front()!=QChar(1))){app.exit(70);return;}
+    line("TASK_FINISHED_REFUSED 0");
+   }
    else {app.exit(65);return;}
    app.exit(0);
   },[&](QString error,int done){
-   if(mode!="lost"&&mode!="badcancel"&&mode!="badreceipt"&&mode!="noack"){app.exit(66);return;}
+   if(mode!="lost"&&mode!="badcancel"&&mode!="badreceipt"&&mode!="noack"&&mode!="reenter-loss"&&mode!="source-retire"&&mode!="target-retire"){app.exit(66);return;}
+   if(mode=="reenter-loss"&&progressCallbacks!=1){app.exit(71);return;}
    line("TASK_LOST "+QByteArray::number(done)+" "+error.toUtf8());app.exit(0);
   },&app);
   task->start();
- },[&](QString why){line("UNEXPECTED "+why.toUtf8());app.exit(67);});
- QTimer::singleShot(0,&app,[&]{connection.start();});
+ },[&](QString why){line("UNEXPECTED "+why.toUtf8());app.exit(67);},&app);
+ QTimer::singleShot(0,&app,[&]{if(connection)connection->start();});
  QTimer::singleShot(12000,&app,[&]{app.exit(68);});return app.exec();
 }
 int main(int argc,char**argv){

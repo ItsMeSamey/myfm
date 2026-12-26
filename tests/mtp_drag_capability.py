@@ -155,6 +155,8 @@ def task_exchange(mode, expected_source, expected_target):
         for wanted in expected_target:
             observed = target.line()
             assert observed == wanted, (mode, wanted, observed)
+            if mode == "source-retire" and observed == b"TASK_PROGRESS 1":
+                src.send(b"RETIRE")
         if expected_source:
             observed = src.line()
             assert observed == expected_source, (mode, observed)
@@ -177,6 +179,11 @@ task_exchange("refuse", b"TASK_SOURCE_REFUSED 0", [b"TASK_FINISHED_REFUSED 0"])
 task_exchange("lost", b"TASK_SOURCE_COMPLETED_AFTER_LOSS 2", [
     b"TASK_ACCEPTED", b"TASK_PROGRESS 1",
     b"TASK_LOST 1 MTP copy result unavailable; verify destination before retrying"])
+task_exchange("error-cap", b"TASK_SOURCE_REFUSED 0", [b"TASK_FINISHED_REFUSED 0"])
+for mode in ("reenter-loss", "source-retire", "target-retire"):
+    task_exchange(mode, b"TASK_SOURCE_COMPLETED_AFTER_LOSS 2", [
+        b"TASK_ACCEPTED", b"TASK_PROGRESS 1",
+        b"TASK_LOST 1 MTP copy result unavailable; verify destination before retrying"])
 task_exchange("badcancel", b"TASK_SOURCE_COMPLETED_AFTER_LOSS 2", [
     b"TASK_ACCEPTED", b"TASK_PROGRESS 1",
     b"TASK_LOST 1 MTP copy result unavailable; verify destination before retrying"])
@@ -208,4 +215,4 @@ def bad_receipt():
 bad_receipt()
 task_exchange("noack", None, [
     b"TASK_LOST 0 MTP source did not acknowledge the drop; verify destination before retrying"])
-print("MTP_DRAG_TASK_CHANNEL_PASS exact progress cancellation refusal source continues after receiver loss malformed cancel/receipt admission expiry", flush=True)
+print("MTP_DRAG_TASK_CHANNEL_PASS exact progress cancellation refusal source continues after receiver loss malformed cancel/receipt reentrant loss destroyed owners escaped error admission expiry", flush=True)
