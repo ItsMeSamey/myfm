@@ -176,7 +176,7 @@ verify_reused_core >>"$E/core-static-reuse.log"
 PKGDEST="$P" makepkg --repackage --nodeps --nocheck --noconfirm --nosign >"$E/package.log" 2>&1
 shopt -s nullglob
 packages=("$P"/*.pkg.tar.zst)
-[[ ${#packages[@]} == 1 && "${packages[0]}" == "$P/itsmesamey.myfm-0.1.0-55-x86_64.pkg.tar.zst" && -f "${packages[0]}" && ! -L "${packages[0]}" ]]
+[[ ${#packages[@]} == 1 && "${packages[0]}" == "$P/itsmesamey.myfm-0.1.0-56-x86_64.pkg.tar.zst" && -f "${packages[0]}" && ! -L "${packages[0]}" ]]
 bsdtar -xOf "${packages[0]}" .BUILDINFO >"$E/package.BUILDINFO"
 sed -n 's/^installed = //p' "$E/package.BUILDINFO"|sort >"$E/actual-package-closure.txt"
 cmp <(sort /input/arch-package-closure.txt) "$E/actual-package-closure.txt"
