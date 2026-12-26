@@ -1,6 +1,7 @@
 #pragma once
 #include <QtWidgets>
 #include "operation_tasks.hpp"
+#include "mtp_stage_cleanup.hpp"
 #include <QtEndian>
 #include <functional>
 #include <optional>
@@ -131,11 +132,7 @@ private:
   QString identity()const{struct stat st{};if(root<0||::fstat(root,&st)!=0||!S_ISDIR(st.st_mode)||st.st_uid!=::geteuid()||(st.st_mode&077))return {};return QString("%1:%2").arg(qulonglong(st.st_dev)).arg(qulonglong(st.st_ino));}
   // Regular stage cleanup may remove only an empty exact directory.
   // If a killed worker left data, or a replacement appeared, retain it.
-  bool cleanupEmpty(){
-   struct stat old{},now{};const auto path=QFile::encodeName(dir.path());
-   if(root<0||::fstat(root,&old)!=0||::lstat(path.constData(),&now)!=0||!S_ISDIR(now.st_mode)||old.st_dev!=now.st_dev||old.st_ino!=now.st_ino||now.st_uid!=::geteuid()||(now.st_mode&077))return false;
-   return ::rmdir(path.constData())==0; // no recursive cleanup, symlink follow or mount crossing
-  }
+  bool cleanupEmpty(){return MtpStageCleanup::removeEmptyExact(root,dir.path());}
   // The existing native delete worker verifies root identity and refuses
   // symlink/mount crossing. Qt recursive auto-removal cannot do that.
   void cleanup(const QString&core){
