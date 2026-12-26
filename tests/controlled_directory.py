@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory() as d:
         assert not list(nested.iterdir())
 
 
-for command in ("cancel", "eof", "resume", "death", "ancestor", "replace", "missing", "outer"):
+for command in ("cancel", "eof", "resume", "death", "ancestor", "replace", "missing", "outer", "permissions"):
     with tempfile.TemporaryDirectory() as d:
         base = pathlib.Path(d)
         src, dest = base / "src", base / "dest"
@@ -58,6 +58,21 @@ for command in ("cancel", "eof", "resume", "death", "ancestor", "replace", "miss
                     pid, status = os.waitpid(-1, 0)
                     assert pid > 0 and os.waitstatus_to_exitcode(status) == -signal.SIGKILL
                     assert payload.is_dir() and not (dest / "src").exists()
+                    continue
+                if command == "permissions":
+                    # The originally private outer stage becoming accessible
+                    # must refuse both cleanup and publication. Test teardown
+                    # owns the synthetic residue; the worker must not chmod.
+                    stage.chmod(0o755)
+                    p.stdin.write("cancel 2\n")
+                    p.stdin.flush()
+                    assert p.wait(timeout=5) != 0
+                    assert "no longer private" in p.stderr.read()
+                    assert "task-state cancelled" not in p.stdout.read()
+                    assert stage.is_dir() and payload.is_dir()
+                    assert (stage.stat().st_mode & 0o777) == 0o755
+                    assert not (dest / "src").exists()
+                    stage.chmod(0o700)
                     continue
                 if command in ("ancestor", "replace", "missing", "outer"):
                     moved = base / "moved"

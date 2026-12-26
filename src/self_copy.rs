@@ -228,6 +228,12 @@ impl Stage<'_> {
         if !current.is_dir() || !same_inode(&current, &original) {
             return Err("Private copy stage identity changed".into());
         }
+        // The initial mkdtemp guarantee is not enough if a later
+        // permission/ownership change made the stage accessible to others.
+        // Refuse cleanup/publication; never chmod an ambiguous stage.
+        if current.uid() != unsafe { libc::geteuid() } || current.mode() & 0o077 != 0 {
+            return Err("Copy staging directory is no longer private".into());
+        }
         Ok(named)
     }
     fn retire(&mut self) -> Result<(), String> {
