@@ -136,7 +136,7 @@
   if(deviceChanged&&path.startsWith("mtp:/"))mtpListingToken.clear();
   if(!notice.isEmpty())status->setText(notice);
   if(!error.isEmpty())showOperationError(error);
-  if(shuttingDown)return;QTimer::singleShot(0,this,[this]{resumeMtpNavigation();});const auto origin=path;const auto requestGeneration=generation;
+  if(shuttingDown)return;QTimer::singleShot(0,this,[this]{resumeMtpNavigation();scheduleMtpSummary();});const auto origin=path;const auto requestGeneration=generation;
   if(deviceChanged&&origin.startsWith("mtp:/")&&mtp&&!mtp->token().isEmpty()&&stableRows())QTimer::singleShot(0,this,[this,origin,requestGeneration]{if(!shuttingDown&&!mtpBusy&&path==origin&&generation==requestGeneration)refresh();});
   else refreshDeferredDirectory();
  }

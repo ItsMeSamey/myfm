@@ -14,6 +14,7 @@ read_retry_mode = os.environ.get("MYFM_MTP_READ_RETRY_MODE", "")
 nav_fail = os.environ.get("MYFM_MTP_NAV_FAIL_TEST", "")
 cut_mode = os.environ.get("MYFM_MTP_CUT_RETENTION_MODE", "")
 clipboard_hold = os.environ.get("MYFM_MTP_CLIPBOARD_HOLD_FIRST") == "1"
+properties_mode = os.environ.get("MYFM_MTP_PROPERTIES_MODE", "")
 endpoint = "mtp:/99/2" if (nav_fail=="other" or read_retry_mode=="other-device") and sys.argv[1:]==["mtp-session","mtp:/99/2"] else "mtp:/99/1"
 writable = endpoint + "/3"
 owned = writable + "/4"
@@ -47,7 +48,7 @@ args = sys.argv[1:]
 # The private navigation fixture owns device discovery completely. It may
 # deliberately fail lsblk without accessing sysfs or a real device.
 discovery_phase = os.environ.get("MYFM_MTP_NAV_DISCOVERY_PHASE", "")
-if (nav_mode or cut_mode or read_retry_mode) and args == ["devices"]:
+if (nav_mode or cut_mode or read_retry_mode or properties_mode) and args == ["devices"]:
     block_phase = os.environ.get("MYFM_MTP_NAV_BLOCK_PHASE", "")
     if block_phase:
         sentinel = {"path":"/dev/myfm-fixture-never-opened","mount":"","label":"Never publish partial block"}
@@ -233,6 +234,7 @@ next_ticket = 100
 latest = None
 tickets = {}
 tree_plan = None
+properties = None
 audit(op="open",endpoint=endpoint)
 frame(0, 0)
 try:
@@ -302,6 +304,34 @@ try:
                 assert str(token).isdigit()
                 with (fixture/("cut-unpin-"+str(token))).open("x") as marker:marker.write("exact release")
             frame(request,0);continue
+        if op == "properties-begin" and properties_mode:
+            obj=int(uri.rsplit("/",1)[1])
+            if latest!=owned or uri!=f"{writable}/{obj}" or obj!=60 or token is not None:
+                audit(**event,result="rejected");frame(request,1,b"unadmitted properties");continue
+            next_ticket+=1;properties=[str(next_ticket),uri,0]
+            result=dict(version=1,token=properties[0],apparent="0",items=0,unknown=0,skipped=0,limited=False,done=False,complete=False)
+            audit(**event,result="ok",issued=properties[0]);frame(request,0,json.dumps(result).encode());continue
+        if op in ("properties-step","properties-drop") and properties_mode:
+            if properties is None or properties[:2]!=[str(token),uri]:
+                audit(**event,result="rejected");frame(request,1,b"stale properties");continue
+            if op=="properties-drop":
+                properties=None;audit(**event,result="ok");frame(request,0);continue
+            properties[2]+=1;stage=properties[2]
+            assert stage in (1,2)
+            if stage==1:
+                ready,release=fixture/"properties-ready",fixture/"properties-release"
+                with ready.open("x") as marker:marker.write("one metadata directory held")
+                audit(op="properties-held",uri=uri)
+                deadline=time.monotonic()+8
+                while not release.exists():
+                    if time.monotonic()>=deadline:raise SystemExit(98)
+                    time.sleep(.01)
+            done=stage==2
+            result=dict(version=1,token=str(token),apparent="13" if done else "3",items=4 if done else 3,
+                        unknown=0,skipped=0,limited=False,done=done,complete=done)
+            audit(**event,result="ok",stage=stage)
+            if done:properties=None
+            frame(request,0,json.dumps(result).encode());continue
         if op == "plan-delete-tree":
             obj=int(uri.rsplit("/",1)[1]); receipt=tickets.get(str(token)) if token is not None else None
             admitted=receipt==(uri,obj) if token is not None else latest==owned and uri==f"{writable}/{obj}"

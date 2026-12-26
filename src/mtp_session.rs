@@ -780,6 +780,7 @@ pub fn run(mount: &str) -> Result<(), String> {
     let mut admission = Admission {next_ticket:u64::from_ne_bytes(nonce)&((1u64<<52)-1),..Admission::default()};
     response(&mut out,0,OK,b"",None).map_err(|e|e.to_string())?;
     let mut tree_plan:Option<tree::DeletePlan>=None;
+    let mut properties:Option<tree::PropertiesWalk>=None;
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut line = Vec::new();
@@ -816,6 +817,34 @@ pub fn run(mount: &str) -> Result<(), String> {
             let path=request["path"].as_str().unwrap_or("");
             let wants_progress=request["progress"].as_bool()==Some(true);
             match op {
+                "properties-begin" if ticket.is_none() => {
+                    let root=admission.object(&ids,None).filter(|r|r.folder)
+                        .ok_or_else(||rejected("Device properties require the current selected folder receipt"))?;
+                    if admission.storages.binary_search(&root.storage).is_err(){
+                        return Err(rejected("Device properties storage is no longer admitted"));
+                    }
+                    admission.next_ticket=admission.next_ticket.checked_add(1).ok_or_else(||rejected("MTP properties counter exhausted"))?;
+                    let walk=tree::PropertiesWalk::new(root,admission.next_ticket)?;
+                    let summary=walk.summary();properties=Some(walk);
+                    Ok(Reply::Json(summary))
+                }
+                "properties-step"|"properties-drop" => {
+                    let token=ticket.ok_or_else(||rejected("Missing device properties token"))?;
+                    if !properties.as_ref().is_some_and(|walk|walk.matches(&ids,token)){
+                        return Err(rejected("Device contents calculation expired; reopen Properties"));
+                    }
+                    if op=="properties-drop" {
+                        properties=None;return Ok(Reply::Empty);
+                    }
+                    let walk=properties.as_mut().expect("validated properties walk");
+                    if admission.storages.binary_search(&walk.storage()).is_err(){
+                        properties=None;return Err(rejected("Device properties storage is no longer admitted"));
+                    }
+                    walk.step(&device)?;
+                    let summary=walk.summary();
+                    if walk.done(){properties=None;}
+                    Ok(Reply::Json(summary))
+                }
                 "scan" if admission.allowed_dir(&ids) => {
                     let storage=*ids.get(2).unwrap_or(&0);
                     let parent=Admission::parent(&ids);
@@ -830,6 +859,7 @@ pub fn run(mount: &str) -> Result<(), String> {
                                 admission.visited.clear();
                                 admission.tickets.clear();
                                 tree_plan=None;
+                                properties=None;
                                 admission.invalidate_listing();
                             } else if admission.latest==Some((ids[2],Admission::parent(&ids))) {
                                 admission.invalidate_listing();
@@ -838,10 +868,15 @@ pub fn run(mount: &str) -> Result<(), String> {
                         }
                     };
                     if let Err(e)=admission.update(&ids,&rows) {
-                        if ids.len()==2 {tree_plan=None;}
+                        if ids.len()==2 {tree_plan=None;properties=None;}
                         return Err(e);
                     }
-                    if ids.len()==2 {tree_plan=None;}
+                    if ids.len()==2 {
+                        tree_plan=None;
+                        if properties.as_ref().is_some_and(|walk|admission.storages.binary_search(&walk.storage()).is_err()) {
+                            properties=None;
+                        }
+                    }
                     Ok(Reply::Rows(rows))
                 }
                 "pin" => Ok(Reply::Ticket(admission.pin(&ids)?)),
@@ -874,6 +909,9 @@ pub fn run(mount: &str) -> Result<(), String> {
                         return Err(rejected("MTP tree storage is no longer admitted"));
                     }
                     let plan=tree_plan.take().expect("validated plan");
+                    // A foreground mutation may change any not-yet-read
+                    // subtree; do not present mixed pre/post-write metadata.
+                    properties=None;
                     plan.invalidate(&mut admission);
                     let mut progress=Progress{id,out:&mut out,last:None,failed:false};
                     Ok(Reply::Json(tree::delete_tree(&device,plan,wants_progress.then_some(&mut progress))?))
@@ -895,7 +933,7 @@ pub fn run(mount: &str) -> Result<(), String> {
                     let mut progress=Progress{id,out:&mut out,last:None,failed:false};
                     let mut attempted=false;
                     let result=tree::upload_tree(&device,&ids,Path::new(path),wants_progress.then_some(&mut progress),&mut attempted);
-                    if attempted {admission.invalidate_listing();}
+                    if attempted {admission.invalidate_listing();properties=None;}
                     Ok(Reply::Json(result?))
                 }
                 "unpin" => {
@@ -927,7 +965,7 @@ pub fn run(mount: &str) -> Result<(), String> {
                     let mut progress=Progress{id,out:&mut out,last:None,failed:false};
                     let mut attempted=false;
                     let result=upload(&device,&ids,Path::new(path),wants_progress.then_some(&mut progress),&mut attempted);
-                    if attempted {admission.invalidate_listing();}
+                    if attempted {admission.invalidate_listing();properties=None;}
                     result?;
                     Ok(Reply::Empty)
                 }
@@ -935,6 +973,7 @@ pub fn run(mount: &str) -> Result<(), String> {
                     let name=basename(path)?;
                     let parent=Admission::parent(&ids);
                     fresh_listing(&device,ids[2],parent)?.check_name(path,None)?;
+                    properties=None;
                     admission.invalidate_listing();
                     device.request_checked(ids[2],parent,3,-1,Some(&name),0,folder_parent(&ids),None,None)?;
                     Ok(Reply::Empty)
@@ -950,6 +989,7 @@ pub fn run(mount: &str) -> Result<(), String> {
                     }else {None};
                     // Invalidate source leases before the write: even a
                     // failed result may leave an ambiguous device state.
+                    properties=None;
                     admission.forget_object(&receipt);
                     admission.invalidate_listing();
                     device.request_checked(receipt.storage,receipt.id,if op=="rename"{4}else{5},-1,name.as_deref(),0,receipt.parent,Some(&receipt),None)?;

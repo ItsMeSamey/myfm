@@ -182,6 +182,89 @@ fn bound(names: &mut usize, name_len: usize, count: usize, depth: usize) -> Resu
     Ok(())
 }
 
+// Read-only, incremental metadata walk. This is deliberately not a delete
+// plan and never touches Admission's foreground listing or object tickets.
+// One request visits one folder (exact identity proof + strict listing),
+// then yields to the transport owner before another branch may be issued.
+pub(super) struct PropertiesWalk {
+    token:u64,
+    storage:u32,
+    root:u32,
+    pending:Vec<(Receipt,usize)>,
+    pending_names:usize,
+    seen:HashSet<u32>,
+    observed:usize,
+    apparent:u64,
+    items:u64,
+    unknown:u64,
+    skipped:u64,
+    limited:bool,
+}
+impl PropertiesWalk {
+    pub(super) fn new(root:Receipt,token:u64)->Result<Self> {
+        if !root.folder {return Err(rejected("Device contents calculation requires a folder"));}
+        let mut seen=HashSet::new();seen.insert(root.id);
+        Ok(Self{token,storage:root.storage,root:root.id,pending_names:root.name.len(),
+            pending:vec![(root,0)],seen,observed:0,apparent:0,items:0,unknown:0,skipped:0,limited:false})
+    }
+    pub(super) fn matches(&self,ids:&[u32],token:u64)->bool {
+        token==self.token&&ids.len()==4&&ids[2]==self.storage&&ids[3]==self.root
+    }
+    pub(super) fn storage(&self)->u32 {self.storage}
+    pub(super) fn done(&self)->bool {self.pending.is_empty()}
+    pub(super) fn summary(&self)->Value {
+        serde_json::json!({"version":1,"token":self.token.to_string(),"apparent":self.apparent.to_string(),
+            "items":self.items,"unknown":self.unknown,"skipped":self.skipped,"limited":self.limited,
+            "done":self.done(),"complete":self.done()&&self.unknown==0&&self.skipped==0&&!self.limited})
+    }
+    fn stop_at_limit(&mut self) {
+        self.limited=true;self.pending.clear();self.pending_names=0;
+    }
+    fn add_children(&mut self,folder:&Receipt,depth:usize,rows:&Rows) {
+        for e in &rows.entries {
+            if self.observed>=MAX_NODES || self.seen.len()>=MAX_NODES || self.seen.try_reserve(1).is_err() {
+                self.stop_at_limit();break;
+            }
+            self.observed+=1;
+            // Device aliases/cycles cannot inflate totals or recurse into
+            // a previously visited handle. The result remains incomplete.
+            if e.reserved==0||e.reserved==ROOT||!self.seen.insert(e.reserved) {
+                self.skipped+=1;continue;
+            }
+            self.items+=1;
+            if e.flags&1!=0 {
+                let len=rows.name(e).len();
+                if depth>=MAX_DEPTH||len>MAX_NAME||len>MAX_NAMES.saturating_sub(self.pending_names)
+                    ||self.pending.try_reserve(1).is_err() {
+                    self.skipped+=1;self.limited=true;continue;
+                }
+                match receipt_at(rows,folder.storage,folder.id,e) {
+                    Ok(child)=>{self.pending_names+=len;self.pending.push((child,depth+1));}
+                    Err(_)=>{self.skipped+=1;}
+                }
+            }else if placeholder_size(e.size) {
+                self.unknown+=1;
+            }else if let Some(total)=self.apparent.checked_add(e.size) {
+                self.apparent=total;
+            }else{self.unknown+=1;self.limited=true;}
+        }
+    }
+    pub(super) fn step(&mut self,device:&Device)->Result<()> {
+        let Some((folder,depth))=self.pending.pop() else {return Ok(());};
+        self.pending_names-=folder.name.len();
+        // The exact child identity must still belong to the parent
+        // discovered by this walk, not an arbitrary reused numeric handle.
+        let result=parent_receipt(device,&folder,false,0)
+            .and_then(|_|strict_listing(device,folder.storage,folder.id));
+        match result {
+            Ok(rows)=>self.add_children(&folder,depth,&rows),
+            Err((LOST,reason))=>return Err((LOST,reason)),
+            Err(_)=>self.skipped+=1,
+        }
+        Ok(())
+    }
+}
+
 struct DeleteNode {
     receipt: Receipt,
     parent_index: Option<usize>,

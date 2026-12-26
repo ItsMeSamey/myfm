@@ -197,6 +197,30 @@ public:
         setField("contentsStatus",text);setProperty("contentsState",provisional?"scanning":complete?"complete":"incomplete");
         setProperty("contentsApparent",QString::number(bytes));setProperty("contentsItems",items);
     }
+    void mtpContentsLoading(bool waiting=false){
+        if(closed||!virtualItem()||!folderItem())return;
+        setField("size","Calculating…");setField("allocated","Unavailable");
+        setField("contentsStatus",waiting?QStringLiteral("Waiting for another device contents calculation…"):QStringLiteral("Calculating device contents…"));
+        fields.value("contentsStatus")->setToolTip(QStringLiteral("Reported device metadata only; not an atomic snapshot. Allocation on the device is unavailable. Foreground device operations take priority."));
+        setProperty("contentsState","scanning");setProperty("contentsApparent",QVariant());setProperty("contentsItems",QVariant());
+    }
+    void mtpContentsResult(const QJsonObject&msg){
+        if(closed||!virtualItem()||!folderItem())return;
+        // Window's incremental receipt validator checked types, exact
+        // token and monotonic accounting before delivering this snapshot.
+        const auto bytes=msg["apparent"].toString();const auto items=msg["items"].toInteger();
+        const auto unknown=msg["unknown"].toInteger(),skipped=msg["skipped"].toInteger();
+        const bool done=msg["done"].toBool(),complete=msg["complete"].toBool();
+        setField("size",complete?sizeText(bytes):(done?QStringLiteral("Known: %1"):QStringLiteral("Known so far: %1")).arg(sizeText(bytes)));
+        setField("allocated","Unavailable");
+        auto text=QStringLiteral("%1 items").arg(QLocale().toString(items));
+        if(!done)text+=QStringLiteral(" · calculating…");else if(!complete)text+=QStringLiteral(" · incomplete");
+        if(unknown)text+=QStringLiteral(" · %1 unknown sizes").arg(QLocale().toString(unknown));
+        if(skipped)text+=QStringLiteral(" · %1 skipped or unreadable").arg(QLocale().toString(skipped));
+        if(msg["limited"].toBool())text+=QStringLiteral(" · scan limit reached");
+        setField("contentsStatus",text);setProperty("contentsState",!done?"scanning":complete?"complete":"incomplete");
+        setProperty("contentsApparent",bytes);setProperty("contentsItems",items);
+    }
     void virtualContentsUnavailable(const QString&message){
         if(!closed&&virtualItem()&&folderItem())contentsUnavailable(message);
     }
