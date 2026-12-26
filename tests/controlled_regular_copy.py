@@ -67,3 +67,32 @@ with tempfile.TemporaryDirectory(dir=root,prefix="controlled-regular-") as d:
     tiny=source/"tiny";tiny.write_bytes(b"tiny")
     receipt(run(tiny,target),tiny,target/tiny.name,False)
 print("CONTROLLED_REGULAR_COPY_RECEIPTS_PASS actual scope, sparse metadata, exact copy/numbering/undo and tiny fallback")
+
+with tempfile.TemporaryDirectory(dir=root,prefix="controlled-tree-") as d:
+    base=pathlib.Path(d)
+    src=base/"tree.v1"
+    dest=base/"dest"
+    dest.mkdir()
+    (src/"nested").mkdir(parents=True)
+    original=src/"file"
+    original.write_bytes(b"linked")
+    os.link(original,src/"nested"/"alias")
+    (src/"dangling").symlink_to("../absent")
+    (src/"loop").symlink_to(".")
+    src.chmod(0o751)
+    os.utime(src,ns=(17_000_000_000,19_000_000_001))
+    for parent,name in [(dest,src.name),(base,"tree.v1 (copy)")]:
+        lines=run(src,parent)
+        copy=parent/name
+        assert lines.count("task-scope current-copy")==1,lines
+        assert not records(lines,"undo-copy "),lines
+        assert records(lines,"changed ")==[dict(path=str(copy),recursive=True)]
+        assert (copy/"nested"/"alias").samefile(copy/"file")
+        assert not original.samefile(copy/"file")
+        exact(original,copy/"file")
+        assert os.readlink(copy/"dangling")=="../absent"
+        assert os.readlink(copy/"loop")=="."
+        assert copy.stat().st_mode==src.stat().st_mode
+        assert copy.stat().st_mtime_ns==src.stat().st_mtime_ns
+        assert not list(parent.glob(".myfm-copy-*"))
+print("CONTROLLED_TREE_COPY_PASS directory receipts, naming, mode, timestamps, hardlinks and symlinks")

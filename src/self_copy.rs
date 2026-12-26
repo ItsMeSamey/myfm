@@ -160,6 +160,8 @@ struct Stage<'a> {
     dir: File,
     name: OsString,
     owns_payload: bool,
+    pinned_tree: Option<File>,
+    cleanup_control: Option<&'a super::task_control::Control>,
     retired: bool,
 }
 impl<'a> Stage<'a> {
@@ -201,6 +203,8 @@ impl<'a> Stage<'a> {
             dir: handle,
             name,
             owns_payload: false,
+            pinned_tree: None,
+            cleanup_control: None,
             retired: false,
         })
     }
@@ -209,30 +213,72 @@ impl<'a> Stage<'a> {
     }
 }
 impl Stage<'_> {
-    fn retire(&mut self) -> Result<(), String> {
-        if self.retired { return Ok(()); }
-        // Only remove an attempted payload from our pinned private directory.
-        // The identity/mount-checked remover does not follow copied symlinks.
-        let payload = self.payload();
-        if self.owns_payload {
-            match fs::symlink_metadata(&payload) {
-                Ok(meta) => {
-                    let expected = format!(
-                        "{}:{}:{}:{}:{}:{}", meta.dev(), meta.ino(), meta.ctime(),
-                        meta.ctime_nsec(), meta.size(), meta.mode());
-                    super::delete::remove_checked(&payload, Some(&expected))?;
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.to_string()),
+    fn verify_tree(&self, meta: &fs::Metadata) -> Result<(), String> {
+        if let Some(tree) = &self.pinned_tree {
+            if !same_inode(meta, &tree.metadata().map_err(|e| e.to_string())?) {
+                return Err("Private copy tree replaced; refusing to touch replacement".into());
             }
-            self.owns_payload = false;
         }
+        Ok(())
+    }
+    fn checked_name(&self) -> Result<PathBuf, String> {
         let named = fd_path(self.parent).join(&self.name);
         let current = fs::symlink_metadata(&named).map_err(|e| e.to_string())?;
         let original = self.dir.metadata().map_err(|e| e.to_string())?;
         if !current.is_dir() || !same_inode(&current, &original) {
             return Err("Private copy stage identity changed".into());
         }
+        Ok(named)
+    }
+    fn retire(&mut self) -> Result<(), String> {
+        if self.retired { return Ok(()); }
+        if self.owns_payload {
+            if let Some(control) = self.cleanup_control {
+                control.send_line(format_args!("task-phase retiring-copy"));
+            }
+        }
+        let result = self.retire_inner();
+        if result.is_err() && self.cleanup_control.is_some() {
+            // A controlled cleanup has one bounded attempt. Never repeat it
+            // from Drop after a refusal or partially retired directory.
+            self.preserve();
+            return result.map_err(|error| format!("Private copy-stage cleanup incomplete; possible residue at the original destination: {error}"));
+        }
+        result
+    }
+    fn retire_inner(&mut self) -> Result<(), String> {
+        // Refuse to walk a tree displaced from its private stage. No
+        // fallback search by name, even when this leaves private residue.
+        if self.pinned_tree.is_some() {
+            self.checked_name()?;
+        }
+        // Only remove an attempted payload from our pinned private directory.
+        // The identity/mount-checked remover does not follow copied symlinks.
+        let payload = self.payload();
+        if self.owns_payload {
+            match fs::symlink_metadata(&payload) {
+                Ok(meta) => {
+                    self.verify_tree(&meta)?;
+                    let expected = format!(
+                        "{}:{}:{}:{}:{}:{}", meta.dev(), meta.ino(), meta.ctime(),
+                        meta.ctime_nsec(), meta.size(), meta.mode());
+                    if self.pinned_tree.is_some() {
+                        super::delete::remove_checked_until(&payload, Some(&expected),
+                            std::time::Instant::now() + Duration::from_secs(30))?;
+                    } else {
+                        super::delete::remove_checked(&payload, Some(&expected))?;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if self.pinned_tree.is_some() {
+                        return Err("Private copy tree moved or missing; cleanup unverified".into());
+                    }
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+            self.owns_payload = false;
+        }
+        let named = self.checked_name()?;
         fs::remove_dir(&named).map_err(|e| e.to_string())?;
         self.retired = true;
         Ok(())
@@ -374,7 +420,7 @@ pub(super) fn duplicate(
     Err("No unused copy name within the supported numbering range".into())
 }
 
-// Only a single sufficiently large regular-file copy takes this path.
+// Single directories and sufficiently large regular files take this path.
 // The existing kernel-assisted coreutils transfer is retained. An extra
 // sibling directory for every small copy would needlessly mutate metadata.
 const CONTROLLED_MIN_BYTES: u64 = 16 * 1024 * 1024;
@@ -446,6 +492,7 @@ fn wait_staged_child(child: &mut std::process::Child, control: &super::task_cont
                      mut pause_boundary:impl FnMut(&super::task_control::Control)->bool) -> io::Result<ChildResult> {
     use super::task_control::Command as Intent;
     let mut next_report=std::time::Instant::now();
+    let mut previous_io=None;
     loop {
         if let Some(status)=child.try_wait()? { return Ok(ChildResult::Completed(status)); }
         match control.requested() {
@@ -488,29 +535,44 @@ fn wait_staged_child(child: &mut std::process::Child, control: &super::task_cont
             }
             Intent::Run => {}
         }
-        if interval.is_some_and(|_|std::time::Instant::now()>=next_report) {
-            progress(payload);
-            next_report=std::time::Instant::now()+interval.unwrap();
+        if std::time::Instant::now() >= next_report {
+            if let Some(interval) = interval {
+                progress(payload);
+                next_report=std::time::Instant::now()+interval;
+            } else {
+                // The exact owned child hasn't been reaped. Preserve FM53's
+                // honest unknown progress; this is process I/O, not bytes
+                // copied. Paused children incur no sampling.
+                if let Some(io)=super::owned_copy_io(child).filter(|io|Some(*io)!=previous_io) {
+                    if control.send_line(format_args!("task-io {} {}",io.0,io.1)) {
+                        previous_io=Some(io);
+                    }
+                }
+                next_report=std::time::Instant::now()+Duration::from_secs(1);
+            }
         }
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-pub(super) fn controlled_regular(
+pub(super) fn controlled_copy(
     src:&Path,dst:&Path,interval:Option<Duration>,attempted:&mut Option<PathBuf>,
     control:&super::task_control::Control,progress:impl FnMut(&Path),
 )->Result<ControlledCopy,String> {
     // Fixed system coreutils executable: the controlled child is the copy
     // itself, never a shell/launcher with unknown descendants.
-    controlled_regular_with(src,dst,interval,attempted,control,progress,Command::new("/usr/bin/cp"),
+    controlled_copy_with(src,dst,interval,attempted,control,progress,Command::new("/usr/bin/cp"),
                             super::task_control::Control::staged_boundary)
 }
-fn controlled_regular_with(
+fn controlled_copy_with(
     src:&Path,dst:&Path,interval:Option<Duration>,attempted:&mut Option<PathBuf>,
     control:&super::task_control::Control,progress:impl FnMut(&Path),mut cmd:Command,
     pause_boundary:impl FnMut(&super::task_control::Control)->bool,
 )->Result<ControlledCopy,String> {
-    if !fs::symlink_metadata(src).is_ok_and(|m|m.is_file()&&m.len()>=CONTROLLED_MIN_BYTES) {
+    let Ok(selected) = fs::symlink_metadata(src) else {
+        return Ok(ControlledCopy::NotApplicable);
+    };
+    if !selected.is_dir() && !(selected.is_file() && selected.len() >= CONTROLLED_MIN_BYTES) {
         return Ok(ControlledCopy::NotApplicable);
     }
     let name=src.file_name().ok_or("Invalid source")?;
@@ -523,14 +585,30 @@ fn controlled_regular_with(
     let target_identity=target_parent.metadata().map_err(|e|e.to_string())?;
     let source=fd_path(&source_parent).join(name);
     let initial=fs::symlink_metadata(&source).map_err(|e|e.to_string())?;
-    if !initial.is_file() || initial.len()<CONTROLLED_MIN_BYTES {
+    if stamp(&initial) != stamp(&selected) {
         return Err("Source changed before copying".into());
+    }
+    if initial.is_dir() {
+        // Check the pinned destination ancestry before creating anything.
+        // Comparing identities also catches symlink aliases to descendants.
+        let mut ancestor = target_parent.try_clone().map_err(|e| e.to_string())?;
+        loop {
+            let here = ancestor.metadata().map_err(|e| e.to_string())?;
+            if same_inode(&here, &initial) {
+                return Err("Cannot copy into itself".into());
+            }
+            let up = dir(&fd_path(&ancestor).join(".."), false).map_err(|e| e.to_string())?;
+            if same_inode(&here, &up.metadata().map_err(|e| e.to_string())?) {
+                break;
+            }
+            ancestor = up;
+        }
     }
     let duplicate=same_inode(&source_identity,&target_identity)&&name==target_name;
     let names=if duplicate {
         let limit=unsafe { libc::fpathconf(target_parent.as_raw_fd(),libc::_PC_NAME_MAX) };
         let max_len=usize::try_from(limit).ok().filter(|&n|n>0).unwrap_or(255);
-        let names=CopyName::new(name,false,max_len);
+        let names=CopyName::new(name,initial.is_dir(),max_len);
         names.candidate(names.first)?;
         Some(names)
     } else {
@@ -551,15 +629,34 @@ fn controlled_regular_with(
     }
     *attempted=Some(target_path.to_owned());
     let mut stage=Stage::new(&target_parent)?;
+    stage.cleanup_control=Some(control);
     let payload=stage.payload();
     match fs::symlink_metadata(&payload) {
         Err(e) if e.kind()==io::ErrorKind::NotFound => {}
         _=>return Err("Private copy stage payload is not empty".into()),
     }
+    // Pin the empty tree before cp can populate it. A single archive
+    // invocation preserves links across sibling subdirectories.
+    if initial.is_dir() {
+        fs::create_dir(&payload).map_err(|e| e.to_string())?;
+        stage.pinned_tree = Some(dir(&payload, true).map_err(|e| e.to_string())?);
+        stage.owns_payload = true;
+    }
     cmd.args(["-a","--reflink=auto","--update=none-fail","--no-target-directory","--"])
-       .arg(&source).arg(&payload);
-    let fds=[source_parent.as_raw_fd(),stage.dir.as_raw_fd()];
+       .arg(&source);
+    let output = stage.pinned_tree.as_ref().unwrap_or(&stage.dir);
+    cmd.arg(if initial.is_dir() { fd_path(output).join(".") } else { payload.clone() });
+    let fds=[source_parent.as_raw_fd(),output.as_raw_fd()];
+    let owner = std::process::id() as libc::pid_t;
     unsafe { cmd.pre_exec(move || {
+        // A killed worker cannot resume or reap a stopped cp. Close the
+        // fork-to-prctl race too. Never attempt orphan cleanup by name.
+        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::getppid() != owner {
+            return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+        }
         for fd in fds {
             let flags=libc::fcntl(fd,libc::F_GETFD);
             if flags<0||libc::fcntl(fd,libc::F_SETFD,flags&!libc::FD_CLOEXEC)<0 {
@@ -600,7 +697,8 @@ fn controlled_regular_with(
     }
     let copied=super::delete::open_child(&stage.dir,OsStr::new("payload"))?;
     let copied_identity=copied.metadata().map_err(|e|e.to_string())?;
-    if !copied_identity.is_file() || copied_identity.len()!=initial.len() {
+    stage.verify_tree(&copied_identity)?;
+    if !initial.is_dir() && (!copied_identity.is_file() || copied_identity.len()!=initial.len()) {
         return Err("Copy stage is not the expected regular file".into());
     }
     // A fast copy may have completed before the stop request. Check the
@@ -616,6 +714,7 @@ fn controlled_regular_with(
                 control.staged_cancelled();
                 return Ok(ControlledCopy::Cancelled);
             }
+            stage.checked_name()?;
             if stamp(&fs::symlink_metadata(&source).map_err(|e|e.to_string())?)!=stamp(&initial)
                 || !fs::metadata(source_path).is_ok_and(|m|same_inode(&m,&source_identity))
                 || !fs::metadata(target_path).is_ok_and(|m|same_inode(&m,&target_identity))
@@ -725,7 +824,7 @@ mod controlled_tests {
             };
             cmd.args(["-c",script,"fixture"]).arg(&marker).arg(&gate);
             let (source,target)=(source.to_owned(),target.to_owned());
-            let worker=thread::spawn(move||controlled_regular_with(&source,&target,Some(Duration::from_millis(50)),
+            let worker=thread::spawn(move||controlled_copy_with(&source,&target,Some(Duration::from_millis(50)),
                 &mut None,&control,progress,cmd,pause_boundary));
             let held=Self{owner,worker:Some(worker),marker,gate};
             wait(||fs::read_to_string(&held.marker).ok().is_some_and(|s|s.trim().parse::<u32>().is_ok()));
@@ -788,6 +887,33 @@ mod controlled_tests {
             assert!(!held.owner.test_command(Intent::Run,3));
             assert!(matches!(held.finish().unwrap(),ControlledCopy::Cancelled));
             assert!(!dst.exists()&&src.exists());no_stages(&dest);
+        }
+    }
+    #[test]
+    fn staged_tree_cancel_or_late_collision_keeps_independent_entries() {
+        for cancel in [true, false] {
+            let t = Temp::new();
+            let src = t.0.join("tree");
+            let dst = t.0.join("dest");
+            fs::create_dir(&src).unwrap();
+            fs::write(src.join("item"), "original").unwrap();
+            std::os::unix::fs::symlink(&dst, src.join("link")).unwrap();
+            let held = Held::start(&t.0, &src, &dst, true);
+            held.pause(1);
+            assert!(!dst.exists());
+            fs::create_dir(&dst).unwrap();
+            fs::write(dst.join("item"), "other").unwrap();
+            if cancel {
+                assert!(held.owner.test_command(Intent::Cancel, 2));
+                assert!(matches!(held.finish().unwrap(), ControlledCopy::Cancelled));
+            } else {
+                assert!(held.owner.test_command(Intent::Run, 2));
+                held.release();
+                assert!(matches!(held.finish(), Err(e) if e.contains("Destination exists")));
+            }
+            assert_eq!(fs::read_to_string(src.join("item")).unwrap(), "original");
+            assert_eq!(fs::read_to_string(dst.join("item")).unwrap(), "other");
+            no_stages(&t.0);
         }
     }
     #[test]

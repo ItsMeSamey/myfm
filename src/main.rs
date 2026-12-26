@@ -683,7 +683,7 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
                             }
                         };
                         if let Some(control)=control.filter(|_|op=="copy"&&paths.len()==1) {
-                            match self_copy::controlled_regular(src,&dst,interval,&mut attempted_target,control,&mut progress) {
+                            match self_copy::controlled_copy(src,&dst,interval,&mut attempted_target,control,&mut progress) {
                                 Ok(self_copy::ControlledCopy::Published(target))=>{actual_target=Some(target);Ok(())}
                                 Ok(self_copy::ControlledCopy::Cancelled)=>{cancelled_copy=true;Ok(())}
                                 Ok(self_copy::ControlledCopy::NotApplicable)=>

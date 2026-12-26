@@ -137,7 +137,9 @@ fn remove_child(
     name: &OsStr,
     expected: &fs::Metadata,
     depth: usize,
+    deadline: Option<std::time::Instant>,
 ) -> Result<(), String> {
+    check_cleanup_deadline(deadline)?;
     if depth > 512 {
         return Err("Folder nesting exceeds safe traversal depth".into());
     }
@@ -172,12 +174,21 @@ fn remove_child(
         {
             let entry = entry.map_err(|e| e.to_string())?;
             let current = entry.metadata().map_err(|e| e.to_string())?;
-            remove_child(&child, &entry.file_name(), &current, depth + 1)?;
+            remove_child(&child, &entry.file_name(), &current, depth + 1, deadline)?;
         }
     }
     // Recursive traversal may change a directory's ctime/size, but its
     // original inode and type must still match the selected name.
+    check_cleanup_deadline(deadline)?;
     unlink_current(parent, name, &meta, false)?.map_err(|e| e.to_string())
+}
+// A deadline is checked between filesystem operations. A kernel syscall
+// itself may take longer; no asynchronous unlink or unsafe cancellation.
+fn check_cleanup_deadline(deadline: Option<std::time::Instant>) -> Result<(), String> {
+    if deadline.is_some_and(|until| std::time::Instant::now() >= until) {
+        return Err("Private copy-stage cleanup deadline reached".into());
+    }
+    Ok(())
 }
 pub fn remove(path: &Path) -> Result<(), String> {
     if !path.is_absolute() || path.file_name().is_none() {
@@ -186,6 +197,15 @@ pub fn remove(path: &Path) -> Result<(), String> {
     remove_checked(path, None)
 }
 pub fn remove_checked(path: &Path, expected: Option<&str>) -> Result<(), String> {
+    remove_checked_impl(path, expected, None)
+}
+pub(crate) fn remove_checked_until(path: &Path, expected: Option<&str>,
+                                  deadline: std::time::Instant) -> Result<(), String> {
+    remove_checked_impl(path, expected, Some(deadline))
+}
+fn remove_checked_impl(path: &Path, expected: Option<&str>,
+                       deadline: Option<std::time::Instant>) -> Result<(), String> {
+    check_cleanup_deadline(deadline)?;
     if !path.is_absolute() || path.file_name().is_none() {
         return Err("Refusing invalid delete path".into());
     }
@@ -218,12 +238,27 @@ pub fn remove_checked(path: &Path, expected: Option<&str>) -> Result<(), String>
         path.file_name().ok_or("Invalid filename")?,
         &meta,
         0,
+        deadline,
     )
     .map_err(|e| with_hint(path, e))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_cleanup_expired_deadline_preserves_tree() {
+        let root=std::env::current_dir().unwrap().join(".tmp")
+            .join(format!("delete-cleanup-deadline-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("retained"), b"exact").unwrap();
+        let identity=crate::undo::identity(&root).unwrap();
+        assert!(remove_checked_until(&root, Some(&identity), std::time::Instant::now())
+            .is_err_and(|error| error.contains("cleanup deadline")));
+        assert_eq!(fs::read(root.join("retained")).unwrap(), b"exact");
+        remove_checked_until(&root, Some(&identity),
+            std::time::Instant::now()+std::time::Duration::from_secs(5)).unwrap();
+        assert!(!root.exists());
+    }
     #[test]
     fn guarded_delete_preserves_replacement_and_symlink_target() {
         let path = std::env::current_dir()

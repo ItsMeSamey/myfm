@@ -260,6 +260,14 @@ int main(int argc,char**argv){
  CHECK(ioText.contains("process I/O")&&ioText.contains("total unknown")&&unknownBar->maximum()==0);
  tasks.transferIo(unknown,"0123 456");tasks.transferIo(unknown,"123 456 extra");
  CHECK(tasks.row(unknown)->activity==ioText&&tasks.row(unknown)->done==0&&tasks.row(unknown)->total==0);
+ // A clean-up phase is only possible for the admitted single-copy
+ // scope, disables controls without inventing a terminal receipt, and
+ // rejects late I/O samples.
+ tasks.transferPhase(unknown,"retiring-copy",true,false);
+ CHECK(tasks.row(unknown)->activity==ioText);
+ tasks.currentCopyScope(unknown);tasks.transferPhase(unknown,"retiring-copy",true,false);
+ CHECK(tasks.row(unknown)->activity=="Cleaning up private copy"&&!tasks.row(unknown)->canPause&&!tasks.row(unknown)->canCancel&&unknownBar->maximum()==0);
+ tasks.transferIo(unknown,"999 999");CHECK(tasks.row(unknown)->activity=="Cleaning up private copy");
  tasks.transferPhase(unknown,"finalizing",true,false);
  tasks.transferIo(unknown,"999 999");CHECK(tasks.row(unknown)->activity=="Finalizing result");
  tasks.progress(unknown,1,1,"items");

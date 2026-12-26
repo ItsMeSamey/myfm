@@ -57,11 +57,14 @@ public:
   if(phase=="preparing")text=moving?tr("Preparing move"):tr("Preparing copy");
   else if(phase==(moving?"move-known":"copy-known"))text=moving?tr("Moving"):tr("Copying");
   else if(phase==(moving?"move-unknown":"copy-unknown"))text=moving?tr("Moving (total unknown)"):tr("Copying (total unknown)");
+  else if(phase=="retiring-copy"&&single&&!moving&&t->currentCopyControl)text=tr("Cleaning up private copy");
   else if(phase=="finalizing")text=tr("Finalizing result");
   else return;
-  const bool unknown=single&&(phase=="preparing"||phase.endsWith("-unknown"));
+  const bool retiring=phase=="retiring-copy";
+  const bool unknown=single&&(phase=="preparing"||phase.endsWith("-unknown")||retiring);
   if(t->transferPhase==phase&&t->activity==text&&(!unknown||(!t->done&&!t->total)))return;
   t->transferPhase=phase;t->activity=std::move(text);
+  if(retiring){t->canPause=false;t->canCancel=false;}
   if(unknown){t->done=0;t->total=0;t->unit=QStringLiteral("items");}
   emitChanged(id);
  }
