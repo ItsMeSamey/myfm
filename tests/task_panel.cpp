@@ -158,7 +158,8 @@ int main(int argc,char**argv){
  auto*pause=row->findChild<QToolButton*>("taskPause");auto*cancel=row->findChild<QToolButton*>("taskCancel");
  auto*state=row->findChild<QLabel*>("taskState");
  CHECK(bar&&bar->isVisible()&&bar->value()==250&&pause&&pause->isEnabled()&&cancel&&state);
- pause->click();CHECK(tasks.rows().first().state==OperationTasks::State::Pausing);
+ pause->click();CHECK(tasks.rows().first().state==OperationTasks::State::Pausing&&state->toolTip()=="Pausing after current item");
+ tasks.currentCopyScope(id);CHECK(state->toolTip()=="Pausing current copy");
  pause->click();CHECK(tasks.rows().first().state==OperationTasks::State::Running);
  pause->click();CHECK(tasks.rows().first().state==OperationTasks::State::Pausing);
  // Pause1's delayed boundary acknowledgement must not complete Pause3.
@@ -167,7 +168,7 @@ int main(int argc,char**argv){
  }
  tasks.acknowledge(id,"paused 3");CHECK(state->text().contains("Paused")&&pause->accessibleName().contains("Resume"));
  pause->click();CHECK(tasks.rows().first().state==OperationTasks::State::Running);
- cancel->click();CHECK(tasks.rows().first().state==OperationTasks::State::Cancelling&&!cancel->isEnabled()&&!pause->isEnabled());
+ cancel->click();CHECK(tasks.rows().first().state==OperationTasks::State::Cancelling&&!cancel->isEnabled()&&!pause->isEnabled()&&state->toolTip()=="Cancelling current copy safely");
  QByteArray commands;QElapsedTimer timer;timer.start();
  const QByteArray expected="pause 1\nresume 2\npause 3\nresume 4\ncancel 5\n";
  while(commands.size()<expected.size()&&timer.elapsed()<1500){

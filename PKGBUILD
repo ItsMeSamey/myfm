@@ -2,7 +2,7 @@
 pkgname=itsmesamey.myfm
 conflicts=('myfm')
 pkgver=0.1.0
-pkgrel=50
+pkgrel=51
 pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
@@ -24,6 +24,7 @@ check(){
  export MYFM_TEST_TRASH_HOME_ONLY=1 XDG_CONFIG_HOME="$sandbox/config" XDG_STATE_HOME="$sandbox/state" XDG_DATA_HOME="$sandbox/data" XDG_CACHE_HOME="$sandbox/cache" QT_QPA_PLATFORM=offscreen
  for t in ui_icon_theme ui_surface_palette ui_system_palette ui_vow_chrome ui_menu_geometry ui_chrome_scale ui_sidebar_narrow ui_sidebar_resize core deletion_access properties properties_contents default_open context_launch local_launch ui_keyboard_actions icons devices device_actions archive archive_clipboard archive_extract_here archive_export_identity archive_export_group search search_session open_with usage usage_session usage_delete rename ui_bulk_preview ui_read_worker rename_record fileops_regression ui_cut_clipboard batch self_copy batch_undo progress progress_dirs undo undo_copy trash trash_browse trash_clipboard trash_state undo_trash mtp_uri mtp_protocol mtp_session mtp_rw mtp_listing_stream mtp_tree ui_layout ui_archive ui_archive_clipboard ui_archive_extract ui_mtp_mock ui_mtp_rw_mock ui_mtp_tree_mock ui_mtp_cooperative_owner ui_mtp_navigation ui_mtp_failed_navigation ui_mtp_clipboard_routing ui_interactions ui_inline_rename ui_tab_identity ui_history_selection ui_usage_toolbar ui_dialog_size ui_usage_tabs ui_usage_navigation ui_clipboard ui_model ui_model_mixed model_navigation ui_session_writes ui_hidden ui_trash ui_trash_activation ui_trash_clipboard ui_places ui_trash_band ui_grid_gesture ui_secondary_dialogs trash_checked ui_trash_delete_identity; do python "tests/$t.py"; done
  python tests/operation_tasks.py "$startdir/target/release/myfm-core"
+ python tests/controlled_regular_copy.py "$startdir/target/release/myfm-core"
  c++ -std=c++20 -fPIC tests/task_panel.cpp -o "$sandbox/task_panel" $(pkg-config --cflags --libs Qt6Widgets Qt6DBus)
  "$sandbox/task_panel"
  c++ -std=c++20 -fPIC tests/no_external_picker.cpp -o "$sandbox/no_external_picker" $(pkg-config --cflags --libs Qt6Core gio-2.0)
