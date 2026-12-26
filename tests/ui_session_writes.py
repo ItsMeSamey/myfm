@@ -11,7 +11,7 @@ binary = root / "build/myfm"
 
 with tempfile.TemporaryDirectory(dir=root / ".tmp", prefix="session-writes-") as tmp:
     p = pathlib.Path(tmp)
-    for name in ("home", "runtime", "config", "data", "state", "cache", "A", "B"):
+    for name in ("home", "runtime", "config", "data", "state", "cache", "A", "B", "C"):
         (p / name).mkdir(mode=0o700)
     env = dict(os.environ, HOME=str(p / "home"), XDG_RUNTIME_DIR=str(p / "runtime"),
                XDG_CONFIG_HOME=str(p / "config"), XDG_DATA_HOME=str(p / "data"),
@@ -97,12 +97,48 @@ with tempfile.TemporaryDirectory(dir=root / ".tmp", prefix="session-writes-") as
             end(restart)
     changed = nondefault
 
+    seeded = config.read_bytes()
+    (p / "home" / "selected.txt").write_text("synthetic selection")
     failed = launch(p / "missing")
     try:
         time.sleep(1.5)
         assert failed.poll() is None
         assert snapshot() == changed, "failed startup navigation overwrote prior session"
+        # A watcher event in the automatic fallback must remain read-only.
+        (p / "home" / "new.txt").write_text("synthetic watcher event")
+        time.sleep(1.1)
+        assert snapshot() == changed, "automatic fallback watcher overwrote prior session"
     finally:
         end(failed)
 
-print("Session watcher/idle/restart and nondefault preference restore no-op writes suppressed; real path change and failed path retained")
+    # A later valid explicit launch still persists normally. Preserve the
+    # seeded private settings for the same-process interaction cases below.
+    valid = launch(p / "C")
+    try:
+        accepted = wait_path(valid, p / "C")
+        assert accepted != changed, "valid explicit startup was not persisted"
+        time.sleep(.8)
+        assert snapshot() == accepted
+    finally:
+        end(valid)
+
+    for mode in ("close", "navigate", "tab"):
+        config.write_bytes(seeded)
+        before = snapshot()
+        result = subprocess.run([binary, p / "missing", "--session-fallback-test"],
+            env=dict(env, MYFM_SESSION_FALLBACK_FIXTURE=str(p), MYFM_SESSION_FALLBACK_MODE=mode),
+            capture_output=True, text=True, timeout=35)
+        assert result.returncode == 0 and f"SESSION_FALLBACK_PASS {mode}" in result.stderr, (
+            mode, result.returncode, result.stdout, result.stderr)
+        if mode == "close":
+            assert snapshot() == before, "selection, failed retry or close overwrote the old session"
+        else:
+            assert snapshot() != before, "successful navigation/tab did not adopt the fallback"
+            data = config.read_bytes()
+            adopted = p / ("C" if mode == "navigate" else "home")
+            wanted = ("1\\path=" + str(adopted) + "\n").encode()
+            assert wanted in data, (mode, data)
+            if mode == "tab":
+                assert ("2\\path=" + str(adopted) + "\n").encode() in data
+
+print("Session watcher/idle/restart and nondefault preference restore no-op writes suppressed; invalid startup and close retained; valid launch, intentional navigation and new tab persisted")
