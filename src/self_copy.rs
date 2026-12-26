@@ -245,7 +245,7 @@ impl Stage<'_> {
 impl Drop for Stage<'_> {
     fn drop(&mut self) {
         if let Err(e) = self.retire() {
-            eprintln!("Unable to remove private copy stage: {e}");
+            let _=std::io::Write::write_fmt(&mut std::io::stderr().lock(),format_args!("Unable to remove private copy stage: {e}\n"));
         }
     }
 }
@@ -397,6 +397,32 @@ fn end_child(child: &mut std::process::Child) -> io::Result<()> {
     Ok(())
 }
 
+// The guard owns the child and a mutable borrow of its stage. Its Drop
+// precedes Stage::Drop even during callback unwinding. Never delete a
+// stage whose child cannot be proved reaped.
+struct StagedChild<'a,'p> {
+    child:std::process::Child,
+    stage:&'a mut Stage<'p>,
+    settled:bool,
+}
+impl StagedChild<'_,'_> {
+    fn settle(&mut self)->io::Result<()> {
+        let result=end_child(&mut self.child);
+        if result.is_err() { self.stage.preserve(); }
+        self.settled=true;
+        result
+    }
+}
+impl Drop for StagedChild<'_,'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            if let Err(e)=self.settle() {
+                let _=std::io::Write::write_fmt(&mut std::io::stderr().lock(),format_args!("Unable to reap private copy child: {e}; stage retained\n"));
+            }
+        }
+    }
+}
+
 fn signal_owned(child: &std::process::Child, signal: libc::c_int) -> io::Result<()> {
     // The unreaped direct child owns this PID even if it has just exited.
     // No other wait/reaper runs in this worker; never signal a process group.
@@ -412,7 +438,8 @@ fn signal_owned(child: &std::process::Child, signal: libc::c_int) -> io::Result<
 // child receipt, even when a disk syscall delays the stop.
 fn wait_staged_child(child: &mut std::process::Child, control: &super::task_control::Control,
                      payload: &Path, interval: Option<Duration>,
-                     mut progress: impl FnMut(&Path)) -> io::Result<ChildResult> {
+                     mut progress: impl FnMut(&Path),
+                     mut pause_boundary:impl FnMut(&super::task_control::Control)->bool) -> io::Result<ChildResult> {
     use super::task_control::Command as Intent;
     let mut next_report=std::time::Instant::now();
     loop {
@@ -444,7 +471,7 @@ fn wait_staged_child(child: &mut std::process::Child, control: &super::task_cont
                         if unsafe { info.si_pid() } != child.id() as libc::pid_t {
                             return Err(io::Error::new(io::ErrorKind::InvalidData,"Unexpected copy child stop receipt"));
                         }
-                        if !control.staged_boundary() {
+                        if !pause_boundary(control) {
                             end_child(child)?;return Ok(ChildResult::Cancelled);
                         }
                         // Even if Resume superseded Pause before SIGSTOP
@@ -471,11 +498,13 @@ pub(super) fn controlled_regular(
 )->Result<ControlledCopy,String> {
     // Fixed system coreutils executable: the controlled child is the copy
     // itself, never a shell/launcher with unknown descendants.
-    controlled_regular_with(src,dst,interval,attempted,control,progress,Command::new("/usr/bin/cp"))
+    controlled_regular_with(src,dst,interval,attempted,control,progress,Command::new("/usr/bin/cp"),
+                            super::task_control::Control::staged_boundary)
 }
 fn controlled_regular_with(
     src:&Path,dst:&Path,interval:Option<Duration>,attempted:&mut Option<PathBuf>,
     control:&super::task_control::Control,progress:impl FnMut(&Path),mut cmd:Command,
+    pause_boundary:impl FnMut(&super::task_control::Control)->bool,
 )->Result<ControlledCopy,String> {
     if !fs::symlink_metadata(src).is_ok_and(|m|m.is_file()&&m.len()>=CONTROLLED_MIN_BYTES) {
         return Ok(ControlledCopy::NotApplicable);
@@ -511,8 +540,7 @@ fn controlled_regular_with(
     // The preexisting task boundary was before selecting the item. Once
     // this scope is announced, only a clean, retired stage may report
     // cancellation. Deliberate Copy commits remain irreversible.
-    println!("task-scope current-copy");
-    let _=std::io::Write::flush(&mut std::io::stdout());
+    let _=control.send_line(format_args!("task-scope current-copy"));
     if !control.staged_boundary() {
         control.staged_cancelled();
         return Ok(ControlledCopy::Cancelled);
@@ -542,15 +570,17 @@ fn controlled_regular_with(
         return Ok(ControlledCopy::Cancelled);
     }
     stage.owns_payload=true;
-    let mut child=cmd.spawn().map_err(|e|e.to_string())?;
-    let result=match wait_staged_child(&mut child,control,&payload,interval,progress) {
-        Ok(value)=>value,
-        Err(e)=>{
-            if let Err(cleanup)=end_child(&mut child) {
-                stage.preserve();
-                return Err(format!("Copy control failed: {e}; unable to reap copy child: {cleanup}; private stage retained"));
+    let result={
+        let child=cmd.spawn().map_err(|e|e.to_string())?;
+        let mut owned=StagedChild{child,stage:&mut stage,settled:false};
+        match wait_staged_child(&mut owned.child,control,&payload,interval,progress,pause_boundary) {
+            Ok(value)=>{owned.settled=true;value}
+            Err(e)=>{
+                if let Err(cleanup)=owned.settle() {
+                    return Err(format!("Copy control failed: {e}; unable to reap copy child: {cleanup}; private stage retained"));
+                }
+                return Err(format!("Copy control failed: {e}"));
             }
-            return Err(format!("Copy control failed: {e}"));
         }
     };
     let status=match result {
@@ -674,6 +704,11 @@ mod controlled_tests {
     }
     impl Held {
         fn start(root:&Path,source:&Path,target:&Path,after_copy:bool)->Self {
+            Self::start_with(root,source,target,after_copy,|_|{},Control::staged_boundary)
+        }
+        fn start_with(root:&Path,source:&Path,target:&Path,after_copy:bool,
+                      progress:impl FnMut(&Path)+Send+'static,
+                      pause_boundary:impl FnMut(&Control)->bool+Send+'static)->Self {
             let (owner,control)=Control::test_pair();
             let marker=root.join("child-ready");let gate=root.join("child-gate");
             let c=CString::new(gate.as_os_str().as_bytes()).unwrap();
@@ -687,7 +722,7 @@ mod controlled_tests {
             cmd.args(["-c",script,"fixture"]).arg(&marker).arg(&gate);
             let (source,target)=(source.to_owned(),target.to_owned());
             let worker=thread::spawn(move||controlled_regular_with(&source,&target,Some(Duration::from_millis(50)),
-                &mut None,&control,|_|{},cmd));
+                &mut None,&control,progress,cmd,pause_boundary));
             let held=Self{owner,worker:Some(worker),marker,gate};
             wait(||fs::read_to_string(&held.marker).ok().is_some_and(|s|s.trim().parse::<u32>().is_ok()));
             held
@@ -771,6 +806,47 @@ mod controlled_tests {
             no_stages(&dest);
         }
     }
+    #[test]
+    fn broken_pause_pipe_reaps_stopped_child_before_stage_cleanup() {
+        use std::os::fd::FromRawFd;
+        let t=Temp::new();let source=t.0.join("source");let dest=t.0.join("dest");
+        fs::create_dir(&source).unwrap();fs::create_dir(&dest).unwrap();
+        let src=source.join("sparse.bin");let dst=dest.join("sparse.bin");sparse(&src);
+        let mut fds=[-1;2];
+        assert_eq!(unsafe {libc::pipe2(fds.as_mut_ptr(),libc::O_CLOEXEC)},0);
+        unsafe {libc::close(fds[0]);}
+        let mut writer=unsafe {File::from_raw_fd(fds[1])};
+        let marker=t.0.join("child-ready");
+        let held=Held::start_with(&t.0,&src,&dst,false,|_|{},move|control|{
+            let pid=fs::read_to_string(&marker).unwrap();
+            let state=fs::read_to_string(format!("/proc/{}/status",pid.trim())).unwrap();
+            assert!(state.lines().any(|l|l.starts_with("State:")&&l.split_whitespace().nth(1)==Some("T")));
+            control.test_boundary_with(|state,epoch|
+                writeln!(writer,"task-state {state} {epoch}").and_then(|_|writer.flush()).is_ok())
+        });
+        let pid=held.pid();
+        assert!(held.owner.test_command(Intent::Pause,1));
+        assert!(matches!(held.finish().unwrap(),ControlledCopy::Cancelled));
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        assert!(!dst.exists()&&src.exists());no_stages(&dest);
+    }
+    #[test]
+    fn progress_unwind_reaps_held_child_before_stage_cleanup() {
+        let t=Temp::new();let source=t.0.join("source");let dest=t.0.join("dest");
+        fs::create_dir(&source).unwrap();fs::create_dir(&dest).unwrap();
+        let src=source.join("sparse.bin");let dst=dest.join("sparse.bin");sparse(&src);
+        let marker=t.0.join("child-ready");
+        let mut held=Held::start_with(&t.0,&src,&dst,false,
+            move|_|{if fs::read_to_string(&marker).ok().is_some_and(|s|s.trim().parse::<u32>().is_ok()){
+                panic!("synthetic progress callback unwind");
+            }},Control::staged_boundary);
+        let pid=held.pid();
+        wait(||held.worker.as_ref().unwrap().is_finished());
+        assert!(held.worker.take().unwrap().join().is_err());
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        assert!(!dst.exists()&&src.exists());no_stages(&dest);
+    }
+
     #[test]
     fn cancellation_admission_precedes_commit_but_never_undoes_commit() {
         let (owner,worker)=Control::test_pair();

@@ -106,6 +106,25 @@ fn owner_lost(shared: &Shared) {
     changed.notify_one();
 }
 
+// Hold one stdout lock for the complete framed record. println! panics on
+// a broken owner pipe, which is particularly dangerous while cp is stopped.
+fn write_record(out:&mut impl Write,line:std::fmt::Arguments<'_>)->bool {
+    writeln!(out,"{line}").and_then(|_|out.flush()).is_ok()
+}
+pub(super) fn write_line(line:std::fmt::Arguments<'_>)->bool {
+    write_record(&mut io::stdout().lock(),line)
+}
+fn apply_report(shared:&Shared,command:Command,epoch:u64,
+                report:impl FnOnce(&str,u64)->bool)->bool {
+    if !apply(shared,command,epoch) {return true;}
+    let name=match command {Command::Run=>"resume",Command::Pause=>"pause",Command::Cancel=>"cancel"};
+    if !report(name,epoch) {
+        owner_lost(shared);
+        return false;
+    }
+    command!=Command::Cancel
+}
+
 impl Control {
     pub fn start() -> Self {
         let shared = Arc::new((
@@ -116,17 +135,8 @@ impl Control {
         std::thread::spawn(move || {
             let mut input = io::stdin().lock();
             while let Ok(Some((command, epoch))) = read_command(&mut input) {
-                if !apply(&worker, command, epoch) {
-                    continue;
-                }
-                let name = match command {
-                    Command::Run => "resume",
-                    Command::Pause => "pause",
-                    Command::Cancel => "cancel",
-                };
-                println!("task-command {name} {epoch}");
-                let _ = io::stdout().flush();
-                if command == Command::Cancel {
+                if !apply_report(&worker,command,epoch,|name,epoch|
+                    write_line(format_args!("task-command {name} {epoch}"))) {
                     return;
                 }
             }
@@ -137,10 +147,7 @@ impl Control {
     }
 
     pub fn boundary(&self) -> bool {
-        self.boundary_with(|state, epoch| {
-            println!("task-state {state} {epoch}");
-            let _ = io::stdout().flush();
-        })
+        self.boundary_with(|state,epoch|write_line(format_args!("task-state {state} {epoch}")))
     }
 
     // Inspect without acknowledging an in-flight Pause. Only the owned
@@ -151,12 +158,14 @@ impl Control {
     }
 
     pub(super) fn staged_boundary(&self) -> bool {
-        self.boundary_with(|state, epoch| {
-            if state != "cancelled" {
-                println!("task-state {state} {epoch}");
-                let _ = io::stdout().flush();
-            }
-        })
+        self.boundary_with(|state,epoch|state=="cancelled"||
+            write_line(format_args!("task-state {state} {epoch}")))
+    }
+
+    pub(super) fn send_line(&self,line:std::fmt::Arguments<'_>)->bool {
+        let ok=write_line(line);
+        if !ok {owner_lost(&self.0);}
+        ok
     }
 
     // Linearize the atomic publication against the reader's admitted
@@ -185,14 +194,18 @@ impl Control {
     }
 
 
+    #[cfg(test)]
+    pub(super) fn test_boundary_with(&self,report:impl FnMut(&str,u64)->bool)->bool {
+        self.boundary_with(report)
+    }
+
     pub(super) fn staged_cancelled(&self) {
         let state = *self.0.0.lock().unwrap();
         assert_eq!(state.command, Command::Cancel);
-        println!("task-state cancelled {}", state.epoch);
-        let _ = io::stdout().flush();
+        let _=write_line(format_args!("task-state cancelled {}",state.epoch));
     }
 
-    fn boundary_with(&self, mut report: impl FnMut(&str, u64)) -> bool {
+    fn boundary_with(&self, mut report: impl FnMut(&str, u64)->bool) -> bool {
         let (lock, changed) = &*self.0;
         let mut state = lock.lock().unwrap();
         let mut reported_pause = None;
@@ -201,7 +214,13 @@ impl Control {
             // worker is asleep. Acknowledge the newer pause exactly once,
             // without starting an item or falsely reporting a resume.
             if reported_pause != Some(state.epoch) {
-                report("paused", state.epoch);
+                if !report("paused",state.epoch) {
+                    // The socket owner disappeared while the exact child
+                    // was stopped. Set cancel under this already-held lock;
+                    // the caller must reap the child before stage cleanup.
+                    state.command=Command::Cancel;
+                    return false;
+                }
                 #[cfg(test)]
                 { state.reported_pause=Some(state.epoch); }
                 reported_pause = Some(state.epoch);
@@ -209,13 +228,13 @@ impl Control {
             state = changed.wait(state).unwrap();
         }
         if state.command == Command::Cancel {
-            report("cancelled", state.epoch);
+            let _=report("cancelled",state.epoch);
             false
         } else {
-            if reported_pause.is_some() {
-                report("running", state.epoch);
-            }
-            true
+            if reported_pause.is_some()&&!report("running",state.epoch) {
+                state.command=Command::Cancel;
+                false
+            } else {true}
         }
     }
 }
@@ -236,7 +255,7 @@ mod tests {
         let control = Control(shared.clone());
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            control.boundary_with(|state, epoch| tx.send((state.to_owned(), epoch)).unwrap())
+            control.boundary_with(|state, epoch| {tx.send((state.to_owned(), epoch)).unwrap();true})
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), ("paused".to_owned(), 1));
         assert!(rx.try_recv().is_err());
@@ -245,7 +264,7 @@ mod tests {
         assert!(worker.join().unwrap());
         assert!(apply(&shared, Command::Cancel, 3));
         assert!(!apply(&shared, Command::Run, 4));
-        assert!(!Control(shared).boundary_with(|state, epoch| assert_eq!((state, epoch), ("cancelled", 3))));
+        assert!(!Control(shared).boundary_with(|state, epoch| {assert_eq!((state, epoch), ("cancelled", 3));true}));
     }
 
     #[test]
@@ -254,7 +273,7 @@ mod tests {
         let control = Control(shared.clone());
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            control.boundary_with(|state, epoch| tx.send((state.to_owned(), epoch)).unwrap())
+            control.boundary_with(|state, epoch| {tx.send((state.to_owned(), epoch)).unwrap();true})
         });
         let next = || rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(next(), ("paused".to_owned(), 1));
@@ -282,7 +301,7 @@ mod tests {
         let control = Control(shared.clone());
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            control.boundary_with(|state, epoch| tx.send((state.to_owned(), epoch)).unwrap())
+            control.boundary_with(|state, epoch| {tx.send((state.to_owned(), epoch)).unwrap();true})
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), ("paused".to_owned(), 1));
         // Tiny buffer exercises split records. EOF arrives after bytes
@@ -303,6 +322,25 @@ mod tests {
     }
 
     #[test]
+    fn broken_command_and_pause_output_cancels_without_panicking() {
+        use std::os::fd::FromRawFd;
+        let mut fds=[-1;2];
+        assert_eq!(unsafe {libc::pipe2(fds.as_mut_ptr(),libc::O_CLOEXEC)},0);
+        unsafe {libc::close(fds[0]);}
+        let mut writer=unsafe {std::fs::File::from_raw_fd(fds[1])};
+        let shared=Arc::new((Mutex::new(State::new(Command::Run,0)),Condvar::new()));
+        assert!(!apply_report(&shared,Command::Pause,1,|name,epoch|
+            write_record(&mut writer,format_args!("task-command {name} {epoch}"))));
+        assert_eq!(shared.0.lock().unwrap().command,Command::Cancel);
+        assert!(!apply(&shared,Command::Run,2));
+        let control=Control(paused());
+        assert!(!control.boundary_with(|state,epoch|
+            write_record(&mut writer,format_args!("task-state {state} {epoch}"))));
+        assert_eq!(control.requested(),Command::Cancel);
+        assert!(!control.test_pause_ack(1));
+    }
+
+    #[test]
     fn strict_epoch_and_owner_disconnect() {
         assert_eq!(parse("pause 1"), Some((Command::Pause, 1)));
         for bad in ["pause", "pause 0", "pause 01", "pause +1", "pause 1 ", "pause  1", "pause 18446744073709551616", "other 1"] {
@@ -311,6 +349,6 @@ mod tests {
         let shared = paused();
         owner_lost(&shared);
         assert!(!apply(&shared, Command::Run, 2));
-        assert!(!Control(shared).boundary_with(|state, epoch| assert_eq!((state, epoch), ("cancelled", 1))));
+        assert!(!Control(shared).boundary_with(|state, epoch| {assert_eq!((state, epoch), ("cancelled", 1));true}));
     }
 }

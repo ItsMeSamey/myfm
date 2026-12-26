@@ -614,9 +614,12 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
                             if let Some(tracker)=tracker.filter(|_|total>0){
                                 let current=done+tracker.current(target);
                                 if last_report!=Some(current){
-                                    println!("bytes {} {}",current,total);
-                                    let _=io::stdout().flush();
-                                    last_report=Some(current);
+                                    // Owner pipe failure is cancellation, not a panic
+                                    // that could unwind past the live copy child.
+                                    let ok=if let Some(c)=control {
+                                        c.send_line(format_args!("bytes {} {}",current,total))
+                                    } else {task_control::write_line(format_args!("bytes {} {}",current,total))};
+                                    if ok {last_report=Some(current);}
                                 }
                             }
                         };
