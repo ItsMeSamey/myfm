@@ -161,6 +161,9 @@ struct Stage<'a> {
     name: OsString,
     owns_payload: bool,
     pinned_tree: Option<File>,
+    // Successful legacy duplicate payload identity remains pinned until
+    // publication or checked cleanup, including symlinks and small files.
+    pinned_duplicate: Option<File>,
     cleanup_control: Option<&'a super::task_control::Control>,
     retired: bool,
 }
@@ -204,6 +207,7 @@ impl<'a> Stage<'a> {
             name,
             owns_payload: false,
             pinned_tree: None,
+            pinned_duplicate: None,
             cleanup_control: None,
             retired: false,
         })
@@ -214,7 +218,7 @@ impl<'a> Stage<'a> {
 }
 impl Stage<'_> {
     fn verify_tree(&self, meta: &fs::Metadata) -> Result<(), String> {
-        if let Some(tree) = &self.pinned_tree {
+        if let Some(tree) = self.pinned_tree.as_ref().or(self.pinned_duplicate.as_ref()) {
             if !same_inode(meta, &tree.metadata().map_err(|e| e.to_string())?) {
                 return Err("Private copy tree replaced; refusing to touch replacement".into());
             }
@@ -244,8 +248,8 @@ impl Stage<'_> {
             }
         }
         let result = self.retire_inner();
-        if result.is_err() && self.cleanup_control.is_some() {
-            // A controlled cleanup has one bounded attempt. Never repeat it
+        if result.is_err() {
+            // Every staged cleanup has one checked attempt. Never repeat it
             // from Drop after a refusal or partially retired directory.
             self.preserve();
             return result.map_err(|error| format!("Private copy-stage cleanup incomplete; possible residue at the original destination: {error}"));
@@ -253,12 +257,10 @@ impl Stage<'_> {
         result
     }
     fn retire_inner(&mut self) -> Result<(), String> {
-        // Refuse to remove a controlled payload displaced from its private
-        // stage (or a stage made nonprivate). No fallback search by name,
-        // even when this leaves private residue.
-        if self.pinned_tree.is_some() || self.cleanup_control.is_some() {
-            self.checked_name()?;
-        }
+        // Every staged copy requires its exact named private root before
+        // touching payload. A noncontrolled duplicate may have lost its
+        // name or privacy too. Never search for displaced stages.
+        self.checked_name()?;
         // Only remove an attempted payload from our pinned private directory.
         // The identity/mount-checked remover does not follow copied symlinks.
         let payload = self.payload();
@@ -277,8 +279,8 @@ impl Stage<'_> {
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    if self.pinned_tree.is_some() {
-                        return Err("Private copy tree moved or missing; cleanup unverified".into());
+                    if self.pinned_tree.is_some() || self.pinned_duplicate.is_some() {
+                        return Err("Private copy payload moved or missing; cleanup unverified".into());
                     }
                 }
                 Err(e) => return Err(e.to_string()),
@@ -383,20 +385,36 @@ pub(super) fn duplicate(
     if !status.success() || fs::symlink_metadata(&payload).is_err() {
         return Err("Copy failed; original not overwritten".into());
     }
+    if let Err(error) = stage.checked_name() {
+        stage.preserve();
+        return Err(format!("{error}; refusing to publish; private stage retained"));
+    }
     let copied = super::delete::open_child(&stage.dir, OsStr::new("payload"))?;
     let copied_identity = copied.metadata().map_err(|e| e.to_string())?;
-    if stamp(&fs::symlink_metadata(&source).map_err(|e| e.to_string())?) != stamp(&initial) {
-        return Err("Original item changed while copying; refusing to publish".into());
-    }
-    if !fs::metadata(parent_path).is_ok_and(|m| same_inode(&m, &parent_identity)) {
-        return Err("Destination folder changed while copying; refusing to publish".into());
-    }
+    stage.pinned_duplicate = Some(copied);
     // The costly data copy is already complete. Never recopy on a name
     // collision and never fall back to ordinary rename (which could replace
     // an independent file or merge into an existing directory).
     for n in names.first..=MAX_COPIES {
         let candidate = names.candidate(n)?;
         let target = CString::new(candidate.as_bytes()).map_err(|e| e.to_string())?;
+        // Revalidate on every no-clobber candidate, not merely once before
+        // a potentially long collision sequence. Never publish a payload
+        // from a displaced/nonprivate stage or a changed source/parent.
+        if let Err(error) = stage.checked_name() {
+            stage.preserve();
+            return Err(format!("{error}; refusing to publish; private stage retained"));
+        }
+        if !fs::symlink_metadata(&payload).is_ok_and(|m| stamp(&m) == stamp(&copied_identity)) {
+            // Do not let Drop remove an ambiguous or modified payload.
+            stage.preserve();
+            return Err("Private copy payload changed; refusing to publish; private stage retained".into());
+        }
+        if stamp(&fs::symlink_metadata(&source).map_err(|e| e.to_string())?) != stamp(&initial)
+            || !fs::metadata(parent(src)).is_ok_and(|m| same_inode(&m, &parent_identity))
+            || !fs::metadata(parent_path).is_ok_and(|m| same_inode(&m, &parent_identity)) {
+            return Err("Source or destination folder changed while copying; refusing to publish".into());
+        }
         if unsafe {
             libc::renameat2(
                 stage.dir.as_raw_fd(),

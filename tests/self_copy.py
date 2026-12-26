@@ -121,6 +121,7 @@ while [ ! -e "$MYFM_COPY_RELEASE" ]; do
  n=$((n+1)); [ "$n" -lt 200 ] || exit 2
  sleep .05
 done
+exit "${MYFM_COPY_EXIT:-0}"
 ''')
     cp.chmod(0o700)
     race=source/'race.txt'
@@ -149,6 +150,61 @@ done
         if proc.poll() is None:
             proc.terminate()
             proc.communicate(timeout=10)
+
+    # The legacy small same-entry path (not controlled >=16MiB) must
+    # refuse both publication and cleanup after its stage loses identity
+    # or privacy. Hold the real local cp after it exits, then change only
+    # synthetic stage metadata. The displaced/demoted payload and any
+    # independent replacement are deliberately retained for inspection.
+    for change in ('chmod', 'rename'):
+        for exit_code in (0, 9):
+            scope=p/f'{change}-{exit_code}'
+            scope.mkdir()
+            selected=scope/'item.txt'
+            selected.write_bytes(b'original fixture')
+            for marker in (ready,release,count):
+                marker.unlink(missing_ok=True)
+            proc=subprocess.Popen([core,'batch-progress','copy',scope,selected],
+                                  env=dict(env,MYFM_COPY_EXIT=str(exit_code)),
+                                  stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+            try:
+                deadline=time.monotonic()+5
+                while not ready.exists() and proc.poll() is None and time.monotonic()<deadline:
+                    time.sleep(.01)
+                assert ready.exists(), 'copy did not reach private stage'
+                stages=list(scope.glob('.myfm-copy-*'))
+                assert len(stages)==1,stages
+                named=stages[0]
+                identity=named.stat().st_ino
+                assert (named/'payload').read_bytes()==b'original fixture'
+                if change=='chmod':
+                    named.chmod(0o755)
+                    residual=named
+                else:
+                    residual=scope/'displaced-private-stage'
+                    named.rename(residual)
+                    named.mkdir(mode=0o700)
+                    (named/'payload').write_bytes(b'independent replacement')
+                release.touch()
+                out,err=proc.communicate(timeout=10)
+                assert proc.returncode!=0,(out,err)
+                assert 'private stage retained' in err or 'cleanup incomplete' in err,err
+                assert not (scope/'item (copy).txt').exists()
+                assert selected.read_bytes()==b'original fixture'
+                assert residual.stat().st_ino==identity
+                assert (residual/'payload').read_bytes()==b'original fixture'
+                if change=='rename':
+                    assert (named/'payload').read_bytes()==b'independent replacement'
+                else:
+                    assert residual.stat().st_mode & 0o777==0o755
+                assert not any(line.startswith('undo-copy ') for line in out.splitlines()),out
+                assert count.read_text().splitlines()==['copied']
+                print(f'SELF_COPY_STAGE_FENCE {change} child_exit={exit_code} PASS')
+            finally:
+                release.touch(exist_ok=True)
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.communicate(timeout=10)
 
     # Two concurrent processes also choose distinct names without relying on
     # a vulnerable pre-stat check or modifying the original item.
