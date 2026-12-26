@@ -2,7 +2,7 @@
 pkgname=itsmesamey.myfm
 conflicts=('myfm')
 pkgver=0.1.0
-pkgrel=47
+pkgrel=48
 pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
@@ -36,6 +36,12 @@ check(){
  else
   "$sandbox/mtp-drag-capability" --pure
  fi
+ # Current-directory thumbnail receipt/event fencing and exact empty
+ # stage parent/leaf cleanup, both using only private synthetic files.
+ c++ -std=c++20 -fPIC tests/thumbnail_invalidation.cpp -o "$sandbox/thumbnail-invalidation" $(pkg-config --cflags --libs Qt6Core)
+ c++ -std=c++20 -fPIC tests/mtp_stage_cleanup.cpp -o "$sandbox/mtp-stage-cleanup" $(pkg-config --cflags --libs Qt6Core)
+ TMPDIR="$sandbox" "$sandbox/thumbnail-invalidation"
+ TMPDIR="$sandbox" "$sandbox/mtp-stage-cleanup"
  # Optional true cross-process XDND gate uses an explicitly supplied
  # isolated Xvfb and existing libXtst; no new runtime/build dependency.
  if [[ -n "${MYFM_TEST_XVFB:-}" ]]; then MYFM_TEST_STREAM_GUI=0 MYFM_GUI="$startdir/build/myfm" python tests/native_external_drag.py; fi
