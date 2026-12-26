@@ -53,6 +53,11 @@ static int source(QCoreApplication& app){
  const auto offer=server.listen();
  if(offer.isEmpty())return 23;
  line("OFFER "+offer.toBase64());
+ // Test-only observation of a valid staged request, without inventing a
+ // transfer receipt or depending on a race with a disconnect.
+ QTimer stagedProbe;stagedProbe.setInterval(10);
+ QObject::connect(&stagedProbe,&QTimer::timeout,&app,[&]{if(server.requestStaged()){stagedProbe.stop();line("STAGED");}});
+ stagedProbe.start();
  QSocketNotifier stdinReady(0,QSocketNotifier::Read);
  QByteArray input;
  QObject::connect(&stdinReady,&QSocketNotifier::activated,&app,[&]{
@@ -72,10 +77,39 @@ static int target(QCoreApplication& app,const QByteArray& encoded,const QString&
  if(!offered)return 30;
  if(mode=="badnonce"){offered->nonce[0]=offered->nonce[0]==QChar('0')?QChar('1'):QChar('0');} // synthetic nonce; never a real offer outside this fixture
  if(mode=="badsource"){++offered->source;}
+ // A silent/partial request must be retired even if the native drag
+ // never returns yet. Use the actual abstract transport, not a mock.
+ if(mode=="silent"||mode=="partial"){
+  QLocalSocket socket;socket.setSocketOptions(QLocalSocket::AbstractNamespaceOption);
+  QObject::connect(&socket,&QLocalSocket::connected,&app,[&]{
+   const auto credentials=peer(&socket);
+   if(!credentials||credentials->pid!=offered->source){app.exit(35);return;}
+   if(mode=="partial"){
+    const Request request{offered->nonce,"/synthetic/target","0:12",::getpid()};
+    const auto prefix=request.wire().left(12);
+    if(prefix.size()!=12||socket.write(prefix)!=prefix.size()){app.exit(36);return;}
+    socket.flush();
+   }
+   line("CONNECTED");
+  });
+  QObject::connect(&socket,&QLocalSocket::disconnected,&app,[&]{line("DISCONNECTED");app.exit(0);});
+  QTimer::singleShot(0,&app,[&]{socket.connectToServer(offered->address);});
+  QTimer::singleShot(10000,&app,[&]{app.exit(37);});return app.exec();
+ }
  QByteArray response;
+ QSocketNotifier stdinReady(0,QSocketNotifier::Read);stdinReady.setEnabled(false);
  Target target(*offered,"/synthetic/target","0:12",[&](QLocalSocket* socket){
   line("CONNECTED");
-  if(mode=="disconnect"){socket->abort();app.exit(0);return;}
+  if(mode=="disconnect"){
+   // Wait for the parent to observe STAGED at the actual source. Only
+   // then disconnect, so the source has a definite pending receipt.
+   QObject::connect(&stdinReady,&QSocketNotifier::activated,&app,[&,socket]{
+    char bytes[32];const auto n=::read(0,bytes,sizeof(bytes));
+    if(n!=11||QByteArray(bytes,n)!="DISCONNECT\n"){app.exit(38);return;}
+    stdinReady.setEnabled(false);socket->abort();app.exit(0);
+   });
+   stdinReady.setEnabled(true);return;
+  }
   auto read=[&,socket]{
    response+=socket->readAll();
    if(response=="DONE\n"){line("DONE");app.exit(0);}

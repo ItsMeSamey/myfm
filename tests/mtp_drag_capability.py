@@ -78,11 +78,14 @@ def exchange(mode, action, early=False):
             assert start and start.startswith(b"TARGET_REJECTED"), start
         else:
             assert start == b"CONNECTED", start
-        if mode == "valid" and not early:
+        if mode in ("valid", "disconnect") and not early:
+            assert src.line() == b"STAGED", "source never staged the exact request"
             assert src.line(.2) is None, "recipient request alone started transfer"
         if mode in ("valid", "ignore"):
             if not early:
                 src.send(action)
+        elif mode == "disconnect":
+            target.send(b"DISCONNECT")
         elif mode == "badsource":
             # Kernel peer PID mismatch at receiver; source can only time out
             # or observe that disconnected, never admit any request.
@@ -95,6 +98,8 @@ def exchange(mode, action, early=False):
             # Wrong nonce or disconnect, before native Copy: pure rejection.
             pass
         outcome = src.line()
+        if outcome == b"STAGED":
+            outcome = src.line()
         if mode == "valid":
             assert outcome == b"ADMITTED " + str(target.proc.pid).encode(), outcome
             assert target.line() == b"DONE"
@@ -114,4 +119,6 @@ exchange("ignore", b"IGNORE")
 exchange("badnonce", b"COPY")
 exchange("disconnect", b"COPY")
 exchange("badsource", b"COPY")
-print("MTP_DRAG_ABSTRACT_HANDSHAKE_PASS request-before-copy copy-before-request ignore wrong-nonce disconnect peer-pid")
+exchange("silent", b"COPY")
+exchange("partial", b"COPY")
+print("MTP_DRAG_ABSTRACT_HANDSHAKE_PASS request-before-copy copy-before-request ignore wrong-nonce staged-disconnect peer-pid silent-expiry partial-expiry")

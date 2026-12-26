@@ -166,10 +166,13 @@ public:
   if(consumed||native!=Native::Copy||!pending)return {};
   consumed=true;return std::exchange(pending,std::nullopt);
  }
+ bool staged()const{return !consumed&&native!=Native::Denied&&pending.has_value();}
  void abort(){consumed=true;pending.reset();native=Native::Denied;}
 };
 // No filesystem socket name: Linux abstract AF_UNIX, random address and
 // separate nonce, same UID + source/receiver pid checked by the kernel.
+// This is ownership fencing, not an isolation boundary against a hostile
+// same-user process with access to the offered native drag capability.
 // The pending request is not a transfer. On admission the caller must pin
 // and verify the target itself and start its already-owned native worker.
 class Source final:public QObject {
@@ -216,6 +219,9 @@ class Source final:public QObject {
    if(!candidate)break;
    if(terminal||admitted||connection||!peer(candidate)){candidate->abort();candidate->deleteLater();continue;}
    connection=candidate;candidate->setParent(this);candidate->setReadBufferSize(maxFrame+1);
+   // A connected but silent/partial peer must not retain a capability
+   // indefinitely. No-peer native drags still have no handshake timer.
+   if(!timeout.isActive())timeout.start(handshakeMs);
    connect(candidate,&QLocalSocket::readyRead,this,[this]{consume();});
    connect(candidate,&QLocalSocket::disconnected,this,[this]{reject("MTP drag receiver disconnected");});
    connect(candidate,&QLocalSocket::errorOccurred,this,[this](auto){reject("MTP drag receiver failed");});
@@ -244,6 +250,7 @@ public:
   if(!timeout.isActive())timeout.start(handshakeMs);
   tryAdmit();
  }
+ bool requestStaged()const{return !terminal&&!admitted&&gate.staged();}
  void cancel(){reject("MTP drag cancelled");}
 };
 // A target starts this only from the actual Drop callback after pinning
