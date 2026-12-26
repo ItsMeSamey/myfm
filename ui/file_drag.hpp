@@ -28,6 +28,7 @@ class FileGrid final : public QListView {
     QPoint bandAnchor,bandCursor;
     QRect band;
     bool bandTracking=false,bandMoved=false;
+    bool dropPane=false;
     QPoint bandOffset()const{return {horizontalOffset(),verticalOffset()};}
     void updateBand(){
         const auto old=band;
@@ -67,6 +68,9 @@ public:
     }
     void archiveCopiedDirectly(){directArchiveDrop=true;}
     bool archiveWasCopiedDirectly()const{return directArchiveDrop;}
+    void setDestinationDropPane(bool active){if(dropPane!=active){dropPane=active;viewport()->update();}}
+    bool destinationDropPane()const{return dropPane;}
+
     Qt::DropAction exportUrls(const QList<QUrl>&urls,bool archive,const QByteArray&archiveItems={}) {
         if(urls.isEmpty()||!heldDrag()) return Qt::IgnoreAction;
         directArchiveDrop=false;
@@ -163,13 +167,17 @@ protected:
     }
     void paintEvent(QPaintEvent*event)override{
         QListView::paintEvent(event);
-        if(!band.isEmpty()){QPainter painter(viewport());auto fill=palette().color(QPalette::Highlight);fill.setAlpha(48);painter.fillRect(band,fill);}
+        if(dropPane||!band.isEmpty()){
+            QPainter painter(viewport());auto fill=palette().color(QPalette::Highlight);
+            if(dropPane){fill.setAlpha(32);painter.fillRect(event->rect(),fill);}
+            if(!band.isEmpty()){fill.setAlpha(48);painter.fillRect(band,fill);}
+        }
     }
     void scrollContentsBy(int dx,int dy)override{
         const bool painting=!band.isEmpty();QListView::scrollContentsBy(dx,dy);
         if(bandTracking)updateBand();if(painting)viewport()->update();
     }
-    void reset()override{clearBand();QListView::reset();}
+    void reset()override{setDestinationDropPane(false);clearBand();QListView::reset();}
     void mouseReleaseEvent(QMouseEvent *event) override {
         if(event->button()==Qt::LeftButton){
             advanceDragGesture();clearBand();leftPress=false;tracking=false;anchor=QPersistentModelIndex();previous.clear();revoked=false;
@@ -198,6 +206,7 @@ protected:
         QListView::focusOutEvent(event);
     }
     bool viewportEvent(QEvent*event)override{
+        if(event->type()==QEvent::Hide)setDestinationDropPane(false);
         if(event->type()==QEvent::Hide||((event->type()==QEvent::UngrabMouse||event->type()==QEvent::WindowDeactivate)&&!consumed))cancelRouteGesture();
         return QListView::viewportEvent(event);
     }

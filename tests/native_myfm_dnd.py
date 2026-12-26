@@ -139,13 +139,22 @@ class Desktop:
             return x+px,y+py
         return wait(aligned,f"matching compositor/client geometry: {ready.name}")
 
-    def drag(self, source, receiver, *, shift=False, ctrl=False, cancel=False, settle=.7, require_start=True, via_transit=False):
+    def drag(self, source, receiver, *, shift=False, ctrl=False, cancel=False, settle=.7, require_start=True, via_transit=False, feedback=None):
         self.ipc("focus",id=source[1])
         sx,sy=self.geometry(source,"source")
         tx,ty=self.geometry(receiver,"target")
         assert (sx,sy)!=(tx,ty)
         transit=self.geometry(receiver,"transit") if via_transit else None
         if transit:assert transit!=(tx,ty)
+        def sample(phase):
+            request=pathlib.Path(f"{feedback}.{phase}.request")
+            output=pathlib.Path(f"{feedback}.{phase}.json")
+            request.touch(exist_ok=False)
+            def read():
+                try:return json.loads(output.read_text())
+                except (FileNotFoundError,json.JSONDecodeError):return None
+            return wait(read,"native drop pane "+phase)
+        baseline=sample("baseline") if feedback else None
         before=self.stats()["drags"]
         self.ipc("pointer",x=sx,y=sy)
         time.sleep(.10)
@@ -175,6 +184,7 @@ class Desktop:
                 self.ipc("pointer",x=ox+(tx-ox)*i//12,y=oy+(ty-oy)*i//12)
                 time.sleep(.025)
             time.sleep(.55)
+            active=sample("active") if feedback else None
             if cancel:
                 self.ipc("key",code=1,pressed=True)
                 self.ipc("key",code=1,pressed=False)
@@ -182,6 +192,16 @@ class Desktop:
             self.ipc("button",code=272,pressed=False)
             if modifier:self.ipc("key",code=modifier,pressed=False)
         wait(lambda:not self.stats()["drag_active"],"native drag retirement")
+        if feedback:
+            clear=sample("clear")
+            def rgb(value):return tuple(bytes.fromhex(value.removeprefix("#")))
+            assert baseline["point"]==active["point"]==clear["point"],(baseline,active,clear)
+            base,accent,shown=map(rgb,(baseline["pixel"],active["accent"],active["pixel"]))
+            expected=tuple(round((b*223+a*32)/255) for b,a in zip(base,accent))
+            assert any(abs(a-b)>2 for a,b in zip(base,shown)),(base,shown)
+            assert all(abs(a-b)<=2 for a,b in zip(shown,expected)),(baseline,active,expected)
+            assert clear["pixel"]==baseline["pixel"],(baseline,clear)
+            print("NATIVE_DROP_PANE_VISUAL_PASS accepted square palette tint and clear on cancellation",flush=True)
 
     def chord(self, client, code, *, blank=False):
         self.ipc("focus",id=client[1])
@@ -247,10 +267,10 @@ os.execv(real,[real,*a])
                          ("XDG_CACHE_HOME","cache"),("XDG_STATE_HOME","state"),("TMPDIR","tmp")):
             target=p/name;target.mkdir(mode=0o700);env[key]=str(target)
         return env
-    def launch(case, location, env, sub, kind, names=(), destination="", label="", task_receipt="", task_count=1, clipboard_ready="", clipboard_revoke=False, ordinary_clipboard="", ordinary_proof=""):
+    def launch(case, location, env, sub, kind, names=(), destination="", label="", task_receipt="", task_count=1, clipboard_ready="", clipboard_revoke=False, ordinary_clipboard="", ordinary_proof="",drop_proof=""):
         tag=case.name+"-"+sub
         return d.client(exe, str(location), env, dict(ready=str(case/(sub+".json")),kind=kind,
-                           tag=tag,names=list(names),destination=str(destination),label=label,taskReceipt=str(task_receipt),taskReceiptCount=task_count,clipboardReady=str(clipboard_ready),clipboardRevokeTest=clipboard_revoke,ordinaryClipboard=str(ordinary_clipboard),ordinaryClipboardProof=str(ordinary_proof),clipboardTest=case.name in ("mtp-clipboard-repeat","mtp-clipboard-active-replacement")))
+                           tag=tag,names=list(names),destination=str(destination),label=label,taskReceipt=str(task_receipt),taskReceiptCount=task_count,clipboardReady=str(clipboard_ready),clipboardRevokeTest=clipboard_revoke,ordinaryClipboard=str(ordinary_clipboard),ordinaryClipboardProof=str(ordinary_proof),dropProof=str(drop_proof),clipboardTest=case.name in ("mtp-clipboard-repeat","mtp-clipboard-active-replacement")))
     def file(path, data):
         path.write_bytes(data);return path
     def contents(path,data):
@@ -281,6 +301,13 @@ os.execv(real,[real,*a])
                 else:
                     wait(lambda:contents(dest/src.name,data),"local "+kind+" drop")
                     assert src.exists()==(name!="local-move")
+                d.stop(a)
+            elif name=="local-blank-feedback":
+                env=client_env(case,"app")
+                proof=case/"drop-feedback"
+                a=launch(case,local,env,"app","blank",[src.name],drop_proof=proof)
+                d.drag(a,a,ctrl=True,cancel=True,feedback=proof)
+                assert set(p.name for p in local.iterdir())=={src.name} and src.read_bytes()==data
                 d.stop(a)
             elif name in ("local-self-copy","local-self-noop"):
                 env=client_env(case,"app")
@@ -625,7 +652,7 @@ def main():
     parser.add_argument("--parent-mnt-ns")
     parser.add_argument("--same-process-only",action="store_true")
     parser.add_argument("--cases",nargs="+",default=["local-folder","local-cross","local-sidebar","local-tab",
-                                                        "local-move","local-cancel","local-self-copy","local-self-noop","local-descendant","local-special",
+                                                         "local-move","local-cancel","local-self-copy","local-self-noop","local-blank-feedback","local-descendant","local-special",
                                                         "local-trash","archive-sidebar","archive-sidebar-invalid","archive-cross","trash-out","mtp-out","mtp-in",
                                                         "mtp-cooperative-copy","mtp-cooperative-conflict","mtp-cooperative-cancel","mtp-clipboard-repeat","mtp-clipboard-active-replacement"])
     a=parser.parse_args()

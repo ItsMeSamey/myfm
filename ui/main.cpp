@@ -1782,7 +1782,12 @@ class Window:public QMainWindow{
    // Original files only: advertise Copy externally. The internal drop
    // receiver handles explicit Shift-move itself, never the drag result.
    std::unique_ptr<QMimeData> data(model.mimeData(grid->selectionModel()->selectedIndexes()));
-   auto urls=data->urls();if(urls.size()!=grid->selectionModel()->selectedIndexes().size()){showOperationError("One or more filenames cannot be represented safely");return;}if(!urls.isEmpty())grid->exportUrls(urls,false);
+   auto urls=data->urls();if(urls.size()!=grid->selectionModel()->selectedIndexes().size()){showOperationError("One or more filenames cannot be represented safely");return;}if(!urls.isEmpty()){
+    const QPointer<Window> owner(this);grid->exportUrls(urls,false);
+    // A local QDrag can consume its own terminal native event; the
+    // owned gesture's return is also an exact end of destination feedback.
+    if(owner)owner->clearDestinationDropFeedback();
+   }
    return;
   }
   if(path.startsWith("mtp:/")){startMtpDrag();return;}
@@ -3448,6 +3453,8 @@ protected:
   return batch(moving?"move":"copy",dest,files,false,true)?accept():reject();
  }
  void clearDestinationDropFeedback(){
+  if(grid)grid->setDestinationDropPane(false);
+  if(list)static_cast<SelectionBandTree*>(list)->setDestinationDropPane(false);
   if(gridDelegate)gridDelegate->setDropTarget({});
   if(sidebarDelegate)sidebarDelegate->setDropTarget({});
   if(tabs)static_cast<CompactTabs*>(tabs)->setDropTarget(-1);
@@ -3481,6 +3488,7 @@ protected:
   if(!destinationDragEvent(type))return false;
   auto*e=static_cast<QDropEvent*>(event);const bool commit=type==QEvent::Drop;
   const bool filePane=grid&&target==grid->viewport(),sidePane=side&&target==side->viewport(),tabPane=tabs&&target==tabs;
+  const bool trashPane=list&&target==list->viewport()&&view==list&&path==trashPath;
   QString dest;QModelIndex folder,sideTarget;int tabTarget=-1;
   if(filePane&&view==grid&&(path.startsWith('/')||path.startsWith("mtp:/"))){
    const auto i=grid->indexAt(point);dest=path;
@@ -3489,7 +3497,7 @@ protected:
     dest=model.safe(i.row())?(path.startsWith("mtp:/")?mtpChildFolder(i.row()):QDir(path).filePath(model.file(i.row()))):QString();
     if(!dest.isEmpty())folder=i;
    }
-  }else if(list&&target==list->viewport()&&view==list&&path==trashPath){
+  }else if(trashPane){
    dest=trashPath;
   }else if(sidePane){
    sideTarget=side->indexAt(point);if(sideTarget.isValid())dest=sideTarget.data(Qt::UserRole).toString();
@@ -3500,6 +3508,12 @@ protected:
   const bool accepted=admitDestinationDrop(e,dest,commit);
   // Clear the previous region on every target transition, including
   // invalid gaps. Delegates only repaint when the highlight actually changes.
+  const bool highlight=accepted&&!commit;
+  // A blank/non-folder row means the current directory, not no target.
+  // Trash's open viewport is also a whole-pane destination. Keep this
+  // independent of native rubber-band selection and the existing row tint.
+  if(grid)grid->setDestinationDropPane(highlight&&filePane&&!folder.isValid());
+  if(list)static_cast<SelectionBandTree*>(list)->setDestinationDropPane(highlight&&trashPane);
   if(gridDelegate)gridDelegate->setDropTarget(accepted&&!commit&&filePane?folder:QModelIndex());
   if(sidebarDelegate)sidebarDelegate->setDropTarget(accepted&&!commit&&sidePane?sideTarget:QModelIndex());
   if(tabs)static_cast<CompactTabs*>(tabs)->setDropTarget(accepted&&!commit&&tabPane?tabTarget:-1);
@@ -3709,7 +3723,17 @@ public:
   const auto plan=QJsonDocument::fromJson(qgetenv("MYFM_PRIVATE_DND_PLAN")).object();
   const auto ready=plan["ready"].toString(),kind=plan["kind"].toString(),destination=plan["destination"].toString(),label=plan["label"].toString();
   const auto names=plan["names"].toArray();const auto initial=QCoreApplication::arguments().value(1);
-  const auto tag=plan["tag"].toString();
+  const auto tag=plan["tag"].toString(),dropProof=plan["dropProof"].toString();
+  if(!dropProof.isEmpty()){
+   const auto fixture=QDir(qEnvironmentVariable("MYFM_PRIVATE_DND_ROOT")).canonicalPath();
+   const QFileInfo proof(dropProof);
+   if(fixture.isEmpty()||kind!="blank"||!proof.isAbsolute()||
+      !QDir(proof.absolutePath()).canonicalPath().startsWith(fixture+"/")){qApp->exit(93);return;}
+   for(const auto&phase:QStringList{"baseline","active","clear"})for(const auto&suffix:QStringList{".request",".json"}){
+    const QFileInfo f(dropProof+"."+phase+suffix);
+    if(f.exists()||f.isSymLink()){qApp->exit(93);return;}
+   }
+  }
   const auto taskReceipt=plan["taskReceipt"].toString(),clipboardReady=plan["clipboardReady"].toString();
   const auto ordinaryClipboard=plan["ordinaryClipboard"].toString(),ordinaryProof=plan["ordinaryClipboardProof"].toString();
   const bool clipboardRevokeTest=plan["clipboardRevokeTest"].toBool();
@@ -3851,6 +3875,24 @@ public:
     for(int i=0;i<tabStates.size();++i){if(i==activeTab||tabStates[i].path!=destination)continue;const auto rect=tabs->tabRect(i);if(!rect.isValid())return;target=tabs->mapTo(this,rect.center());hasTarget=true;break;}
    }
    if((!names.isEmpty()&&!hasSource)||(kind!="source"&&!hasTarget))return;
+   if(!dropProof.isEmpty()&&view==grid&&hasTarget){
+    // Opt-in, on-request pixel observation only. The fixture never sets
+    // hover state or synthesizes an event. Sample the actual square
+    // viewport paint after the real native gesture reaches/clears it.
+    const auto local=grid->viewport()->mapFrom(this,target);
+    if(grid->indexAt(local).isValid()){qApp->exit(93);return;}
+    for(const auto&phase:QStringList{"baseline","active","clear"}){
+     const QFileInfo request(dropProof+"."+phase+".request");
+     const auto output=dropProof+"."+phase+".json";
+     if(!request.exists()||QFileInfo::exists(output)||grid->destinationDropPane()!=(phase=="active"))continue;
+     if(!request.isFile()||request.isSymLink()||QFileInfo(output).isSymLink()){qApp->exit(93);return;}
+     const auto image=grid->viewport()->grab(QRect(local,QSize(1,1))).toImage();
+     if(image.isNull()){qApp->exit(93);return;}
+     const auto c=image.pixelColor(0,0),accent=grid->palette().color(QPalette::Highlight);
+     const auto data=QJsonDocument(QJsonObject{{"point",QJsonArray{local.x(),local.y()}},{"pixel",c.name()},{"accent",accent.name()}}).toJson(QJsonDocument::Compact);
+     QFile proof(output);if(!proof.open(QIODevice::WriteOnly|QIODevice::NewOnly)||proof.write(data)!=data.size()){qApp->exit(93);return;}
+    }
+   }
    QJsonObject result{{"width",width()},{"height",height()},{"title",tag},{"source",hasSource?QJsonArray{source.x(),source.y()}:QJsonArray{}},{"target",hasTarget?QJsonArray{target.x(),target.y()}:QJsonArray{}},{"transit",hasTransit?QJsonArray{transit.x(),transit.y()}:QJsonArray{}}};
    const auto data=QJsonDocument(result).toJson(QJsonDocument::Compact);
    QFile before(ready);if(before.open(QIODevice::ReadOnly)&&before.readAll()==data)return;
