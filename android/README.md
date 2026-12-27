@@ -10,12 +10,14 @@ Android 9 or later, ARM64. The Android and desktop apps share the Rust scanner i
 | Drag up during a swipe | Skip another pane every 56 dp |
 | Tap the path | Change location or access mode |
 | Tap search | Replace the header with a filter. Close to clear it. |
-| Tap ⋮ | Create, scan, sort, paste or replay **How to use** |
+| Tap ⋮ | Open Settings, create, scan, sort, paste or replay **How to use** |
 | Hold a file | File actions |
 
-Home shows the saved panes in one horizontal strip. Tap a preview to open it. Tap the storage gauge for the full size view. Select Folders or Apps to change the ranking. Swipe up on a pane to close it. Folder sizes reflect the files MyFM can read.
+Home shows the saved panes in one horizontal strip. Tap a preview to open it. Tap the storage gauge for the full size view. Tap Apps to see installed packages ranked by size. Swipe up on a pane to close it. Folder sizes reflect the files MyFM can read.
 
 First launch offers file and usage access separately before showing gesture hints over the live interface. Replay the hints from ⋮ → How to use.
+
+Choose **⋮ → Settings** from Home or a folder to control hidden files, thumbnails, Android permissions and connected apps. Enable Shizuku or root there for the current session. Tap the folder path and choose the connected file system under Locations. Turning access off locks its panes without changing the saved path or revoking system grants.
 
 Each pane saves its location, sort order, filter and first visible row. Elevated panes require reconnection after restart. The system grants file access, usage access and package installation separately. Shizuku and root support browsing and reading. Elevated previews use up to 256 MiB of private cache.
 
@@ -48,15 +50,15 @@ Run `./gradlew :app:connectedDebugAndroidTest` on an unlocked ARM64 test phone. 
 
 ## Linked devices
 
-1. Link both devices in Centeral. Use **Home → ⋮ → Devices → Share folders** to open MySync and approve a folder. Moves require permission to delete at the source and write at the destination.
-2. Choose **Mount device** and select a device in Android’s MySync picker. Previously mounted devices appear under the folder path and in Devices. **Unmount** releases the Android grant. It does not revoke a share on the host.
+1. Link both devices in Centeral. Use **Home → Locations → Share folders** to open MySync and approve a folder. Moves require permission to delete at the source and write at the destination.
+2. Choose **Mount device** and select a device in Android’s MySync picker. Mounted devices appear on Home under Locations and in the path menu. **Unmount** releases the Android grant. It does not revoke a share on the host.
 3. Long-press an item, choose **Copy** or **Move**, switch panes, and select **Paste**. Android streams in 256 KiB blocks, checks the destination against the source digest, then rechecks each source before deleting it. Keep the app running until the operation finishes. After an interruption, check both sides before retrying.
 
 MySync needs Android 14+, a matching Centeral signature and variant, and device tree grant support. MySync 7b85f6f needs the companion device grants patch. Older providers can use **Copy from device** and **Send to device** for individual files. Centeral retains account identity and enforces the host’s share permissions. MyFM never uses root or Shizuku to access a provider.
 
 ## Control MCP on Android
 
-The build script checks out the Control Android provider SDK at dfe3dec. Access to SmallThingz/control is required for a fresh checkout. Enable MyFM in Control and approve the displayed scope. Review and revoke clients in **Devices → Connected apps**.
+The build script checks out the Control Android provider SDK at dfe3dec. Access to SmallThingz/control is required for a fresh checkout. Enable MyFM in Control and approve the displayed scope. Review and revoke clients in **Settings → Connected apps**.
 
 | Tool | Arguments |
 | --- | --- |

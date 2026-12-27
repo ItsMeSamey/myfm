@@ -93,23 +93,27 @@ class FileService : Binder() {
     }
 }
 
-class Access(private val activity: Activity) {
+class Access(private val activity: Activity, private val lostShizuku: () -> Unit) {
     private val args = Shizuku.UserServiceArgs(ComponentName(activity, FileService::class.java))
         .processNameSuffix("files").daemon(false)
     @Volatile private var service: IBinder? = null
-    private var pending: (() -> Unit)? = null
+    private var pending: ((Boolean) -> Unit)? = null
     private var requestId = 0
     private var bound = false
     private var closed = false
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-            if (closed) return
+            if (closed || !bound) return
             service = binder
             finishRequest()
         }
         override fun onServiceDisconnected(name: ComponentName) {
             service = null
-            if (!closed) fail("Shizuku disconnected")
+            if (!closed && bound) {
+                bound = false
+                fail("Shizuku disconnected")
+                lostShizuku()
+            }
         }
     }
     private val listener = Shizuku.OnRequestPermissionResultListener { code, grant ->
@@ -123,27 +127,30 @@ class Access(private val activity: Activity) {
     private fun finishRequest() {
         val ready = pending
         pending = null
-        ready?.invoke()
+        ready?.invoke(true)
     }
 
     private fun fail(message: String) {
+        val callback = pending
         pending = null
+        callback?.invoke(false)
         Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
     }
 
     private fun bind() {
         try {
-            Shizuku.bindUserService(args, connection)
             bound = true
+            Shizuku.bindUserService(args, connection)
         } catch (e: Exception) {
+            bound = false
             fail(e.message ?: "Cannot connect to Shizuku")
         }
     }
 
-    fun request(mode: Mode, ready: () -> Unit) {
+    fun request(mode: Mode, ready: (Boolean) -> Unit) {
         pending = null
         val id = ++requestId
-        if (mode == Mode.Local) return ready()
+        if (mode == Mode.Local) return ready(true)
         if (mode == Mode.Root) {
             thread(name = "root-request") {
                 val granted = runCatching {
@@ -157,7 +164,8 @@ class Access(private val activity: Activity) {
                 }.getOrDefault(false)
                 activity.runOnUiThread {
                     if (!closed && id == requestId) {
-                        if (granted) ready() else fail("Root access unavailable or denied")
+                        ready(granted)
+                        if (!granted) fail("Root access unavailable or denied")
                     }
                 }
             }
@@ -176,12 +184,19 @@ class Access(private val activity: Activity) {
         }
     }
 
+    fun disconnect(mode: Mode) {
+        if (mode != Mode.Shizuku) return
+        val unbind = bound
+        bound = false
+        service = null
+        if (unbind) runCatching { Shizuku.unbindUserService(args, connection, true) }
+    }
+
     fun close() {
         closed = true
         pending = null
         Shizuku.removeRequestPermissionResultListener(listener)
-        if (bound) runCatching { Shizuku.unbindUserService(args, connection, true) }
-        service = null
+        disconnect(Mode.Shizuku)
     }
 
     private fun shizuku(op: Int, file: File): InputStream {
