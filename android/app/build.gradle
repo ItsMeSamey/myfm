@@ -1,0 +1,54 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+android {
+    namespace 'dev.myfm'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'dev.myfm'
+        minSdk 28
+        targetSdk 35
+        versionCode 1
+        versionName '0.1.0'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'rules.pro'
+        }
+    }
+}
+dependencies {
+    implementation 'androidx.activity:activity-ktx:1.10.1'
+    implementation 'androidx.recyclerview:recyclerview:1.4.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2'
+    implementation 'me.zhanghai.android.libarchive:library:1.1.6'
+    implementation 'dev.rikka.shizuku:api:13.1.5'
+    implementation 'dev.rikka.shizuku:provider:13.1.5'
+    testImplementation 'org.robolectric:robolectric:4.15.1'
+    testImplementation 'junit:junit:4.13.2'
+}
+
+android.ndkVersion '27.2.12479018'
+android.sourceSets.main.jniLibs.srcDir('build/rust')
+def rust = tasks.register('rust', Exec) {
+    inputs.files(fileTree('../native/src'), fileTree('../../usage-core/src'),
+        '../native/Cargo.toml', '../native/Cargo.lock', '../native/build.sh', '../../usage-core/Cargo.toml')
+    outputs.file('build/rust/arm64-v8a/libmyfm_android.so')
+    commandLine 'sh', '../native/build.sh', new File(android.sdkDirectory, "ndk/${android.ndkVersion}")
+}
+preBuild.dependsOn rust
+android.testOptions.unitTests {
+    includeAndroidResources = true
+    all {
+        systemProperty "robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2"
+    }
+}

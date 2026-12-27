@@ -26,11 +26,11 @@ fn retry<T>(mut operation: impl FnMut() -> rustix::io::Result<T>) -> io::Result<
 fn search_flags() -> OFlags {
     // Retain ancestors without reading where the platform allows it. macOS
     // O_EVTONLY may still require read permission, like original LDU.
-    #[cfg(target_os = "freebsd")]
+    #[cfg(any(target_os = "freebsd", target_os = "android"))]
     let access = OFlags::PATH;
     #[cfg(target_os = "macos")]
     let access = OFlags::from_bits_retain(libc::O_EVTONLY as _);
-    #[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
+    #[cfg(not(any(target_os = "freebsd", target_os = "android", target_os = "macos")))]
     let access = OFlags::RDONLY;
     access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }

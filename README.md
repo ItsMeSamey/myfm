@@ -1,5 +1,7 @@
 # myfm
 
+[MyFM for Android](android/) uses Kotlin, Android Views and the same Rust disk usage engine.
+
 A Linux file manager with a Rust filesystem/search/transfer backend and a compact Qt 6 Widgets interface.
 
 Features include asynchronous directory loading, MIME-aware Breeze icons, thumbnails, tabs, Places and devices, inline renaming, Trash, identity-checked undo, recursive disk usage, and on-demand cancellable Skim fuzzy/glob search (no resident or on-disk index). File transfers retain coreutils' metadata, sparse-file and no-overwrite support.
