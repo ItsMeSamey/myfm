@@ -1,0 +1,19 @@
+apply plugin: 'com.android.library'
+android {
+    namespace = 'app.smallthingz.mcp.provider'
+    compileSdk = 37
+    defaultConfig { minSdk = 28 }
+    buildFeatures { aidl = true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    def sdk = rootProject.file("control-sdk/android/android-mcp-provider/src/main")
+    if (!sdk.isDirectory()) throw new GradleException("Run android/sync-control.sh to fetch the pinned Control SDK")
+    sourceSets.main {
+        manifest.srcFile new File(sdk,"AndroidManifest.xml")
+        java.srcDir new File(sdk,"java")
+        res.srcDir new File(sdk,"res")
+        aidl.srcDir new File(sdk,"aidl")
+    }
+}

@@ -10,3 +10,12 @@ PKGCONFIG += gio-2.0 gio-unix-2.0
 LIBS += $$PWD/target/release/libmyfm_ui.a -ldl -lpthread -lm
 PRE_TARGETDEPS += $$PWD/target/release/libmyfm_ui.a
 QMAKE_LFLAGS += -Wl,--gc-sections
+
+# Leave the verified upstream source cache immutable.
+UI_MAIN = "$$UI_ROOT/native/applications/myfm/main.cpp"
+UI_HOOK = "$$PWD/scripts/mysync_ui.py"
+UI_LOCAL = "$$OUT_PWD/myfm-main.cpp"
+!system(python3 $$shell_quote($$UI_HOOK) $$shell_quote($$UI_MAIN) $$shell_quote($$UI_LOCAL)): error(Cannot integrate MySync)
+QMAKE_INTERNAL_INCLUDED_FILES += $$UI_HOOK $$UI_MAIN
+SOURCES -= $$UI_MAIN
+SOURCES += $$UI_LOCAL "$$PWD/ui/mysync.cpp" "$$PWD/ui/desktop_cli.cpp"

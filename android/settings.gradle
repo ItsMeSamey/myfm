@@ -3,3 +3,4 @@ dependencyResolutionManagement { repositories { google(); mavenCentral() } }
 rootProject.name = 'MyFM'
 include ':app'
 include ':native-ui'
+include ':control'

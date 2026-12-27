@@ -235,7 +235,8 @@ internal class StorageOverview(
         addView(LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
             addView(android.widget.ImageView(context).apply {
-                setImageDrawable(item.icon ?: MaterialRoundedIconDrawable(if (item.folder == null) Icon.Devices else Icon.Folder,density,colors.primary))
+                setImageDrawable(item.icon ?: item.folder?.let { fileGlyph(context,colors,it,true) }
+                    ?: MaterialRoundedIconDrawable(Icon.Devices,density,colors.primary))
             },LayoutParams(dp(20),dp(20)).apply { marginEnd = dp(10) })
             addView(ui.text(item.name,role=NativeTypographyRole.TITLE_SMALL).apply {
                 setSingleLine()

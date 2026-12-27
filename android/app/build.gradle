@@ -27,6 +27,7 @@ android {
     }
 }
 dependencies {
+    implementation project(":control")
     implementation project(":native-ui")
     implementation 'me.zhanghai.android.libarchive:library:1.1.6'
     implementation 'dev.rikka.shizuku:api:13.1.5'

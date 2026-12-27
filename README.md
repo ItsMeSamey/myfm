@@ -34,6 +34,26 @@ MyFM frontend source. No checked-in duplicate or fallback UI is kept.
 
 `target/release/myfm-core` is the Rust worker used by the Qt executable.
 
+## MySync and the Linux CLI
+
+Select **Devices → MySync** to mount linked Centeral devices at `~/MySync`. Right-click **MySync** to unmount or manage grants. Right-click a local folder and choose **Share with MySync**. Select **Read only** or **Read and write**. Write access includes deletion. Starting the service also activates existing grants for that account.
+
+Install FUSE 3, the Centeral provider with `/usr/bin/centeral-passwords` and `/usr/bin/centeral-folders`, and MySync's Linux desktop package. Check for the folder helper separately on older Centeral releases. MyFM uses the installed MySync drive, share approval helper and user service. These remain separate programs. The mount directory must be empty, owned by you and free of symlinks.
+
+```sh
+myfm mount
+myfm list mysync:/
+myfm list "mysync:/Phone/Photos"
+myfm copy "mysync:/Phone/Photos/example.jpg" ~/Pictures
+myfm move ./report.pdf "mysync:/Laptop/Documents"
+myfm open ~/Downloads
+myfm unmount
+```
+
+Use the actual names returned by `list` (a JSON array). Copy and move take one or more sources and an existing destination directory. A MySync path mounts the drive on demand. The remote device controls write access. A failed transfer can leave partial files.
+
+Commands go to the running MyFM window under the same Linux user and runtime directory. When no window is open, file operations run without a display and `open` launches MyFM. The Linux CLI does not start an MCP server.
+
 ## Standalone disk usage (`ldu`)
 
 The same incremental, RAM-only Rust scanner powers MyFM's disk-usage tabs and the standalone terminal tool. Build it without Qt using `cargo build --locked --release -p ldu-tui --bin ldu`, or use the independent [Arch package recipe](packaging/aur/ldu/README.md). The current TUI package targets Linux.

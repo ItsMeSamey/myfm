@@ -26,6 +26,10 @@ import android.content.Intent
 import android.net.Uri
 import android.os.*
 import android.provider.Settings
+import android.provider.DocumentsContract as Docs
+import android.provider.DocumentsContract.Document as Doc
+import androidx.activity.result.contract.ActivityResultContracts
+import app.smallthingz.mcp.provider.McpProviderService
 import android.text.*
 import android.text.format.Formatter
 import android.view.*
@@ -51,9 +55,9 @@ object Scanner {
 }
 
 private data class Pane(var dir: File, var mode: Mode = Mode.Local, var apps: Boolean = false,
-                        var query: String = "", var scroll: Int = 0, var sort: Int = 0, var offset: Int = 0, var analysis: Boolean = false)
+                        var query: String = "", var scroll: Int = 0, var sort: Int = 0, var offset: Int = 0, var analysis: Boolean = false, val mount: Mount? = null)
 private data class Row(val name: String, val info: String, val bytes: Long, val icon: Icon,
-                       val entry: Entry? = null, val app: AppUsage? = null)
+                       val entry: Entry? = null, val app: AppUsage? = null, val remote: RemoteEntry? = null)
 private typealias Action = Triple<Icon,String,()->Unit>
 
 class MainActivity : ComponentActivity() {
@@ -97,6 +101,7 @@ class MainActivity : ComponentActivity() {
         val header = line()
         val searchHeader = line()
         var rows = emptyList<Row>()
+        var canCreate = false
         var load: Job? = null
         var cancel = AtomicBoolean()
         fun close() {
@@ -171,7 +176,11 @@ class MainActivity : ComponentActivity() {
             bindAction(density,48f,muted,click)
         },side,side)
     }
-    private var clipboard: Pair<File,Boolean>? = null
+    private data class Clip(val source: Any, val name: String, val move: Boolean)
+    private var clipboard: Clip? = null
+    private val remote by lazy { RemoteFiles(contentResolver) }
+    private val mounts by lazy { Mounts(this) }
+    private val thumbnails by lazy { Thumbnails(this,lifecycleScope) }
     private var hidden = false
     private var waiting = false
     private var writing = false
@@ -203,8 +212,9 @@ class MainActivity : ComponentActivity() {
     private fun LinearLayout.fill(v: View) = addView(v, LinearLayout.LayoutParams(
         if (orientation == LinearLayout.HORIZONTAL) 0 else -1,
         if (orientation == LinearLayout.HORIZONTAL) -1 else 0, 1f))
-    private fun Pane.name() = if (apps) "Apps" else if (analysis && dir == home) "Disk usage" else if (dir == home) "Internal storage" else dir.name.ifEmpty { "/" }
+    private fun Pane.name() = mount?.current?.name ?: if (apps) "Apps" else if (analysis && dir == home) "Disk usage" else if (dir == home) "Internal storage" else dir.name.ifEmpty { "/" }
     private fun Pane.path() = when {
+        mount != null -> mount.path.dropLast(1).joinToString(" / ") { it.name }.ifEmpty { "Devices" }
         apps -> ""
         mode != Mode.Local -> "$mode  ·  $dir"
         dir == home -> home.path
@@ -214,6 +224,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        sending = savedInstanceState?.getString("sending")?.let(::File)
         WindowInsetsControllerCompat(window,window.decorView).apply {
             isAppearanceLightStatusBars = !isDark()
             isAppearanceLightNavigationBars = !isDark()
@@ -224,7 +235,7 @@ class MainActivity : ComponentActivity() {
         repeat(saved.length()) {
             val p = saved.getJSONObject(it)
             panes += Pane(File(p.getString("dir")),Mode.valueOf(p.getString("mode")),
-                p.getBoolean("apps"),p.getString("q"),p.getInt("scroll"),p.optInt("sort"),p.optInt("offset"),p.optBoolean("analysis"))
+                p.getBoolean("apps"),p.getString("q"),p.getInt("scroll"),p.optInt("sort"),p.optInt("offset"),p.optBoolean("analysis"),Mount.decode(p.optJSONArray("mount")))
         }
         if (panes.isEmpty()) panes.addAll(listOf(Pane(home),Pane(File(home,"Download"))))
         index = prefs.getInt("index",0).coerceIn(panes.indices)
@@ -275,6 +286,7 @@ class MainActivity : ComponentActivity() {
     private val resumed get() = lifecycle.currentState == Lifecycle.State.RESUMED
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean("home",deck.expanded)
+        outState.putString("sending",sending?.path)
         outState.putBoolean("fromBrowser",fromBrowser)
         help?.let { outState.putInt("guide",it.page) }
         super.onSaveInstanceState(outState)
@@ -350,7 +362,7 @@ class MainActivity : ComponentActivity() {
     private fun save() {
         val state = JSONArray()
         for (p in panes) state.put(JSONObject().put("dir",p.dir.path).put("mode",p.mode.name)
-            .put("apps",p.apps).put("q",p.query).put("scroll",p.scroll).put("sort",p.sort).put("offset",p.offset).put("analysis",p.analysis))
+            .put("apps",p.apps).put("q",p.query).put("scroll",p.scroll).put("sort",p.sort).put("offset",p.offset).put("analysis",p.analysis).put("mount",p.mount?.encode()))
         prefs.edit().putString("panes",state.toString()).putInt("index",index).putBoolean("hidden",hidden).apply()
     }
     override fun onPause() { remember(); save(); super.onPause() }
@@ -380,6 +392,7 @@ class MainActivity : ComponentActivity() {
     private fun up() {
         val p = current
         when {
+            p.mount != null -> p.mount.parent()?.let { browse(it) } ?: deck.show(true)
             p.apps -> navigate(p.dir,p.mode)
             p.dir == home && p.mode == Mode.Local -> { deck.show(true); fromBrowser = false }
             p.dir.parentFile != null -> navigate(p.dir.parentFile!!)
@@ -452,6 +465,7 @@ class MainActivity : ComponentActivity() {
         header.isVisible = p.query.isEmpty()
         searchHeader.isVisible = !header.isVisible
         rows = emptyList()
+        canCreate = false
         adapter.submit(emptyList())
         list.isEnabled = false
         empty.isVisible = false
@@ -460,16 +474,23 @@ class MainActivity : ComponentActivity() {
             return permission("Allow usage access") { settings(Settings.ACTION_USAGE_ACCESS_SETTINGS) }
         if (!p.apps && p.mode !in connected)
             return permission("Connect to ${p.mode}") { access.request(p.mode) { connected.add(p.mode); reloadAll() } }
-        if (!p.apps && p.mode == Mode.Local && !filesAllowed())
+        if (p.mount == null && !p.apps && p.mode == Mode.Local && !filesAllowed())
             return permission("Allow file access",::requestFiles)
         progress.visibility = View.VISIBLE
         load = lifecycleScope.launch {
             try {
-                rows = withContext(reads) { readRows(p,scan || p.analysis,token) }
+                val (entries, writable) = withContext(reads) {
+                    val allow = p.mount == null || (contentResolver.persistedUriPermissions.any {
+                        it.uri == p.mount.tree && it.isWritePermission
+                    } && remote.stat(p.mount.current.uri).flags and Doc.FLAG_DIR_SUPPORTS_CREATE != 0)
+                    readRows(p,scan || p.analysis,token) to allow
+                }
+                rows = entries
+                canCreate = writable
                 list.isEnabled = true
                 search.isEnabled = true
                 filter(this@loadPane,p)
-                if (p === current && !deck.expanded) entryMotion.transitionTo(p.dir to p.apps)
+                if (p === current && !deck.expanded) entryMotion.transitionTo(p.mount?.current?.uri ?: (p.dir to p.apps))
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { permission(e.message ?: "Retry") { reload() } }
             finally { if (cancel === token) progress.visibility = View.INVISIBLE }
@@ -477,6 +498,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private suspend fun readRows(p: Pane, scan: Boolean, token: AtomicBoolean): List<Row> {
+        p.mount?.let { mount ->
+            val entries = remote.list(mount.current.uri).filter { hidden || !it.name.startsWith('.') }
+            val ordered = if (p.sort == 1) entries.sortedByDescending { it.size } else
+                entries.sortedWith(compareBy<RemoteEntry> { !it.directory }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+            return ordered.map {
+                Row(it.name,"",it.size,if (it.directory) Icon.Folder else Icon.FormatListBulleted,remote=it)
+            }
+        }
         return if (p.apps) AppSizes.scan(this@MainActivity).map {
             Row(it.name,"${size(it.bytes-it.data-it.cache)} app · ${size(it.data)} data · ${size(it.cache)} cache",it.bytes,Icon.Devices,app=it)
         } else {
@@ -519,6 +548,7 @@ class MainActivity : ComponentActivity() {
         val q = p.query
         val data = matching(rows,q)
         val chart = p.analysis || p.apps
+        adapter.direct = p.mode == Mode.Local
         adapter.submit(data,chart)
         if (chart) {
             subtitle.isVisible = true
@@ -533,6 +563,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun Row.drawable() = entry?.let { fileGlyph(this@MainActivity,colors,it.file,it.directory) }
+        ?: remote?.let { fileGlyph(this@MainActivity,colors,File(it.name),it.directory) }
         ?: glyph(icon,colors.primary)
 
     private inner class Cell(val group: LinearLayout) : RecyclerView.ViewHolder(group) {
@@ -561,11 +592,13 @@ class MainActivity : ComponentActivity() {
     private inner class Rows : RecyclerView.Adapter<Cell>() {
         private var data = listOf<Row>()
         private var maximum = 0L
+        var direct = false
         fun submit(items: List<Row>, chart: Boolean = false) {
             maximum = if (chart) (items.maxOfOrNull { it.bytes } ?: 0L).coerceAtLeast(1) else 0L
             data = items
             notifyDataSetChanged()
         }
+        override fun onViewRecycled(holder: Cell) { thumbnails.clear(holder.image) }
         override fun getItemCount() = data.size
         override fun onCreateViewHolder(parent: ViewGroup, type: Int) = Cell(line())
         override fun onBindViewHolder(holder: Cell, i: Int) = with(holder) {
@@ -573,14 +606,17 @@ class MainActivity : ComponentActivity() {
             name.text = r.name
             bar.isVisible = maximum > 0
             if (maximum > 0) bar.share = r.bytes.coerceAtLeast(0).toFloat()/maximum
-            info.isVisible = maximum == 0L || r.app != null
+            info.isVisible = r.remote == null && (maximum == 0L || r.app != null)
             info.text = r.info
             bytes.text = if (r.bytes < 0) "" else size(r.bytes)
             image.setImageDrawable(r.drawable())
+            thumbnails.bind(image,r.entry.takeIf { direct },r.app,r.remote)
             group.tap {
                 if (!list.isEnabled) return@tap
                 val e = r.entry
                 when {
+                    r.remote != null -> if (r.remote.directory) browse(requireNotNull(current.mount).enter(r.remote))
+                        else openDocument(r.remote)
                     r.app != null -> settings(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,r.app.id)
                     e == null -> Unit
                     e.directory -> navigate(e.file)
@@ -588,7 +624,13 @@ class MainActivity : ComponentActivity() {
                     else -> open(e.file)
                 }
             }
-            group.setOnLongClickListener { if (list.isEnabled) r.entry?.let { actions(it,group) }; true }
+            group.setOnLongClickListener {
+                if (list.isEnabled) {
+                    r.entry?.let { actions(it,group) }
+                    r.remote?.let { documentActions(it,group) }
+                }
+                true
+            }
         }
     }
 
@@ -610,18 +652,18 @@ class MainActivity : ComponentActivity() {
     private fun tools() {
         val items = mutableListOf<Action>()
         if (!current.apps && current.mode == Mode.Local) {
-            clipboard?.let { (file,move) ->
-                items += Action(Icon.ContentCopy,"Paste ${file.name}") {
-                    val parent = current.dir
-                    write({ FileOps.paste(file,parent,move) }) { clipboard = null }
+            val mount = current.mount
+            if (mount == null || browser.canCreate) clipboard?.let { clip ->
+                items += Action(if (clip.move) Icon.ContentCut else Icon.ContentCopy,"Paste ${clip.name}") {
+                    paste(clip,mount?.current?.uri ?: current.dir)
                 }
             }
-            items += Action(Icon.Add,"New") { create() }
-            items += Action(Icon.GraphicEq,if (current.analysis) "File view" else "Scan sizes") { scan() }
+            if (mount == null || browser.canCreate) items += Action(Icon.Add,"New") { create() }
+            if (mount == null) items += Action(Icon.GraphicEq,if (current.analysis) "File view" else "Scan sizes") { scan() }
         }
         if (!current.apps) {
             items += Action(Icon.FormatListBulleted,"Sort") {
-                choose(listOf("Name","Size","Modified").mapIndexed { n,s ->
+                choose(listOf("Name","Size","Modified").take(if (current.mount == null) 3 else 2).mapIndexed { n,s ->
                     Action(if (n == current.sort) Icon.Check else Icon.RadioButtonUnchecked,s) {
                         current.analysis = false
                         current.sort = n
@@ -633,8 +675,11 @@ class MainActivity : ComponentActivity() {
                 toggleHidden()
             }
         }
+        current.mount?.let { mount ->
+            items += Action(Icon.Close,"Unmount ${mount.path.first().name}") { unmount(mount) }
+        }
         items += Action(Icon.Folder,"Locations") { locations() }
-        items += Action(Icon.RestartAlt,"Refresh") { remember(); reload() }
+        items += Action(Icon.RestartAlt,"Refresh") { thumbnails.invalidate(); remember(); reload() }
         items += Action(Icon.Info,"How to use") { guide() }
         choose(items)
     }
@@ -650,6 +695,8 @@ class MainActivity : ComponentActivity() {
             Action(Icon.Save,"Downloads") { navigate(File(home,"Download"),Mode.Local) },
             Action(Icon.Devices,"App sizes") { navigate(current.dir,current.mode,true) }
         )
+        for (mount in mounts.all()) options += Action(Icon.Devices,mount.current.name) { browse(mount) }
+        options += Action(Icon.Devices,"Devices") { devices(anchor) }
         for (mode in listOf(Mode.Shizuku,Mode.Root)) options += Action(Icon.GppMaybe,mode.name) {
             access.request(mode) { connected.add(mode); navigate(File("/"),mode) }
         }
@@ -736,7 +783,8 @@ class MainActivity : ComponentActivity() {
                 Action(Icon.ContentCopy,"Duplicate pane") { addPane(current.copy()) },
                 Action(Icon.Folder,"Locations") { locations(anchor) },
                 Action(Icon.Devices,"App sizes") { openApps() },
-                Action(Icon.Info,"How to use") { guide() }
+                Action(Icon.Info,"How to use") { guide() },
+                Action(Icon.Devices,"Devices") { devices(anchor) }
             ),anchor)
         }
         column.addView(heading,-1,ReverbLibraryLayout.headerHeightPx(density))
@@ -846,12 +894,150 @@ class MainActivity : ComponentActivity() {
     private fun create() {
         if (current.mode != Mode.Local || current.apps) return addPane(Pane(home))
         val parent = current.dir
+        val target = current.mount?.current?.uri
         choose(listOf(
-            Action(Icon.Folder,"Folder") { ask("Folder") { write { FileOps.create(parent,it,true) } } },
-            Action(Icon.Edit,"File") { ask("File") { write { FileOps.create(parent,it,false) } } },
+            Action(Icon.Folder,"Folder") { ask("Folder") { write { if (target != null) remote.create(target,it,true) else FileOps.create(parent,it,true) } } },
+            Action(Icon.Edit,"File") { ask("File") { write { if (target != null) remote.create(target,it,false) else FileOps.create(parent,it,false) } } },
             Action(Icon.Add,"Pane") { addPane(Pane(home)) }
         ))
     }
+    private fun browse(mount: Mount) {
+        if (deck.expanded) {
+            val existing = panes.indexOfFirst { it.mount == mount }
+            if (existing < 0) addPane(Pane(home,mount=mount)) else switch(existing)
+        } else {
+            panes[index] = Pane(home,mount=mount)
+            reload()
+        }
+    }
+
+    private fun paste(clip: Clip, target: Any) {
+        write({
+            if (clip.source is File && target is File) FileOps.paste(clip.source,target,clip.move)
+            else remote.paste(clip.source,target,clip.move)
+        }) { if (clipboard === clip) clipboard = null }
+    }
+
+    private fun unmount(mount: Mount) {
+        if (writing) return toast("Transfer in progress")
+        try { mounts.forget(mount.tree) } catch (_: SecurityException) { /* Already revoked. */ }
+        for (i in panes.indices) if (panes[i].mount?.tree == mount.tree) panes[i] = Pane(home)
+        if (clipboard?.source is Uri) clipboard = null
+        thumbnails.invalidate()
+        reloadAll()
+    }
+
+    private val syncPackage = "dev.itsmesamey.mysync"
+    private fun picker(action: String) = Intent(action).apply {
+        putExtra(Docs.EXTRA_INITIAL_URI,Docs.buildRootUri("$syncPackage.documents","devices"))
+        if (action != Intent.ACTION_OPEN_DOCUMENT_TREE) addCategory(Intent.CATEGORY_OPENABLE)
+    }
+
+    private val pickMount = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val intent = result.data
+        val tree = intent?.data
+        if (result.resultCode == RESULT_OK && tree != null && Docs.isTreeUri(tree)) lifecycleScope.launch {
+            try {
+                val entry = withContext(Dispatchers.IO) { remote.stat(remote.root(tree)) }
+                require(entry.directory)
+                val flags = intent.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                contentResolver.takePersistableUriPermission(tree,flags)
+                mounts.add(tree,entry.name)
+                browse(Mount(tree,listOf(Location(entry.uri,entry.name))))
+            } catch (e: Exception) { if (e !is CancellationException) toast("Cannot mount folder") }
+        }
+    }
+
+    private val pickFile = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val file = result.data?.data
+        if (result.resultCode == RESULT_OK && file != null) lifecycleScope.launch {
+            try {
+                val doc = withContext(Dispatchers.IO) { remote.stat(file) }
+                clipboard = Clip(file,doc.name,false)
+                toast("Copied to clipboard")
+            } catch (e: Exception) { if (e !is CancellationException) toast("Cannot read file") }
+        }
+    }
+
+    private var sending: File? = null
+    private val send = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val source = sending
+        sending = null
+        val target = result.data?.data
+        if (result.resultCode == RESULT_OK && source != null && target != null)
+            write { remote.export(source,target,false) }
+    }
+    private fun sendFile(file: File) {
+        sending = file
+        send.launch(picker(Intent.ACTION_CREATE_DOCUMENT).setType(Preview.mime(file)).putExtra(Intent.EXTRA_TITLE,file.name))
+    }
+
+    private fun devices(anchor: View) {
+        val actions = mounts.all().map { mount ->
+            Action(Icon.Devices,mount.current.name) { browse(mount) }
+        }.toMutableList()
+        actions += Action(Icon.Add,"Mount device") { pickMount.launch(picker(Intent.ACTION_OPEN_DOCUMENT_TREE)) }
+        actions += Action(Icon.ContentCopy,"Copy from device") { pickFile.launch(picker(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")) }
+        packageManager.getLaunchIntentForPackage(syncPackage)?.let { intent ->
+            actions += Action(Icon.Share,"Share folders") { startActivity(intent) }
+        }
+        actions += Action(Icon.Settings,"Connected apps") { approvals(anchor) }
+        choose(actions,anchor)
+    }
+
+    private fun approvals(anchor: View) {
+        lifecycleScope.launch {
+            val clients = withContext(Dispatchers.IO) {
+                McpProviderService.approvedClients(this@MainActivity,MyFmProvider::class.java)
+            }
+            if (!anchor.isShown) return@launch
+            if (clients.isEmpty()) return@launch toast("No connected apps")
+            choose(clients.map { client ->
+                Action(Icon.Close,client.packageName) {
+                    dismissModal()
+                    val sheet = ReverbConfirmationSheet(deck,environment.theme,"Disconnect ${client.packageName}?",
+                        client.scopeNames.joinToString(", "),"Cancel","Disconnect",true,::dismissModal,{
+                            dismissModal()
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                McpProviderService.revokeClient(this@MainActivity,MyFmProvider::class.java,client.installationKey)
+                            }
+                        })
+                    modal = sheet
+                    sheet.show()
+                }
+            },anchor)
+        }
+    }
+
+    private fun openDocument(doc: RemoteEntry) {
+        val intent = Intent(Intent.ACTION_VIEW).setDataAndType(doc.uri,doc.mime)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        runCatching { startActivity(intent) }.onFailure { toast("Cannot open file") }
+    }
+
+    private fun documentActions(doc: RemoteEntry, anchor: View) {
+        val mount = requireNotNull(current.mount)
+        val actions = mutableListOf(Action(Icon.ContentCopy,"Copy") { clipboard = Clip(doc.uri,doc.name,false) })
+        val editable = contentResolver.persistedUriPermissions.any { it.uri == mount.tree && it.isWritePermission }
+        if (editable && doc.flags and Doc.FLAG_SUPPORTS_DELETE != 0) {
+            actions += Action(Icon.ContentCut,"Move") { clipboard = Clip(doc.uri,doc.name,true) }
+            actions += Action(Icon.Delete,"Delete") {
+                dismissModal()
+                val sheet = ReverbConfirmationSheet(deck,environment.theme,"Delete?",doc.name,"Cancel","Delete",true,
+                    ::dismissModal,{ dismissModal(); write { remote.delete(doc.uri) } })
+                modal = sheet
+                sheet.show()
+            }
+        }
+        if (editable && doc.flags and Doc.FLAG_SUPPORTS_RENAME != 0)
+            actions += Action(Icon.Edit,"Rename") {
+                ask("Rename",doc.name) { write { remote.rename(mount.current.uri,doc.uri,it) } }
+            }
+        if (doc.directory) actions += Action(Icon.Add,"Open in new pane") { addPane(Pane(home,mount=mount.enter(doc))) }
+        else actions += Action(Icon.Share,"Open with") { openDocument(doc) }
+        choose(actions,anchor)
+    }
+
     private fun open(file: File, external: Boolean = false) {
         val mode = current.mode
         lifecycleScope.launch {
@@ -898,8 +1084,9 @@ class MainActivity : ComponentActivity() {
                     password(f)
                 }
             }
-            options += Action(Icon.ContentCopy,"Copy") { clipboard = f to false }
-            options += Action(Icon.ContentCut,"Move") { clipboard = f to true }
+            options += Action(Icon.ContentCopy,"Copy") { clipboard = Clip(f,f.name,false) }
+            options += Action(Icon.ContentCut,"Move") { clipboard = Clip(f,f.name,true) }
+            if (!entry.directory) options += Action(Icon.Devices,"Send to device") { sendFile(f) }
             options += Action(Icon.Edit,"Rename") { ask("Rename",f.name) { write { FileOps.rename(f,it) } } }
             options += Action(Icon.Save,"Compress") {
                 choose(Archives.writers.map { format ->

@@ -1,0 +1,52 @@
+package dev.myfm
+
+import android.content.Intent
+import android.content.ComponentName
+import android.content.pm.PackageManager
+import android.provider.DocumentsContract as Docs
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk=[35])
+class IntegrationTest {
+    @Test fun mountedBreadcrumbsAreOpaque() {
+        val tree = Docs.buildTreeDocumentUri("dev.itsmesamey.mysync.documents","peer")
+        fun location(id: String, name: String) = Location(Docs.buildDocumentUriUsingTree(tree,id),name)
+        val root = Mount(tree,listOf(location("peer","Desktop")))
+        val mounted = root.copy(path=root.path + location("peer.ab_c-12","Music"))
+        assertEquals(mounted,Mount.decode(mounted.encode()))
+        assertEquals(root,mounted.parent())
+        assertNull(root.parent())
+        val forged = mounted.encode().apply { getJSONArray(2).put(0,"content://other/tree/peer/document/x") }
+        assertThrows(IllegalArgumentException::class.java) { Mount.decode(forged) }
+    }
+
+    @Test fun specialFolders() {
+        val app = RuntimeEnvironment.getApplication()
+        val colors = app.palette()
+        val names = listOf("Music","Pictures","DCIM","Android","Download","Documents","Movies","other")
+        assertEquals(names.size,names.map(::folderIcon).distinct().size)
+        for (name in names) {
+            assertTrue(fileGlyph(app,colors,java.io.File(name),true).intrinsicHeight > 0)
+            assertEquals(folderIcon(name),folderIcon(name.uppercase()))
+        }
+    }
+
+    @Test fun controlCanDiscoverProvider() {
+        val app = RuntimeEnvironment.getApplication()
+        val pm = app.packageManager
+        val info = pm.getServiceInfo(ComponentName(app,MyFmProvider::class.java),PackageManager.GET_META_DATA)
+        assertTrue(info.exported)
+        assertEquals(2,info.metaData.getInt("app.smallthingz.mcp.android.v1.ACCESS_CONTROL_VERSION"))
+        val intent = Intent("app.smallthingz.mcp.android.BIND_PROVIDER_V1").setPackage(app.packageName)
+        assertEquals(info.name,requireNotNull(pm.resolveService(intent,0)).serviceInfo.name)
+        val service = Robolectric.buildService(MyFmProvider::class.java).create()
+        try { assertNotNull(service.get().onBind(intent)) } finally { service.destroy() }
+    }
+}

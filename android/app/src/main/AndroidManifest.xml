@@ -20,6 +20,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <service android:name=".MyFmProvider" android:exported="true" android:description="@string/mcp_description">
+            <intent-filter>
+                <action android:name="app.smallthingz.mcp.android.BIND_PROVIDER_V1" />
+            </intent-filter>
+            <meta-data android:name="app.smallthingz.mcp.android.v1.ACCESS_CONTROL_VERSION" android:value="2" />
+        </service>
         <receiver android:name=".InstallReceiver" android:exported="false" />
         <provider
             android:name="androidx.core.content.FileProvider"

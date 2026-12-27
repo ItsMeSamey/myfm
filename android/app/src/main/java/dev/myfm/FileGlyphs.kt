@@ -4,24 +4,45 @@ import android.content.Context
 import android.graphics.drawable.Drawable
 import java.io.File
 import smallthingz.ui.components.NativeColorScheme
-import smallthingz.ui.icons.MaterialRoundedIcon as Icon
-import smallthingz.ui.icons.MaterialRoundedIconDrawable
+
+
+internal fun folderIcon(name: String) = when (name.lowercase()) {
+    "android", "system" -> R.drawable.mdi_folder_cog
+    "download", "downloads" -> R.drawable.mdi_folder_download
+    "dcim", "camera" -> R.drawable.mdi_folder_image
+    "pictures", "screenshots", "images", "photos" -> R.drawable.mdi_folder_multiple_image
+    "music", "podcasts", "audio", "ringtones", "recordings", "notifications", "alarms", "audiobooks" -> R.drawable.mdi_folder_music
+    "video", "videos", "movies" -> R.drawable.mdi_folder_play
+    "documents", "books", "docs" -> R.drawable.mdi_folder_text
+    "archives", "compressed", "zip" -> R.drawable.mdi_folder_zip
+    "mysync", "sync" -> R.drawable.mdi_folder_sync
+    "backup", "backups" -> R.drawable.mdi_folder_clock
+    "shared", "network" -> R.drawable.mdi_folder_network
+    "private", "secure" -> R.drawable.mdi_folder_lock
+    "favorites", "favourites" -> R.drawable.mdi_folder_star
+    "uploads" -> R.drawable.mdi_folder_upload
+    "home" -> R.drawable.mdi_folder_home
+    "users" -> R.drawable.mdi_folder_account
+    else -> if (name.startsWith('.')) R.drawable.mdi_folder_hidden else R.drawable.mdi_folder
+}
 
 internal fun fileGlyph(context: Context, colors: NativeColorScheme, file: File, directory: Boolean): Drawable {
-    fun icon(glyph: Icon, tint: Int) = MaterialRoundedIconDrawable(glyph, context.resources.displayMetrics.density, tint)
     fun vector(id: Int, tint: Int) = context.getDrawable(id)!!.mutate().apply { setTint(tint) }
-
-    if (directory) return icon(Icon.Folder, colors.primary)
+    if (directory) return vector(folderIcon(file.name),colors.primary)
     when (file.extension.lowercase()) {
-        "apk", "apks", "apkm", "xapk", "aab" -> return icon(Icon.Devices, colors.tertiary)
-        "pdf" -> return vector(R.drawable.document, colors.error)
+        "apk", "apks", "apkm", "xapk", "aab" -> return vector(R.drawable.mdi_package_variant,colors.tertiary)
+        "pdf" -> return vector(R.drawable.mdi_file_pdf_box,colors.tertiary)
+        "doc", "docx", "odt" -> return vector(R.drawable.mdi_file_word,colors.secondary)
+        "xls", "xlsx", "ods", "csv" -> return vector(R.drawable.mdi_file_excel,colors.secondary)
+        "ppt", "pptx", "odp" -> return vector(R.drawable.mdi_file_powerpoint,colors.secondary)
+        "xml", "kt", "rs", "json", "py", "js", "sh", "cpp", "java" -> return vector(R.drawable.mdi_file_code,colors.secondary)
     }
-    if (Archives.supports(file)) return vector(smallthingz.ui.R.drawable.ic_archive, colors.secondary)
+    if (Archives.supports(file)) return vector(R.drawable.mdi_zip_box,colors.secondary)
     return when (Preview.mime(file).substringBefore('/')) {
-        "image" -> vector(R.drawable.photo, colors.tertiary)
-        "video" -> icon(Icon.PlayArrow, colors.primary)
-        "audio" -> icon(Icon.AudioFile, colors.tertiary)
-        "text" -> icon(Icon.FormatListBulleted, colors.secondary)
-        else -> icon(Icon.ContentCopy, colors.onSurfaceVariant)
+        "image" -> vector(R.drawable.mdi_file_image,colors.tertiary)
+        "video" -> vector(R.drawable.mdi_file_video,colors.primary)
+        "audio" -> vector(R.drawable.mdi_file_music,colors.tertiary)
+        "text" -> vector(R.drawable.mdi_file_document,colors.secondary)
+        else -> vector(R.drawable.mdi_file,colors.onSurfaceVariant)
     }
 }
