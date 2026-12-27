@@ -2,7 +2,7 @@
 pkgname=itsmesamey.myfm
 conflicts=('myfm')
 pkgver=0.1.0
-pkgrel=56
+pkgrel=57
 pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
@@ -58,7 +58,7 @@ check(){
  "$sandbox/task_panel"
  c++ -std=c++20 "$frontend/tests/grid_interaction.cpp" -o "$sandbox/grid-interaction"
  "$sandbox/grid-interaction"
- c++ -std=c++20 -fPIC "$frontend/tests/drag_lease_retirement.cpp" -o "$sandbox/drag-lease-retirement" $(pkg-config --cflags --libs Qt6Widgets Qt6Concurrent Qt6Network)
+ c++ -std=c++20 -fPIC "$frontend/tests/drag_lease_retirement.cpp" -o "$sandbox/drag-lease-retirement" $(pkg-config --cflags --libs Qt6Widgets Qt6Concurrent Qt6Network Qt6DBus)
  TMPDIR="$sandbox" python3 -B tests/drag_lease_retirement.py "$startdir/target/release/myfm-core" "$sandbox/drag-lease-retirement"
  TMPDIR="$sandbox" python3 -B "$frontend/tests/drag_retirement_deadline.py" "$startdir/target/release/myfm-core" "$sandbox/drag-lease-retirement"
  c++ -std=c++20 -fPIC "$frontend/tests/mtp_pin_preparation.cpp" -o "$sandbox/mtp-pin-preparation" $(pkg-config --cflags --libs Qt6Core)
@@ -67,6 +67,14 @@ check(){
  "$sandbox/archive-drag-presentation"
  c++ -std=c++20 -fPIC "$frontend/tests/drag_appearance.cpp" -o "$sandbox/drag-appearance" $(pkg-config --cflags --libs Qt6Widgets)
  "$sandbox/drag-appearance"
+ # Explicit synthetic client-contract test on its own temporary D-Bus.
+ # This is not a real document portal, file grant or desktop drag test.
+ if [[ "${MYFM_TEST_PORTAL_PRIVATE:-0}" == 1 ]]; then
+  local portal_tmp; portal_tmp=$(mktemp -d /tmp/myfm-portal-synthetic.XXXXXX) || return 1
+  c++ -std=c++20 -fPIC "$frontend/tests/portal_drag_transfer.cpp" -o "$sandbox/portal-drag-transfer" $(pkg-config --cflags --libs Qt6Widgets Qt6Concurrent Qt6DBus) || return 1
+  env -u DBUS_SESSION_BUS_ADDRESS -u DBUS_STARTER_ADDRESS -u DBUS_STARTER_BUS_TYPE MYFM_PORTAL_SYNTHETIC_TEST=1 MYFM_PORTAL_TEST_ROOT="$portal_tmp" dbus-run-session -- "$sandbox/portal-drag-transfer" || return 1
+  rmdir "$portal_tmp" || return 1
+ fi
  c++ -std=c++20 -fPIC tests/no_external_picker.cpp -o "$sandbox/no_external_picker" $(pkg-config --cflags --libs Qt6Core gio-2.0)
  "$sandbox/no_external_picker"
  # Bounded cooperative-copy receipt policy, with explicit opt-in to native

@@ -346,21 +346,35 @@ try:
         def active_choice():
             state=readjson(ready)
             return state if state and state.get("active") else None
+        def key_pair(state,linux_code,qt_key,activating=False):
+            before=len(state["keys"])
+            focused=state["focused"]
+            key(linux_code,True);key(linux_code,False)
+            def delivered():
+                next_state=readjson(ready)
+                if not next_state:return None
+                n=len(next_state["keys"])
+                if n>before+2:raise AssertionError(("unexpected repeated native key",next_state))
+                if n!=before+2 or (activating and not next_state.get("clicked")):return None
+                return next_state
+            after=wait(delivered,"actual native chooser key delivery",3)
+            events=after["keys"][before:]
+            assert [(e["key"],e["press"],e["spontaneous"],e["repeat"]) for e in events]==[(qt_key,True,True,False),(qt_key,False,True,False)],events
+            assert events[0]["receiver"]==focused,(focused,events)
+            if activating:assert events[1]["receiver"]==focused and after["clicked"]==focused,after
+            else:assert after["active"] and not after["clicked"] and after["focused"]!=focused,after
+            assert after["actualDefaults"]==["localDropCancel"],after
+            return after
         state=wait(active_choice,"actual active local drop chooser")
-        assert state["default"]=="localDropCancel" and name in state["enabled"],state
-        # No private magic auto-approval. Real keyboard focus must reach
-        # the exact enabled choice (including Cancel), not a guessed index.
+        assert state["default"]=="localDropCancel" and state["actualDefaults"]==["localDropCancel"] and name in state["enabled"],state
+        assert state["focused"]=="localDropCancel" and not state["keys"] and not state["clicked"],state
         for _ in range(8):
             if state["focused"]==name:break
-            previous=state["focused"]
-            key(15,True);key(15,False) # Tab
-            def advanced():
-                next_state=active_choice()
-                return next_state if next_state and next_state["focused"]!=previous else None
-            state=wait(advanced,"native chooser focus advance",2)
+            state=key_pair(state,15,0x01000001) # actual Tab
         assert state["focused"]==name,(name,state)
-        key(57,True);key(57,False) # Space activates the exact focused button
-        print(f"NATIVE_DROP_CHOICE {name} real keyboard focus and activation",flush=True)
+        state=key_pair(state,57,0x20,True) # actual Space
+        assert state["clicked"]==name,state
+        print(f"NATIVE_DROP_CHOICE {name} actual delivered keys and clicked object exact",flush=True)
 
     # The guarded native test entry requires the readiness file's parent
     # to be a strict descendant of the fixture root. Keep these receipts
@@ -412,7 +426,7 @@ try:
             ordinary=action in ("plain","fm-plain","choose-move","choose-link","choose-cancel")
             fm_peer=action=="fm-plain"
             caseenv=dict(clientenv)
-            if recover or ordinary or archive_case or (raw_mode and action=="mixed"):
+            if recover or ordinary or archive_case or (raw_mode and not outgoing):
                 # Capture both actual wire clients even in a full matrix,
                 # but no trace for unrelated cases or helper processes.
                 caseenv["WAYLAND_DEBUG"]="client"
