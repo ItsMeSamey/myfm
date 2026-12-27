@@ -38,7 +38,7 @@ Release APKs are unsigned. Keep distribution keys outside the repository. Use `.
 ## Coverage
 
 - The scanner reports apparent bytes, including directories. App totals include code and data. Android already includes cache in data.
-- Create ZIP, 7z, TAR, TAR.GZ, TAR.XZ and TAR.ZST. Browse up to 5,000 archive names. Extraction uses libarchive. Password and codec support depend on libarchive. Extraction rejects links and traversal, reserves 64 MiB of free space and caps entries at 250,000.
+- Create ZIP, 7z, TAR, TAR.GZ, TAR.XZ and TAR.ZST. Tap a local archive to browse its folders in the current pane. Search, sort, open nested archives, preview files or copy a selection out. Hold the archive for extraction or installation. Browsing is read-only, with up to 50,000 indexed entries, 4 million path characters, eight archive levels and 512 MiB per temporary selection. Extraction uses libarchive. Password and codec support depend on libarchive. Extraction rejects links and traversal, reserves 64 MiB of free space and caps entries at 250,000.
 - Android's package installer handles APKs and compatible split sets in APKS, APKM and XAPK. Variant selection covers universal APKs and common ABI names. OBB deployment, full bundletool targeting and arbitrary multipart archive sets remain unsupported.
 - Native previews cover images, audio, video, PDFs and text up to 256 KiB. Other types open through installed viewers.
 

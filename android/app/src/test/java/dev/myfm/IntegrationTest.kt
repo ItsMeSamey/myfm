@@ -15,6 +15,20 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[35])
 class IntegrationTest {
+    @Test fun nestedArchivePanesRestoreAndGoUp() {
+        val outer = ArchiveSource("/storage/emulated/0/Download/books.tar")
+        val nested = ArchiveSource("set/comics.cbz",outer)
+        val saved = ArchiveLocation(nested,"pages/one").encode()
+        val restored = requireNotNull(ArchiveLocation.decode(saved))
+        assertEquals("one",restored.name)
+        assertEquals("pages",restored.parent()?.name)
+        val root = requireNotNull(restored.parent()?.parent())
+        assertEquals("comics.cbz",root.name)
+        assertEquals("set",root.parent()?.name)
+        assertEquals("books.tar",root.parent()?.parent()?.name)
+        assertNull(root.parent()?.parent()?.parent())
+    }
+
     @Test fun deviceBreadcrumbsAreOpaque() {
         val tree = Docs.buildTreeDocumentUri("dev.myfm.centeral","peer")
         fun location(id: String, name: String) = Location(Docs.buildDocumentUriUsingTree(tree,id),name)

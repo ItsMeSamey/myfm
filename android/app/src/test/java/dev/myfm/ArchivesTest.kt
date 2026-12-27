@@ -11,6 +11,20 @@ import org.junit.rules.TemporaryFolder
 class ArchivesTest {
     @get:Rule val tmp = TemporaryFolder()
 
+    @Test fun archiveIndexRejectsAliasesAndEscapes() {
+        val index = ArchiveIndex()
+        index.add(archivePath("./a//b/c"), false, 42, 1000)
+        index.add(archivePath("a/"), true, 0, 99)
+        assertEquals("a", index.list("").single().file.path)
+        assertTrue(index.list("a").single().directory)
+        assertEquals(42L, index.list("a/b").single().size)
+        assertThrows(IllegalArgumentException::class.java) { index.add("a/b",false,0,0) }
+        assertThrows(IllegalArgumentException::class.java) { index.add("a/b/c/d",false,0,0) }
+        assertThrows(IllegalArgumentException::class.java) { index.add("a/b/c",false,0,0) }
+        for (path in listOf("/root", "./C:/file", "a/../b", "..\\escape", "bad\u0000", "a/".repeat(129)))
+            assertThrows(IllegalArgumentException::class.java) { archivePath(path) }
+    }
+
     @Test fun archivePathsStayInsideOutput() {
         val root = tmp.newFolder("out").canonicalFile
         Files.createSymbolicLink(root.resolve("link").toPath(), tmp.root.toPath())

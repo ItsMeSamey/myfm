@@ -29,12 +29,42 @@ class StorageTest {
         input.resolve("payload.bin").writeBytes(bytes)
         for (format in Archives.writers) {
             val archive = Archives.compress(input, format)
-            assertTrue(format, "sample/payload.bin" in Archives.contents(archive))
+            val tree = ArchiveTree(archive)
+            assertEquals(format, File("sample"), tree.list("").single().file)
+            val payload = tree.list("sample").single { !it.directory }
+            assertEquals(format, File("sample/payload.bin"), payload.file)
+            val item = tree.materialize(payload.file.path, root)
+            assertArrayEquals(format, bytes, item.readBytes())
+            assertEquals(listOf(item), item.parentFile!!.listFiles()!!.toList())
+            val folder = tree.materialize("sample", root)
+            assertTrue(format, folder.resolve("empty").isDirectory)
+            assertArrayEquals(format, bytes, folder.resolve("payload.bin").readBytes())
             val restored = Archives.extract(archive, null).resolve("sample")
             assertNotEquals(input, restored)
             assertTrue(format, restored.resolve("empty").isDirectory)
             assertArrayEquals(format, bytes, restored.resolve("payload.bin").readBytes())
         }
+    }
+
+    @Test fun impliedArchiveFoldersAreSelective() = fixture { root ->
+        val zip = root.resolve("implied.zip")
+        java.util.zip.ZipOutputStream(zip.outputStream()).use { out ->
+            for (name in listOf("album/art/photo.jpg", "album2/private.txt", "notes")) {
+                out.putNextEntry(ZipEntry(name))
+                out.write(name.toByteArray())
+                out.closeEntry()
+            }
+        }
+        val tree = ArchiveTree(zip)
+        assertEquals(setOf("album","album2","notes"), tree.list("").map { it.file.path }.toSet())
+        assertEquals(File("album/art"), tree.list("album").single().file)
+        val folder = tree.materialize("album",root)
+        assertEquals("album/art/photo.jpg", folder.resolve("art/photo.jpg").readText())
+        assertEquals(listOf(folder), folder.parentFile!!.listFiles()!!.toList())
+        assertNotEquals(folder,tree.materialize("album",root))
+        assertThrows(IllegalStateException::class.java) { tree.materialize("../album",root) }
+        zip.appendText("changed")
+        assertThrows(IllegalStateException::class.java) { tree.list("") }
     }
 
     @Test fun appSizes() {

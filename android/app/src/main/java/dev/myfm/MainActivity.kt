@@ -23,7 +23,6 @@ import smallthingz.ui.reverb.ReverbEnvironment
 import smallthingz.ui.reverb.ReverbApplicationWidgets
 import smallthingz.ui.reverb.ReverbConfirmationSheet
 import smallthingz.ui.reverb.ReverbRecordingRenameSheet
-import smallthingz.ui.reverb.ReverbInformationDetailsSheet
 import android.content.Intent
 import android.net.Uri
 import android.os.*
@@ -59,7 +58,8 @@ object Scanner {
 }
 
 private data class Pane(var dir: File, var mode: Mode = Mode.Local, var apps: Boolean = false,
-                        var query: String = "", var scroll: Int = 0, var sort: Int = 0, var offset: Int = 0, var analysis: Boolean = false, val device: DevicePath? = null)
+                        var query: String = "", var scroll: Int = 0, var sort: Int = 0, var offset: Int = 0, var analysis: Boolean = false, val device: DevicePath? = null,
+                        val archive: ArchiveLocation? = null, val previous: Pane? = null)
 private data class Row(val name: String, val info: String, val bytes: Long, val icon: Icon,
                        val entry: Entry? = null, val app: AppUsage? = null, val remote: RemoteEntry? = null)
 private typealias Action = Triple<Icon,String,()->Unit>
@@ -223,8 +223,10 @@ class MainActivity : ComponentActivity() {
     private fun LinearLayout.fill(v: View) = addView(v, LinearLayout.LayoutParams(
         if (orientation == LinearLayout.HORIZONTAL) 0 else -1,
         if (orientation == LinearLayout.HORIZONTAL) -1 else 0, 1f))
-    private fun Pane.name() = device?.current?.name ?: if (apps) "Apps" else if (analysis && dir == home) "Disk usage" else if (dir == home) "Internal storage" else dir.name.ifEmpty { "/" }
+    private fun Pane.name() = archive?.name ?: device?.current?.name ?: if (apps) "Apps" else if (analysis && dir == home) "Disk usage" else if (dir == home) "Internal storage" else dir.name.ifEmpty { "/" }
     private fun Pane.path() = when {
+        archive != null -> if (archive.folder.isEmpty() && archive.source.outer == null) dir.path
+            else (archive.source.label() + "/" + archive.folder).trimEnd('/').substringBeforeLast('/')
         device != null -> device.path.dropLast(1).joinToString(" / ") { it.name }.ifEmpty { "Devices" }
         apps -> ""
         mode != Mode.Local -> "$mode  ·  $dir"
@@ -246,7 +248,7 @@ class MainActivity : ComponentActivity() {
         repeat(saved.length()) {
             val p = saved.getJSONObject(it)
             panes += Pane(File(p.getString("dir")),Mode.valueOf(p.getString("mode")),
-                p.getBoolean("apps"),p.getString("q"),p.getInt("scroll"),p.optInt("sort"),p.optInt("offset"),p.optBoolean("analysis"),DevicePath.decode(p.optJSONArray("device") ?: p.optJSONArray("mount")))
+                p.getBoolean("apps"),p.getString("q"),p.getInt("scroll"),p.optInt("sort"),p.optInt("offset"),p.optBoolean("analysis"),DevicePath.decode(p.optJSONArray("device") ?: p.optJSONArray("mount")),ArchiveLocation.decode(p.optJSONArray("archive")))
         }
         if (panes.isEmpty()) panes.addAll(listOf(Pane(home),Pane(File(home,"Download"))))
         index = prefs.getInt("index",0).coerceIn(panes.indices)
@@ -346,6 +348,7 @@ class MainActivity : ComponentActivity() {
 
     private fun parentPane(): Pane? {
         val pane = current
+        pane.archive?.let { return pane.previous ?: Pane(pane.dir,archive=it.parent()) }
         if (pane.device != null) return pane.device.parent()?.let { Pane(home,device=it) }
         if (pane.apps || pane.dir == home && pane.mode == Mode.Local) return null
         return pane.dir.parentFile?.let { Pane(it,pane.mode,analysis=pane.analysis && it.startsWith(home)) }
@@ -470,7 +473,7 @@ class MainActivity : ComponentActivity() {
     private fun save() {
         val state = JSONArray()
         for (p in panes) state.put(JSONObject().put("dir",p.dir.path).put("mode",p.mode.name)
-            .put("apps",p.apps).put("q",p.query).put("scroll",p.scroll).put("sort",p.sort).put("offset",p.offset).put("analysis",p.analysis).put("device",p.device?.encode()))
+            .put("apps",p.apps).put("q",p.query).put("scroll",p.scroll).put("sort",p.sort).put("offset",p.offset).put("analysis",p.analysis).put("device",p.device?.encode()).put("archive",p.archive?.encode()))
         prefs.edit().putString("panes",state.toString()).putInt("index",index).putBoolean("hidden",hidden).apply()
     }
     override fun onPause() { remember(); save(); super.onPause() }
@@ -597,8 +600,8 @@ class MainActivity : ComponentActivity() {
         load = lifecycleScope.launch {
             try {
                 val (entries, writable) = withContext(reads) {
-                    val allow = p.device == null ||
-                        remote.stat(p.device.current.uri).flags and Doc.FLAG_DIR_SUPPORTS_CREATE != 0
+                    val allow = p.archive == null && (p.device == null ||
+                        remote.stat(p.device.current.uri).flags and Doc.FLAG_DIR_SUPPORTS_CREATE != 0)
                     readRows(p,scan || p.analysis,token) to allow
                 }
                 rows = entries
@@ -606,9 +609,9 @@ class MainActivity : ComponentActivity() {
                 list.isEnabled = true
                 search.isEnabled = true
                 filter(this@bindFolder,p)
-                if (p === current && !deck.expanded) entryMotion.transitionTo(p.device?.current?.uri ?: (p.dir to p.apps))
+                if (p === current && !deck.expanded) entryMotion.transitionTo(p.archive ?: p.device?.current?.uri ?: (p.dir to p.apps))
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { permission(e.message ?: "Retry") { reload() } }
+            catch (e: Exception) { permission(e.message ?: "Retry") { p.archive?.source?.refresh(); reload() } }
             finally { if (cancel === token) progress.visibility = View.INVISIBLE }
         }
     }
@@ -626,7 +629,7 @@ class MainActivity : ComponentActivity() {
             Row(it.name,"${size(it.bytes-it.data-it.cache)} app · ${size(it.data)} data · ${size(it.cache)} cache",it.bytes,Icon.Devices,app=it)
         } else {
             val dates = java.text.DateFormat.getDateTimeInstance(2,3)
-            val files = access.list(p.dir,p.mode)
+            val files = p.archive?.let { it.source.tree(archiveCache).list(it.folder) } ?: access.list(p.dir,p.mode)
             val sizes = HashMap<String,Long>()
             var errors = 0
             if (scan) {
@@ -646,7 +649,7 @@ class MainActivity : ComponentActivity() {
                         else -> Icon.FormatListBulleted
                     }
                 }
-                Row(it.file.name,dates.format(java.util.Date(it.modified)),sizes[it.file.name] ?: if (it.directory) -1 else it.size,icon,it)
+                Row(it.file.name,if (it.modified <= 0) "" else dates.format(java.util.Date(it.modified)),sizes[it.file.name] ?: if (it.directory) -1 else it.size,icon,it)
             }
             if (errors > 0) withContext(Dispatchers.Main) { toast("$errors scan errors") }
             when {
@@ -664,7 +667,7 @@ class MainActivity : ComponentActivity() {
         val q = p.query
         val data = matching(rows,q)
         val chart = p.analysis || p.apps
-        adapter.direct = p.mode == Mode.Local
+        adapter.direct = p.mode == Mode.Local && p.archive == null
         adapter.submit(data,chart)
         if (chart) {
             subtitle.isVisible = true
@@ -722,7 +725,7 @@ class MainActivity : ComponentActivity() {
             name.text = r.name
             bar.isVisible = maximum > 0
             if (maximum > 0) bar.share = r.bytes.coerceAtLeast(0).toFloat()/maximum
-            info.isVisible = r.remote == null && (maximum == 0L || r.app != null)
+            info.isVisible = r.info.isNotEmpty() && r.remote == null && (maximum == 0L || r.app != null)
             info.text = r.info
             bytes.text = if (r.bytes < 0) "" else size(r.bytes)
             image.setImageDrawable(r.drawable())
@@ -736,14 +739,15 @@ class MainActivity : ComponentActivity() {
                         else openDocument(r.remote)
                     r.app != null -> settings(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,r.app.id)
                     e == null -> Unit
+                    current.archive != null -> openMember(e)
                     e.directory -> navigate(e.file)
-                    Archives.supports(e.file) && current.mode == Mode.Local -> actions(e,group)
+                    Archives.supports(e.file) && current.mode == Mode.Local -> enterArchive(ArchiveLocation(ArchiveSource(e.file.path)))
                     else -> open(e.file)
                 }
             }
             group.setOnLongClickListener {
                 if (list.isEnabled) {
-                    r.entry?.let { actions(it,group) }
+                    r.entry?.let { if (current.archive != null) memberActions(it,group) else actions(it,group) }
                     r.remote?.let { documentActions(it,group) }
                 }
                 true
@@ -944,7 +948,7 @@ class MainActivity : ComponentActivity() {
 
     private fun tools() {
         val items = mutableListOf<Action>()
-        if (!current.apps && current.mode == Mode.Local) {
+        if (!current.apps && current.mode == Mode.Local && current.archive == null) {
             val device = current.device
             if (device == null || browser.canCreate) clipboard?.let { clip ->
                 items += Action(if (clip.move) Icon.ContentCut else Icon.ContentCopy,"Paste ${clip.name}") {
@@ -966,7 +970,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         items += Action(Icon.Folder,"Locations") { locations() }
-        items += Action(Icon.RestartAlt,"Refresh") { thumbnails.invalidate(); remember(); reload(current.apps) }
+        items += Action(Icon.RestartAlt,"Refresh") { current.archive?.source?.refresh(); thumbnails.invalidate(); remember(); reload(current.apps) }
         items += Action(Icon.Settings,"Settings",::showPreferences)
         items += Action(Icon.Info,"How to use") { guide() }
         choose(items)
@@ -1060,7 +1064,7 @@ class MainActivity : ComponentActivity() {
         val locations = SettingsSection(this,colors,appearance.groupSurfaces.settingsGroup)
         fun icon(id: Int) = getDrawable(id)!!.mutate().apply { setTint(colors.primary) }
         fun open(path: File, mode: Mode = Mode.Local) {
-            val i = panes.indexOfFirst { it.dir == path && it.mode == mode && !it.apps && !it.analysis && it.device == null }
+            val i = panes.indexOfFirst { it.dir == path && it.mode == mode && !it.apps && !it.analysis && it.device == null && it.archive == null }
             if (i < 0) addPane(Pane(path,mode)) else switch(i)
         }
         locations.row("Internal storage",icon=icon(R.drawable.mdi_cellphone)) { open(home) }
@@ -1226,8 +1230,13 @@ class MainActivity : ComponentActivity() {
 
     private fun paste(clip: Clip, target: Any) {
         write({
-            if (clip.source is File && target is File) FileOps.paste(clip.source,target,clip.move)
-            else remote.paste(clip.source,target,clip.move)
+            val item = clip.source as? ArchiveLocation
+            val extracted = item?.source?.tree(archiveCache)?.materialize(item.folder,archiveCache)
+            val source = extracted ?: clip.source
+            try {
+                if (source is File && target is File) FileOps.paste(source,target,clip.move)
+                else remote.paste(source,target,clip.move)
+            } finally { extracted?.parentFile?.deleteRecursively() }
         }) { if (clipboard === clip) clipboard = null }
     }
 
@@ -1344,6 +1353,48 @@ class MainActivity : ComponentActivity() {
         choose(actions,anchor)
     }
 
+    private val archiveCache by lazy { File(cacheDir,"archives") }
+
+    private fun enterArchive(location: ArchiveLocation, separate: Boolean = false) {
+        remember()
+        val next = Pane(current.dir,sort=current.sort,archive=location,previous=current.copy())
+        if (separate) addPane(next) else {
+            panes[index] = next
+            reload()
+        }
+    }
+
+    private fun openMember(entry: Entry, external: Boolean = false, separate: Boolean = false) {
+        val pane = current
+        val source = requireNotNull(pane.archive).source
+        val path = entry.file.path
+        if (entry.directory) return enterArchive(ArchiveLocation(source,path),separate)
+        if (!external && Archives.supports(entry.file)) {
+            if (source.depth >= 8) return toast("Too many nested archives")
+            return enterArchive(ArchiveLocation(ArchiveSource(path,source)),separate)
+        }
+        val marker = progress
+        marker.visibility = View.VISIBLE
+        lifecycleScope.launch {
+            try {
+                val file = withContext(Dispatchers.IO) { source.tree(archiveCache).materialize(path,archiveCache) }
+                if (current === pane && resumed && !deck.expanded) {
+                    if (external) Preview.external(this@MainActivity,file) else Preview.open(this@MainActivity,file)
+                }
+            } catch (e: Exception) { if (e !is CancellationException) toast(e.message ?: "Cannot open") }
+            finally { marker.visibility = View.INVISIBLE }
+        }
+    }
+
+    private fun memberActions(entry: Entry, anchor: View) {
+        val item = ArchiveLocation(requireNotNull(current.archive).source,entry.file.path)
+        val options = mutableListOf(Action(Icon.ContentCopy,"Copy") { clipboard = Clip(item,entry.file.name,false) })
+        if (entry.directory || Archives.supports(entry.file))
+            options += Action(Icon.Add,"Open in new pane") { openMember(entry,separate=true) }
+        if (!entry.directory) options += Action(Icon.Share,"Open with") { openMember(entry,external=true) }
+        choose(options,anchor)
+    }
+
     private fun open(file: File, external: Boolean = false) {
         val mode = current.mode
         lifecycleScope.launch {
@@ -1371,19 +1422,8 @@ class MainActivity : ComponentActivity() {
             if (!entry.directory && f.extension.lowercase() in setOf("apk","apks","apkm","xapk"))
                 options += Action(Icon.Add,"Install") { write { Archives.install(this,f) } }
             if (!entry.directory && Archives.supports(f)) {
-                options += Action(Icon.FormatListBulleted,"Contents") {
-                    dismissModal()
-                    val source = current
-                    lifecycleScope.launch {
-                        try {
-                            val entries = withContext(Dispatchers.IO) { Archives.contents(f) }
-                            if (current !== source || modal != null || !resumed || !header.isAttachedToWindow || deck.expanded || help != null) return@launch
-                            val sheet = ReverbInformationDetailsSheet(deck,environment.theme,f.name,
-                                entries.joinToString("\n"),"Close",::dismissModal)
-                            modal = sheet
-                            sheet.show()
-                        } catch (e: Exception) { if (e !is CancellationException) toast(e.message ?: "Cannot list archive") }
-                    }
+                options += Action(Icon.Add,"Open in new pane") {
+                    addPane(Pane(current.dir,archive=ArchiveLocation(ArchiveSource(f.path))))
                 }
                 options += Action(Icon.Folder,"Extract") { write { Archives.extract(f,null) } }
                 options += Action(Icon.GppMaybe,"Extract with password") {
