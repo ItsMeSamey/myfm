@@ -191,17 +191,20 @@ def target_receipts(raw):
     assert len(enters) == 1, ('one receiving enter required in direct crossing', len(enters))
     return dict(enter=enters[0], drops=drops)
 
-def icon_dimensions(visual, expected_canvas):
+def icon_dimensions(visual, expected_size):
     for c in visual['live']:
         b = c['buffer']; assert b is not None, ('icon detached before terminal', c)
         w, h, stride = b['width'], b['height'], b['stride']
-        assert b['format'] == 0 and w == h and 20 <= w <= 288 and w * 4 <= stride <= 4096, (
-            'not a bounded nontrivial ARGB icon', b)
+        # The compact card is rectangular, not the old square icon or
+        # a view-sized screenshot. Bounds include the pointer margin
+        # and ceil rounding at supported fractional DPR up to four.
+        assert b['format'] == 0 and 54 <= w <= 1272 and 33 <= h <= 336 and w * 4 <= stride <= 8192, (
+            'not a bounded nontrivial ARGB ghost card', b)
         logical = c['viewport'] or (w / c['scale'], h / c['scale'])
-        assert logical[0] == logical[1] and 40 <= logical[0] <= 72, (
-            'not the bounded logical icon', logical)
-        if expected_canvas is not None:
-            assert logical == (expected_canvas, expected_canvas), (logical, expected_canvas)
+        assert 108 <= logical[0] <= 318 and 67 <= logical[1] <= 84 and logical[0] > logical[1] + 25, (
+            'not the bounded logical ghost card', logical)
+        if expected_size is not None:
+            assert logical == tuple(expected_size), (logical, expected_size)
         c['logical_size'] = logical
     # Initial committed visible buffer must be actual ARGB icon pixels at
     # start_drag, not a 1x1 placeholder that only changes later.
@@ -233,7 +236,7 @@ def main():
     p.add_argument('target', type=Path)
     p.add_argument('receipt', type=Path)
     p.add_argument('--tag', choices=('out-plain', 'out-fm-plain'), required=True)
-    p.add_argument('--expected-canvas', type=int, choices=range(40, 73))
+    p.add_argument('--expected-size', type=int, nargs=2, metavar=('WIDTH', 'HEIGHT'))
     p.add_argument('--baseline', action='store_true',
                    help='precise old 1x1 canceled/absent transfer diagnostic only')
     a = p.parse_args()
@@ -249,7 +252,7 @@ def main():
         assert all(c['buffer'] is not None and c['buffer']['width'] == c['buffer']['height'] == 1
                    for c in s['live'])
         try:
-            icon_dimensions(s, a.expected_canvas)
+            icon_dimensions(s, a.expected_size)
         except AssertionError:
             pass
         else:
@@ -257,7 +260,7 @@ def main():
         print(json.dumps(dict(scope='old baseline only', source=s, target=t, bytes=r), sort_keys=True))
         print('MYFM_OLD_GHOST_1X1_WIRE_REJECTED_NO_TRANSFER')
     else:
-        icon_dimensions(s, a.expected_canvas)
+        icon_dimensions(s, a.expected_size)
         transfer_complete(s, t, r, a.tag)
         print(json.dumps(dict(scope='icon protocol and exact transfer; not compositor pixels',
                               source=s, target=t, bytes=r), sort_keys=True))
