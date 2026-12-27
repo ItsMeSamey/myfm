@@ -69,6 +69,8 @@ internal class Guide(context: Context, env: ReverbEnvironment, initialPage: Int,
 
     private fun bind(at: Int) {
         page = at
+        (getChildAt(0).layoutParams as LayoutParams).gravity = if (page == 0) Gravity.TOP else Gravity.BOTTOM
+        requestLayout()
         hint.text = hints[page]
         footer.bind(OnboardingFooterPresentation(page,"Skip",
             if (page == hints.lastIndex) "Done" else "Next",true,true),palette)
