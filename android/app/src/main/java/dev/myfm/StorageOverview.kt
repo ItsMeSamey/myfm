@@ -1,10 +1,7 @@
 package dev.myfm
 
 import android.content.Context
-import android.app.usage.StorageStatsManager
-import android.os.Process
 import android.os.SystemClock
-import android.os.storage.StorageManager
 import android.widget.ImageView
 import android.graphics.Canvas
 import android.graphics.drawable.GradientDrawable
@@ -66,7 +63,8 @@ internal class StorageOverview(
         }
     }
     private val keys = listOf("Code","Data","Cache")
-    private val tints = intArrayOf(colors.primary,colors.tertiary,colors.muted)
+    private val tints = intArrayOf(colors.primary,ColorUtils.blendARGB(colors.tertiary,colors.background,.30f),
+        ColorUtils.blendARGB(colors.muted,colors.background,.56f))
     private val amounts = keys.map { ui.text(role=NativeTypographyRole.LABEL_MEDIUM) }
     private val ring = object : View(context) {
         private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -176,18 +174,14 @@ internal class StorageOverview(
                 ViewCompat.setStateDescription(diskRow,usage.text)
                 ticks.invalidate()
             }
-            val stats = withContext(Dispatchers.IO) {
-                if (!AppSizes.allowed(context)) null else runCatching {
-                    context.getSystemService(StorageStatsManager::class.java)
-                        ?.queryStatsForUser(StorageManager.UUID_DEFAULT,Process.myUserHandle())
-                }.getOrNull()
-            }
-            val code = stats?.appBytes?.coerceAtLeast(0) ?: 0L
-            val data = stats?.dataBytes?.coerceAtLeast(0) ?: 0L
-            val total = code + data
-            if (stats != null && total > 0) {
-                val cache = stats.cacheBytes.coerceIn(0,data)
-                val parts = longArrayOf(code,data-cache,cache)
+            val packages = try { withContext(Dispatchers.IO) { AppSizes.scan(context,force) } }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { emptyList() }
+            val total = packages.sumOf { it.bytes }
+            if (total > 0) {
+                val data = packages.sumOf { it.data }
+                val cache = packages.sumOf { it.cache }
+                val parts = longArrayOf(total-data-cache,data,cache)
                 appParts = FloatArray(parts.size) { parts[it].toFloat()/total }
                 apps.text = size(total)
                 for (i in parts.indices) amounts[i].text = size(parts[i])

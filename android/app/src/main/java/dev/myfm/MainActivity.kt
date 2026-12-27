@@ -623,7 +623,7 @@ class MainActivity : ComponentActivity() {
                 Row(it.name,"",it.size,if (it.directory) Icon.Folder else Icon.FormatListBulleted,remote=it)
             }
         }
-        return if (p.apps) AppSizes.scan(this@MainActivity).map {
+        return if (p.apps) AppSizes.scan(this@MainActivity,scan).map {
             Row(it.name,"${size(it.bytes-it.data-it.cache)} app · ${size(it.data)} data · ${size(it.cache)} cache",it.bytes,Icon.Devices,app=it)
         } else {
             val dates = java.text.DateFormat.getDateTimeInstance(2,3)
@@ -973,6 +973,8 @@ class MainActivity : ComponentActivity() {
                 })
             }
         }
+        items += Action(Icon.Folder,"Locations") { locations() }
+        items += Action(Icon.RestartAlt,"Refresh") { thumbnails.invalidate(); remember(); reload(current.apps) }
         items += Action(Icon.Settings,"Settings",::showPreferences)
         items += Action(Icon.Info,"How to use") { guide() }
         choose(items)

@@ -7,6 +7,9 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Process
 import android.os.storage.StorageManager
+import android.os.SystemClock
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.IOException
@@ -25,9 +28,25 @@ object AppSizes {
         }
     }
 
+    private val lock = Mutex()
+    private var snapshot = emptyList<AppUsage>()
+    private var expires = 0L
+
+    suspend fun scan(context: Context, force: Boolean = false): List<AppUsage> = lock.withLock {
+        if (!allowed(context)) {
+            snapshot = emptyList()
+            expires = 0L
+            throw SecurityException("Usage access required")
+        }
+        if (force || SystemClock.elapsedRealtime() >= expires) {
+            snapshot = collect(context)
+            expires = SystemClock.elapsedRealtime() + 60_000
+        }
+        snapshot
+    }
+
     @Suppress("DEPRECATION")
-    suspend fun scan(context: Context): List<AppUsage> {
-        if (!allowed(context)) throw SecurityException("Usage access required")
+    private suspend fun collect(context: Context): List<AppUsage> {
         val manager = context.getSystemService(StorageStatsManager::class.java) ?: error("Storage stats unavailable")
         val pm = context.packageManager
         val user = Process.myUserHandle()
