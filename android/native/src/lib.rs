@@ -38,11 +38,12 @@ fn scan(path: &Path, mut cancelled: impl FnMut() -> bool) -> Result<String, Stri
             Ok(Event::Remove { node, .. }) => {
                 sizes.remove(&node);
             }
-            Ok(Event::State {
-                status: Status::Complete,
-                errors,
-                ..
-            }) => {
+            Ok(Event::State { status, errors, .. })
+                if status == Status::Complete
+                    || (status == Status::Error && errors > 0 && !sizes.is_empty()) =>
+            {
+                // Android can list shared storage while denying individual subtrees.
+                // Keep measured rows and propagate the count of incomplete entries.
                 return Ok(serde_json::json!({"errors": errors,"rows":sizes.into_values().collect::<Vec<_>>()}).to_string());
             }
             Ok(Event::State {
@@ -102,5 +103,33 @@ mod tests {
         assert_eq!(row[1], 7777 + root.join("dir").metadata().unwrap().len());
         assert_eq!(scan(&root, || true).unwrap_err(), "Cancelled");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_subtree_preserves_readable_sizes() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("myfm-partial-{}", std::process::id()));
+        let denied = root.join("denied");
+        fs::create_dir_all(&denied).unwrap();
+        fs::write(root.join("visible"), [1u8; 4096]).unwrap();
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0)).unwrap();
+        let restricted = fs::read_dir(&denied).is_err();
+        let result = scan(&root, || false);
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        let report: serde_json::Value = serde_json::from_str(&result.unwrap()).unwrap();
+        if restricted {
+            assert!(report["errors"].as_u64().unwrap() > 0);
+        }
+        assert!(
+            report["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row[0] == "visible" && row[1] == 4096)
+        );
+        assert!(scan(&root, || false).is_err());
     }
 }
