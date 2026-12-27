@@ -36,7 +36,7 @@ class Panes(context: Context) : FrameLayout(context) {
         addView(overview)
         addView(page)
         addView(next)
-        next.visibility = GONE
+        next.visibility = INVISIBLE
         overview.visibility = GONE
         isClickable = true
     }
@@ -62,6 +62,7 @@ class Panes(context: Context) : FrameLayout(context) {
         val dy = abs(e.y - y)
         if (dy > slop && dy > dx) vertical = true
         sliding = dx > slop && dx > dy * 1.25f
+        if (sliding) drag(e)
         return sliding
     }
 
@@ -103,6 +104,25 @@ class Panes(context: Context) : FrameLayout(context) {
             .setDuration(230).setInterpolator(ease).start()
     }
 
+    private fun drag(e: MotionEvent) {
+        val dx = (e.x - x).coerceIn(-width.toFloat(), width.toFloat())
+        val step = skips((y-e.y)/density, count) * if (dx < 0) 1 else -1
+        if (step != delta) {
+            if (delta != 0) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            delta = step
+            onPeek(step)
+            next.visibility = VISIBLE
+            next.alpha = .84f
+            next.animate().alpha(1f).setDuration(115).start()
+        }
+        val t = abs(dx) / width
+        page.translationX = dx * .82f
+        page.alpha = 1f - .46f*t
+        page.scaleX = 1f - .055f*t
+        page.scaleY = page.scaleX
+        next.translationX = dx + if (dx < 0) width.toFloat() else -width.toFloat()
+    }
+
     override fun onTouchEvent(e: MotionEvent): Boolean {
         if (settling) return true
         val cancel = e.actionMasked == MotionEvent.ACTION_CANCEL
@@ -115,35 +135,21 @@ class Panes(context: Context) : FrameLayout(context) {
             }
         } else if (sliding) {
             val dx = (e.x - x).coerceIn(-width.toFloat(),width.toFloat())
-            if (e.actionMasked == MotionEvent.ACTION_MOVE) {
-                val step = skips((y-e.y)/density, count) * if (dx < 0) 1 else -1
-                if (step != delta) {
-                    if (delta != 0) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    delta = step
-                    onPeek(step)
-                    next.visibility = VISIBLE
-                    next.alpha = .55f
-                    next.animate().alpha(1f).setDuration(115).start()
-                }
-                val t = abs(dx) / width
-                page.translationX = dx * .65f
-                page.alpha = 1f - .72f*t
-                page.scaleX = 1f - .12f*t
-                page.scaleY = page.scaleX
-                next.translationX = dx + if (dx < 0) width.toFloat() else -width.toFloat()
-            }
+            if (e.actionMasked == MotionEvent.ACTION_MOVE) drag(e)
             if (cancel || e.actionMasked == MotionEvent.ACTION_UP) {
                 sliding = false
                 val commit = !cancel && abs(dx) > 48*density && delta != 0 && dx*delta < 0
                 val side = if (delta > 0) width.toFloat() else -width.toFloat()
                 settling = true
-                next.animate().translationX(if (commit) 0f else side).setDuration(205).setInterpolator(ease).start()
-                page.animate().translationX(if (commit) -side*.66f else 0f).alpha(if (commit) 0f else 1f)
-                    .scaleX(1f).scaleY(1f).setDuration(205).setInterpolator(ease).withEndAction {
+                val remaining = if (commit) 1f-abs(dx)/width else abs(dx)/width
+                val duration = (125 + remaining * 125).toLong()
+                next.animate().translationX(if (commit) 0f else side).setDuration(duration).setInterpolator(ease).start()
+                page.animate().translationX(if (commit) -side*.82f else 0f).alpha(if (commit) 0f else 1f)
+                    .scaleX(1f).scaleY(1f).setDuration(duration).setInterpolator(ease).withEndAction {
                         if (commit) onSwitch(delta)
                         page.translationX = 0f
                         page.alpha = 1f
-                        next.visibility = GONE
+                        next.visibility = INVISIBLE
                         settling = false
                     }.start()
             }

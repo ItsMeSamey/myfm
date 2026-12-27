@@ -54,12 +54,13 @@ object Preview {
     }
 
     private class Viewer(val host: Activity, val file: File) :
-        ComponentDialog(host, android.R.style.Theme_Material_NoActionBar), DefaultLifecycleObserver {
+        ComponentDialog(host, R.style.MyFm), DefaultLifecycleObserver {
+        private val colors = host.palette()
         private val density = host.resources.displayMetrics.density
         private fun dp(n: Int) = (n * density).toInt()
         private val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xff111418.toInt())
+            background = appearance.backdrops.pageBackground(colors)
         }
         private val body = FrameLayout(context)
         private val busy = ProgressBar(context)
@@ -68,16 +69,13 @@ object Preview {
         private fun label(value: String) = TextView(context).apply {
             text = value
             textSize = 16f
-            setTextColor(Color.WHITE)
+            setTextColor(colors.ink)
         }
-        private fun button(icon: Icon, hint: String, click: () -> Unit) = ImageButton(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
-            setBackgroundResource(android.R.drawable.list_selector_background)
-            setImageDrawable(MaterialRoundedIconDrawable(icon, density, Color.WHITE))
-            contentDescription = hint
-            tooltipText = hint
-            setOnClickListener { click() }
-        }
+        private fun button(icon: Icon, hint: String, click: () -> Unit) =
+            context.iconAction(icon,hint,colors.ink,click).apply {
+                val side = dp(appearance.toolbars.action.minimumTargetDp.toInt())
+                layoutParams = LinearLayout.LayoutParams(side,side)
+            }
 
         fun display(kind: String) {
             WindowCompat.setDecorFitsSystemWindows(window!!, false)
@@ -174,8 +172,8 @@ object Preview {
             body.addView(view, 0)
             val count = label("")
             var index = 0
-            lateinit var prev: ImageButton
-            lateinit var next: ImageButton
+            lateinit var prev: View
+            lateinit var next: View
             fun render(page: Int) {
                 prev.isEnabled = false
                 next.isEnabled = false
@@ -213,7 +211,7 @@ object Preview {
             player = video
             body.addView(video, 0, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
             if (audio) body.addView(ImageView(context).apply {
-                setImageDrawable(MaterialRoundedIconDrawable(Icon.AudioFile, density, Color.LTGRAY))
+                setImageDrawable(MaterialRoundedIconDrawable(Icon.AudioFile, density, colors.muted))
             }, FrameLayout.LayoutParams(dp(96), dp(96), Gravity.CENTER))
             val controls = MediaController(context)
             video.setMediaController(controls)

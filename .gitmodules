@@ -1,0 +1,3 @@
+[submodule "android/native-ui"]
+	path = android/native-ui
+	url = https://github.com/SmallThingz/ui.git

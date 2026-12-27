@@ -1,9 +1,13 @@
 package dev.myfm
 
 import android.Manifest
+import smallthingz.ui.components.NativeScreenTransition
+import smallthingz.ui.components.NativeToolbarBackground
+import smallthingz.ui.reverb.ReverbDesign
+import smallthingz.ui.graphics.NoiseTexture
+import smallthingz.ui.reverb.ReverbBrowserTabCountDrawable
 import android.app.AlertDialog
 import android.content.Intent
-import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.*
 import android.provider.Settings
@@ -29,12 +33,6 @@ object Scanner {
     @JvmStatic external fun scan(path: String, cancel: AtomicBoolean): String
 }
 
-private const val bg = 0xff101316.toInt()
-private const val surface = 0xff1c2227.toInt()
-private const val mint = 0xff72e1ca.toInt()
-private const val muted = 0xffa4afb9.toInt()
-private const val white = 0xffeff3f6.toInt()
-private const val gold = 0xffffcd78.toInt()
 private data class Pane(var dir: File, var mode: Mode = Mode.Local, var apps: Boolean = false,
                         var query: String = "", var scroll: Int = 0, var sort: Int = 0, var preview: List<Row> = emptyList())
 private data class Row(val name: String, val info: String, val bytes: Long, val icon: Icon,
@@ -42,6 +40,9 @@ private data class Row(val name: String, val info: String, val bytes: Long, val 
 private typealias Action = Triple<Icon,String,()->Unit>
 
 class MainActivity : ComponentActivity() {
+    private val colors by lazy { palette() }
+    private val ink get() = colors.ink
+    private val muted get() = colors.muted
     private val home = Environment.getExternalStorageDirectory()
     private val prefs by lazy { getSharedPreferences("browser", MODE_PRIVATE) }
     private val panes = mutableListOf<Pane>()
@@ -54,8 +55,14 @@ class MainActivity : ComponentActivity() {
     private val adapter = Rows()
     private val title by lazy { label("", 17) }
     private val subtitle by lazy { label("", 12, muted) }
-    private val position by lazy { label("", 14, mint) }
-    private val empty by lazy { label("", 15, muted) }
+    private val position by lazy { ImageView(this) }
+    private val entryMotion by lazy { NativeScreenTransition(list) }
+    private val incomingRows = Rows()
+    private val incomingTitle by lazy { label("",17) }
+    private val incomingPath by lazy { label("",12,muted) }
+    private val dots by lazy { PaneDots(this,ink,muted) }
+    private val previewList by lazy { RecyclerView(this) }
+    private val empty by lazy { ImageView(this) }
     private val progress by lazy { ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal) }
     private val search by lazy { EditText(this) }
     private val bar by lazy { line() }
@@ -74,7 +81,7 @@ class MainActivity : ComponentActivity() {
         orientation = if (vertical) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
     }
-    private fun label(s: String, sp: Int, color: Int = white) = TextView(this).apply {
+    private fun label(s: String, sp: Int, color: Int = ink) = TextView(this).apply {
         text = s
         textSize = sp.toFloat()
         setTextColor(color)
@@ -83,29 +90,26 @@ class MainActivity : ComponentActivity() {
         gravity = Gravity.CENTER_VERTICAL
     }
     private fun View.tap(block: () -> Unit) {
-        val a = obtainStyledAttributes(intArrayOf(android.R.attr.selectableItemBackground))
-        foreground = a.getDrawable(0)
-        a.recycle()
+        indicatePress(ink)
         setOnClickListener { block() }
     }
     private fun glyph(icon: Icon, color: Int) = MaterialRoundedIconDrawable(icon,resources.displayMetrics.density,color)
-    private fun LinearLayout.button(icon: Icon, name: String, tint: Int = white, action: () -> Unit) {
-        addView(ImageView(this@MainActivity).apply {
-            setImageDrawable(glyph(icon,tint))
-            contentDescription = name
-            tooltipText = name
-            setPadding(dp(12))
-            tap(action)
-        },dp(48),dp(48))
+    private fun LinearLayout.button(icon: Icon, name: String, tint: Int = ink, action: () -> Unit) {
+        val side = dp(appearance.toolbars.action.minimumTargetDp.toInt())
+        addView(context.iconAction(icon,name,tint,action),side,side)
     }
     private fun LinearLayout.fill(v: View) = addView(v, LinearLayout.LayoutParams(
         if (orientation == LinearLayout.HORIZONTAL) 0 else -1,
         if (orientation == LinearLayout.HORIZONTAL) -1 else 0, 1f))
     private fun Pane.name() = if (apps) "Apps" else if (dir == home) "Internal storage" else dir.name.ifEmpty { "/" }
-    private fun Pane.path() = if (apps) "Storage usage" else if (mode == Mode.Local) dir.path else "$mode  ·  $dir"
+    private fun Pane.path() = if (apps) "" else if (mode == Mode.Local) dir.path else "$mode  ·  $dir"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowInsetsControllerCompat(window,window.decorView).apply {
+            isAppearanceLightStatusBars = !isDark()
+            isAppearanceLightNavigationBars = !isDark()
+        }
         hidden = prefs.getBoolean("hidden",false)
         val saved = JSONArray(prefs.getString("panes","[]"))
         repeat(saved.length()) {
@@ -121,7 +125,9 @@ class MainActivity : ComponentActivity() {
             v.setPadding(b.left,b.top,b.right,b.bottom)
             insets
         }
-        deck.setBackgroundColor(bg)
+        NoiseTexture.prepare()
+        deck.background = ReverbDesign.windowBackdrop(colors)
+        prepareIncoming()
         deck.page.isClickable = true
         deck.overview.isClickable = true
         deck.onOverview = { overview() }
@@ -137,16 +143,20 @@ class MainActivity : ComponentActivity() {
         path.addView(subtitle)
         path.tap { locations() }
         top.fill(path)
-        position.gravity = Gravity.CENTER
+        position.setPadding(dp(12))
         position.contentDescription = "Panes"
         position.tap { deck.show(true) }
-        top.addView(position,dp(60),dp(48))
-        screen.addView(top,-1,dp(54))
+        top.addView(position,dp(48),dp(48))
+        screen.addView(top,-1,appearance.toolbars.compactHeightPx(resources.displayMetrics.density))
         search.apply {
-            hint = "Search"
+            contentDescription = "Search"
+            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.search,0,0,0)
+            compoundDrawablePadding = dp(8)
             textSize = 15f
             isSingleLine = true
-            background = GradientDrawable().also { it.setColor(surface); it.cornerRadius = dp(12).toFloat() }
+            setBackgroundColor(colors.field)
+            setTextColor(ink)
+            compoundDrawableTintList = android.content.res.ColorStateList.valueOf(muted)
             setPadding(dp(12),0,dp(8),0)
             doAfterTextChanged {
                 if (current.query != it.toString()) {
@@ -158,15 +168,14 @@ class MainActivity : ComponentActivity() {
         }
         screen.addView(search,LinearLayout.LayoutParams(-1,dp(40)).apply { setMargins(dp(10),0,dp(10),dp(5)) })
         progress.isIndeterminate = true
+        progress.indeterminateTintList = android.content.res.ColorStateList.valueOf(ink)
         screen.addView(progress,-1,dp(3))
         list.layoutManager = layout
         list.adapter = adapter
         list.isVerticalScrollBarEnabled = true
-        empty.gravity = Gravity.CENTER
-        empty.isSingleLine = false
-        empty.setPadding(dp(20))
-        screen.fill(FrameLayout(this).apply { addView(list); addView(empty) })
-        bar.setBackgroundColor(surface)
+        empty.setPadding(dp(15))
+        screen.fill(FrameLayout(this).apply { addView(list); addView(empty,FrameLayout.LayoutParams(dp(78),dp(78),Gravity.CENTER)) })
+        NativeToolbarBackground(bar,appearance.toolbars,colors)
         screen.addView(bar,-1,dp(52))
         setContentView(deck)
         onBackPressedDispatcher.addCallback {
@@ -181,7 +190,7 @@ class MainActivity : ComponentActivity() {
 
     private fun remember() {
         val first = layout.findFirstVisibleItemPosition()
-        if (first >= 0) {
+        if (first >= 0 && list.isEnabled) {
             current.scroll = first
             current.preview = adapter.preview(first)
         }
@@ -194,7 +203,7 @@ class MainActivity : ComponentActivity() {
     }
     override fun onPause() { remember(); save(); super.onPause() }
     override fun onResume() { super.onResume(); if (waiting) { waiting = false; reload() } }
-    override fun onDestroy() { cancel.set(true); access.close(); super.onDestroy() }
+    override fun onDestroy() { cancel.set(true); entryMotion.close(); access.close(); super.onDestroy() }
     private fun switch(i: Int) {
         remember()
         index = i
@@ -215,10 +224,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun indicate(icon: Icon, description: String, tint: Int) {
+        empty.contentDescription = description
+        empty.tooltipText = description
+        empty.setImageDrawable(glyph(icon,tint))
+        empty.isVisible = true
+        empty.alpha = 0f
+        empty.scaleX = .8f
+        empty.scaleY = .8f
+        empty.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(180).start()
+    }
+
     private fun permission(message: String, grant: () -> Unit) {
-        empty.text = message
-        empty.visibility = View.VISIBLE
-        empty.setTextColor(mint)
+        indicate(if (message.startsWith("Allow") || message.startsWith("Connect")) Icon.GppMaybe else Icon.Warning,message,ink)
         empty.tap(grant)
     }
 
@@ -242,13 +260,20 @@ class MainActivity : ComponentActivity() {
         deck.count = panes.size
         title.text = p.name()
         subtitle.text = p.path()
-        position.text = "${index+1} / ${panes.size}"
+        subtitle.isVisible = !p.apps
+        if (position.tag != panes.size) {
+            position.tag = panes.size
+            position.setImageDrawable(ReverbBrowserTabCountDrawable(panes.size,resources.displayMetrics.density,ink))
+        }
+        position.contentDescription = "Pane ${index+1} of ${panes.size}"
         if (search.text.toString() != p.query) search.setText(p.query)
         search.clearFocus()
         search.isEnabled = false
         toolbar()
         rows = emptyList()
-        adapter.submit(rows)
+        adapter.submit(p.preview)
+        list.isEnabled = false
+        layout.scrollToPositionWithOffset(0,0)
         empty.visibility = View.GONE
         progress.visibility = if (writing) View.VISIBLE else View.INVISIBLE
         if (p.apps && !AppSizes.allowed(this))
@@ -266,7 +291,7 @@ class MainActivity : ComponentActivity() {
             try {
                 rows = withContext(Dispatchers.IO) {
                     if (p.apps) AppSizes.scan(this@MainActivity).map {
-                        Row(it.name,"Data ${size(it.data)}   Cache ${size(it.cache)}",it.bytes,Icon.Devices,app=it)
+                        Row(it.name,it.id,it.bytes,Icon.Devices,app=it)
                     } else {
                         val dates = java.text.DateFormat.getDateTimeInstance(2,3)
                         val files = access.list(p.dir,p.mode)
@@ -299,11 +324,10 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                list.isEnabled = true
                 search.isEnabled = true
                 filter()
-                list.alpha = .35f
-                list.translationY = dp(7).toFloat()
-                list.animate().alpha(1f).translationY(0f).setDuration(170).start()
+                if (p.preview.isEmpty()) entryMotion.transitionTo(p.dir to p.apps)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { permission(e.message ?: "Retry") { reload() } }
             finally { if (cancel === token && !writing) progress.visibility = View.INVISIBLE }
@@ -317,9 +341,9 @@ class MainActivity : ComponentActivity() {
         layout.scrollToPositionWithOffset(current.scroll.coerceAtMost(maxOf(0,data.lastIndex)),0)
         empty.setOnClickListener(null)
         empty.isClickable = false
-        empty.setTextColor(muted)
-        empty.text = if (q.isBlank()) "Empty" else "No matches"
-        empty.isVisible = data.isEmpty()
+        if (data.isEmpty()) indicate(if (q.isBlank()) Icon.Folder else Icon.VisibilityOff,
+            if (q.isBlank()) "Empty" else "No matches",muted)
+        else empty.isVisible = false
     }
 
     private inner class Cell(val group: LinearLayout) : RecyclerView.ViewHolder(group) {
@@ -339,7 +363,7 @@ class MainActivity : ComponentActivity() {
     }
     private inner class Rows : RecyclerView.Adapter<Cell>() {
         private var data = listOf<Row>()
-        fun preview(first: Int) = data.subList(first.coerceAtMost(data.size), minOf(data.size,first+10)).toList()
+        fun preview(first: Int) = data.subList(first.coerceAtMost(data.size), minOf(data.size,first+18)).toList()
         fun submit(items: List<Row>) { data = items; notifyDataSetChanged() }
         override fun getItemCount() = data.size
         override fun onCreateViewHolder(parent: ViewGroup, type: Int) = Cell(line())
@@ -350,9 +374,10 @@ class MainActivity : ComponentActivity() {
             bytes.text = if (r.bytes < 0) "" else size(r.bytes)
             if (icon != r.icon) {
                 icon = r.icon
-                image.setImageDrawable(glyph(r.icon,when (icon) { Icon.Folder -> gold; Icon.Save -> 0xffbfa5ff.toInt(); else -> mint }))
+                image.setImageDrawable(glyph(r.icon,if (r.icon == Icon.Folder) ink else muted))
             }
             group.tap {
+                if (!list.isEnabled) return@tap
                 val e = r.entry
                 when {
                     r.app != null -> settings(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,r.app.id)
@@ -362,18 +387,20 @@ class MainActivity : ComponentActivity() {
                     else -> open(e.file)
                 }
             }
-            group.setOnLongClickListener { r.entry?.let(::actions); r.entry != null }
+            group.setOnLongClickListener { if (list.isEnabled) r.entry?.let(::actions); true }
         }
     }
 
     private fun toolbar() {
+        if (bar.childCount != 0 && bar.tag == clipboard) return
+        bar.tag = clipboard
         bar.removeAllViews()
         bar.gravity = Gravity.CENTER
-        bar.button(Icon.Folder,"Locations",gold) { locations() }
-        bar.button(Icon.GraphicEq,"Scan sizes",mint) { scan() }
+        bar.button(Icon.Folder,"Locations",ink) { locations() }
+        bar.button(Icon.GraphicEq,"Scan sizes",ink) { scan() }
         bar.button(Icon.Add,"New") { create() }
         clipboard?.let { (file,move) ->
-            bar.button(Icon.ContentCopy,"Paste ${file.name}",mint) {
+            bar.button(Icon.ContentCopy,"Paste ${file.name}",ink) {
                 if (current.mode != Mode.Local || current.apps) toast("Choose a local folder")
                 else {
                     val parent = current.dir
@@ -390,7 +417,7 @@ class MainActivity : ComponentActivity() {
             })
         }
         bar.button(Icon.RestartAlt,"Refresh") { remember(); reload() }
-        bar.button(Icon.Devices,"Panes and tools",mint) { deck.show(true) }
+        bar.button(Icon.Devices,"Panes and tools",ink) { deck.show(true) }
     }
     private fun scan() {
         if (current.apps || current.mode == Mode.Local) { current.scroll = 0; reload(!current.apps) }
@@ -411,17 +438,13 @@ class MainActivity : ComponentActivity() {
         choose("Locations",options)
     }
     private fun card(p: Pane, active: Boolean) = line().apply {
-        background = GradientDrawable().also {
-            it.cornerRadius = dp(17).toFloat()
-            it.setColor(if (active) 0xff183532.toInt() else surface)
-            if (active) it.setStroke(dp(1),mint)
-        }
+        isSelected = active
         setPadding(dp(12),dp(6),dp(6),dp(6))
-        addView(ImageView(context).apply { setImageDrawable(glyph(if (p.apps) Icon.Devices else Icon.Folder,if (active) mint else gold)) },dp(32),dp(32))
+        addView(ImageView(context).apply { setImageDrawable(glyph(when { active -> Icon.Check; p.apps -> Icon.Devices; else -> Icon.Folder },if (active) ink else muted)) },dp(32),dp(32))
         fill(line(true).apply {
             setPadding(dp(12),0,0,0)
             addView(label(p.name(),16))
-            addView(label(p.path(),12,muted).apply { ellipsize = TextUtils.TruncateAt.START })
+            if (!p.apps) addView(label(p.path(),12,muted).apply { ellipsize = TextUtils.TruncateAt.START })
         })
     }
     private fun overview() {
@@ -429,10 +452,10 @@ class MainActivity : ComponentActivity() {
         WindowInsetsControllerCompat(window,deck).hide(WindowInsetsCompat.Type.ime())
         deck.overview.removeAllViews()
         val column = line(true)
-        column.setPadding(dp(12))
+        column.setPadding(dp(4))
         column.addView(line().apply {
-            fill(label("Panes",21))
-            button(Icon.Add,"Add pane",mint) { addPane(Pane(home)) }
+            fill(PaneDots(this@MainActivity,ink,muted).apply { bind(index,panes.size) })
+            button(Icon.Add,"Add pane",ink) { addPane(Pane(home)) }
             button(Icon.Close,"Close") { deck.show(false) }
         },-1,dp(56))
         val stack = line(true)
@@ -446,20 +469,20 @@ class MainActivity : ComponentActivity() {
                 reload()
                 overview()
             }
-            stack.addView(v,LinearLayout.LayoutParams(-1,dp(72)).apply { bottomMargin = dp(8) })
+            stack.addView(v,-1,dp(60))
             v.translationY = dp(16).toFloat()
             v.animate().translationY(0f).setStartDelay(22L * minOf(i,6)).setDuration(235).start()
         }
         column.fill(ScrollView(this).apply {
             addView(stack)
-            post { scrollTo(0,maxOf(0,index*dp(80)-height/2)) }
+            post { scrollTo(0,maxOf(0,index*dp(60)-height/2)) }
         })
         column.addView(line().apply {
             gravity = Gravity.CENTER
-            button(Icon.ContentCopy,"Duplicate",mint) { addPane(current.copy()) }
+            button(Icon.ContentCopy,"Duplicate",ink) { addPane(current.copy()) }
             button(Icon.Devices,"App sizes") { addPane(Pane(home,apps=true)) }
             button(Icon.GraphicEq,"Scan folder") { deck.show(false); scan() }
-            button(if (hidden) Icon.Visibility else Icon.VisibilityOff,"Hidden files",if (hidden) mint else muted) {
+            button(if (hidden) Icon.Visibility else Icon.VisibilityOff,"Hidden files",if (hidden) ink else muted) {
                 hidden = !hidden
                 deck.show(false)
                 reload()
@@ -469,25 +492,31 @@ class MainActivity : ComponentActivity() {
         deck.overview.addView(column)
     }
     private fun addPane(p: Pane) { panes.add(p); switch(panes.lastIndex) }
+    private fun prepareIncoming() {
+        val sheet = line(true)
+        sheet.background = appearance.backdrops.pageBackground(colors)
+        sheet.addView(line(true).apply {
+            setPadding(dp(48),0,dp(12),0)
+            addView(incomingTitle)
+            addView(incomingPath)
+        },-1,appearance.toolbars.compactHeightPx(resources.displayMetrics.density))
+        sheet.addView(dots,-1,dp(48))
+        previewList.layoutManager = LinearLayoutManager(this)
+        previewList.adapter = incomingRows
+        previewList.itemAnimator = null
+        sheet.fill(previewList)
+        deck.next.addView(sheet)
+        deck.next.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+    }
+
     private fun peek(step: Int) {
         val target = destination(index,panes.size,step)
-        val v = line(true)
-        v.gravity = Gravity.TOP
-        v.setBackgroundColor(bg)
-        v.setPadding(dp(10))
-        v.addView(label("${target+1} / ${panes.size}   ·   ${if (step>0) "+" else ""}$step",18,mint),-1,dp(48))
-        v.addView(card(panes[target],true),-1,dp(84))
-        for (item in panes[target].preview) {
-            val row = line()
-            row.addView(ImageView(this).apply {
-                setImageDrawable(glyph(item.icon,if (item.icon == Icon.Folder) gold else mint))
-                setPadding(dp(10))
-            },dp(46),dp(46))
-            row.fill(label(item.name,15))
-            v.addView(row,-1,dp(50))
-        }
-        deck.next.removeAllViews()
-        deck.next.addView(v)
+        val p = panes[target]
+        incomingTitle.text = p.name()
+        incomingPath.text = p.path()
+        incomingPath.isVisible = !p.apps
+        dots.bind(target,panes.size)
+        incomingRows.submit(p.preview)
     }
 
     private fun choose(title: String, options: List<Action>) {
@@ -496,7 +525,7 @@ class MainActivity : ComponentActivity() {
         options.forEach { (icon,name,action) ->
             val item = line()
             item.addView(ImageView(this).apply {
-                setImageDrawable(glyph(icon,if (icon == Icon.Delete) 0xffff938f.toInt() else mint))
+                setImageDrawable(glyph(icon,if (icon == Icon.Delete) colors.error else ink))
                 setPadding(dp(12))
             },dp(52),dp(48))
             item.fill(label(name,15))
@@ -581,6 +610,22 @@ class MainActivity : ComponentActivity() {
         }
         if (entry.directory) options += Action(Icon.Add,"Open in new pane") { addPane(Pane(f,current.mode)) }
         else options += Action(Icon.Share,"Open with") { open(f,true) }
-        choose(f.name,options)
+        val panel = line(true).apply { setPadding(dp(12)) }
+        val dialog = AlertDialog.Builder(this).setView(panel).create()
+        val quick = setOf(Icon.ContentCopy,Icon.ContentCut,Icon.Edit,Icon.Delete,Icon.Share,Icon.Add)
+        val strip = line().apply { gravity = Gravity.CENTER }
+        for ((icon,name,action) in options) {
+            if (icon in quick && name != "Install") {
+                strip.button(icon,name,if (icon == Icon.Delete) colors.error else ink) { dialog.dismiss(); action() }
+            } else {
+                val row = line()
+                row.button(icon,name,ink) { dialog.dismiss(); action() }
+                row.fill(label(name,15))
+                row.tap { dialog.dismiss(); action() }
+                panel.addView(row,-1,dp(48))
+            }
+        }
+        panel.addView(strip,-1,dp(48))
+        dialog.show()
     }
 }

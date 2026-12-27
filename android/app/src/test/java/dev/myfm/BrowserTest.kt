@@ -20,6 +20,27 @@ class BrowserTest {
     private fun MainActivity.deck() = findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as Panes
     private fun settle() = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(600))
 
+    private fun verifyAppearance(dark: Boolean) {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val deck = activity.deck()
+            val colors = smallthingz.ui.reverb.ReverbDesign.appearance.resolveColorScheme(activity,dark)
+            val search = deck.page.descendants.filterIsInstance<EditText>().first()
+            assertEquals(dark,activity.isDark())
+            assertEquals(colors.ink,search.currentTextColor)
+            assertEquals(colors.field,(search.background as android.graphics.drawable.ColorDrawable).color)
+            assertTrue(deck.background is smallthingz.ui.graphics.NoiseDrawable)
+            assertTrue(deck.page.descendants.any { it is smallthingz.ui.components.NativeToolbarContentAction })
+            deck.show(true)
+            settle()
+            assertTrue(deck.overview.descendants.any { it.isSelected })
+        } finally { controller.pause().stop().destroy() }
+    }
+
+    @Test @Config(qualifiers = "+night") fun darkPalette() = verifyAppearance(true)
+    @Test @Config(qualifiers = "+notnight") fun lightPalette() = verifyAppearance(false)
+
     @Test fun swipeAndRestart() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = controller.get()

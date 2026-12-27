@@ -11,7 +11,7 @@
     <application
         android:allowBackup="false"
         android:label="MyFm"
-        android:icon="@drawable/launcher"
+        android:icon="@mipmap/launcher"
         android:theme="@style/MyFm"
         android:requestLegacyExternalStorage="true">
         <activity android:name=".MainActivity" android:exported="true">
