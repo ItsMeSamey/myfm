@@ -13,9 +13,9 @@ QMAKE_LFLAGS += -Wl,--gc-sections
 
 # Leave the verified upstream source cache immutable.
 UI_MAIN = "$$UI_ROOT/native/applications/myfm/main.cpp"
-UI_HOOK = "$$PWD/scripts/mysync_ui.py"
+UI_HOOK = "$$PWD/scripts/linked_devices_ui.py"
 UI_LOCAL = "$$OUT_PWD/myfm-main.cpp"
-!system(python3 $$shell_quote($$UI_HOOK) $$shell_quote($$UI_MAIN) $$shell_quote($$UI_LOCAL)): error(Cannot integrate MySync)
+!system(python3 $$shell_quote($$UI_HOOK) $$shell_quote($$UI_MAIN) $$shell_quote($$UI_LOCAL)): error(Cannot integrate LinkedDevices)
 QMAKE_INTERNAL_INCLUDED_FILES += $$UI_HOOK $$UI_MAIN
 SOURCES -= $$UI_MAIN
-SOURCES += $$UI_LOCAL "$$PWD/ui/mysync.cpp" "$$PWD/ui/desktop_cli.cpp"
+SOURCES += $$UI_LOCAL "$$PWD/ui/linked_devices.cpp" "$$PWD/ui/desktop_cli.cpp"

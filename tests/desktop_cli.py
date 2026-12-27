@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory(prefix='myfm-cli-') as tmp:
     (src/item).write_text('second')
     cli('move',src/item,'copy',success=False)
     assert (src/item).read_text() == 'second' and (base/'copy'/item).read_text() == 'first'
-    cli('list','mysync:/../outside',success=False)
+    cli('list','devices:/../outside',success=False)
     cli('list','missing',success=False)
 
     # This executable has no adjacent backend. Only the running instance can copy.

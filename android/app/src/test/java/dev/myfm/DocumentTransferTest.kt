@@ -22,7 +22,7 @@ import java.nio.file.Files
 class DocumentTransferTest {
     private val app = RuntimeEnvironment.getApplication()
     private val dir = Files.createTempDirectory(app.cacheDir.toPath(),"peer").toFile()
-    private val authority = SYNC_AUTHORITY
+    private val authority = app.packageName + ".centeral"
     private val account = "a".repeat(64)
     private val namespace = "devices_$account"
     private val desktop = account + "_" + "b".repeat(64)
@@ -69,10 +69,10 @@ class DocumentTransferTest {
             ShadowContentResolver.registerProviderInternal(authority,provider)
             val remote = RemoteFiles(app.contentResolver)
             val tree = Docs.buildTreeDocumentUri(authority,namespace)
-            assertFalse(deviceGrant(Docs.buildTreeDocumentUri("other",namespace)))
-            assertFalse(deviceGrant(Docs.buildTreeDocumentUri(authority,desktop + ".folder")))
-            app.contentResolver.takePersistableUriPermission(tree,3)
-            val devices = DeviceCatalog(app).all()
+            assertThrows(IllegalArgumentException::class.java) {
+                DeviceCatalog(app).all(Docs.buildTreeDocumentUri("other",namespace))
+            }
+            val devices = DeviceCatalog(app).all(tree)
             assertEquals(listOf("device","laptop"),devices.map { it.current.name })
             val root = devices.first().current.uri
             val source = dir.resolve("photos").apply { mkdir() }

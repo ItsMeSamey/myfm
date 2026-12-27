@@ -1,5 +1,5 @@
 // Included inside Window alongside the other virtual directory handlers.
-MySync::Listing devicePage;
+LinkedDevices::Listing devicePage;
 QPointer<QMimeData> deviceClipboard;
 QHash<QString,QString> deviceSources;
 bool deviceCut = false;
@@ -15,7 +15,7 @@ void deviceWorker(Work work, Done done) {
 }
 
 void listDevices(QString p, quint64 id, bool record, int cursor) {
- deviceWorker([p]{return MySync::list(p);},[=,this](MySync::Listing result){
+ deviceWorker([p]{return LinkedDevices::list(p);},[=,this](LinkedDevices::Listing result){
   if (generation!=id) return;
   if (!result.error.isEmpty()) {navigationFailed(id,result.error);return;}
   model.load(result.packet,[=,this](bool ok){
@@ -23,20 +23,20 @@ void listDevices(QString p, quint64 id, bool record, int cursor) {
    if (!ok) {navigationFailed(id,"Invalid device listing");return;}
    devicePage = result;
    commitDirectory(p,record,cursor);
-   if (!model.rowCount()) status->setText(p==MySync::root ? "No linked devices" : "No files available");
+   if (!model.rowCount()) status->setText(p==LinkedDevices::root ? "No linked devices" : "No files available");
   });
  });
 }
 
 void activateDevice(QModelIndex i) {
  if (!model.safe(i.row())) return;
- const auto name=model.file(i.row()), source=MySync::child(path,name);
+ const auto name=model.file(i.row()), source=LinkedDevices::child(path,name);
  if (model.dir(i.row())) {navigate(source);return;}
  const auto file=temporaryArchiveFile(name);
  if (file.isEmpty()) return;
  const auto expected=devicePage.ids.value(source);
  status->setText("Fetching file…");
- deviceWorker([=,keep=archiveFiles]{return MySync::transfer({source},QFileInfo(file).path(),false,{{source,expected}});},
+ deviceWorker([=,keep=archiveFiles]{return LinkedDevices::transfer({source},QFileInfo(file).path(),false,{{source,expected}});},
   [this,file](QString error){
    if (!error.isEmpty()) {showOperationError(error);return;}
    status->setText("Opened a local copy");
@@ -53,20 +53,20 @@ void deviceOperation(QString op) {
   const bool owned=ownsDeviceClipboard();
   const auto *data=clipboard->mimeData();
   const auto sources=owned ? deviceSources.keys() : localClipboardFiles(data,true);
-  if (sources.isEmpty() || (MySync::inside(path) && !devicePage.writable)) {
+  if (sources.isEmpty() || (LinkedDevices::inside(path) && !devicePage.writable)) {
    showOperationError("Choose a writable folder and copy a file first.");return;
   }
   const bool moving=owned ? deviceCut : clipboardMoving(data);
   auto expected=owned ? deviceSources : QHash<QString,QString>{};
-  if (MySync::inside(path)) expected.insert(path,devicePage.folder);
+  if (LinkedDevices::inside(path)) expected.insert(path,devicePage.folder);
   const auto dest=path;
   const QPointer<QMimeData> original=const_cast<QMimeData*>(data);
   status->setText(moving ? "Moving…" : "Copying…");
-  deviceWorker([=]{return MySync::transfer(sources,dest,moving,expected);},[=,this](QString error){
+  deviceWorker([=]{return LinkedDevices::transfer(sources,dest,moving,expected);},[=,this](QString error){
    if (!error.isEmpty()) showOperationError(error);
    else if (moving && original && original==clipboard->mimeData()) clipboard->clear();
    invalidate(dest);
-   if (path==dest || MySync::inside(path)) refresh();
+   if (path==dest || LinkedDevices::inside(path)) refresh();
   });
   return;
  }
@@ -74,7 +74,7 @@ void deviceOperation(QString op) {
  if (op=="copy" || op=="cut") {
   QHash<QString,QString> expected;
   for (const auto &i:indexes) if (!i.column() && model.safe(i.row())) {
-   const auto source=MySync::child(path,model.file(i.row()));
+   const auto source=LinkedDevices::child(path,model.file(i.row()));
    expected.insert(source,devicePage.ids.value(source));
   }
   if (expected.isEmpty()) return;
@@ -91,7 +91,7 @@ void deviceOperation(QString op) {
  if (!create && (indexes.size()!=1 || (op!="rename" && op!="delete" && op!="trash"))) return;
  const auto folder=path;
  const auto old=create ? QString{} : model.file(indexes.first().row());
- const auto id=create ? devicePage.folder : devicePage.ids.value(MySync::child(folder,old));
+ const auto id=create ? devicePage.folder : devicePage.ids.value(LinkedDevices::child(folder,old));
  QString name;
  if (op=="delete" || op=="trash") {
   if (QMessageBox::warning(this,"Delete on device","Permanently delete the selected file or empty folder?",
@@ -101,7 +101,7 @@ void deviceOperation(QString op) {
   name=QInputDialog::getText(this,create?"New folder":"Rename","Name",QLineEdit::Normal,old);
   if (name.isEmpty() || name==old) return;
  }
- deviceWorker([=]{return MySync::change(folder,id,op,name);},[=,this](QString error){
+ deviceWorker([=]{return LinkedDevices::change(folder,id,op,name);},[=,this](QString error){
   if (!error.isEmpty()) showOperationError(error);
   if (path==folder) refresh();
  });

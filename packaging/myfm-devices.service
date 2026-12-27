@@ -1,0 +1,17 @@
+[Unit]
+Description=MyFM linked device access
+Requires=centeral-provider.service
+After=centeral-provider.service
+PartOf=centeral-provider.service
+StartLimitIntervalSec=60
+StartLimitBurst=4
+
+[Service]
+ExecStart=/usr/bin/myfm-devices serve
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

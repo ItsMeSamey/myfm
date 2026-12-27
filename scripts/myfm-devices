@@ -1,0 +1,275 @@
+#!/usr/bin/python3 -I
+"""Serve only approved trees for the current Centeral account."""
+import argparse, ctypes, fcntl, hashlib, json, mimetypes, os, re, stat, subprocess, sys, tempfile
+from contextlib import contextmanager
+from pathlib import Path
+
+DIR = 'vnd.android.document/directory'
+HOME = Path.home()
+CFG = HOME / '.config/myfm/devices'
+FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+LIMIT = 262144
+DENIED = {'keyrings', 'keystore', 'credentials', 'passwords', 'mypass', 'mysync',
+          'system volume information', '$recycle.bin', 'lost+found', 'id_rsa', 'id_ed25519',
+          'id_ecdsa', 'id_dsa', 'gnupg', 'keychain', 'secrets'}
+SYSTEM = ('/boot', '/dev', '/etc', '/proc', '/root', '/sys', '/usr', '/bin', '/lib',
+          '/lib64', '/sbin', '/var', '/opt', '/snap', '/run/credentials')
+renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+
+
+def check(ok):
+    if not ok:
+        raise PermissionError
+
+
+def component(name):
+    check(isinstance(name, str) and 0 < len(name.encode()) <= 255 and
+          not name.startswith('.') and '/' not in name and '\\' not in name and
+          not any(ord(c) < 32 or ord(c) == 127 for c in name) and
+          name.casefold() not in DENIED and not name.lower().endswith(
+              ('.mypass', '.kdbx', '.kdb', '.p12', '.pfx', '.pem', '.key', '.jks')))
+    return name
+
+
+def mount(fd):
+    for line in Path(f'/proc/self/fdinfo/{fd}').read_text().splitlines():
+        if line.startswith('mnt_id:'):
+            return int(line.split()[1])
+    raise PermissionError
+
+
+def identity(info):
+    return info.st_dev, info.st_ino
+
+
+@contextmanager
+def opened(root, parts=(), *, write=False):
+    path = Path(root)
+    check(path.is_absolute() and path.anchor == '/' and str(path) == root and
+          path != HOME and root not in ('/', '/tmp', '/home','/media','/mnt','/run/media') and
+          not any(root == d or root.startswith(d + '/') for d in SYSTEM)
+          and not (root == '/run' or root.startswith('/run/') and not root.startswith('/run/media/'))
+          and not (root.startswith('/home/') and not path.is_relative_to(HOME)))
+    fd = os.open('/', os.O_PATH | os.O_DIRECTORY | FLAGS)
+    try:
+        for name in path.parts[1:]:
+            child = os.open(component(name), os.O_PATH | os.O_DIRECTORY | FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        info = os.fstat(fd)
+        check(info.st_uid == os.getuid())
+        binding = ':'.join(map(str, (*identity(info), mount(fd))))
+        for name in parts:
+            child = os.open(component(name), os.O_PATH | FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            info = os.fstat(fd)
+            check(str(mount(fd)) == binding.split(':')[2] and (stat.S_ISDIR(info.st_mode) or
+                  stat.S_ISREG(info.st_mode) and info.st_nlink == 1))
+        # Reopen only an already pinned, checked inode.
+        mode = os.O_WRONLY if write else os.O_RDONLY
+        handle = os.open(f'/proc/self/fd/{fd}', mode | os.O_CLOEXEC | os.O_NONBLOCK)
+        try:
+            yield handle, info, binding
+        finally:
+            os.close(handle)
+    finally:
+        os.close(fd)
+
+
+def describe(path):
+    with opened(path) as (_, info, binding):
+        return dict(path=path, binding=binding, writable=False)
+
+
+def number(n):
+    check(type(n) is int and 0 <= n < 2**63)
+    return n
+
+
+class DeviceHost:
+    def __init__(self, account):
+        check(re.fullmatch('[0-9a-f]{64}', account))
+        self.config = CFG / (account + '.json')
+        self.nodes = {}
+
+    def entry(self, root, parts, info, grant):
+        directory = stat.S_ISDIR(info.st_mode)
+        check(directory or stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+        name = parts[-1] if parts else Path(root).name
+        record = (root, parts, identity(info), grant['binding'])
+        key = hashlib.sha256(json.dumps(record).encode()).hexdigest()
+        check(len(self.nodes) < 65536 or key in self.nodes)
+        self.nodes[key] = record
+        mime = DIR if directory else mimetypes.guess_type(name)[0] or 'application/octet-stream'
+        writable = grant.get('writable') is True
+        mutable = writable and bool(parts)
+        return dict(name=name, id=key, mime=mime, size=info.st_size,
+                    writable=writable, rename=mutable, delete=mutable, move=mutable)
+
+    @contextmanager
+    def resolve(self, key, grants, *, mutate=False, write=False):
+        root, parts, expected, binding = self.nodes[key]
+        grant = grants[root]
+        check(binding == grant['binding'] and (not mutate or grant.get('writable') is True))
+        with opened(root, parts, write=write) as (fd, info, actual):
+            check(binding == actual and identity(info) == expected)
+            yield fd, info, root, parts, grant
+
+    def grants(self):
+        try:
+            fd = os.open(self.config, FLAGS | os.O_RDONLY)
+        except FileNotFoundError:
+            return {}
+        with os.fdopen(fd, 'rb') as src:
+            st = os.fstat(src.fileno())
+            check(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and
+                  st.st_nlink == 1 and not st.st_mode & 0o077 and st.st_size <= 1048576)
+            raw = json.load(src)
+        check(isinstance(raw, list) and len(raw) <= 1024)
+        return {g['path']: g for g in raw}
+
+    def update(self, action, path):
+        check(action in ('grant-read', 'grant-write', 'revoke') and Path(path).is_absolute())
+        folder = self.config.parent
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        check(folder.resolve() == folder and folder.stat().st_uid == os.getuid() and
+              not folder.stat().st_mode & 0o077)
+        lock = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | FLAGS)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            grants = self.grants()
+            if action == 'revoke':
+                grants.pop(path, None)
+            else:
+                grants[path] = dict(describe(path), writable=action == 'grant-write')
+            raw = json.dumps(list(grants.values())).encode()
+            check(len(grants) <= 1024 and len(raw) <= 1048576)
+            fd, tmp = tempfile.mkstemp(dir=folder)
+            try:
+                with os.fdopen(fd, 'wb') as dest:
+                    dest.write(raw)
+                    dest.flush()
+                    os.fsync(dest.fileno())
+                os.replace(tmp, self.config)
+                os.fsync(lock)
+            finally:
+                Path(tmp).unlink(missing_ok=True)
+        finally:
+            os.close(lock)
+
+    def query(self, q):
+        grants = self.grants()
+        check(isinstance(q, dict))
+        op = q['op']
+        if op == 'roots':
+            result = []
+            for root, grant in grants.items():
+                try:
+                    with opened(root) as (_, info, binding):
+                        if grant['binding'] == binding:
+                            result.append(self.entry(root, (), info, grant))
+                except (OSError, ValueError):
+                    continue
+            return result
+        modify = op in ('create', 'rename', 'delete', 'write', 'truncate')
+        with self.resolve(q['id'], grants, mutate=modify, write=op in ('write','truncate')) as state:
+            fd, info, root, parts, grant = state
+            directory = stat.S_ISDIR(info.st_mode)
+            if op == 'stat':
+                return self.entry(root, parts, info, grant)
+            if op == 'list' and directory:
+                result = []
+                with os.scandir(fd) as entries:
+                    for e in entries:
+                        try:
+                            name = component(e.name)
+                            with opened(root, parts+(name,)) as (_, child, binding):
+                                check(grant['binding'] == binding)
+                                result.append(self.entry(root, parts+(name,), child, grant))
+                        except (ValueError, OSError):
+                            continue
+                        check(len(result) <= 1024)
+                return result
+            if op == 'read' and not directory:
+                length = number(q['length'])
+                check(0 < length <= LIMIT)
+                return dict(hex=os.pread(fd, length, number(q['offset'])).hex())
+            if op == 'write' and not directory:
+                text = q['hex']
+                check(0 < len(text) <= LIMIT*2 and re.fullmatch('[a-fA-F0-9]+', text))
+                written = os.pwrite(fd, bytes.fromhex(text), number(q['offset']))
+                os.fsync(fd)
+                return dict(written=written)
+            if op == 'truncate' and not directory:
+                os.ftruncate(fd, number(q['size']))
+                os.fsync(fd)
+                return dict(ok=True)
+            if op == 'create' and directory:
+                name = component(q['name'])
+                if q['mime'] == DIR:
+                    os.mkdir(name, 0o700, dir_fd=fd)
+                else:
+                    os.close(os.open(name, FLAGS | os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                                     0o600, dir_fd=fd))
+                return self.entry(root, parts+(name,), os.stat(name, dir_fd=fd, follow_symlinks=False), grant)
+            if op in ('rename','delete') and parts:
+                with opened(root, parts[:-1]) as (parent, _, binding):
+                    check(grant['binding'] == binding)
+                    old = parts[-1]
+                    check(identity(os.stat(old, dir_fd=parent, follow_symlinks=False)) == identity(info))
+                    if op == 'delete':
+                        (os.rmdir if directory else os.unlink)(old, dir_fd=parent)
+                        return dict(ok=True)
+                    name = component(q['name'])
+                    def move(dest, prefix):
+                        # No overwrite of unseen or concurrently created files.
+                        if renameat2(parent, old.encode(), dest, name.encode(), 1):
+                            raise OSError(ctypes.get_errno(), 'rename')
+                        return self.entry(root, prefix+(name,), info, grant)
+                    if 'parent' not in q:
+                        return move(parent, parts[:-1])
+                    with self.resolve(q['parent'], grants, mutate=True) as target:
+                        check(target[2] == root and stat.S_ISDIR(target[1].st_mode))
+                        return move(target[0], target[3])
+        raise PermissionError
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description="Manage MyFM access for linked Centeral devices.")
+    commands = parser.add_subparsers(dest='action', required=True)
+    commands.add_parser('serve', help='Serve only approved locations for this account')
+    commands.add_parser('list', help='List approvals for this account')
+    for action, help_text in [('grant-read', 'Allow reading files under one folder'),
+                              ('grant-write', 'Allow reading, editing and deleting files under one folder'),
+                              ('revoke', 'Remove this approval')]:
+        commands.add_parser(action, help=help_text).add_argument('path', type=Path)
+    args = parser.parse_args()
+    account = subprocess.check_output(['/usr/bin/centeral-passwords','--identity'],timeout=8).decode().strip()
+    host = DeviceHost(account)
+    if args.action == 'list':
+        print(json.dumps([dict(path=p, writable=g.get('writable') is True)
+                          for p,g in host.grants().items()]))
+        return
+    if args.action != 'serve':
+        host.update(args.action, str(args.path))
+        return
+    with subprocess.Popen(['/usr/bin/centeral-folders','--serve',account],stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE,text=True) as proc:
+        for line in proc.stdout:
+            try:
+                data = json.dumps(host.query(json.loads(line)),separators=(',',':'))
+            except (ValueError, KeyError, TypeError, OSError, OverflowError):
+                data = '{"error":"denied"}'
+            print(data if len(data) < 600000 else '{"error":"denied"}', file=proc.stdin,flush=True)
+        if proc.wait():
+            raise SystemExit(1)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        sys.exit(f'MyFM device access failed ({type(exc).__name__}). Check Centeral, permissions and folder path.')

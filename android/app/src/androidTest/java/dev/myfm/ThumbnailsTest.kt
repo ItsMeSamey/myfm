@@ -48,6 +48,11 @@ class ThumbnailsTest {
             val text = dir.resolve("note.txt").apply { writeText("Hello") }
             val uploaded = RemoteEntry(Uri.parse("content://test/file"),"file",false,10,"image/png",0)
             val entry = image.entry()
+            val track = dir.resolve("track.mp3")
+            InstrumentationRegistry.getInstrumentation().context.assets.open("silent-cover.mp3").use { input ->
+                track.outputStream().use { input.copyTo(it) }
+            }
+            val audio = track.entry()
             val docs = listOf(pdf,office,text,File(context.applicationInfo.sourceDir)).map { it.entry() }
             withContext(Dispatchers.Main) {
                 val loader = Thumbnails(context,scope)
@@ -75,6 +80,13 @@ class ThumbnailsTest {
                 row.setImageDrawable(fallback)
                 await()
                 assertSame(fallback,row.drawable)
+                loader.bind(row,audio)
+                await()
+                val cover = bitmap()
+                assertTrue(cover.width in 1..192 && cover.width > cover.height)
+                row.setImageDrawable(fallback)
+                loader.bind(row,audio)
+                assertSame(cover,bitmap())
                 for (doc in docs) {
                     row.setImageDrawable(fallback)
                     loader.bind(row,doc)

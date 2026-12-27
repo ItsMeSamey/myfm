@@ -6,6 +6,7 @@ import android.graphics.pdf.PdfRenderer
 import android.media.MediaMetadataRetriever
 import android.media.ThumbnailUtils
 import android.os.Build
+import android.os.SystemClock
 import android.os.CancellationSignal
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
@@ -35,6 +36,7 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope) {
     }
     private val bindings = mutableMapOf<ImageView,Request>()
     private val pending = mutableMapOf<Key,Request>()
+    private val misses = LruCache<Key,Long>(512)
     private val cache = object : LruCache<Key,Bitmap>(6 * 1024 * 1024) {
         override fun sizeOf(key: Key, value: Bitmap) = value.allocationByteCount
     }
@@ -52,13 +54,14 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope) {
     fun invalidate() {
         bindings.keys.toList().forEach(::clear)
         cache.evictAll()
+        misses.evictAll()
     }
 
     fun bind(view: ImageView, entry: Entry? = null, app: AppUsage? = null, remote: RemoteEntry? = null) {
         clear(view)
         when {
             remote != null -> {
-                if (remote.directory || remote.flags and DocumentsContract.Document.FLAG_SUPPORTS_THUMBNAIL == 0) return
+                if (remote.flags and DocumentsContract.Document.FLAG_SUPPORTS_THUMBNAIL == 0) return
                 load(view,Key(remote.uri,remote.size)) { signal ->
                     if (Build.VERSION.SDK_INT >= 29) appContext.contentResolver.loadThumbnail(remote.uri,size,signal)
                     else DocumentsContract.getDocumentThumbnail(appContext.contentResolver,remote.uri,Point(side,side),signal)
@@ -72,12 +75,14 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope) {
                 val key = Key(file,entry.size,entry.modified)
                 val type = Preview.mime(file)
                 when {
-                    type.startsWith("image/") -> load(view,key) { image(ImageDecoder.createSource(file)) }
+                    type.startsWith("audio/") -> load(view,key) { audioCover(file,side,it) }
+                    type.startsWith("image/") || type == "application/octet-stream" && file.extension.isEmpty() ->
+                        load(view,key) { sampledImage(ImageDecoder.createSource(file),side) }
                     type.startsWith("video/") -> load(view,key) { video(file,it) }
                     type == "application/pdf" -> load(view,key) { pdf(file) }
                     file.extension.equals("apk",true) -> load(view,key) { apk(file) }
                     file.extension.lowercase() in office -> load(view,key) { embedded(file) }
-                    type.startsWith("text/") -> load(view,key) { text(file) }
+                    type.startsWith("text/") || type in textTypes -> load(view,key) { text(file) }
                 }
             }
         }
@@ -85,6 +90,7 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope) {
 
     private fun load(view: ImageView, key: Key, decode: (CancellationSignal) -> Bitmap?) {
         cache.get(key)?.let { view.setImageBitmap(it); return }
+        if ((misses.get(key) ?: 0L) > SystemClock.elapsedRealtime()) return
         val request = pending[key] ?: Request(key)
         request.views.add(view)
         bindings[view] = request
@@ -100,20 +106,11 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope) {
             } catch (_: Exception) { null }
             if (pending[key] !== request) return@launch
             pending.remove(key)
-            if (bitmap != null) cache.put(key,bitmap)
+            if (bitmap != null) cache.put(key,bitmap) else misses.put(key,SystemClock.elapsedRealtime()+30000L)
             for (target in request.views) {
                 bindings.remove(target)
                 if (bitmap != null) target.setImageBitmap(bitmap)
             }
-        }
-    }
-
-    private fun image(source: ImageDecoder.Source) = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-        val largest = maxOf(info.size.width,info.size.height)
-        if (largest > side) {
-            val scale = side.toFloat() / largest
-            decoder.setTargetSize((info.size.width*scale).roundToInt().coerceAtLeast(1),
-                (info.size.height*scale).roundToInt().coerceAtLeast(1))
         }
     }
 
@@ -148,14 +145,24 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope) {
         return info.loadIcon(pm).toBitmap(side,side)
     }
 
-    private val office = setOf("docx","xlsx","pptx","odt","ods","odp")
+    private val textTypes = setOf("application/json","application/xml","application/javascript","application/yaml")
+    private val office = setOf("docx","xlsx","pptx","docm","xlsm","pptm","ppsx","odt","ods","odp","odg",
+        "ott","ots","otp","ora","kra","epub","cbz","xapk","apkm","3mf")
+    private val previews = listOf("Thumbnails/thumbnail.png","docProps/thumbnail.jpeg","docProps/thumbnail.jpg",
+        "docProps/thumbnail.png","Metadata/thumbnail.png","preview.png","icon.png","cover.jpg","cover.png")
     private fun embedded(file: File): Bitmap? = ZipFile(file).use { zip ->
-        val item = zip.getEntry("Thumbnails/thumbnail.png") ?: zip.getEntry("docProps/thumbnail.jpeg")
-            ?: zip.getEntry("docProps/thumbnail.png") ?: return null
-        if (item.size !in 1L..1048576L) return null
+        val item = previews.firstNotNullOfOrNull { zip.getEntry(it) }
+            ?: if (file.extension.equals("cbz",true) || file.extension.equals("epub",true)) {
+                zip.entries().asSequence().take(512).firstOrNull {
+                    val name = it.name.substringAfterLast('/').lowercase()
+                    (file.extension.equals("cbz",true) || "cover" in name) &&
+                        (name.endsWith(".jpg") || name.endsWith(".jpeg") || name.endsWith(".png") || name.endsWith(".webp"))
+                }
+            } else null
+        if (item == null || item.size !in 1L..4194304L) return null
         val bytes = ByteArray(item.size.toInt())
         DataInputStream(zip.getInputStream(item)).use { it.readFully(bytes) }
-        image(ImageDecoder.createSource(ByteBuffer.wrap(bytes)))
+        sampledImage(ImageDecoder.createSource(ByteBuffer.wrap(bytes)),side)
     }
 
     private fun text(file: File): Bitmap? {
@@ -171,4 +178,37 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope) {
         }
         return bitmap
     }
+}
+
+private fun sampledImage(source: ImageDecoder.Source, side: Int) = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+    val largest = maxOf(info.size.width,info.size.height)
+    if (largest > side) {
+        val scale = side.toFloat() / largest
+        decoder.setTargetSize((info.size.width*scale).roundToInt().coerceAtLeast(1),
+            (info.size.height*scale).roundToInt().coerceAtLeast(1))
+    }
+}
+
+internal fun audioCover(file: File, side: Int, signal: CancellationSignal? = null): Bitmap? {
+    signal?.throwIfCanceled()
+    val bytes = try {
+        val reader = MediaMetadataRetriever()
+        try {
+            file.inputStream().use { reader.setDataSource(it.fd) }
+            reader.embeddedPicture
+        } finally { reader.release() }
+    } catch (_: Exception) { null }
+    signal?.throwIfCanceled()
+    if (bytes != null && bytes.size in 1..8388608) {
+        try { return sampledImage(ImageDecoder.createSource(ByteBuffer.wrap(bytes)),side) }
+        catch (_: Exception) { /* Try the album directory if the tag is damaged. */ }
+    }
+    val parent = file.parentFile ?: return null
+    for (name in listOf("cover.jpg","folder.jpg","cover.png","folder.png","Cover.jpg","Folder.jpg","cover.webp")) {
+        signal?.throwIfCanceled()
+        val art = File(parent,name)
+        if (art.isFile) try { return sampledImage(ImageDecoder.createSource(art),side) }
+        catch (_: Exception) { continue }
+    }
+    return null
 }

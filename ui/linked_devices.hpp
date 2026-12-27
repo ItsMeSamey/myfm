@@ -1,7 +1,7 @@
 #pragma once
 #include <QtCore>
 
-namespace MySync {
+namespace LinkedDevices {
 inline const QString root = QStringLiteral("devices:/");
 inline bool inside(const QString &path) { return path.startsWith(root); }
 inline QString child(const QString &parent, const QString &name) {

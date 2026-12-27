@@ -1,7 +1,7 @@
 pkgbase = itsmesamey.myfm
 	pkgdesc = Lightweight Linux file manager with Rust filesystem backend and Qt interface
 	pkgver = 0.1.0
-	pkgrel = 62
+	pkgrel = 63
 	url = https://github.com/ItsMeSamey/myfm
 	arch = x86_64
 	license = MIT
@@ -10,7 +10,7 @@ pkgbase = itsmesamey.myfm
 	makedepends = make
 	makedepends = binutils
 	makedepends = pkgconf
-	makedepends = python
+	depends = python
 	depends = qt6-base
 	depends = qt6-svg
 	depends = libmtp

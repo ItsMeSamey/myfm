@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <queries><package android:name="com.smallthingz.centeral" /></queries>
+
     <application
         android:allowBackup="false"
         android:enableOnBackInvokedCallback="true"
@@ -15,6 +17,9 @@
         android:icon="@mipmap/launcher"
         android:theme="@style/MyFm"
         android:requestLegacyExternalStorage="true">
+        <provider android:name=".centeral.RemoteDocuments"
+            android:authorities="${applicationId}.centeral" android:exported="false"
+            android:grantUriPermissions="true" />
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

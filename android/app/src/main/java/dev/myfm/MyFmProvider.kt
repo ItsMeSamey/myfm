@@ -57,7 +57,9 @@ private class MyFmTools(private val context: Context) {
     private fun downloadsAllowed() = if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
         else context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
 
-    private fun mounts() = DeviceCatalog(context).all().associateBy { hash(it.current.uri.toString()) }
+    private fun mounts() = try {
+        DeviceCatalog(context).all().associateBy { hash(it.current.uri.toString()) }
+    } catch (_: Exception) { emptyMap() }
 
     private fun resolve(files: RemoteFiles, id: String, path: String): Any {
         if (id == DOWNLOAD) {
@@ -74,9 +76,8 @@ private class MyFmTools(private val context: Context) {
         val rows = JSONArray()
         if (downloadsAllowed() && downloads.isDirectory && downloads == downloads.canonicalFile)
             rows.put(JSONObject().put("id",DOWNLOAD).put("name","Download").put("writable",true))
-        val writable = resolver.persistedUriPermissions.filter { it.isWritePermission }.map { it.uri }.toSet()
         for ((id,mount) in mounts()) rows.put(JSONObject().put("id",id)
-            .put("name",mount.current.name.take(255)).put("writable",mount.tree in writable))
+            .put("name",mount.current.name.take(255)).put("writable",false))
         call.requireAccess()
         return McpTool.result("Available locations",JSONObject().put("mounts",rows))
     }
@@ -196,18 +197,9 @@ private class MyFmTools(private val context: Context) {
         if (listOf(from,to).any { if (it == DOWNLOAD) !downloadsAllowed() else it !in available })
             return McpTool.error("Check device access.","mount_unavailable")
 
-        val sourceGrant = available[from]?.tree
-        val destinationGrant = available[to]?.tree
+        // Centeral enforces peer and folder access at each operation.
         fun checkMounts() {
             if ((from == DOWNLOAD || to == DOWNLOAD) && !downloadsAllowed()) throw SecurityException()
-            val grants = resolver.persistedUriPermissions
-            if (sourceGrant != null && grants.none { it.uri == sourceGrant && it.isReadPermission && (!move || it.isWritePermission) })
-                throw SecurityException()
-            if (destinationGrant != null && grants.none { it.uri == destinationGrant && it.isReadPermission && it.isWritePermission })
-                throw SecurityException()
-        }
-        try { checkMounts() } catch (_: SecurityException) {
-            return McpTool.error("Check read and write permissions for both locations.","mount_unavailable")
         }
         val instance = UUID.randomUUID().toString()
         val record = JSONObject().put("plan",fingerprint).put("instance",instance).put("state","starting")

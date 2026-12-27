@@ -49,9 +49,24 @@ myfm move ./report.pdf "devices:/Laptop/Documents"
 myfm open ~/Downloads
 ```
 
-Use names returned by `list` (a JSON array). The CLI also accepts `mysync:/`. Copy and move take one or more sources and an existing destination directory. MyFM checks copied contents before deleting originals. A disconnected device can leave a partial transfer. Check both locations before retrying.
+Use names returned by `list` (a JSON array). Copy and move take one or more sources and an existing destination directory. MyFM checks copied contents before deleting originals. A disconnected device can leave a partial transfer. Check both locations before retrying.
 
 Commands go to the running MyFM window under the same Linux user and runtime directory. When no window is open, file operations run without a display and `open` launches MyFM. The Linux CLI does not start an MCP server.
+
+### Access from another device
+
+The optional Linux host starts with no approved folders. It requires Python 3, `centeral-passwords` and `centeral-folders`. Only one host can use the Centeral folder service at a time. Stop the previous host before starting this one. Previous approvals are not imported.
+
+To test with an empty, private folder, run these commands as your desktop user.
+
+```sh
+folder=$(mktemp -d "$HOME/MyFM-test.XXXXXXXX")
+myfm-devices grant-read "$folder"
+myfm-devices list
+systemctl --user start myfm-devices.service
+```
+
+All devices linked to this Centeral account can now read that folder. Use `myfm-devices grant-write "$folder"` only to permit edits and deletion as well. Hidden files, links and nested mounts are excluded. Changes to approvals apply to the next request. After testing, run `myfm-devices revoke "$folder"` and `systemctl --user stop myfm-devices.service`. Revocation leaves existing copies intact.
 
 ## Standalone disk usage (`ldu`)
 

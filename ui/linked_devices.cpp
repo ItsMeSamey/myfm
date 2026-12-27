@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Centeral owns account checks, device discovery and opaque document handles.
-#include "mysync.hpp"
+#include "linked_devices.hpp"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-namespace MySync {
+namespace LinkedDevices {
 static const QString directory = "vnd.android.document/directory";
 static constexpr int block = 256 * 1024;
 

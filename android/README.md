@@ -50,11 +50,11 @@ Run `./gradlew :app:connectedDebugAndroidTest` on an unlocked ARM64 test phone. 
 
 ## Linked devices
 
-1. Link both devices in Centeral. Choose **Home → Devices → MySync** and allow access to Devices once. The Devices page lists the peers in that account. Each device has its own root.
+1. Link both devices in Centeral. Choose **Home → Devices → Connect Centeral** and approve MyFM. The Devices page lists the peers in that account. Each device has its own root.
 2. Open a device and a writable folder. Hold an item, choose **Copy** or **Move**, switch panes and select **Paste**. Local folders and linked devices use the same clipboard. A move requires delete permission at the source.
 3. Android streams in 256 KiB blocks, checks the destination against the source digest, then rechecks each source before deleting it. Keep the app running until the operation finishes. After an interruption, check both sides before retrying.
 
-MySync needs Android 14+, a matching Centeral signature and variant, and account-scoped Devices grants. MySync 7b85f6f needs the companion patch. Centeral enforces the host’s permissions. MyFM never uses root or Shizuku to access a provider.
+MyFM talks directly to Centeral. Use Centeral for Android 14+ with per-app folder permissions. **Settings → Device access** manages which local folders other devices can see. Centeral checks the calling app, account and folder permissions. MyFM never uses root or Shizuku to access a provider.
 
 ## Control MCP on Android
 
@@ -73,4 +73,6 @@ Use different locations for the two ends. Transfer admission returns a receipt. 
 
 The app includes selected Pictogrammers Material Design Icons from @mdi/svg 7.4.47 under Apache 2.0. The SVG paths are converted to Android vectors. The app applies theme colors at runtime. See app/src/main/resources/META-INF for notices.
 
-Android APIs decode local images, video frames, app and APK icons, PDF first pages, text snippets and embedded Office and ODF previews. Remote thumbnails require provider support. Two background workers share requests and a 6 MiB bitmap cache.
+Android APIs decode local images, video frames, embedded audio covers, app and APK icons, PDF first pages and text snippets. Tracks without embedded art can use cover.jpg or folder.jpg in the album folder. The audio player uses the same artwork. Office, OpenDocument, Krita, OpenRaster, EPUB, CBZ, 3MF and app bundles can display embedded previews when available.
+
+Remote thumbnails require provider support. Two background workers share requests and a 6 MiB bitmap cache. Missing previews are cached for 30 seconds. Refresh clears the cache.

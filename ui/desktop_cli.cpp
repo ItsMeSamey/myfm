@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "desktop_cli.hpp"
-#include "mysync.hpp"
+#include "linked_devices.hpp"
 #include <QtConcurrent>
 #include <QLocalServer>
 #include <QLocalSocket>
@@ -68,8 +68,8 @@ static Result execute(QString op, QStringList paths) {
         return QString::fromLatin1(usage);
     bool remote = false;
     for (const auto &path : paths) {
-        if (MySync::inside(path)) {
-            if (!MySync::valid(path)) return QStringLiteral("Invalid device path.");
+        if (LinkedDevices::inside(path)) {
+            if (!LinkedDevices::valid(path)) return QStringLiteral("Invalid device path.");
             remote=true;
             continue;
         }
@@ -78,14 +78,14 @@ static Result execute(QString op, QStringList paths) {
     }
     if (remote && op=="usage") return QStringLiteral("Disk usage requires a local directory.");
     if (remote && op=="list") {
-        auto result=MySync::list(paths.first());
+        auto result=LinkedDevices::list(paths.first());
         result.names.sort();
         return {result.error,QJsonDocument(QJsonArray::fromStringList(result.names)).toJson(QJsonDocument::Compact)+'\n'};
     }
     if (op == "list") return list(paths.first());
     if (!transfer) return {};
     const auto destination = paths.takeLast();
-    if (remote) return MySync::transfer(paths,destination,op=="move");
+    if (remote) return LinkedDevices::transfer(paths,destination,op=="move");
     if (!QFileInfo(destination).isDir()) return QStringLiteral("Destination must be an existing directory.");
     const auto base = QCoreApplication::applicationDirPath();
     auto core = base + "/../lib/myfm/myfm-core";
@@ -124,9 +124,8 @@ std::optional<int> dispatch(int &argc, char **argv) {
         || args.value(0).startsWith("archive:") || args.value(0).startsWith("trash:"))) return {};
     for (auto &path : args) {
         if (path.isEmpty()) return fail("Empty path.");
-        if (path.startsWith("mysync:/")) path=MySync::root + path.mid(8);
-        if (MySync::inside(path)) {
-            if (!MySync::valid(path)) return fail("Invalid device path.");
+        if (LinkedDevices::inside(path)) {
+            if (!LinkedDevices::valid(path)) return fail("Invalid device path.");
             continue;
         }
         path = QDir::cleanPath(QFileInfo(path).absoluteFilePath());

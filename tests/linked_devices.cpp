@@ -1,10 +1,10 @@
 // Exercise the production device resolver and streaming engine without a real account.
 #define MYFM_DEVICE_TEST
-#include "../ui/mysync.cpp"
+#include "../ui/linked_devices.cpp"
 #include <cassert>
 
 int main() {
-    using namespace MySync;
+    using namespace LinkedDevices;
     assert(valid(root) && valid("devices:/Phone/DCIM"));
     assert(!valid("devices:/../etc") && !valid("devices://home") && !valid("devices:/a\\b"));
     assert(up("devices:/Phone")==root && up("devices:/Phone/DCIM")=="devices:/Phone");

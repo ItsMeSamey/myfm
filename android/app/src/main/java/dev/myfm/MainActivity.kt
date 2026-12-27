@@ -28,7 +28,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.*
 import android.provider.Settings
-import android.provider.DocumentsContract as Docs
+import dev.myfm.centeral.Centeral
 import android.provider.DocumentsContract.Document as Doc
 import androidx.activity.result.contract.ActivityResultContracts
 import app.smallthingz.mcp.provider.McpProviderService
@@ -597,9 +597,8 @@ class MainActivity : ComponentActivity() {
         load = lifecycleScope.launch {
             try {
                 val (entries, writable) = withContext(reads) {
-                    val allow = p.device == null || (contentResolver.persistedUriPermissions.any {
-                        it.uri == p.device.tree && it.isWritePermission
-                    } && remote.stat(p.device.current.uri).flags and Doc.FLAG_DIR_SUPPORTS_CREATE != 0)
+                    val allow = p.device == null ||
+                        remote.stat(p.device.current.uri).flags and Doc.FLAG_DIR_SUPPORTS_CREATE != 0
                     readRows(p,scan || p.analysis,token) to allow
                 }
                 rows = entries
@@ -843,28 +842,17 @@ class MainActivity : ComponentActivity() {
                 body.removeAllViews()
                 body.addView(group.view,-1,-2)
             }
-            fun accessRow() {
-                group.row("MySync",icon=glyph(Icon.Devices,colors.primary)) {
-                    val provider = packageManager.resolveContentProvider(SYNC_AUTHORITY,0)
-                    if (provider == null) toast("MySync is required")
-                    else runCatching {
-                        authorizeDevices.launch(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
-                            .putExtra(Docs.EXTRA_INITIAL_URI,Docs.buildRootUri(SYNC_AUTHORITY,"devices")))
-                    }.onFailure { toast("No folder picker available") }
-                }
-            }
-            if (catalog.grants().isEmpty()) {
-                accessRow()
-                publish()
-                return
-            }
             if (body.childCount == 0) body.addView(ProgressBar(context),-1,dp(40))
             loading = lifecycleScope.launch {
                 val peers = try { withContext(Dispatchers.IO) { catalog.all() } }
                 catch (e: Exception) {
                     if (e is CancellationException) throw e
-                    group.row("Retry",icon=glyph(Icon.RestartAlt,muted)) { refresh() }
-                    accessRow()
+                    if (e is SecurityException) {
+                        group.row("Connect Centeral",icon=glyph(Icon.Devices,colors.primary)) { requestCenteral(false) }
+                    } else {
+                        group.row("Retry",icon=glyph(Icon.RestartAlt,muted)) { refresh() }
+                        toast("Check Centeral")
+                    }
                     publish()
                     return@launch
                 }
@@ -914,6 +902,8 @@ class MainActivity : ComponentActivity() {
             if (!devices) buildSettings(bar)
         }
 
+        fun openDeviceAccess() = deviceAccess(getChildAt(0))
+
         private fun buildSettings(bar: View) {
             val browsing = section("Browsing")
             lateinit var files: NativeToggleRow
@@ -946,6 +936,8 @@ class MainActivity : ComponentActivity() {
                 advanced[mode] = elevated.append(widgets.toggle(mode.name) { setAccess(mode,it) })
             }
             val connections = section("Connections")
+            if (packageManager.resolveContentProvider("com.smallthingz.centeral.folders",0) != null)
+                connections.row("Device access",icon=glyph(Icon.Devices,muted)) { deviceAccess(bar) }
             connections.row("Connected apps",icon=glyph(Icon.Devices,muted)) { approvals(bar) }
         }
     }
@@ -1239,16 +1231,64 @@ class MainActivity : ComponentActivity() {
         }) { if (clipboard === clip) clipboard = null }
     }
 
-    private val authorizeDevices = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val intent = result.data
-        val tree = intent?.data
-        if (result.resultCode == RESULT_OK && tree != null) {
-            if (!deviceGrant(tree)) toast("Choose Devices in MySync")
-            else try {
-                val flags = intent.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-                contentResolver.takePersistableUriPermission(tree,flags)
-                preferences?.refresh()
-            } catch (_: SecurityException) { toast("Device access denied") }
+    private val centeralAccess = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == RESULT_OK) {
+            preferences?.let { if (it.devices) it.refresh() else it.openDeviceAccess() }
+        } else if (result.resultCode != RESULT_CANCELED) toast("Check Centeral")
+    }
+
+    private fun requestCenteral(manage: Boolean) {
+        val name = "com.smallthingz.centeral"
+        runCatching { centeralAccess.launch(Intent().setClassName(name,"$name.FolderAccess")
+            .putExtra("manage",manage)) }.onFailure { toast("Update Centeral") }
+    }
+
+    private val folderAccess = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        preferences?.refresh()
+    }
+
+    private fun deviceAccess(anchor: View) {
+        val bridge = Centeral(this)
+        lifecycleScope.launch {
+            val local = try { withContext(Dispatchers.IO) { bridge.shares() } }
+            catch (_: SecurityException) {
+                if (anchor.isShown) requestCenteral(true)
+                return@launch
+            }
+            catch (e: Exception) {
+                if (e !is CancellationException) toast("Check Centeral")
+                return@launch
+            }
+            if (!anchor.isShown) return@launch
+            val account = local.getString("account") ?: return@launch
+            val folders = JSONArray(local.getString("items") ?: "[]")
+            fun request(write: Boolean) {
+                val name = "com.smallthingz.centeral"
+                runCatching { folderAccess.launch(Intent().setClassName(name,"$name.ChooseFolder")
+                    .putExtra("account",account).putExtra("writable",write)) }
+                    .onFailure { toast("Check Centeral") }
+            }
+            val actions = mutableListOf<Action>(
+                Action(Icon.Visibility,"Read only") { request(false) },
+                Action(Icon.Edit,"Read and write") { request(true) })
+            for (i in 0 until folders.length()) {
+                val item = folders.getJSONObject(i)
+                val name = item.getString("name")
+                actions += Action(Icon.Close,name) {
+                    dismissModal()
+                    val sheet = ReverbConfirmationSheet(deck,environment.theme,"Revoke access?",name,"Cancel","Revoke",true,
+                        ::dismissModal,{
+                            dismissModal()
+                            lifecycleScope.launch {
+                                try { withContext(Dispatchers.IO) { bridge.shares(item.getString("id"),account) } }
+                                catch (e: Exception) { if (e !is CancellationException) toast("Cannot revoke access") }
+                            }
+                        })
+                    modal = sheet
+                    sheet.show()
+                }
+            }
+            choose(actions,anchor)
         }
     }
 
@@ -1285,8 +1325,7 @@ class MainActivity : ComponentActivity() {
     private fun documentActions(doc: RemoteEntry, anchor: View) {
         val device = requireNotNull(current.device)
         val actions = mutableListOf(Action(Icon.ContentCopy,"Copy") { clipboard = Clip(doc.uri,doc.name,false) })
-        val editable = contentResolver.persistedUriPermissions.any { it.uri == device.tree && it.isWritePermission }
-        if (editable && doc.flags and Doc.FLAG_SUPPORTS_DELETE != 0) {
+        if (doc.flags and Doc.FLAG_SUPPORTS_DELETE != 0) {
             actions += Action(Icon.ContentCut,"Move") { clipboard = Clip(doc.uri,doc.name,true) }
             actions += Action(Icon.Delete,"Delete") {
                 dismissModal()
@@ -1296,7 +1335,7 @@ class MainActivity : ComponentActivity() {
                 sheet.show()
             }
         }
-        if (editable && doc.flags and Doc.FLAG_SUPPORTS_RENAME != 0)
+        if (doc.flags and Doc.FLAG_SUPPORTS_RENAME != 0)
             actions += Action(Icon.Edit,"Rename") {
                 ask("Rename",doc.name) { write { remote.rename(device.current.uri,doc.uri,it) } }
             }

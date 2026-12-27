@@ -26,6 +26,14 @@ import java.io.File
 object Preview {
     fun mime(file: File): String {
         val ext = file.extension.lowercase()
+        when (ext) {
+            "m4a","m4b","m4p" -> return "audio/mp4"
+            "oga","opus","ogg" -> return "audio/ogg"
+            "flac" -> return "audio/flac"
+            "aiff","aif" -> return "audio/aiff"
+            "wma" -> return "audio/x-ms-wma"
+            "ape","wv","dsf","dff","mka","alac" -> return "audio/x-$ext"
+        }
         return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: when (ext) {
             "md", "log", "ini", "toml", "yaml", "yml", "kt", "rs", "py", "sh" -> "text/plain"
             else -> "application/octet-stream"
@@ -221,9 +229,19 @@ object Preview {
             val video = VideoView(context)
             player = video
             body.addView(video, 0, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
-            if (audio) body.addView(ImageView(context).apply {
-                setImageDrawable(MaterialRoundedIconDrawable(Icon.AudioFile, density, colors.muted))
-            }, FrameLayout.LayoutParams(dp(96), dp(96), Gravity.CENTER))
+            if (audio) {
+                val art = ImageView(context).apply {
+                    setImageDrawable(MaterialRoundedIconDrawable(Icon.AudioFile,density,colors.muted))
+                }
+                body.addView(art,FrameLayout.LayoutParams(dp(96),dp(96),Gravity.CENTER))
+                scope.launch {
+                    val cover = withContext(Dispatchers.IO) { audioCover(file,dp(320).coerceAtMost(1024)) }
+                        ?: return@launch
+                    val side = minOf(dp(320),body.width,body.height)
+                    if (side > 0) art.layoutParams = FrameLayout.LayoutParams(side,side,Gravity.CENTER)
+                    art.setImageBitmap(cover)
+                }
+            }
             val controls = MediaController(context)
             video.setMediaController(controls)
             controls.setAnchorView(body)

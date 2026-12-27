@@ -28,36 +28,19 @@ internal data class DevicePath(val tree: Uri, val path: List<Location>) {
     }
 }
 
-internal const val SYNC_AUTHORITY = "dev.itsmesamey.mysync.documents"
-private val accountRoot = Regex("devices_[a-f0-9]{64}")
 private val peer = Regex("[a-f0-9]{64}_[a-f0-9]{64}")
 
-internal fun deviceGrant(uri: Uri) = uri.authority == SYNC_AUTHORITY && Docs.isTreeUri(uri) &&
-    Docs.getTreeDocumentId(uri).let { accountRoot.matches(it) || peer.matches(it) }
+internal class DeviceCatalog(private val context: Context) {
+    private val remote = RemoteFiles(context.contentResolver)
 
-internal class DeviceCatalog(context: Context) {
-    private val resolver = context.contentResolver
-    private val remote = RemoteFiles(resolver)
-    fun grants() = resolver.persistedUriPermissions.filter { it.isReadPermission && deviceGrant(it.uri) }
-
-    fun all(): List<DevicePath> {
-        val devices = linkedMapOf<String,DevicePath>()
-        var failure: Exception? = null
-        for (grant in grants().sortedBy { it.isWritePermission }) {
-            val tree = grant.uri
-            val id = Docs.getTreeDocumentId(tree)
-            val root = remote.root(tree)
-            try {
-                val account = id.removePrefix("devices_")
-                val entries = if (id == account) listOf(remote.stat(root)) else remote.list(root)
-                for (entry in entries) {
-                    val key = Docs.getDocumentId(entry.uri)
-                    if (entry.directory && peer.matches(key) && (key == id || key.startsWith(account + "_")))
-                        devices[key] = DevicePath(tree,listOf(Location(entry.uri,entry.name)))
-                }
-            } catch (e: Exception) { failure = e }
-        }
-        if (devices.isEmpty()) failure?.let { throw it }
-        return devices.values.sortedBy { it.current.name.lowercase() }
+    fun all(tree: Uri = dev.myfm.centeral.devicesTree(context)): List<DevicePath> {
+        require(tree.authority == context.packageName + ".centeral")
+        val account = Docs.getTreeDocumentId(tree).removePrefix("devices_")
+        return remote.list(remote.root(tree)).mapNotNull { entry ->
+            val key = Docs.getDocumentId(entry.uri)
+            if (entry.directory && peer.matches(key) && key.startsWith(account + "_"))
+                DevicePath(tree,listOf(Location(entry.uri,entry.name)))
+            else null
+        }.distinctBy { it.current.uri }.sortedBy { it.current.name.lowercase() }
     }
 }

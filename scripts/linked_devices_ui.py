@@ -16,7 +16,7 @@ def after(anchor, extra):
 
 after('#include "directory_self_watch.hpp"', '''
 #include "desktop_cli.hpp"
-#include "mysync.hpp"''')
+#include "linked_devices.hpp"''')
 after('int main(int argc,char**argv){', '''
  if (auto status = DesktopCli::dispatch(argc, argv)) return *status;''')
 after('class Window:public QMainWindow{', '''
@@ -34,45 +34,45 @@ after('Window w;themeWindow=&w;', '''
  DesktopCli::listen(&w, [&w](const QString &op, const QString &location) { w.receiveCli(op,location); });''')
 after('deviceRoot->setExpanded(true);', '''
  auto *linked = new QTreeWidgetItem(deviceRoot, {"Linked devices"});
- linked->setData(0, Qt::UserRole, MySync::root);
+ linked->setData(0, Qt::UserRole, LinkedDevices::root);
  setSidebarIcon(linked, "folder-remote", style()->standardIcon(QStyle::SP_DriveNetIcon));''')
 after('const auto target=item->data(0,Qt::UserRole).toString();', '''
-  if (MySync::inside(target)) {
-   add("Open Devices", "folder-remote", [this] { navigate(MySync::root); });
-   add("Open in New Tab", "tab-new", [this] { addTab(MySync::root); });
+  if (LinkedDevices::inside(target)) {
+   add("Open Devices", "folder-remote", [this] { navigate(LinkedDevices::root); });
+   add("Open in New Tab", "tab-new", [this] { addTab(LinkedDevices::root); });
    menu.exec(side->viewport()->mapToGlobal(point));
    return;
   }''')
-after('void openLocation(const QString&text){','if(MySync::inside(text)){navigate(text);return;}')
+after('void openLocation(const QString&text){','if(LinkedDevices::inside(text)){navigate(text);return;}')
 replace('else if(!archivePath(p)&&!trashBrowsePath(p))p=QDir::cleanPath(p);',
-        'else if(MySync::inside(p)){if(!MySync::valid(p)){showOperationError("Invalid device path");return;}}else if(!archivePath(p)&&!trashBrowsePath(p))p=QDir::cleanPath(p);')
-replace('&&p!=trashPath)p=QDir(path).absoluteFilePath(p);','&&p!=trashPath&&!MySync::inside(p))p=QDir(path).absoluteFilePath(p);')
-after('status->setText(p==path?"Refreshing…":"Loading…");','if(MySync::inside(p)){listDevices(p,id,record,cursor);return;}')
-replace('auto label=p==trashPath?', 'auto label=p==MySync::root?QStringLiteral("Devices"):p==trashPath?')
-replace('}else if(p.startsWith("mtp:/")){bool first=true;', '''}else if(MySync::inside(p)){
-  auto route=MySync::root;
+        'else if(LinkedDevices::inside(p)){if(!LinkedDevices::valid(p)){showOperationError("Invalid device path");return;}}else if(!archivePath(p)&&!trashBrowsePath(p))p=QDir::cleanPath(p);')
+replace('&&p!=trashPath)p=QDir(path).absoluteFilePath(p);','&&p!=trashPath&&!LinkedDevices::inside(p))p=QDir(path).absoluteFilePath(p);')
+after('status->setText(p==path?"Refreshing…":"Loading…");','if(LinkedDevices::inside(p)){listDevices(p,id,record,cursor);return;}')
+replace('auto label=p==trashPath?', 'auto label=p==LinkedDevices::root?QStringLiteral("Devices"):p==trashPath?')
+replace('}else if(p.startsWith("mtp:/")){bool first=true;', '''}else if(LinkedDevices::inside(p)){
+  auto route=LinkedDevices::root;
   add("Devices",route);
   for(const auto &part:p.mid(route.size()).split('/',Qt::SkipEmptyParts)){
-   route=MySync::child(route,part);separator();add(part,route);
+   route=LinkedDevices::child(route,part);separator();add(part,route);
   }
  }else if(p.startsWith("mtp:/")){bool first=true;''')
 after('if(activeUsage()&&path.isEmpty())return;if(path==trashPath)navigate(QDir::homePath());',
-      'else if(MySync::inside(path))navigate(MySync::up(path));')
+      'else if(LinkedDevices::inside(path))navigate(LinkedDevices::up(path));')
 after('void activate(QModelIndex i){if(!stableRows()||!i.isValid())return;',
-      'if(MySync::inside(path)){activateDevice(i);return;}')
+      'if(LinkedDevices::inside(path)){activateDevice(i);return;}')
 after('void operation(QString op){if(mtpBusy||!stableRows())return;', '''
- if(MySync::inside(path)||(op=="paste"&&path.startsWith('/')&&!activeUsage()&&ownsDeviceClipboard())){
+ if(LinkedDevices::inside(path)||(op=="paste"&&path.startsWith('/')&&!activeUsage()&&ownsDeviceClipboard())){
   deviceOperation(op);return;
  }''')
 replace('if(path.startsWith(\'/\')||path.startsWith("mtp:/"))operation("mkdir");',
-        'if(path.startsWith(\'/\')||path.startsWith("mtp:/")||MySync::inside(path))operation("mkdir");')
+        'if(path.startsWith(\'/\')||path.startsWith("mtp:/")||LinkedDevices::inside(path))operation("mkdir");')
 replace('if(trashBrowsePath(path)){if(item&&model.safe(index.row())){','''
- if(MySync::inside(path)){
+ if(LinkedDevices::inside(path)){
   if(item&&model.safe(index.row())){
-   const auto child=MySync::child(path,model.file(index.row()));
+   const auto child=LinkedDevices::child(path,model.file(index.row()));
    if(model.dir(index.row()))add(&menu,"Open in New Tab","tab-new","",[this,child]{addTab(child);});
    else add(&menu,"Open Local Copy","document-open","",[this,index]{activateDevice(index);});
-   if(path!=MySync::root){
+   if(path!=LinkedDevices::root){
     add(&menu,"Copy","edit-copy","Ctrl+C",[this]{deviceOperation("copy");});
     if(devicePage.writable){
      add(&menu,"Cut","edit-cut","Ctrl+X",[this]{deviceOperation("cut");});

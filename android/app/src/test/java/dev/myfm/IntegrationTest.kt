@@ -16,7 +16,7 @@ import org.robolectric.annotation.Config
 @Config(sdk=[35])
 class IntegrationTest {
     @Test fun deviceBreadcrumbsAreOpaque() {
-        val tree = Docs.buildTreeDocumentUri("dev.itsmesamey.mysync.documents","peer")
+        val tree = Docs.buildTreeDocumentUri("dev.myfm.centeral","peer")
         fun location(id: String, name: String) = Location(Docs.buildDocumentUriUsingTree(tree,id),name)
         val root = DevicePath(tree,listOf(location("peer","Desktop")))
         val nested = root.copy(path=root.path + location("peer.ab_c-12","Music"))
