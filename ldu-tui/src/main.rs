@@ -8,6 +8,7 @@ mod fileops;
 mod model;
 mod render;
 mod terminal;
+mod theme;
 use crossterm::event::{
     self, Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
@@ -15,7 +16,7 @@ use crossterm::event::{
 use fileops::{Confirmed, DeleteControl, Event as FileEvent, FileOps, Job, Target};
 use model::{Bookmark, Cursor, Sort, View};
 use myfm_usage::{Event, Request, Session, Status};
-use render::{Dialog, DialogChoice, Frame};
+use render::{Action, Dialog, DialogChoice, Frame};
 use std::{
     collections::{HashMap, VecDeque},
     io::{self, IsTerminal, Read, Write},
@@ -31,7 +32,40 @@ const ROOT: u64 = 1;
 const BROWSE: u64 = 2;
 const PREVIEW: u64 = 3;
 const FRAME: Duration = Duration::from_millis(100);
-const HELP: &str = "ldu [PATH] [--apparent-size[=false]] [--cross-mounts] [--no-mouse] [-o FILE|-]\n  Arrow keys / hjkl: move or open / back    /: fuzzy filter\n  v: visual selection   d: confirmed delete   D: queue\n  r: refresh selected folder   R: refresh view   p: pause/resume\n  a: apparent/allocated   n/s/c: name/size/items   e: hidden\n  ?: help   q: quit   Ctrl-Z: suspend safely\n  --output/-o writes ncdu JSON; -0 is accepted for batch output.";
+const HELP: &str = "ldu [PATH] [--apparent-size[=false]] [--cross-mounts] [--no-mouse] [-o FILE|-]\n  Arrow keys / hjkl: move or open / back    /: fuzzy filter\n  v: visual selection   d: confirmed delete   D: queue\n  r: refresh selected folder   R: refresh view   p: pause/resume\n  a: apparent/allocated   n/s/C: sort / reverse   g: graph   c: counts   t: folders first   e: hidden\n  ?: help   q: quit   Ctrl-Z: suspend safely\n  --output/-o writes ncdu JSON; -0 is accepted for batch output.";
+const SHORTCUTS: &str = "Normal mode
+Enter / click     Open a folder
+v / right click   Select an entry
+d                 Review deletion
+D                 Deletion queue
+
+Visual mode
+Enter / click     Toggle selection
+Shift ↑ ↓         Extend selection
+Shift click       Add range
+Ctrl click        Remove selection
+Enter on ../      Toggle all entries
+d / D             Review deletion
+v / Esc           Leave visual mode
+
+Common keys
+↑ ↓ / k j         Move cursor
+→ ← / l h         Open / parent
+Home / End        First / last
+PgUp / PgDn       Move one page
+/                 Filter names
+Ctrl U / Esc      Clear / exit filter
+n s C             Name, size, items
+Repeat sort       Reverse order
+g                 Bars, %, off
+a                 Size on disk / apparent
+c                 Item counts
+t                 Folders first
+e                 Show / hide dotfiles
+i                 Entry details
+r / R             Refresh folder / view
+p                 Pause / resume scan
+? / q             Help / quit";
 #[derive(Default)]
 struct Options {
     path: PathBuf,
@@ -457,6 +491,9 @@ struct App {
     reviewable: bool,
     press: Option<Press>,
     dialog_press: Option<DialogChoice>,
+    action_press: Option<Action>,
+    dialog_scroll: usize,
+    preview_offset: usize,
     dirty: bool,
     immediate: bool,
 }
@@ -499,6 +536,9 @@ impl App {
             reviewable: false,
             press: None,
             dialog_press: None,
+            action_press: None,
+            dialog_scroll: 0,
+            preview_offset: 0,
             dirty: true,
             immediate: true,
         }
@@ -668,6 +708,9 @@ impl App {
             self.redraw(true);
             return;
         }
+        self.open_folder();
+    }
+    fn open_folder(&mut self) {
         if self.view.cursor == Cursor::Parent {
             self.parent();
             return;
@@ -723,10 +766,7 @@ impl App {
             })
         {
             if let Some(preview) = self.preview.as_mut() {
-                if preview.apparent != self.view.apparent {
-                    preview.toggle_size();
-                    self.redraw(true);
-                }
+                preview.sync_display(&self.view);
             }
             return;
         }
@@ -748,13 +788,11 @@ impl App {
             && (signature.is_some() || self.preview_request.is_none())
         {
             if let Some(preview) = self.preview.as_mut() {
-                if preview.apparent != self.view.apparent {
-                    preview.toggle_size();
-                    self.redraw(true);
-                }
+                preview.sync_display(&self.view);
             }
             return;
         }
+        self.preview_offset = 0;
         self.preview_target = signature;
         self.pending_preview = None;
         self.preview_text.clear();
@@ -777,7 +815,9 @@ impl App {
         self.preview_request = Some(request);
         if directory {
             let path = self.root.join(&target.path);
-            self.preview = Some(View::new(path.clone(), request, self.view.apparent));
+            let mut preview = View::new(path.clone(), request, self.view.apparent);
+            preview.sync_display(&self.view);
+            self.preview = Some(preview);
             self.queue_scan(checked_scan_request(
                 PREVIEW,
                 request,
@@ -976,12 +1016,7 @@ impl App {
         targets.sort_by(|a, b| {
             let a = self.view.entry(a.node).unwrap();
             let b = self.view.entry(b.node).unwrap();
-            let order = match self.view.sort {
-                Sort::Size => b.size(self.view.apparent).cmp(&a.size(self.view.apparent)),
-                Sort::Items => b.items.cmp(&a.items),
-                Sort::Name => std::cmp::Ordering::Equal,
-            };
-            order.then_with(|| a.name.cmp(&b.name))
+            self.view.compare(a, b)
         });
         let snapshot = targets
             .iter()
@@ -1205,6 +1240,7 @@ impl App {
         self.message("Finishing confirmed deletions; Ctrl-C cancels remaining work");
     }
     fn cancel_modal(&mut self) {
+        self.dialog_scroll = 0;
         self.modal = None;
         self.pending_file = None;
         self.reviewable = false;
@@ -1212,10 +1248,35 @@ impl App {
         self.dialog_press = None;
         self.redraw(true);
     }
+    fn scroll_dialog(&mut self, delta: isize) {
+        match self.modal.as_mut() {
+            Some(Modal::Confirm {
+                scroll, targets, ..
+            }) => {
+                *scroll = scroll
+                    .saturating_add_signed(delta)
+                    .min(targets.len().saturating_sub(1))
+            }
+            Some(Modal::Queue) => {
+                self.queue_index = self
+                    .queue_index
+                    .saturating_add_signed(delta)
+                    .min((self.queue.len() + usize::from(self.active.is_some())).saturating_sub(1))
+            }
+            _ => {
+                self.dialog_scroll = self
+                    .dialog_scroll
+                    .saturating_add_signed(delta)
+                    .min(self.frame.max_scroll)
+            }
+        }
+    }
     fn key(&mut self, key: KeyEvent, size: (u16, u16), ops: Option<&FileOps>) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
         }
+        self.action_press = None;
+        self.press = None;
         let c = key.code;
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -1231,20 +1292,26 @@ impl App {
             return false;
         }
         if self.modal.is_some() {
+            let page = size.1.saturating_sub(5).max(1) as isize;
+            let delta = match c {
+                KeyCode::Home => isize::MIN,
+                KeyCode::End => isize::MAX,
+                KeyCode::PageUp => -page,
+                KeyCode::PageDown => page,
+                KeyCode::Up | KeyCode::Char('k') if !shift => -1,
+                KeyCode::Down | KeyCode::Char('j') if !shift => 1,
+                _ => 0,
+            };
+            if delta != 0 {
+                self.scroll_dialog(delta);
+                self.redraw(true);
+                return false;
+            }
             match self.modal.as_ref() {
                 Some(Modal::Confirm { .. }) => match c {
                     KeyCode::Esc | KeyCode::Char('n') => self.cancel_modal(),
                     KeyCode::Enter | KeyCode::Char('y') if key.kind == KeyEventKind::Press => {
                         self.confirm()
-                    }
-                    KeyCode::Up | KeyCode::Down => {
-                        if let Some(Modal::Confirm { scroll, .. }) = self.modal.as_mut() {
-                            *scroll = if c == KeyCode::Up {
-                                scroll.saturating_sub(1)
-                            } else {
-                                scroll.saturating_add(1)
-                            };
-                        }
                     }
                     _ => {}
                 },
@@ -1266,11 +1333,13 @@ impl App {
                             self.queue.remove(self.queue_index - offset);
                         }
                     }
-                    KeyCode::Up | KeyCode::Down if shift => {
+                    KeyCode::Up | KeyCode::Down | KeyCode::Char('K' | 'J')
+                        if shift || matches!(c, KeyCode::Char(_)) =>
+                    {
                         let offset = usize::from(self.active.is_some());
                         let index = self.queue_index.saturating_sub(offset);
                         if self.queue_index >= offset && index < self.queue.len() {
-                            let next = if c == KeyCode::Up {
+                            let next = if matches!(c, KeyCode::Up | KeyCode::Char('K')) {
                                 index.saturating_sub(1)
                             } else {
                                 (index + 1).min(self.queue.len() - 1)
@@ -1278,15 +1347,6 @@ impl App {
                             self.queue.swap(index, next);
                             self.queue_index = next + offset;
                         }
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        self.queue_index = self.queue_index.saturating_sub(1)
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        self.queue_index = self.queue_index.saturating_add(1).min(
-                            (self.queue.len() + usize::from(self.active.is_some()))
-                                .saturating_sub(1),
-                        )
                     }
                     _ => {}
                 },
@@ -1314,6 +1374,7 @@ impl App {
                     self.view.set_query(String::new());
                 }
                 KeyCode::Enter => self.query_edit = false,
+                KeyCode::Char('u') if ctrl => self.view.set_query(String::new()),
                 KeyCode::Backspace => {
                     let mut q = self.view.query.clone();
                     q.pop();
@@ -1332,7 +1393,7 @@ impl App {
         if !matches!(c, KeyCode::Char('d' | 'D') | KeyCode::Delete) {
             self.hover = None;
         }
-        self.press = None;
+        self.status.clear();
         let page = Self::visible_height(size).max(1) as isize;
         match c {
             KeyCode::Char('q') => self.request_quit(),
@@ -1354,10 +1415,12 @@ impl App {
                 self.view.set_query(String::new());
             }
             KeyCode::Esc => {
-                if self.view.visual {
+                if !self.view.query.is_empty() {
+                    self.view.set_query(String::new());
+                } else if self.view.visual {
                     self.view.toggle_visual();
                 } else {
-                    self.view.set_query(String::new());
+                    self.status.clear();
                 }
             }
             KeyCode::Char('v' | 'V') => self.view.toggle_visual(),
@@ -1374,15 +1437,19 @@ impl App {
                 .move_by(if shift && !self.view.visual { page } else { 1 }, shift),
             KeyCode::PageUp => self.view.move_by(-page, shift),
             KeyCode::PageDown => self.view.move_by(page, shift),
-            KeyCode::Home | KeyCode::Char('g') => self.view.end(false),
+            KeyCode::Home => self.view.end(false),
+            KeyCode::Char('g') => self.view.cycle_graph(),
             KeyCode::End | KeyCode::Char('G') => self.view.end(true),
-            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.enter(),
+            KeyCode::Enter => self.enter(),
+            KeyCode::Right | KeyCode::Char('l') => self.open_folder(),
             KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h' | '<') => self.parent(),
             KeyCode::Char('a') => self.view.toggle_size(),
             KeyCode::Char('e') => self.view.toggle_hidden(),
             KeyCode::Char('n') => self.view.set_sort(Sort::Name),
             KeyCode::Char('s') => self.view.set_sort(Sort::Size),
-            KeyCode::Char('c') => self.view.set_sort(Sort::Items),
+            KeyCode::Char('C') => self.view.set_sort(Sort::Items),
+            KeyCode::Char('c') => self.view.counts = !self.view.counts,
+            KeyCode::Char('t') => self.view.toggle_dirs(),
             KeyCode::Char('p') => self.pause(),
             KeyCode::Char('R') => self.subscribe(self.view.path.clone(), true),
             KeyCode::Char('r') => {
@@ -1435,23 +1502,63 @@ impl App {
                                     self.confirm();
                                 }
                             }
-                            Some(DialogChoice::Cancel) => self.cancel_modal(),
+                            Some(DialogChoice::Cancel | DialogChoice::Outside) => {
+                                self.cancel_modal()
+                            }
+                            Some(DialogChoice::Up) => self.scroll_dialog(-1),
+                            Some(DialogChoice::Down) => self.scroll_dialog(1),
+                            Some(DialogChoice::QueueRow(index)) => {
+                                self.queue_index = index;
+                                self.queue_paused = !self.queue_paused;
+                            }
                             _ => {}
                         }
                     }
                 }
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                    if let Some(Modal::Confirm { scroll, .. }) = self.modal.as_mut() {
-                        *scroll = if m.kind == MouseEventKind::ScrollUp {
-                            scroll.saturating_sub(1)
-                        } else {
-                            scroll.saturating_add(1)
-                        };
+                    self.scroll_dialog(if m.kind == MouseEventKind::ScrollUp {
+                        -3
+                    } else {
+                        3
+                    });
+                }
+                MouseEventKind::Moved => {
+                    if let Some(DialogChoice::QueueRow(index)) =
+                        self.frame.dialog_at(m.column, m.row)
+                    {
+                        self.queue_index = index;
                     }
                 }
                 _ => {}
             }
             self.redraw(true);
+            return;
+        }
+        let action = self.frame.action_at(m.column, m.row);
+        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            self.action_press = action;
+            self.press = None;
+        }
+        if m.kind == MouseEventKind::Up(MouseButton::Left)
+            && let Some(pressed) = self.action_press.take()
+        {
+            if action == Some(pressed) {
+                match pressed {
+                    Action::Help => self.modal = Some(Modal::Help),
+                    Action::Queue => {
+                        self.modal = Some(Modal::Queue);
+                        self.queue_index = 0;
+                    }
+                    Action::Delete if self.view.visual => self.start_capture(ops),
+                    Action::Clear if self.view.visual => self.view.toggle_visual(),
+                    Action::Filter => self.query_edit = true,
+                    Action::Sort => self.view.set_sort(self.view.sort),
+                    Action::Size => self.view.toggle_size(),
+                    Action::Graph => self.view.cycle_graph(),
+                    _ => {}
+                }
+                self.redraw(true);
+            }
             return;
         }
         match m.kind {
@@ -1465,14 +1572,25 @@ impl App {
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                self.view.scroll(
-                    if m.kind == MouseEventKind::ScrollUp {
-                        -3
+                let delta = if m.kind == MouseEventKind::ScrollUp {
+                    -3
+                } else {
+                    3
+                };
+                if m.column >= self.frame.left_width {
+                    if let Some(preview) = self.preview.as_mut() {
+                        preview.scroll(delta, height.saturating_sub(1));
                     } else {
-                        3
-                    },
-                    height,
-                );
+                        self.preview_offset = self.preview_offset.saturating_add_signed(delta).min(
+                            self.preview_text
+                                .len()
+                                .saturating_sub(height.saturating_sub(1)),
+                        );
+                    }
+                    self.redraw(true);
+                    return;
+                }
+                self.view.scroll(delta, height);
                 if let Some(c) = self
                     .view
                     .visible(height)
@@ -1533,10 +1651,12 @@ impl App {
                                 if press.modifiers.contains(KeyModifiers::CONTROL) {
                                     self.view.marks.set(id, false);
                                 } else if press.modifiers.contains(KeyModifiers::SHIFT) {
-                                    self.view.marks.set(id, true);
+                                    self.view.mark_range(id);
                                 } else {
                                     self.view.mark_cursor();
                                 }
+                            } else if press.modifiers.contains(KeyModifiers::CONTROL) {
+                                self.view.marks.clear();
                             } else {
                                 self.view.mark_cursor();
                             }
@@ -1547,8 +1667,6 @@ impl App {
                 } else if button == MouseButton::Left {
                     if let Some(path) = self.frame.breadcrumb_at(m.column, m.row) {
                         self.subscribe(path, false);
-                    } else if m.row == size.1.saturating_sub(1) && m.column < 10 {
-                        self.modal = Some(Modal::Help);
                     }
                 }
             }
@@ -1588,49 +1706,50 @@ impl App {
             _ => {}
         }
         self.redraw(true);
-        let _ = ops;
     }
     fn paint(&mut self, terminal: &mut terminal::Terminal, phase: usize) -> io::Result<()> {
         if self.press.is_none() && self.hover.is_none() {
             self.view.reveal(Self::visible_height(terminal.size()));
         }
-        let count = self.view.marks.count(self.view.total_entries());
         let state = if self.paused {
-            "paused"
+            "Ⅱ"
         } else {
             match self.view.status {
-                Status::Scanning => "scanning…",
-                Status::Complete => "",
-                Status::Error => "incomplete",
-                Status::Paused => "paused",
-                Status::Stopped => "stopped",
+                Status::Scanning => ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][phase % 10],
+                Status::Complete => "✓",
+                Status::Error => "Incomplete",
+                Status::Paused => "Ⅱ",
+                Status::Stopped => "■",
             }
         };
         let queue = if !self.queue.is_empty() {
-            format!("  {} queued [D]", self.queue.len())
+            format!("{} queued [D]", self.queue.len())
         } else if self.active.is_some() {
-            "  deleting… [D]".into()
+            "deleting… [D]".into()
         } else {
             String::new()
         };
-        let footer = if self.query_edit {
-            format!("/{}", self.view.query)
-        } else if self.view.visual {
-            format!(
-                "? help  {count} selected [d] delete  {state}{queue} {}",
-                self.status
-            )
+        let matches = if self.view.count() == 1 {
+            "1 match".to_string()
         } else {
+            format!("{} matches", self.view.count())
+        };
+        let footer = if self.query_edit {
             format!(
-                "? help  {state}{queue} {} {}",
-                self.status,
-                self.view.message.as_deref().unwrap_or("")
+                "/{}▏   {matches}   Enter apply   Esc clear",
+                self.view.query
             )
+        } else if !self.status.is_empty() {
+            self.status.clone()
+        } else if !self.view.query.is_empty() {
+            format!("/{}   {matches}   Esc clear", self.view.query)
+        } else {
+            self.view.message.clone().unwrap_or_default()
         };
         let mut rows = Vec::new();
         let dialog = match self.modal.as_ref() {
             Some(Modal::Help) => {
-                rows = HELP.lines().map(str::to_owned).collect();
+                rows = SHORTCUTS.lines().map(str::to_owned).collect();
                 Some(Dialog {
                     title: "Help",
                     rows: &rows,
@@ -1662,6 +1781,12 @@ impl App {
                         .iter()
                         .map(|q| terminal::escape_name(q.path().as_os_str())),
                 );
+                self.queue_index = self.queue_index.min(rows.len().saturating_sub(1));
+                let visible = terminal.size().1.saturating_sub(5).max(1) as usize;
+                self.dialog_scroll = self
+                    .dialog_scroll
+                    .min(self.queue_index)
+                    .max((self.queue_index + 1).saturating_sub(visible));
                 if rows.is_empty() {
                     rows.push("Queue is empty".into());
                 }
@@ -1672,9 +1797,10 @@ impl App {
                         "Deletion queue"
                     },
                     rows: &rows,
-                    footer: "Space pause • d remove/cancel • Shift ↑↓ reorder • Esc",
+                    footer: "Space/click pause   d cancel   Shift ↑↓ reorder   Esc close",
                     confirm: false,
-                    selected: Some(self.queue_index),
+                    selected: (self.active.is_some() || !self.queue.is_empty())
+                        .then_some(self.queue_index),
                 })
             }
             Some(Modal::Quit) => {
@@ -1695,18 +1821,25 @@ impl App {
                 scroll,
                 ..
             }) => {
-                let max_rows = terminal.size().1.saturating_sub(5) as usize;
-                rows.push(format!(
-                    "Permanently delete {} selected item(s)?",
-                    targets.len()
-                ));
+                let visible = terminal.size().1.saturating_sub(6).max(1) as usize;
+                let first = (*scroll).min(targets.len().saturating_sub(visible));
+                rows.push(if targets.len() == 1 {
+                    "Permanently delete this item?".into()
+                } else if targets.len() > visible {
+                    format!(
+                        "Delete all {} items?   {}–{}   ↑↓ scroll",
+                        targets.len(),
+                        first + 1,
+                        first + visible
+                    )
+                } else {
+                    format!("Permanently delete {} items?", targets.len())
+                });
                 rows.extend(
                     targets
                         .iter()
-                        .skip(
-                            (*scroll).min(targets.len().saturating_sub(max_rows.saturating_sub(1))),
-                        )
-                        .take(max_rows.saturating_sub(1))
+                        .skip(first)
+                        .take(visible)
                         .map(|(_, _, _, p)| terminal::escape_name(p.as_os_str())),
                 );
                 if guard.is_some() {
@@ -1731,9 +1864,14 @@ impl App {
             &self.preview_text,
             terminal.size(),
             phase,
+            state,
+            &queue,
             footer,
+            self.dialog_scroll,
+            self.preview_offset,
             dialog,
         );
+        self.dialog_scroll = self.dialog_scroll.min(self.frame.max_scroll);
         self.reviewable = self.frame.reviewable;
         terminal.paint(std::mem::take(&mut self.frame.lines))?;
         self.dirty = false;
@@ -1888,7 +2026,7 @@ fn interactive(o: Options) -> io::Result<()> {
                         terminal.resize()?;
                         app.redraw(true);
                     }
-                    Input::Paste(s) if app.query_edit => {
+                    Input::Paste(s) if app.query_edit && app.modal.is_none() => {
                         let mut q = app.view.query.clone();
                         q.extend(s.chars().filter(|c| !c.is_control()).take(1024));
                         app.view.set_query(q);

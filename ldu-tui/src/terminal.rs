@@ -1,10 +1,11 @@
 //! Terminal ownership and rendering only. No filesystem traversal here.
 //! The signal self-pipe wakes the same blocking poll as the shared scan.
+use crate::theme::Theme;
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
     execute, queue,
-    style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor},
+    style::{Attribute, Print, ResetColor, SetAttribute, SetStyle},
     terminal::{
         self, Clear, ClearType, DisableLineWrap, EnableLineWrap, EnterAlternateScreen,
         LeaveAlternateScreen,
@@ -37,6 +38,10 @@ pub enum Tone {
     Selected,
     Marked,
     Dialog,
+    DialogTitle,
+    DialogSelected,
+    Footer,
+    Directory,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -45,6 +50,7 @@ pub struct Line {
     pub right: String,
     pub tone: Tone,
     pub split: u16,
+    pub overlay: Option<(u16, String, Tone)>,
 }
 impl Line {
     pub fn plain(text: String, tone: Tone) -> Self {
@@ -53,6 +59,7 @@ impl Line {
             right: String::new(),
             tone,
             split: 0,
+            overlay: None,
         }
     }
 }
@@ -100,26 +107,9 @@ pub fn fit(text: &str, cells: usize) -> String {
     out
 }
 
-fn tone<W: Write>(out: &mut W, tone: Tone) -> io::Result<()> {
-    queue!(out, SetAttribute(Attribute::Reset), ResetColor)?;
-    match tone {
-        Tone::Normal => {}
-        Tone::Muted => queue!(out, SetForegroundColor(Color::DarkGrey))?,
-        Tone::Header => queue!(out, SetAttribute(Attribute::Bold))?,
-        Tone::Error => queue!(out, SetForegroundColor(Color::Red))?,
-        Tone::Selected => queue!(out, SetAttribute(Attribute::Reverse))?,
-        Tone::Marked => queue!(
-            out,
-            SetForegroundColor(Color::Cyan),
-            SetAttribute(Attribute::Bold)
-        )?,
-        Tone::Dialog => queue!(out, SetAttribute(Attribute::Bold))?,
-    }
-    Ok(())
-}
-
 pub struct Terminal {
     output: io::Stdout,
+    theme: Theme,
     mouse: bool,
     active: bool,
     previous: Vec<Line>,
@@ -134,6 +124,7 @@ impl Terminal {
         }
         let mut terminal = Self {
             output: io::stdout(),
+            theme: Theme::default(),
             mouse,
             active: false,
             previous: Vec::new(),
@@ -146,6 +137,7 @@ impl Terminal {
         if self.active {
             return Ok(());
         }
+        self.theme = Theme::detect();
         terminal::enable_raw_mode()?;
         // Set before issuing the command so any partial setup is unwound.
         self.active = true;
@@ -222,10 +214,12 @@ impl Terminal {
                 out,
                 MoveTo(0, y as u16),
                 SetAttribute(Attribute::Reset),
-                ResetColor,
+                SetStyle(self.theme.style(Tone::Normal)),
                 Clear(ClearType::CurrentLine)
             )?;
-            tone(&mut out, line.tone)?;
+            if line.tone != Tone::Normal {
+                queue!(out, SetStyle(self.theme.style(line.tone)))?;
+            }
             let left_width = if line.split == 0 {
                 width
             } else {
@@ -233,16 +227,29 @@ impl Terminal {
             } as usize;
             let left = fit(&line.left, left_width);
             queue!(out, Print(&left))?;
-            if matches!(line.tone, Tone::Selected) {
+            if matches!(line.tone, Tone::Selected | Tone::Marked) {
                 let padding = left_width.saturating_sub(UnicodeWidthStr::width(left.as_str()));
-                for _ in 0..padding {
-                    queue!(out, Print(" "))?;
-                }
+                queue!(out, Print(" ".repeat(padding)))?;
             }
             if line.split != 0 && line.split < width {
                 queue!(out, MoveTo(line.split, y as u16))?;
-                tone(&mut out, Tone::Normal)?;
+                queue!(
+                    out,
+                    SetAttribute(Attribute::Reset),
+                    SetStyle(self.theme.style(Tone::Normal))
+                )?;
                 queue!(out, Print(fit(&line.right, (width - line.split) as usize)))?;
+            }
+            if let Some((x, text, tone)) = &line.overlay
+                && *x < width
+            {
+                queue!(
+                    out,
+                    MoveTo(*x, y as u16),
+                    SetAttribute(Attribute::Reset),
+                    SetStyle(self.theme.style(*tone)),
+                    Print(fit(text, (width - *x) as usize))
+                )?;
             }
         }
         queue!(out, SetAttribute(Attribute::Reset), ResetColor)?;

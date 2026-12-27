@@ -38,6 +38,15 @@ MyFM frontend source. No checked-in duplicate or fallback UI is kept.
 
 The same incremental, RAM-only Rust scanner powers MyFM's disk-usage tabs and the standalone terminal tool. Build it without Qt using `cargo build --locked --release -p ldu-tui --bin ldu`, or use the independent [Arch package recipe](packaging/aur/ldu/README.md). The current TUI package targets Linux.
 
+| Input | Action |
+| --- | --- |
+| `g` | Cycle bars, percentages and names |
+| `n` / `s` / `C` | Sort by name, size or count. Repeat to reverse |
+| `v` / right-click | Select files. Extend with Shift and arrow keys |
+| `/` | Filter names |
+| `?` | Scroll through shortcuts |
+
+Truecolor terminals use the KDE palette from `KDE_COLOR_SCHEME_PATH` or `kdeglobals`. If no selection color is available, LDU asks the desktop portal for the accent. Other terminals use their own palette. Set `NO_COLOR=1` for monochrome.
 
 ## Tests
 

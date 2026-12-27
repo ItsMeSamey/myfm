@@ -3,7 +3,7 @@
 use myfm_usage::{Row, Status};
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::OsStr,
     ops::Bound::{Excluded, Unbounded},
     path::PathBuf,
@@ -61,11 +61,40 @@ impl Entry {
         }
     }
 }
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Graph {
+    Bar,
+    Percent,
+    Off,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct Key {
+    file: bool,
+    reversed: bool,
     rank: Reverse<u64>,
     name: Arc<OsStr>,
     id: u64,
+}
+impl Ord for Key {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.file, self.reversed)
+            .cmp(&(other.file, other.reversed))
+            .then_with(|| {
+                let order =
+                    (self.rank, &self.name, self.id).cmp(&(other.rank, &other.name, other.id));
+                if self.reversed {
+                    order.reverse()
+                } else {
+                    order
+                }
+            })
+    }
+}
+impl PartialOrd for Key {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 #[derive(Default)]
@@ -125,7 +154,12 @@ pub struct View {
     pub epoch: Option<u64>,
     entries: HashMap<u64, Entry>,
     sorted: BTreeSet<Key>,
-    sizes: BTreeMap<u64, usize>,
+    bytes: u128,
+    pub reversed: bool,
+    pub dirs_first: bool,
+    pub graph: Graph,
+    pub counts: bool,
+    anchor: Option<u64>,
     pub cursor: Cursor,
     top: Cursor,
     pub apparent: bool,
@@ -150,12 +184,17 @@ impl View {
             epoch: None,
             entries: HashMap::new(),
             sorted: BTreeSet::new(),
-            sizes: BTreeMap::new(),
+            bytes: 0,
+            reversed: false,
+            dirs_first: false,
+            graph: Graph::Bar,
+            counts: false,
+            anchor: None,
             cursor: Cursor::Parent,
             top: Cursor::Parent,
             apparent,
             sort: Sort::Size,
-            show_hidden: false,
+            show_hidden: true,
             query: String::new(),
             query_chars: Vec::new(),
             smart_case: false,
@@ -184,7 +223,8 @@ impl View {
     fn reset(&mut self) {
         self.entries.clear();
         self.sorted.clear();
-        self.sizes.clear();
+        self.bytes = 0;
+        self.anchor = None;
         self.cursor = Cursor::Parent;
         self.top = Cursor::Parent;
         self.visual = false;
@@ -228,6 +268,8 @@ impl View {
             Sort::Items => u64::from(e.items),
         };
         Key {
+            file: self.dirs_first && !e.directory,
+            reversed: self.reversed,
             rank: Reverse(rank),
             name: e.name.clone(),
             id: e.id,
@@ -269,18 +311,16 @@ impl View {
                     self.entries.insert(entry.id, entry);
                     continue;
                 }
+                self.bytes -= old.size(self.apparent) as u128;
                 if self.allowed(old) {
                     let key = self.rank(old);
-                    let size = old.size(self.apparent);
                     self.sorted.remove(&key);
-                    self.remove_size(size);
                 }
             }
+            self.bytes += entry.size(self.apparent) as u128;
             if self.allowed(&entry) {
                 let key = self.rank(&entry);
-                let size = entry.size(self.apparent);
                 self.sorted.insert(key);
-                *self.sizes.entry(size).or_default() += 1;
                 if let Some(bookmark) = self.desired.as_ref() {
                     if !bookmark.parent && bookmark.focus.as_deref() == Some(entry.name.as_ref()) {
                         self.cursor = Cursor::Node(entry.id);
@@ -303,9 +343,8 @@ impl View {
         };
         if let Some(old) = self.entries.remove(&id) {
             let key = self.rank(&old);
-            if self.sorted.remove(&key) {
-                self.remove_size(old.size(self.apparent));
-            }
+            self.sorted.remove(&key);
+            self.bytes -= old.size(self.apparent) as u128;
         }
         self.marks.remove(id);
         if let Some(next) = replacement {
@@ -350,26 +389,42 @@ impl View {
             .filter(|e| self.allowed(e))
             .map(|e| self.rank(e))
             .collect();
-        let mut sizes = BTreeMap::new();
-        for e in self.entries.values().filter(|e| self.allowed(e)) {
-            *sizes.entry(e.size(self.apparent)).or_default() += 1;
-        }
-        self.sizes = sizes;
         self.normalize();
     }
-    fn remove_size(&mut self, size: u64) {
-        if let Some(n) = self.sizes.get_mut(&size) {
-            *n -= 1;
-            if *n == 0 {
-                self.sizes.remove(&size);
-            }
+    pub fn count(&self) -> usize {
+        self.sorted.len()
+    }
+    pub fn bytes(&self) -> u64 {
+        self.bytes.min(u64::MAX as u128) as u64
+    }
+    pub fn sync_display(&mut self, source: &Self) {
+        self.graph = source.graph;
+        self.counts = source.counts;
+        let display = |v: &Self| (v.apparent, v.sort, v.reversed, v.show_hidden, v.dirs_first);
+        if display(self) != display(source) {
+            (
+                self.apparent,
+                self.sort,
+                self.reversed,
+                self.show_hidden,
+                self.dirs_first,
+            ) = display(source);
+            self.rebuild_sizes();
         }
+    }
+    fn rebuild_sizes(&mut self) {
+        self.bytes = self
+            .entries
+            .values()
+            .map(|e| e.size(self.apparent) as u128)
+            .sum();
+        self.rebuild();
     }
     pub fn set_query(&mut self, query: String) {
         self.smart_case = query.chars().any(char::is_uppercase);
         self.query_chars = query.chars().collect();
         self.query = query;
-        self.visual = false;
+        self.anchor = None;
         self.marks.clear();
         self.untouched = false;
         self.desired = None;
@@ -382,18 +437,32 @@ impl View {
         }
     }
     pub fn toggle_hidden(&mut self) {
+        self.untouched = false;
         self.show_hidden = !self.show_hidden;
         self.rebuild();
     }
     pub fn toggle_size(&mut self) {
         self.apparent = !self.apparent;
-        self.rebuild();
+        self.rebuild_sizes();
     }
     pub fn set_sort(&mut self, sort: Sort) {
-        if self.sort != sort {
-            self.sort = sort;
-            self.rebuild();
-        }
+        self.reversed = self.sort == sort && !self.reversed;
+        self.sort = sort;
+        self.rebuild();
+    }
+    pub fn toggle_dirs(&mut self) {
+        self.dirs_first = !self.dirs_first;
+        self.rebuild();
+    }
+    pub fn cycle_graph(&mut self) {
+        self.graph = match self.graph {
+            Graph::Bar => Graph::Percent,
+            Graph::Percent => Graph::Off,
+            Graph::Off => Graph::Bar,
+        };
+    }
+    pub fn compare(&self, a: &Entry, b: &Entry) -> std::cmp::Ordering {
+        self.rank(a).cmp(&self.rank(b))
     }
     fn next(&self, cursor: Cursor, forward: bool) -> Option<Cursor> {
         match (self.key(cursor), forward) {
@@ -425,11 +494,6 @@ impl View {
         let forward = n > 0;
         self.untouched = false;
         self.desired = None;
-        if extend && self.visual {
-            if let Cursor::Node(id) = self.cursor {
-                self.marks.set(id, true);
-            }
-        }
         for _ in 0..n.unsigned_abs().min(1024) {
             let Some(next) = self.next(self.cursor, forward) else {
                 break;
@@ -526,7 +590,10 @@ impl View {
     }
     pub fn mark_cursor(&mut self) {
         match self.cursor {
-            Cursor::Node(id) => self.marks.toggle(id),
+            Cursor::Node(id) => {
+                self.anchor = Some(id);
+                self.marks.toggle(id)
+            }
             Cursor::Parent => {
                 self.query.clear();
                 self.query_chars.clear();
@@ -539,6 +606,7 @@ impl View {
     pub fn toggle_visual(&mut self) {
         self.untouched = false;
         self.desired = None;
+        self.anchor = None;
         self.visual = !self.visual;
         self.marks.clear();
         if self.visual {
@@ -554,8 +622,19 @@ impl View {
             }
         })
     }
-    pub fn max_size(&self) -> u64 {
-        self.sizes.last_key_value().map_or(0, |(size, _)| *size)
+    pub fn mark_range(&mut self, id: u64) {
+        if let (Some(a), Some(b)) = (
+            self.anchor.and_then(|a| self.key(Cursor::Node(a))),
+            self.key(Cursor::Node(id)),
+        ) {
+            let range = if a <= b { a..=b } else { b..=a };
+            for k in self.sorted.range(range) {
+                self.marks.set(k.id, true);
+            }
+        } else {
+            self.anchor = Some(id);
+            self.marks.set(id, true);
+        }
     }
 }
 
@@ -618,5 +697,46 @@ mod tests {
         assert_eq!(v.selected_targets().count(), 2);
         v.toggle_visual();
         assert_eq!(v.marks.count(v.total_entries()), 0);
+    }
+
+    #[test]
+    fn filters_and_live_replacements_preserve_total_bytes() {
+        let mut v = View::new("/tmp".into(), 1, false);
+        v.rows(vec![row(1, ".hidden", 7), row(2, "visible", 3)]);
+        assert_eq!(v.count(), 2);
+        v.toggle_hidden();
+        assert_eq!((v.count(), v.bytes()), (1, 10));
+        v.rows(vec![row(1, ".hidden", 9)]);
+        v.set_query("missing".into());
+        assert_eq!((v.count(), v.bytes()), (0, 12));
+        v.remove(1);
+        assert_eq!(v.bytes(), 3);
+    }
+
+    #[test]
+    fn reverse_sort_keeps_directories_first_and_marks_follow_ids() {
+        let mut v = View::new("/tmp".into(), 1, false);
+        let mut folder = row(2, "folder", 2);
+        folder.directory = true;
+        v.rows(vec![row(1, "alpha", 1), folder, row(3, "zulu", 3)]);
+        v.set_sort(Sort::Name);
+        v.toggle_visual();
+        v.mark_range(3);
+        v.toggle_dirs();
+        v.set_sort(Sort::Name);
+        assert_eq!(
+            v.visible(4),
+            vec![
+                Cursor::Parent,
+                Cursor::Node(2),
+                Cursor::Node(3),
+                Cursor::Node(1)
+            ]
+        );
+        assert_eq!(v.cursor, Cursor::Node(1));
+        assert_eq!(v.selected_targets().count(), 3);
+        v.set_query("alpha".into());
+        assert!(v.visual);
+        assert_eq!(v.selected_targets().count(), 0);
     }
 }
