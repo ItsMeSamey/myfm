@@ -1,16 +1,26 @@
 #pragma once
-#include <QString>
-#include <functional>
+#include <QtCore>
 
-class QWidget;
 namespace MySync {
-QString root();
-bool inside(const QString &path);
-bool mounted();
-QString connectDrive();
-QString disconnectDrive();
-void open(QWidget *parent, std::function<void()> ready);
-void unmount(QWidget *parent, std::function<void()> done);
-void share(QWidget *parent, const QString &path);
-void manage(QWidget *parent);
+inline const QString root = QStringLiteral("devices:/");
+inline bool inside(const QString &path) { return path.startsWith(root); }
+inline QString child(const QString &parent, const QString &name) {
+    return parent + (parent == root ? "" : "/") + name;
+}
+inline QString up(const QString &path) {
+    return path.count('/') < 2 ? root : path.left(path.lastIndexOf('/'));
+}
+struct Listing {
+    QString error;
+    QStringList names;
+    QByteArray packet;
+    QHash<QString,QString> ids;
+    QString folder;
+    bool writable = false;
+};
+bool valid(const QString &path);
+Listing list(const QString &path);
+QString transfer(const QStringList &sources, const QString &destination, bool move,
+                 const QHash<QString,QString> &expected = {});
+QString change(const QString &folder, const QString &id, const QString &operation, const QString &name);
 }

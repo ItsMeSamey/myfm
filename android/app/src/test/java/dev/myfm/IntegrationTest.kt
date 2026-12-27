@@ -15,16 +15,16 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[35])
 class IntegrationTest {
-    @Test fun mountedBreadcrumbsAreOpaque() {
+    @Test fun deviceBreadcrumbsAreOpaque() {
         val tree = Docs.buildTreeDocumentUri("dev.itsmesamey.mysync.documents","peer")
         fun location(id: String, name: String) = Location(Docs.buildDocumentUriUsingTree(tree,id),name)
-        val root = Mount(tree,listOf(location("peer","Desktop")))
-        val mounted = root.copy(path=root.path + location("peer.ab_c-12","Music"))
-        assertEquals(mounted,Mount.decode(mounted.encode()))
-        assertEquals(root,mounted.parent())
+        val root = DevicePath(tree,listOf(location("peer","Desktop")))
+        val nested = root.copy(path=root.path + location("peer.ab_c-12","Music"))
+        assertEquals(nested,DevicePath.decode(nested.encode()))
+        assertEquals(root,nested.parent())
         assertNull(root.parent())
-        val forged = mounted.encode().apply { getJSONArray(2).put(0,"content://other/tree/peer/document/x") }
-        assertThrows(IllegalArgumentException::class.java) { Mount.decode(forged) }
+        val forged = nested.encode().apply { getJSONArray(2).put(0,"content://other/tree/peer/document/x") }
+        assertThrows(IllegalArgumentException::class.java) { DevicePath.decode(forged) }
     }
 
     @Test fun specialFolders() {

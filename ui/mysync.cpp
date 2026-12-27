@@ -1,187 +1,290 @@
 // SPDX-License-Identifier: MIT
-// MySync and Centeral own the protocol, identity, FUSE process and share service.
+// Centeral owns account checks, device discovery and opaque document handles.
 #include "mysync.hpp"
-#include <QtConcurrent>
-#include <QtWidgets>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace MySync {
-QString root() { return QDir::home().filePath("MySync"); }
-bool inside(const QString &path) {
-    const auto clean = QDir::cleanPath(path);
-    return clean == root() || clean.startsWith(root() + '/');
-}
+static const QString directory = "vnd.android.document/directory";
+static constexpr int block = 256 * 1024;
 
-enum class Mount { Absent, Ours, Foreign };
-static Mount inspect(const QByteArray &table, const QString &path) {
-    auto target = QFile::encodeName(path);
-    target.replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011").replace("\n", "\\012");
-    Mount state = Mount::Absent;
-    for (auto line : table.split('\n')) {
-        const auto fields = line.split(' ');
-        if (fields.value(4) != target) continue;
-        const auto sep = fields.indexOf("-", 6);
-        if (state != Mount::Absent || sep < 6 || fields.value(3) != "/"
-            || !(fields.value(sep+1) == "fuse" || fields.value(sep+1).startsWith("fuse."))
-            || fields.value(sep+2) != "MySync"
-            || !fields.value(sep+3).split(',').contains("user_id=" + QByteArray::number(getuid())))
-            return Mount::Foreign;
-        state = Mount::Ours;
-    }
-    return state;
+static void require(bool ok, const QString &why) {
+    if (!ok) throw why;
 }
-static Mount mountState() {
-    QFile table("/proc/self/mountinfo");
-    if (!table.open(QIODevice::ReadOnly)) return Mount::Foreign;
-    return inspect(table.readAll(), root());
-}
-bool mounted() { return mountState() == Mount::Ours; }
-
-static bool run(const QString &program, const QStringList &args, QByteArray *output = nullptr) {
-    QProcess task;
-    task.setStandardInputFile(QProcess::nullDevice());
-    task.start(program, args);
-    if (!task.waitForFinished(10000) || task.exitStatus() != QProcess::NormalExit || task.exitCode())
-        return false;
-    if (output) *output = task.readAllStandardOutput().trimmed();
+static bool component(const QString &name) {
+    if (name.isEmpty() || name=="." || name==".." || name.toUtf8().size()>255) return false;
+    for (auto c : name) if (c=='/' || c=='\\' || c.category()==QChar::Other_Control) return false;
     return true;
 }
-static QString account() {
-    QByteArray bytes;
-    if (!run("/usr/bin/centeral-passwords", {"--identity"}, &bytes) || bytes.size() != 64) return {};
-    for (char c : bytes) if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f')) return {};
-    return QString::fromLatin1(bytes);
+bool valid(const QString &path) {
+    if (path==root) return true;
+    if (!inside(path)) return false;
+    for (const auto &part : path.mid(root.size()).split('/')) if (!component(part)) return false;
+    return true;
 }
 
-QString connectDrive() {
-    static QMutex mutex;
-    QMutexLocker lock(&mutex);
-    if (mounted()) return {};
-    if (!QFileInfo("/usr/lib/mysync/drive").isExecutable() ||
-        !QFileInfo("/usr/bin/centeral-folders").isExecutable())
-        return "Install MySync, Centeral folder support and FUSE 3 to browse linked devices.";
-    if (account().isEmpty()) return "Connect your Centeral account first.";
-    const auto path = root();
-    if (mountState() != Mount::Absent || !QDir().mkpath(path))
-        return "The MySync mount point is unavailable or already in use.";
-    QFileInfo dir(path);
-    if (!dir.isDir() || dir.isSymLink() || dir.ownerId() != getuid() ||
-        !QDir(path).isEmpty(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot))
-        return "Use an empty MySync folder in your home directory, without symlinks.";
-    if (!QProcess::startDetached("/usr/lib/mysync/drive", {path}))
-        return "Could not start the MySync drive.";
-    for (int attempt = 0; attempt < 60; ++attempt) {
-        if (mounted()) return {};
-        QThread::msleep(100);
+#ifdef MYFM_DEVICE_TEST
+static std::function<QByteArray(QJsonObject)> request;
+#else
+static QByteArray request(QJsonObject query) {
+    QProcess helper;
+    helper.start("/usr/bin/centeral-folders",QStringList{});
+    require(helper.waitForStarted(3000),"Install Centeral with its folder helper to browse devices.");
+    const auto bytes=QJsonDocument(query).toJson(QJsonDocument::Compact);
+    require(helper.write(bytes)==bytes.size(),"Could not send device request.");
+    helper.closeWriteChannel();
+    if (!helper.waitForFinished(20000)) {
+        helper.kill(); helper.waitForFinished();
+        throw QStringLiteral("Device timed out. Check the destination before retrying.");
     }
-    return "MySync did not mount. Check FUSE access and try again.";
+    require(helper.exitStatus()==QProcess::NormalExit && !helper.exitCode(),
+            "Device unavailable or access denied. Check Centeral on both devices.");
+    return helper.readAllStandardOutput();
 }
+#endif
 
-// Keep window lifetime and tab navigation independent of slow helper processes.
-template<class Work, class Done>
-static void background(QWidget *parent, Work work, Done done) {
-    using Result = decltype(work());
-    auto *watch = new QFutureWatcher<Result>(parent);
-    QObject::connect(watch, &QFutureWatcherBase::finished, parent, [watch,done] {
-        watch->deleteLater();
-        done(watch->result());
-    });
-    watch->setFuture(QtConcurrent::run(std::move(work)));
+static QJsonObject call(QJsonObject query) {
+    const auto result=QJsonDocument::fromJson(request(query)).object();
+    require(!result.isEmpty() && !result.contains("error"),"Invalid device response.");
+    return result;
 }
-
-static void drive(QWidget *parent, QString (*work)(), std::function<void()> done) {
-    if (parent->property("mySyncBusy").toBool()) return;
-    parent->setProperty("mySyncBusy", true);
-    background(parent, work, [parent,done](const QString &error) {
-        parent->setProperty("mySyncBusy", false);
-        if (error.isEmpty()) done();
-        else QMessageBox::warning(parent, "MySync", error);
-    });
+struct Node {
+    QString path, id, name;
+    qint64 size;
+    bool dir, writable, removable;
+    bool remote() const {return inside(path);}
+};
+static Node parse(const QJsonObject &obj, const QString &parent) {
+    auto name=obj["name"].toString(), id=obj["id"].toString();
+    const bool dir=obj["mime"].toString()==directory, write=obj["writable"].toBool();
+    require(component(name) && !id.isEmpty() && !obj["mime"].toString().isEmpty(),"Invalid device entry.");
+    return {child(parent,name),id,name,dir?0:obj["size"].toInteger(-1),dir,write,write&&obj["delete"].toBool(true)};
 }
-void open(QWidget *parent, std::function<void()> ready) {
-    drive(parent, connectDrive, std::move(ready));
+static Node local(const QString &path) {
+    struct stat s{};
+    const QFileInfo info(path);
+    require(path.startsWith('/') && path==info.canonicalFilePath() &&
+            !lstat(QFile::encodeName(path).constData(),&s) && (S_ISREG(s.st_mode)||S_ISDIR(s.st_mode)),
+            "Select a regular file or folder without links: "+path);
+    return {path,QString("local:%1:%2").arg(s.st_dev).arg(s.st_ino),info.fileName(),
+            S_ISDIR(s.st_mode)?0:s.st_size,bool(S_ISDIR(s.st_mode)),true,path!="/"};
 }
-QString disconnectDrive() {
-    if (!mounted()) return "This is not an active MySync drive.";
-    if (!run("/usr/bin/fusermount3", {"-u", root()}) || mounted())
-        return "Close open files on the MySync drive and try again.";
-    return {};
-}
-void unmount(QWidget *parent, std::function<void()> done) {
-    drive(parent, disconnectDrive, std::move(done));
-}
-void manage(QWidget *parent) {
-    if (!QProcess::startDetached("/usr/bin/mysync", QStringList{}))
-        QMessageBox::information(parent, "MySync", "Install MySync to manage shared folders.");
-}
-
-static QJsonObject describe(const QString &path) {
-    QByteArray raw;
-    if (inside(path) || !run("/usr/lib/centeral/shares", {"--describe", path}, &raw)) return {};
-    const auto grant = QJsonDocument::fromJson(raw).object();
-    if (grant.value("path").toString() != path || grant.value("binding").toString().isEmpty()) return {};
-    return grant;
-}
-
-static bool update(const QString &name, const QString &path, QJsonObject grant) {
-    const auto dir = QFileInfo(name).absolutePath();
-    if (QFileInfo(dir).isSymLink() || !QDir().mkpath(dir)) return false;
-    QLockFile lock(name + ".lock");
-    if (!lock.tryLock(1500)) return false;
-    QJsonArray next;
-    const QFileInfo info(name);
-    if (info.isSymLink()) return false;
-    if (info.exists()) {
-        QFile file(name);
-        if (!info.isFile() || info.ownerId() != getuid() || !file.open(QIODevice::ReadOnly)) return false;
-        const auto doc = QJsonDocument::fromJson(file.read(1024*1024));
-        if (!doc.isArray() || !file.atEnd()) return false;
-        for (const auto value : doc.array()) {
-            const auto entry = value.toObject();
-            if (entry.value("path").toString().isEmpty()) return false;
-            if (entry.value("path").toString() != path) next.append(entry);
-        }
+static QList<Node> children(const Node &parent) {
+    require(parent.dir,"Not a directory: "+parent.path);
+    QList<Node> result;
+    if (!parent.remote()) {
+        require(local(parent.path).id==parent.id && QFileInfo(parent.path).isReadable(),"Folder unavailable.");
+        for (const auto &entry : QDir(parent.path).entryInfoList(QDir::NoDotAndDotDot|QDir::AllEntries|QDir::Hidden|QDir::System))
+            result << local(entry.filePath());
+        return result;
     }
-    if (!grant.isEmpty()) next.append(grant);
-    QSaveFile out(name);
-    const auto bytes = QJsonDocument(next).toJson();
-    return out.open(QIODevice::WriteOnly) && out.setPermissions(QFile::ReadOwner | QFile::WriteOwner)
-        && out.write(bytes) == bytes.size() && out.commit();
-}
-void share(QWidget *parent, const QString &path) {
-    background(parent, [path] { return std::pair{account(), describe(path)}; },
-        [parent,path](const auto &details) {
-        const auto &[owner, description] = details;
-        if (owner.isEmpty() || description.isEmpty()) {
-            QMessageBox::warning(parent, "MySync",
-                "Connect Centeral, install MySync and select a local data folder without symlinks.");
-            return;
+    const auto query=parent.path==root ? QJsonObject{{"op","roots"}} : QJsonObject{{"op","list"},{"id",parent.id}};
+    const auto doc=QJsonDocument::fromJson(request(query));
+    require(doc.isArray(),"Invalid device listing.");
+    QHash<QString,int> counts;
+    for (auto row:doc.array()) {
+        auto item=parse(row.toObject(),parent.path);
+        ++counts[item.name];
+        result << item;
+    }
+    QSet<QString> names;
+    for (auto &item : result) {
+        if (counts.value(item.name)>1) {
+            require(parent.path.count('/')<=1,"Ambiguous device filename.");
+            item.name+=" ("+QString::fromLatin1(QCryptographicHash::hash(item.id.toUtf8(),QCryptographicHash::Sha256).toHex().left(8))+")";
+            item.path=child(parent.path,item.name);
         }
-        QMessageBox box(QMessageBox::Question, "Share with linked devices", {}, QMessageBox::Cancel, parent);
-        box.setTextFormat(Qt::PlainText);
-        box.setText(path);
-        box.setInformativeText("Starts MySync for this account, including previously approved shares. "
-            "Hidden files, links and nested mounts are excluded. Write access permits deletion.");
-        auto *read = box.addButton("Read only", QMessageBox::AcceptRole);
-        auto *write = box.addButton("Read and write", QMessageBox::DestructiveRole);
-        box.setDefaultButton(QMessageBox::Cancel);
-        box.exec();
-        if (box.clickedButton() != read && box.clickedButton() != write) return;
-        const bool writable = box.clickedButton() == write;
-        background(parent, [owner,path,description,writable]() -> QString {
-            auto checked = describe(path);
-            if (checked != description || account() != owner)
-                return "Folder or account changed. No share was added.";
-            checked.insert("writable", writable);
-            const auto name = QDir::home().filePath(".config/mysync/" + owner + ".json");
-            if (!update(name,path,checked)) return "Could not update MySync's shared folders.";
-            if (!run("/usr/bin/systemctl", {"--user","start","centeral-shares.service"}))
-                return "Share saved but the service did not start. Open MySync to retry or revoke access.";
-            return {};
-        }, [parent,writable](const QString &error) {
-            if (!error.isEmpty()) QMessageBox::warning(parent,"MySync",error);
-            else QMessageBox::information(parent,"MySync",writable ? "Shared with write access." : "Shared read only.");
-        });
-    });
+        require(component(item.name) && !names.contains(item.name),"Duplicate device name.");
+        names.insert(item.name);
+    }
+    return result;
+}
+static Node lookup(const QString &path) {
+    if (!inside(path)) return local(path);
+    require(valid(path),"Invalid device path.");
+    Node result{root,{}, {},0,true,false,false};
+    for (const auto &name:path.mid(root.size()).split('/',Qt::SkipEmptyParts)) {
+        const auto items=children(result);
+        const auto at=std::find_if(items.begin(),items.end(),[&](const Node &x){return x.name==name;});
+        require(at!=items.end(),"Device path not found: "+path);
+        result=*at;
+    }
+    return result;
+}
+
+Listing list(const QString &path) {
+    Listing out;
+    try {
+        const auto folder=lookup(path);
+        out.folder=folder.id;
+        out.writable=folder.writable;
+        const auto rows=children(folder);
+        QByteArray names;
+        // The same little-endian directory packet consumed by myfm_snapshot_parse.
+        QDataStream data(&out.packet,QIODevice::WriteOnly);
+        data.setByteOrder(QDataStream::LittleEndian);
+        data<<quint32(rows.size());
+        for (const auto &entry:rows) {
+            const auto raw=entry.name.toUtf8();
+            out.names<<entry.name;
+            out.ids.insert(entry.path,entry.id);
+            data<<quint64(qMax<qint64>(entry.size,0))<<qint64(0)<<quint32(names.size())<<quint32(raw.size())
+                <<quint32(entry.dir)<<quint32(0);
+            names+=raw;
+        }
+        out.packet+=names;
+    } catch (const QString &e) {out.error=e;}
+    return out;
+}
+
+static Node fresh(const Node &node) {
+    auto now=node.remote() ? parse(call({{"op","stat"},{"id",node.id}}),up(node.path)) : local(node.path);
+    require(now.id==node.id && now.dir==node.dir && now.name==node.name,"Item replaced: "+node.path);
+    return now;
+}
+static Node create(const Node &parent,const QString &name,bool dir) {
+    require(component(name) && parent.dir && parent.writable,"Invalid name or read-only folder.");
+    if (parent.remote()) {
+        auto made=parse(call({{"op","create"},{"id",parent.id},{"name",name},
+                              {"mime",dir?directory:QStringLiteral("application/octet-stream")}}),parent.path);
+        require(made.dir==dir && made.name==name && made.size<=0,"Unexpected device create result.");
+        return made;
+    }
+    fresh(parent);
+    const auto target=QDir(parent.path).filePath(name);
+    auto bytes=QFile::encodeName(target);
+    if (dir) require(!::mkdir(bytes.constData(),0700),"Cannot create folder: "+target);
+    else {
+        auto fd=::open(bytes.constData(),O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC,0600);
+        require(fd>=0,"Cannot create file: "+target);
+        ::close(fd);
+    }
+    return local(target);
+}
+static void erase(const Node &node) {
+    require(node.removable && fresh(node).removable,"Deletion denied: "+node.path);
+    if (node.remote()) {
+        if (node.dir) require(children(node).isEmpty(),"Folder is not empty.");
+        require(call({{"op","delete"},{"id",node.id}})["ok"].toBool(),"Could not remove device item.");
+    } else require(node.dir?QDir().rmdir(node.path):QFile::remove(node.path),"Cannot remove "+node.path);
+}
+
+static QByteArray stream(const Node &source,const Node *target=nullptr) {
+    QFile input(source.path),output;
+    if (!source.remote()) {
+        require(fresh(source).size==source.size && input.open(QIODevice::ReadOnly),"Cannot read "+source.path);
+    }
+    if (target && !target->remote()) {
+        output.setFileName(target->path);
+        require(fresh(*target).size==0 && output.open(QIODevice::ReadWrite),"Cannot write "+target->path);
+    }
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    qint64 offset=0;
+    while (source.size<0 || offset<source.size) {
+        const auto count=source.size<0?qint64(block):qMin<qint64>(block,source.size-offset);
+        const auto bytes=source.remote() ? request({{"op","read"},{"id",source.id},{"offset",offset},{"length",count}})
+                                         : input.read(count);
+        if (bytes.isEmpty() && source.size<0) break;
+        require(!bytes.isEmpty() && bytes.size()<=count,"Incomplete read: "+source.path);
+        if (target) {
+            if (target->remote()) {
+                const auto reply=call({{"op","write"},{"id",target->id},{"offset",offset},
+                                       {"hex",QString::fromLatin1(bytes.toHex())}});
+                require(reply["written"].toInteger()==bytes.size(),"Incomplete device write.");
+            } else require(output.write(bytes)==bytes.size(),"Incomplete local write.");
+        }
+        hash.addData(bytes);
+        offset+=bytes.size();
+    }
+    if (output.isOpen()) require(output.flush() && !::fsync(output.handle()),"Failed to save file.");
+    require(fresh(source).size==source.size,"Source size changed.");
+    return hash.result();
+}
+
+static void copyOne(const Node &source,const Node &target,bool move) {
+    require(component(source.name) && source.path!=root && (!source.remote()||source.path.count('/')>1),
+            "Choose files or folders on a device.");
+    if (target.remote()) {
+        for (const auto &entry:children(target)) require(entry.name!=source.name,"Name already exists: "+source.name);
+    }
+    struct Task {Node from; qsizetype parent;};
+    QList<Task> queue{{source,-1}};
+    QSet<QString> seen;
+    for (qsizetype i=0;i<queue.size();++i) {
+        const auto entry=queue.at(i).from;
+        require(entry.id!=target.id && !seen.contains(entry.id),"Repeated item or nested destination.");
+        require(!move || entry.removable,"Move needs delete access: "+entry.path);
+        seen.insert(entry.id);
+        if (entry.dir) for (const auto &item:children(entry)) queue.append({item,i});
+    }
+    QList<Node> made;
+    QList<QByteArray> hashes;
+    try {
+        for (const auto &task:queue) {
+            const auto &entry=task.from;
+            auto dest=create(task.parent<0?target:made.at(task.parent),entry.name,entry.dir);
+            made.append(dest);
+            hashes.append(entry.dir?QByteArray{}:stream(entry,&dest));
+        }
+        for (qsizetype i=0;i<made.size();++i) {
+            made[i]=fresh(made.at(i));
+            require(made[i].dir || stream(made[i])==hashes[i],"Copy verification failed.");
+        }
+    } catch (const QString &error) {
+        bool partial=false;
+        while (!made.isEmpty()) {
+            try {erase(made.takeLast());} catch (const QString &) {partial=true;}
+        }
+        if (partial) throw error+QStringLiteral(" Check the destination for partial files.");
+        throw;
+    }
+    if (!move) return;
+    // A failed removal must never roll back an already verified destination.
+    try {
+        for (qsizetype i=queue.size();i-->0;) {
+            const auto &item=queue.at(i).from;
+            require(item.dir || stream(item)==hashes[i],"Source changed.");
+            require(fresh(made[i]).size==made[i].size,"Destination changed.");
+            erase(item);
+        }
+    } catch (const QString &error) {throw QStringLiteral("Copy verified, move incomplete. ")+error;}
+}
+
+QString transfer(const QStringList &sources,const QString &destination,bool move,
+                 const QHash<QString,QString> &expected) {
+    try {
+        const auto resolve=[&](const QString &path){
+            auto item=lookup(path);
+            require(!expected.contains(path)||expected.value(path)==item.id,"Device selection changed. Refresh and retry.");
+            return item;
+        };
+        auto target=resolve(destination);
+        require(target.dir && target.writable,"Choose a writable destination folder.");
+        for (const auto &path:sources) copyOne(resolve(path),target,move);
+        return {};
+    } catch (const QString &e) {return e;}
+}
+
+QString change(const QString &folder,const QString &id,const QString &operation,const QString &name) {
+    try {
+        const auto parent=lookup(folder);
+        require(parent.remote() && parent.writable,"Read-only folder.");
+        const auto rows=children(parent);
+        if (operation!="delete") {
+            require(component(name),"Invalid name.");
+            for (const auto &item:rows) require(item.name!=name,"Name already exists.");
+        }
+        if (operation=="mkdir" && id==parent.id) {create(parent,name,true);return {};}
+        for (const auto &entry:rows) if (entry.id==id) {
+            if (operation=="delete") {erase(entry);return {};}
+            if (operation=="rename") {
+                auto reply=call({{"op","rename"},{"id",id},{"name",name}});
+                require(reply["name"].toString()==name,"Device changed the requested name.");
+                return {};
+            }
+        }
+        return "Device selection changed. Refresh and retry.";
+    } catch (const QString &e) {return e;}
 }
 }

@@ -22,12 +22,17 @@ import java.nio.file.Files
 class DocumentTransferTest {
     private val app = RuntimeEnvironment.getApplication()
     private val dir = Files.createTempDirectory(app.cacheDir.toPath(),"peer").toFile()
-    private val authority = "test.myfm.documents"
+    private val authority = SYNC_AUTHORITY
+    private val account = "a".repeat(64)
+    private val namespace = "devices_$account"
+    private val desktop = account + "_" + "b".repeat(64)
+    private val laptop = account + "_" + "c".repeat(64)
     private val provider = object : DocumentsProvider() {
-        private val files = mutableMapOf("device" to dir.resolve("device").apply { mkdir() })
+        private val files = mutableMapOf(namespace to dir,desktop to dir.resolve("device").apply { mkdir() },
+            laptop to dir.resolve("laptop").apply { mkdir() })
         override fun onCreate() = true
         override fun queryRoots(projection: Array<out String>?) = MatrixCursor(arrayOf("root_id"))
-        override fun isChildDocument(parent: String, id: String) = parent == "device" && id in files
+        override fun isChildDocument(parent: String, id: String) = parent == namespace && id in files
         private fun cursor(columns: Array<out String>?, ids: Collection<String>) =
             MatrixCursor(requireNotNull(columns)).apply {
                 for (id in ids) {
@@ -63,7 +68,13 @@ class DocumentTransferTest {
             })
             ShadowContentResolver.registerProviderInternal(authority,provider)
             val remote = RemoteFiles(app.contentResolver)
-            val root = remote.root(Docs.buildTreeDocumentUri(authority,"device"))
+            val tree = Docs.buildTreeDocumentUri(authority,namespace)
+            assertFalse(deviceGrant(Docs.buildTreeDocumentUri("other",namespace)))
+            assertFalse(deviceGrant(Docs.buildTreeDocumentUri(authority,desktop + ".folder")))
+            app.contentResolver.takePersistableUriPermission(tree,3)
+            val devices = DeviceCatalog(app).all()
+            assertEquals(listOf("device","laptop"),devices.map { it.current.name })
+            val root = devices.first().current.uri
             val source = dir.resolve("photos").apply { mkdir() }
             val bytes = ByteArray(512*1024+47) { it.toByte() }
             source.resolve("sample.bin").writeBytes(bytes)
@@ -71,6 +82,10 @@ class DocumentTransferTest {
             assertFalse(source.exists())
             val entry = remote.list(root).single()
             assertEquals("photos",entry.name)
+            assertArrayEquals(bytes,dir.resolve("device/photos/sample.bin").readBytes())
+            val other = devices.last().current.uri
+            remote.paste(entry.uri,other,false)
+            assertArrayEquals(bytes,dir.resolve("laptop/photos/sample.bin").readBytes())
             assertArrayEquals(bytes,dir.resolve("device/photos/sample.bin").readBytes())
             remote.paste(entry.uri,dir,true)
             assertArrayEquals(bytes,source.resolve("sample.bin").readBytes())

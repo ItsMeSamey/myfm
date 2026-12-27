@@ -7,6 +7,7 @@ import android.os.SystemClock
 import android.os.storage.StorageManager
 import android.widget.ImageView
 import android.graphics.Canvas
+import android.graphics.drawable.GradientDrawable
 import android.graphics.Paint
 import android.os.Environment
 import android.os.StatFs
@@ -14,6 +15,7 @@ import android.text.format.Formatter
 import android.view.Gravity
 import android.view.View
 import androidx.core.graphics.ColorUtils
+import androidx.core.view.ViewCompat
 import android.widget.LinearLayout
 import kotlinx.coroutines.*
 import smallthingz.ui.reverb.ReverbApplicationWidgets
@@ -63,20 +65,48 @@ internal class StorageOverview(
             }
         }
     }
-    private val segments = object : View(context) {
-        private val pen = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val palette = intArrayOf(colors.primary,colors.tertiary,colors.muted)
+    private val keys = listOf("Code","Data","Cache")
+    private val tints = intArrayOf(colors.primary,colors.tertiary,colors.muted)
+    private val amounts = keys.map { ui.text(role=NativeTypographyRole.LABEL_MEDIUM) }
+    private val ring = object : View(context) {
+        private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dp(7).toFloat()
+        }
         override fun onDraw(canvas: Canvas) {
-            if (layoutDirection == LAYOUT_DIRECTION_RTL) canvas.scale(-1f,1f,width/2f,height/2f)
-            if (appParts.isEmpty()) canvas.drawColor(colors.border)
-            var start = 0f
+            val inset = pen.strokeWidth/2
+            var angle = -90f
             for (i in appParts.indices) {
-                val end = start + appParts[i]*(width-dp(2)*2).coerceAtLeast(0)
-                pen.color = palette[i]
-                if (end > start) canvas.drawRect(start,0f,end,height.toFloat(),pen)
-                start = end + dp(2)
+                val sweep = 360f*appParts[i]
+                val gap = if (sweep >= 360f) 0f else minOf(3f,sweep*.15f)
+                pen.color = tints[i]
+                canvas.drawArc(inset,inset,width-inset,height-inset,angle+gap/2,sweep-gap,false,pen)
+                angle += sweep
             }
         }
+    }
+    private val breakdown = object : LinearLayout(context) {
+        override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+            val labelSpace = dp(130)*resources.configuration.fontScale
+            ring.visibility = if (MeasureSpec.getSize(widthSpec) >= dp(70)+labelSpace) VISIBLE else GONE
+            super.onMeasure(widthSpec,heightSpec)
+        }
+    }.apply {
+        gravity = Gravity.CENTER_VERTICAL
+        visibility = GONE
+        addView(ring,LayoutParams(dp(54),dp(54)).apply { marginEnd = dp(16) })
+        addView(LinearLayout(context).apply {
+            orientation = VERTICAL
+            for (i in keys.indices) addView(LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(19)
+                addView(View(context).apply {
+                    background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(tints[i]) }
+                },LayoutParams(dp(7),dp(7)).apply { marginEnd = dp(7) })
+                addView(ui.text(keys[i],secondary=true,role=NativeTypographyRole.BODY_SMALL),LayoutParams(0,-2,1f))
+                addView(amounts[i])
+            },-1,-2)
+        },LayoutParams(0,-2,1f))
     }
 
     private fun arrow() = ImageView(context).apply {
@@ -85,9 +115,10 @@ internal class StorageOverview(
         scaleType = ImageView.ScaleType.CENTER
     }
 
-    private fun metric(label: String, icon: Int, value: View, graphic: View, h: Int, hint: String, open: () -> Unit) {
+    private fun metric(label: String, icon: Int, value: View, graphic: View, h: Int, hint: String, open: () -> Unit): View {
         val row = LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
             contentDescription = hint
             setPadding(0,dp(8),0,dp(10))
             addView(ImageView(context).apply {
@@ -96,24 +127,28 @@ internal class StorageOverview(
             },LayoutParams(dp(24),dp(24)).apply { marginEnd = dp(12) })
             addView(LinearLayout(context).apply {
                 orientation = VERTICAL
+                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                 addView(LinearLayout(context).apply {
                     gravity = Gravity.CENTER_VERTICAL
                     addView(ui.text(label,role=NativeTypographyRole.TITLE_MEDIUM),LayoutParams(0,-2,1f))
                     addView(value)
                 })
-                addView(graphic,LayoutParams(-1,dp(h)).apply { topMargin = dp(6) })
+                addView(graphic,LayoutParams(-1,h).apply { topMargin = dp(6) })
             },LayoutParams(0,-2,1f))
             addView(arrow(),LayoutParams(dp(24),dp(32)).apply { marginStart = dp(10) })
             indicatePress(colors.ink)
             setOnClickListener { open() }
         }
         addView(row,-1,-2)
+        return row
     }
 
+    private val diskRow: View
+    private val appRow: View
     init {
         orientation = VERTICAL
-        metric("Storage",R.drawable.mdi_harddisk,usage,ticks,34,"Expand disk usage",openDisk)
-        metric("Apps",R.drawable.mdi_apps,apps,segments,10,"Expand app sizes",openApps)
+        diskRow = metric("Storage",R.drawable.mdi_harddisk,usage,ticks,dp(34),"Expand disk usage",openDisk)
+        appRow = metric("Apps",R.drawable.mdi_apps,apps,breakdown,-2,"Expand app sizes",openApps)
         setPadding(0,0,0,dp(8))
     }
 
@@ -138,6 +173,7 @@ internal class StorageOverview(
                 val bytes = disk.totalBytes-disk.freeBytes
                 used = bytes.toFloat()/disk.totalBytes
                 usage.text = "${size(bytes)} / ${size(disk.totalBytes)}"
+                ViewCompat.setStateDescription(diskRow,usage.text)
                 ticks.invalidate()
             }
             val stats = withContext(Dispatchers.IO) {
@@ -146,19 +182,25 @@ internal class StorageOverview(
                         ?.queryStatsForUser(StorageManager.UUID_DEFAULT,Process.myUserHandle())
                 }.getOrNull()
             }
-            val total = (stats?.appBytes ?: 0L) + (stats?.dataBytes ?: 0L)
+            val code = stats?.appBytes?.coerceAtLeast(0) ?: 0L
+            val data = stats?.dataBytes?.coerceAtLeast(0) ?: 0L
+            val total = code + data
             if (stats != null && total > 0) {
-                val cache = stats.cacheBytes.coerceIn(0,stats.dataBytes)
-                appParts = floatArrayOf(stats.appBytes.toFloat()/total,
-                    (stats.dataBytes-cache).toFloat()/total,cache.toFloat()/total)
+                val cache = stats.cacheBytes.coerceIn(0,data)
+                val parts = longArrayOf(code,data-cache,cache)
+                appParts = FloatArray(parts.size) { parts[it].toFloat()/total }
                 apps.text = size(total)
-                segments.contentDescription = "${size(stats.appBytes)} apps, ${size(stats.dataBytes-cache)} data, ${size(cache)} cache"
+                for (i in parts.indices) amounts[i].text = size(parts[i])
+                ViewCompat.setStateDescription(appRow,keys.indices.joinToString(prefix="${apps.text}, ") {
+                    "${keys[it]} ${amounts[it].text}"
+                })
+                breakdown.visibility = VISIBLE
+                ring.invalidate()
             } else {
-                appParts = floatArrayOf()
                 apps.text = ""
-                segments.contentDescription = null
+                breakdown.visibility = GONE
+                ViewCompat.setStateDescription(appRow,null)
             }
-            segments.invalidate()
             updated = SystemClock.elapsedRealtime()
         }
     }

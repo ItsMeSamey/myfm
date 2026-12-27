@@ -17,7 +17,7 @@ Home shows the saved panes in one horizontal strip. Tap a preview to open it. Ta
 
 First launch offers file and usage access separately before showing gesture hints over the live interface. Replay the hints from ⋮ → How to use.
 
-Choose **⋮ → Settings** from Home or a folder to control hidden files, thumbnails, Android permissions and connected apps. Enable Shizuku or root there for the current session. Tap the folder path and choose the connected file system under Locations. Turning access off locks its panes without changing the saved path or revoking system grants.
+Choose **⋮ → Settings** from Home or a folder to control hidden files, thumbnails, Android permissions and connected apps. Enable Shizuku or root there for the current session. Root appears in Locations when connected. Go to path uses Shizuku outside internal storage when Shizuku is enabled and root is off. Turning access off locks its panes without changing the saved path or revoking system grants.
 
 Each pane saves its location, sort order, filter and first visible row. Elevated panes require reconnection after restart. The system grants file access, usage access and package installation separately. Shizuku and root support browsing and reading. Elevated previews use up to 256 MiB of private cache.
 
@@ -50,11 +50,11 @@ Run `./gradlew :app:connectedDebugAndroidTest` on an unlocked ARM64 test phone. 
 
 ## Linked devices
 
-1. Link both devices in Centeral. Use **Home → Locations → Share folders** to open MySync and approve a folder. Moves require permission to delete at the source and write at the destination.
-2. Choose **Mount device** and select a device in Android’s MySync picker. Mounted devices appear on Home under Locations and in the path menu. **Unmount** releases the Android grant. It does not revoke a share on the host.
-3. Long-press an item, choose **Copy** or **Move**, switch panes, and select **Paste**. Android streams in 256 KiB blocks, checks the destination against the source digest, then rechecks each source before deleting it. Keep the app running until the operation finishes. After an interruption, check both sides before retrying.
+1. Link both devices in Centeral. Choose **Home → Devices → MySync** and allow access to Devices once. The Devices page lists the peers in that account. Each device has its own root.
+2. Open a device and a writable folder. Hold an item, choose **Copy** or **Move**, switch panes and select **Paste**. Local folders and linked devices use the same clipboard. A move requires delete permission at the source.
+3. Android streams in 256 KiB blocks, checks the destination against the source digest, then rechecks each source before deleting it. Keep the app running until the operation finishes. After an interruption, check both sides before retrying.
 
-MySync needs Android 14+, a matching Centeral signature and variant, and device tree grant support. MySync 7b85f6f needs the companion device grants patch. Older providers can use **Copy from device** and **Send to device** for individual files. Centeral retains account identity and enforces the host’s share permissions. MyFM never uses root or Shizuku to access a provider.
+MySync needs Android 14+, a matching Centeral signature and variant, and account-scoped Devices grants. MySync 7b85f6f needs the companion patch. Centeral enforces the host’s permissions. MyFM never uses root or Shizuku to access a provider.
 
 ## Control MCP on Android
 
@@ -62,12 +62,12 @@ The build script checks out the Control Android provider SDK at dfe3dec. Access 
 
 | Tool | Arguments |
 | --- | --- |
-| `list_mounts` | None. Returns Download and persisted mounts |
+| `list_mounts` | None. Returns Download and linked devices |
 | `list_files` | `mount`, relative `path`, `offset` starting at 0. Empty path lists the root |
 | `transfer` | Unique `request_id`, `source_mount`, `source_path`, `destination_mount`, `destination_path` (existing folder), `move` (boolean) |
 | `status` | Same `request_id` as the transfer |
 
-Use different mounts for the two ends. Transfer admission returns a receipt. Poll status for completion and reuse the same ID only for the same request. A process restart marks unfinished work interrupted. Revocation stops further admitted operations. Already copied data can remain.
+Use different locations for the two ends. Transfer admission returns a receipt. Poll status for completion and reuse the same ID only for the same request. A process restart marks unfinished work interrupted. Revocation stops further admitted operations. Already copied data can remain.
 
 ## Icons and previews
 

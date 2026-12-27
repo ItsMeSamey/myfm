@@ -2,6 +2,10 @@ package dev.myfm
 
 import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Shader
 import android.view.*
 import smallthingz.ui.components.NativeGroupLayout
 import android.view.animation.PathInterpolator
@@ -31,6 +35,7 @@ internal class Recents(context: Context) : HorizontalScrollView(context) {
     private var candidate = -1
     private var lifting = false
     private var dismissing = false
+    val liftingCard get() = lifting || dismissing
     private var tracker: VelocityTracker? = null
 
     override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
@@ -62,7 +67,7 @@ internal class Recents(context: Context) : HorizontalScrollView(context) {
     private fun lift(event: MotionEvent): Boolean {
         val card = strip.getChildAt(candidate)
         tracker?.addMovement(event)
-        card.translationY = (event.y-startY).coerceAtMost(0f)
+        card.translationY = (event.y-startY).coerceIn(-height.toFloat(),0f)
         changed()
         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
             tracker?.computeCurrentVelocity(1000)
@@ -73,10 +78,11 @@ internal class Recents(context: Context) : HorizontalScrollView(context) {
             val index = candidate
             lifting = false
             dismissing = true
-            card.animate().translationY(if (remove) -rootView.height.toFloat() else 0f)
+            card.animate().translationY(if (remove) -height.toFloat() else 0f)
                 .setDuration(if (remove) 210 else 165).setUpdateListener { changed() }
                 .withEndAction {
                     dismissing = false
+                    changed()
                     if (remove && strip.getChildAt(index) === card) close(index)
                 }.start()
         }
@@ -163,8 +169,44 @@ class Panes(context: Context) : FrameLayout(context) {
     val overview = FrameLayout(context)
     internal val recents = Recents(context)
     private val pages = object : FrameLayout(context) {
+        private val depth = resources.displayMetrics.density * 14
+        private val shadow = Paint().apply {
+            shader = LinearGradient(0f,0f,0f,depth, androidx.core.graphics.ColorUtils.setAlphaComponent(context.palette().scrim,112),android.graphics.Color.TRANSPARENT,Shader.TileMode.CLAMP)
+        }
+        private var edge = -1
+        private var clipLift = false
+
+        fun setEdge(top: Int, lifting: Boolean) {
+            if (edge == top && clipLift == lifting) return
+            edge = top
+            clipLift = lifting
+            invalidate()
+        }
+
+        private fun shade(canvas: Canvas) {
+            canvas.save()
+            canvas.translate(0f,edge.toFloat())
+            canvas.drawRect(0f,0f,width.toFloat(),depth,shadow)
+            canvas.restore()
+        }
+
+        override fun dispatchDraw(canvas: Canvas) {
+            // Captions already clip in Recents. Clip their live surfaces at that same seam
+            // only on dismissal, so a pinch can still expand through it to full screen.
+            if (clipLift) {
+                canvas.save()
+                canvas.clipRect(0,edge,width,height)
+                super.dispatchDraw(canvas)
+                canvas.restore()
+                shade(canvas)
+            } else {
+                if (edge >= 0) shade(canvas)
+                super.dispatchDraw(canvas)
+            }
+        }
+
         override fun dispatchTouchEvent(event: MotionEvent) =
-            !expanded && !settling && super.dispatchTouchEvent(event)
+            !expanded && !settling && backFocus < 0 && super.dispatchTouchEvent(event)
     }
     private var active = 0
     val page: ViewGroup get() = pages.getChildAt(active) as ViewGroup
@@ -187,6 +229,7 @@ class Panes(context: Context) : FrameLayout(context) {
     private var sliding = false
     private var settling = false
     private var progress = 0f
+    private var backFocus = -1
     private var animator: ValueAnimator? = null
     private var targets = emptyList<View>()
     private val point = IntArray(2)
@@ -239,12 +282,15 @@ class Panes(context: Context) : FrameLayout(context) {
         progress = t
         if (count == 0 || targets.size != count) return
         pages.getLocationInWindow(origin)
+        recents.getLocationInWindow(point)
+        pages.setEdge(if (t > 0f) point[1]-origin[1] else -1, t == 1f && recents.liftingCard)
+        val focus = if (backFocus >= 0) backFocus else active
         val w = pages.width.coerceAtLeast(1)
         val h = pages.height.coerceAtLeast(1)
         for (i in targets.indices) {
             val surface = pages.getChildAt(i) as NativeGroupLayout
             val slot = targets[i]
-            val selected = i == active
+            val selected = i == focus
             if (!selected && t == 0f) {
                 surface.visibility = INVISIBLE
                 continue
@@ -275,8 +321,8 @@ class Panes(context: Context) : FrameLayout(context) {
         }
     }
 
-    private fun prepare() {
-        onOverview()
+    private fun prepare(notify: Boolean = true) {
+        if (notify) onOverview()
         recents.center(active)
         overview.visibility = VISIBLE
         pages.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -289,8 +335,34 @@ class Panes(context: Context) : FrameLayout(context) {
         render(1f)
     }
 
+    fun beginBack(): Boolean {
+        if (settling || sliding || pinching || backFocus >= 0 || recents.liftingCard ||
+            count == 0 || targets.size != count) return false
+        backFocus = if (expanded) recents.centered else active
+        if (!expanded) prepare(notify = false)
+        return true
+    }
+
+    fun seekBack(fraction: Float) {
+        if (backFocus < 0 || settling) return
+        val t = fraction.coerceIn(0f,1f)
+        render(if (expanded) 1f-t else t)
+    }
+
+    fun endBack(commit: Boolean) {
+        if (backFocus < 0 || settling) return
+        if (commit) {
+            if (expanded) onFocus(backFocus) else onOverview()
+        }
+        settle(if (commit) !expanded else expanded,commit)
+    }
+
     fun show(open: Boolean) {
-        if (settling || count == 0) return
+        if (settling || backFocus >= 0 || count == 0) return
+        settle(open,true)
+    }
+
+    private fun settle(open: Boolean, notify: Boolean) {
         if (open && overview.visibility != VISIBLE) prepare()
         val end = if (open) 1f else 0f
         expanded = open
@@ -304,7 +376,11 @@ class Panes(context: Context) : FrameLayout(context) {
                     if (animator !== animation) return
                     animator = null
                     settling = false
-                    if (open) onOpened() else {
+                    backFocus = -1
+                    if (open) {
+                        render(1f)
+                        if (notify) onOpened()
+                    } else {
                         overview.visibility = INVISIBLE
                         pages.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_AUTO
                         recents.center(active)
@@ -323,7 +399,7 @@ class Panes(context: Context) : FrameLayout(context) {
     }
 
     override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
-        if (settling) return true
+        if (settling || backFocus >= 0) return true
         if (e.actionMasked == MotionEvent.ACTION_DOWN) {
             x = e.x
             y = e.y
@@ -371,7 +447,7 @@ class Panes(context: Context) : FrameLayout(context) {
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        if (settling) return true
+        if (settling || backFocus >= 0) return true
         val cancel = e.actionMasked == MotionEvent.ACTION_CANCEL
         if (pinching) {
             if (e.actionMasked == MotionEvent.ACTION_MOVE && e.pointerCount >= 2) {

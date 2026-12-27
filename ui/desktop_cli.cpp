@@ -13,8 +13,7 @@ static constexpr int MaxRequest = 128 * 1024;
 static constexpr char usage[] =
     "myfm [open] [PATH] | --usage PATH\n"
     "myfm list DIR | copy SOURCE... DIR | move SOURCE... DIR\n"
-    "myfm mount | unmount\n"
-    "Use mysync:/Device/Share/path for linked devices. List returns a JSON array.\n";
+    "Use devices:/Device/Folder/path for linked devices. List returns a JSON array.\n";
 
 static QString endpoint() {
     // Kernel-owned lifetime, scoped to this user's runtime and home.
@@ -63,25 +62,30 @@ static Result list(const QString &path) {
 }
 
 static Result execute(QString op, QStringList paths) {
-    if (op == "unmount" && paths.isEmpty()) return MySync::disconnectDrive();
-    if (op == "mount" && paths.isEmpty()) return {MySync::connectDrive(), MySync::root().toUtf8()+'\n'};
     const bool transfer = op == "copy" || op == "move";
     if (!(transfer ? paths.size() >= 2 : (op == "list" ? paths.size() == 1 :
           (op == "open" || op == "usage") && paths.size() <= 1)))
         return QString::fromLatin1(usage);
     bool remote = false;
     for (const auto &path : paths) {
+        if (MySync::inside(path)) {
+            if (!MySync::valid(path)) return QStringLiteral("Invalid device path.");
+            remote=true;
+            continue;
+        }
         if (!path.startsWith('/') || path.contains(QChar::Null) || path != QDir::cleanPath(path))
             return QStringLiteral("Invalid path.");
-        remote |= MySync::inside(path);
     }
-    if (remote) {
-        auto error = MySync::connectDrive();
-        if (!error.isEmpty()) return error;
+    if (remote && op=="usage") return QStringLiteral("Disk usage requires a local directory.");
+    if (remote && op=="list") {
+        auto result=MySync::list(paths.first());
+        result.names.sort();
+        return {result.error,QJsonDocument(QJsonArray::fromStringList(result.names)).toJson(QJsonDocument::Compact)+'\n'};
     }
     if (op == "list") return list(paths.first());
     if (!transfer) return {};
     const auto destination = paths.takeLast();
+    if (remote) return MySync::transfer(paths,destination,op=="move");
     if (!QFileInfo(destination).isDir()) return QStringLiteral("Destination must be an existing directory.");
     const auto base = QCoreApplication::applicationDirPath();
     auto core = base + "/../lib/myfm/myfm-core";
@@ -110,7 +114,7 @@ std::optional<int> dispatch(int &argc, char **argv) {
     if (!args.isEmpty()) {
         const auto first = args.first();
         if (first == "--usage") { op = "usage"; args.removeFirst(); }
-        else if (QStringList{"list","copy","move","open","mount","unmount"}.contains(first))
+        else if (QStringList{"list","copy","move","open"}.contains(first))
             op = args.takeFirst();
         else if (first.startsWith('-')) return {};
     }
@@ -120,10 +124,10 @@ std::optional<int> dispatch(int &argc, char **argv) {
         || args.value(0).startsWith("archive:") || args.value(0).startsWith("trash:"))) return {};
     for (auto &path : args) {
         if (path.isEmpty()) return fail("Empty path.");
-        if (path.startsWith("mysync:/")) {
-            auto tail = path.mid(8);
-            if (tail.split('/').contains("..")) return fail("Invalid MySync path.");
-            path = MySync::root() + '/' + tail;
+        if (path.startsWith("mysync:/")) path=MySync::root + path.mid(8);
+        if (MySync::inside(path)) {
+            if (!MySync::valid(path)) return fail("Invalid device path.");
+            continue;
         }
         path = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
     }
@@ -186,7 +190,7 @@ void listen(QObject *window, std::function<void(QString,QString)> activate) {
             auto *watch = new QFutureWatcher<Result>(socket);
             QObject::connect(watch,&QFutureWatcherBase::finished,socket,[watch,socket,op,paths,activate] {
                 const auto result = watch->result();
-                if (result.error.isEmpty() && (op=="open" || op=="usage" || op=="unmount"))
+                if (result.error.isEmpty() && (op=="open" || op=="usage"))
                     activate(op,paths.value(0));
                 socket->write((result.error.isEmpty() ? "+" + result.output : "!" + result.error.toUtf8()) + '\n');
                 socket->disconnectFromServer();

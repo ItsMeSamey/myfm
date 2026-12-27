@@ -1,74 +1,97 @@
-"""Add MyFM's Linux hooks to a build-local copy of the verified Qt frontend."""
+"""Integrate native device routes into a build-local copy of the pinned frontend."""
 from pathlib import Path
 import sys
 
 source, output = map(Path, sys.argv[1:])
 text = source.read_text()
-hooks = {
-    'int main(int argc,char**argv){': '''
- if (auto status = DesktopCli::dispatch(argc, argv)) return *status;
-''',
-    'class Window:public QMainWindow{': '''
+
+def replace(anchor, value):
+    global text
+    if text.count(anchor) != 1:
+        sys.exit(f"Review Devices hook after UI revision: {anchor}")
+    text = text.replace(anchor, value)
+
+def after(anchor, extra):
+    replace(anchor, anchor + extra)
+
+after('#include "directory_self_watch.hpp"', '''
+#include "desktop_cli.hpp"
+#include "mysync.hpp"''')
+after('int main(int argc,char**argv){', '''
+ if (auto status = DesktopCli::dispatch(argc, argv)) return *status;''')
+after('class Window:public QMainWindow{', '''
+#include "devices_ui.inc"
 public:
  void receiveCli(const QString &operation, const QString &location) {
   if (shuttingDown) return;
-  if (operation == "unmount") {
-   if (MySync::inside(path)) navigate(QDir::homePath());
-   return;
-  }
   if (operation == "usage") openUsage(location);
   else if (!location.isEmpty()) addTab(location);
   if (isMinimized()) showNormal();
   raise(); activateWindow();
  }
-private:''',
-    'Window w;themeWindow=&w;': '''
- DesktopCli::listen(&w, [&w](const QString &op, const QString &location) { w.receiveCli(op,location); });''',
-    '#include "directory_self_watch.hpp"': '''
-#include "desktop_cli.hpp"
-#include "mysync.hpp"''',
-    'deviceRoot->setExpanded(true);': '''
- auto *syncItem = new QTreeWidgetItem(deviceRoot, {"MySync"});
- syncItem->setData(0, Qt::UserRole + 30, true);
- syncItem->setToolTip(0, "Browse linked Centeral devices");
- setSidebarIcon(syncItem, "folder-remote", style()->standardIcon(QStyle::SP_DriveNetIcon));''',
-    'void activateSidebarEntry(QTreeWidgetItem*item){': '''
-  if (!shuttingDown && item && item->data(0, Qt::UserRole + 30).toBool()) {
-   const auto owner = activeTabIdentity(), request = generation;
-   MySync::open(this, [this,owner,request] {
-    if (!shuttingDown && activeTabIdentity()==owner && generation==request) navigate(MySync::root());
-   });
-   return;
-  }''',
-    'const auto target=item->data(0,Qt::UserRole).toString();': '''
-  if (item->data(0, Qt::UserRole + 30).toBool()) {
-   const bool online = MySync::mounted();
-   add(online ? "Open MySync" : "Mount and Open MySync", "folder-remote", [this,item] { activateSidebarEntry(item); });
-   if (online) {
-    add("Open in New Tab", "tab-new", [this] { if (MySync::mounted()) addTab(MySync::root()); });
-    add("Unmount MySync", "media-eject", [this] {
-     MySync::unmount(this, [this] {
-      if (!shuttingDown && MySync::inside(path)) navigate(QDir::homePath());
-     });
-    });
-   }
-   add("Manage Shared Folders…", "folder-publicshare", [this] { MySync::manage(this); });
+private:''')
+after('Window w;themeWindow=&w;', '''
+ DesktopCli::listen(&w, [&w](const QString &op, const QString &location) { w.receiveCli(op,location); });''')
+after('deviceRoot->setExpanded(true);', '''
+ auto *linked = new QTreeWidgetItem(deviceRoot, {"Linked devices"});
+ linked->setData(0, Qt::UserRole, MySync::root);
+ setSidebarIcon(linked, "folder-remote", style()->standardIcon(QStyle::SP_DriveNetIcon));''')
+after('const auto target=item->data(0,Qt::UserRole).toString();', '''
+  if (MySync::inside(target)) {
+   add("Open Devices", "folder-remote", [this] { navigate(MySync::root); });
+   add("Open in New Tab", "tab-new", [this] { addTab(MySync::root); });
    menu.exec(side->viewport()->mapToGlobal(point));
    return;
+  }''')
+after('void openLocation(const QString&text){','if(MySync::inside(text)){navigate(text);return;}')
+replace('else if(!archivePath(p)&&!trashBrowsePath(p))p=QDir::cleanPath(p);',
+        'else if(MySync::inside(p)){if(!MySync::valid(p)){showOperationError("Invalid device path");return;}}else if(!archivePath(p)&&!trashBrowsePath(p))p=QDir::cleanPath(p);')
+replace('&&p!=trashPath)p=QDir(path).absoluteFilePath(p);','&&p!=trashPath&&!MySync::inside(p))p=QDir(path).absoluteFilePath(p);')
+after('status->setText(p==path?"Refreshing…":"Loading…");','if(MySync::inside(p)){listDevices(p,id,record,cursor);return;}')
+replace('auto label=p==trashPath?', 'auto label=p==MySync::root?QStringLiteral("Devices"):p==trashPath?')
+replace('}else if(p.startsWith("mtp:/")){bool first=true;', '''}else if(MySync::inside(p)){
+  auto route=MySync::root;
+  add("Devices",route);
+  for(const auto &part:p.mid(route.size()).split('/',Qt::SkipEmptyParts)){
+   route=MySync::child(route,part);separator();add(part,route);
   }
-  if (target.startsWith('/') && target!="/" && !MySync::inside(target))
-   add("Share with MySync…", "folder-publicshare", [this,target] { MySync::share(this,target); });''',
-    'if(local&&(!item||folder)){': '''
-  if ((!item || !model.symlink(index.row())) && target!="/" && !MySync::inside(target))
-   add(&menu, "Share with MySync…", "folder-publicshare", "", [this,target] { MySync::share(this,target); });''',
-}
-for anchor, extra in hooks.items():
-    if text.count(anchor) != 1:
-        sys.exit(f"Review MySync hook after UI revision: {anchor}")
-    text = text.replace(anchor, anchor + extra)
-detach = 'QProcess::startDetached(QCoreApplication::applicationFilePath(),{target});'
-if text.count(detach) != 1:
-    sys.exit("Review explicit new-window hook after UI revision")
-text = text.replace(detach, detach.replace('{target}', '{target,"--new-window"}'))
+ }else if(p.startsWith("mtp:/")){bool first=true;''')
+after('if(activeUsage()&&path.isEmpty())return;if(path==trashPath)navigate(QDir::homePath());',
+      'else if(MySync::inside(path))navigate(MySync::up(path));')
+after('void activate(QModelIndex i){if(!stableRows()||!i.isValid())return;',
+      'if(MySync::inside(path)){activateDevice(i);return;}')
+after('void operation(QString op){if(mtpBusy||!stableRows())return;', '''
+ if(MySync::inside(path)||(op=="paste"&&path.startsWith('/')&&!activeUsage()&&ownsDeviceClipboard())){
+  deviceOperation(op);return;
+ }''')
+replace('if(path.startsWith(\'/\')||path.startsWith("mtp:/"))operation("mkdir");',
+        'if(path.startsWith(\'/\')||path.startsWith("mtp:/")||MySync::inside(path))operation("mkdir");')
+replace('if(trashBrowsePath(path)){if(item&&model.safe(index.row())){','''
+ if(MySync::inside(path)){
+  if(item&&model.safe(index.row())){
+   const auto child=MySync::child(path,model.file(index.row()));
+   if(model.dir(index.row()))add(&menu,"Open in New Tab","tab-new","",[this,child]{addTab(child);});
+   else add(&menu,"Open Local Copy","document-open","",[this,index]{activateDevice(index);});
+   if(path!=MySync::root){
+    add(&menu,"Copy","edit-copy","Ctrl+C",[this]{deviceOperation("copy");});
+    if(devicePage.writable){
+     add(&menu,"Cut","edit-cut","Ctrl+X",[this]{deviceOperation("cut");});
+     add(&menu,"Rename","edit-rename","F2",[this]{deviceOperation("rename");});
+     add(&menu,"Delete permanently","edit-delete","Delete",[this]{deviceOperation("delete");});
+    }
+   }
+  }
+  if(devicePage.writable){
+   add(&menu,"New Folder","folder-new","Ctrl+Shift+N",[this]{deviceOperation("mkdir");});
+   add(&menu,"Paste","edit-paste","Ctrl+V",[this]{deviceOperation("paste");});
+  }
+  add(&menu,"Refresh","view-refresh","F5",[this]{refresh(true);});
+  menu.exec(v->viewport()->mapToGlobal(point));return;
+ }
+ if(trashBrowsePath(path)){if(item&&model.safe(index.row())){''')
+replace('}if(compatiblePaste(path,QApplication::clipboard()->mimeData()))add(&menu,"Paste"',
+        '}if((local&&ownsDeviceClipboard())||compatiblePaste(path,QApplication::clipboard()->mimeData()))add(&menu,"Paste"')
+replace('QProcess::startDetached(QCoreApplication::applicationFilePath(),{target});',
+        'QProcess::startDetached(QCoreApplication::applicationFilePath(),{target,"--new-window"});')
 if not output.exists() or output.read_text() != text:
     output.write_text(text)

@@ -10,7 +10,7 @@ license=('MIT')
 depends=('qt6-base' 'qt6-svg' 'libmtp' 'libarchive' 'glibc' 'libgcc' 'libstdc++' 'coreutils' 'util-linux' 'glib2' 'xdg-utils' 'udisks2' 'systemd' 'xz' 'gzip' 'bzip2' 'zstd' 'hicolor-icon-theme')
 makedepends=('rust' 'gcc' 'make' 'binutils' 'pkgconf')
 makedepends+=(python)
-optdepends=('smallthingz.centeral: linked-device identity and folder transport' 'breeze-icons: KDE Breeze MIME and folder icons' 'ffmpeg: video thumbnails' 'poppler: PDF thumbnails' 'itsmesamey.myterm: default terminal integration' 'polkit: optional native administrator deletion authorization' 'fuse3: MySync drive and optional archive drag streaming')
+optdepends=('smallthingz.centeral: linked-device identity and folder transport' 'breeze-icons: KDE Breeze MIME and folder icons' 'ffmpeg: video thumbnails' 'poppler: PDF thumbnails' 'itsmesamey.myterm: default terminal integration' 'polkit: optional native administrator deletion authorization' 'fuse3: optional archive drag streaming')
 options=('!debug' '!lto')
 # Read exactly two validated data lines. Never source/evaluate ui.lock.
 _ui_lock="${startdir:-$PWD}/ui.lock"

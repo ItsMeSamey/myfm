@@ -57,14 +57,14 @@ private class MyFmTools(private val context: Context) {
     private fun downloadsAllowed() = if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
         else context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
 
-    private fun mounts() = Mounts(context).all().associateBy { hash(it.tree.toString()) }
+    private fun mounts() = DeviceCatalog(context).all().associateBy { hash(it.current.uri.toString()) }
 
     private fun resolve(files: RemoteFiles, id: String, path: String): Any {
         if (id == DOWNLOAD) {
             if (!downloadsAllowed()) throw SecurityException("Downloads unavailable")
             return downloadChild(downloads,path)
         }
-        val mount = mounts()[id] ?: throw SecurityException("Mount unavailable")
+        val mount = mounts()[id] ?: throw SecurityException("Device unavailable")
         return relativeParts(path).fold(mount.current.uri) { dir, part ->
             files.list(dir).singleOrNull { it.name == part }?.uri ?: throw IOException("Entry unavailable")
         }
@@ -111,7 +111,7 @@ private class MyFmTools(private val context: Context) {
     }
 
     fun tools() = listOf(
-        McpTool.action("list_mounts","List public Download and saved MyFm folder grants.","1",
+        McpTool.action("list_mounts","List public Download and linked devices.","1",
             McpInputs.none()) { call,_ -> listMounts(call) },
         McpTool.action("list_files","List up to 32 entries in Download or a saved MyFm folder.","1",
             McpInputs.none().string("mount","ID from list_mounts").string("path","Relative folder path, empty for root")
@@ -120,7 +120,7 @@ private class MyFmTools(private val context: Context) {
             catch (_: IllegalArgumentException) { throw McpTool.InvalidArguments() }
             catch (_: IOException) { McpTool.error("Check the folder and its connection.","folder_unavailable") }
         },
-        McpTool.action("transfer","Queue a copy or move between different mounts in Download and saved MyFm folders. Moves delete verified source files. Check status with the same request_id.","1",
+        McpTool.action("transfer","Queue a copy or move between Download and linked devices. Moves delete verified source files. Check status with the same request_id.","1",
             McpInputs.none().string("request_id","Unique ID, reuse only for retries")
                 .string("source_mount","Source ID from list_mounts").string("source_path","Relative file or folder path")
                 .string("destination_mount","Other ID from list_mounts").string("destination_path","Relative destination folder, empty for root")
@@ -194,7 +194,7 @@ private class MyFmTools(private val context: Context) {
         }
         val available = mounts()
         if (listOf(from,to).any { if (it == DOWNLOAD) !downloadsAllowed() else it !in available })
-            return McpTool.error("Check mount access.","mount_unavailable")
+            return McpTool.error("Check device access.","mount_unavailable")
 
         val sourceGrant = available[from]?.tree
         val destinationGrant = available[to]?.tree

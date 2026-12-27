@@ -37,7 +37,9 @@ import android.text.format.Formatter
 import android.view.*
 import android.widget.*
 import androidx.activity.ComponentActivity
-import androidx.activity.addCallback
+import smallthingz.ui.components.NativeGroupLayout
+import smallthingz.ui.components.NativePageTransition.Panels
+import smallthingz.ui.components.NativePageTransition.Direction
 import androidx.core.view.*
 import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.lifecycleScope
@@ -57,7 +59,7 @@ object Scanner {
 }
 
 private data class Pane(var dir: File, var mode: Mode = Mode.Local, var apps: Boolean = false,
-                        var query: String = "", var scroll: Int = 0, var sort: Int = 0, var offset: Int = 0, var analysis: Boolean = false, val mount: Mount? = null)
+                        var query: String = "", var scroll: Int = 0, var sort: Int = 0, var offset: Int = 0, var analysis: Boolean = false, val device: DevicePath? = null)
 private data class Row(val name: String, val info: String, val bytes: Long, val icon: Icon,
                        val entry: Entry? = null, val app: AppUsage? = null, val remote: RemoteEntry? = null)
 private typealias Action = Triple<Icon,String,()->Unit>
@@ -94,7 +96,7 @@ class MainActivity : ComponentActivity() {
     private val progress get() = browser.progress
     private val reads = Dispatchers.IO.limitedParallelism(2)
 
-    private inner class Browser {
+    private inner class Browser(attach: Boolean = true) {
         val screen = line(true).apply { isClickable = true; background = ReverbDesign.windowBackdrop(colors) }
         val list = RecyclerView(this@MainActivity)
         val layout = LinearLayoutManager(this@MainActivity)
@@ -168,7 +170,7 @@ class MainActivity : ComponentActivity() {
             list.isVerticalScrollBarEnabled = true
             empty.setPadding(dp(15))
             screen.fill(FrameLayout(this@MainActivity).apply { addView(list); addView(progress,FrameLayout.LayoutParams(-1,dp(2))); addView(empty,FrameLayout.LayoutParams(dp(78),dp(78),Gravity.CENTER)) })
-            deck.attach(screen)
+            if (attach) deck.attach(screen)
         }
     }
     private val density get() = resources.displayMetrics.density
@@ -187,7 +189,7 @@ class MainActivity : ComponentActivity() {
     private data class Clip(val source: Any, val name: String, val move: Boolean)
     private var clipboard: Clip? = null
     private val remote by lazy { RemoteFiles(contentResolver) }
-    private val mounts by lazy { Mounts(this) }
+    private val catalog by lazy { DeviceCatalog(this) }
     private val thumbnails by lazy { Thumbnails(this,lifecycleScope) }
     private var hidden = false
     private var showThumbnails = true
@@ -221,9 +223,9 @@ class MainActivity : ComponentActivity() {
     private fun LinearLayout.fill(v: View) = addView(v, LinearLayout.LayoutParams(
         if (orientation == LinearLayout.HORIZONTAL) 0 else -1,
         if (orientation == LinearLayout.HORIZONTAL) -1 else 0, 1f))
-    private fun Pane.name() = mount?.current?.name ?: if (apps) "Apps" else if (analysis && dir == home) "Disk usage" else if (dir == home) "Internal storage" else dir.name.ifEmpty { "/" }
+    private fun Pane.name() = device?.current?.name ?: if (apps) "Apps" else if (analysis && dir == home) "Disk usage" else if (dir == home) "Internal storage" else dir.name.ifEmpty { "/" }
     private fun Pane.path() = when {
-        mount != null -> mount.path.dropLast(1).joinToString(" / ") { it.name }.ifEmpty { "Devices" }
+        device != null -> device.path.dropLast(1).joinToString(" / ") { it.name }.ifEmpty { "Devices" }
         apps -> ""
         mode != Mode.Local -> "$mode  ·  $dir"
         dir == home -> home.path
@@ -233,7 +235,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        sending = savedInstanceState?.getString("sending")?.let(::File)
         WindowInsetsControllerCompat(window,window.decorView).apply {
             isAppearanceLightStatusBars = !isDark()
             isAppearanceLightNavigationBars = !isDark()
@@ -245,7 +246,7 @@ class MainActivity : ComponentActivity() {
         repeat(saved.length()) {
             val p = saved.getJSONObject(it)
             panes += Pane(File(p.getString("dir")),Mode.valueOf(p.getString("mode")),
-                p.getBoolean("apps"),p.getString("q"),p.getInt("scroll"),p.optInt("sort"),p.optInt("offset"),p.optBoolean("analysis"),Mount.decode(p.optJSONArray("mount")))
+                p.getBoolean("apps"),p.getString("q"),p.getInt("scroll"),p.optInt("sort"),p.optInt("offset"),p.optBoolean("analysis"),DevicePath.decode(p.optJSONArray("device") ?: p.optJSONArray("mount")))
         }
         if (panes.isEmpty()) panes.addAll(listOf(Pane(home),Pane(File(home,"Download"))))
         index = prefs.getInt("index",0).coerceIn(panes.indices)
@@ -271,35 +272,127 @@ class MainActivity : ComponentActivity() {
             switch(destination(index,panes.size,offset))
             help?.let { if (it.page == 2 || it.page == 3 && kotlin.math.abs(offset)>1) it.advance() }
         }
-        deck.onOpened = { help?.let { if (it.page == 1) it.advance() } }
+        deck.onOpened = { syncBack(); help?.let { if (it.page == 1) it.advance() } }
         deck.onFocus = { select(it) }
         overview()
         setContentView(deck)
-        onBackPressedDispatcher.addCallback {
-            when {
-                help != null -> help?.back()
-                modal != null -> dismissModal()
-                preferences != null -> hidePreferences()
-                deck.expanded -> if (fromBrowser) switch(deck.recents.centered) else finish()
-                searchHeader.isVisible -> closeSearch()
-                else -> up()
-            }
-        }
+        onBackPressedDispatcher.addCallback(this,navigation)
         reloadAll()
         if (savedInstanceState?.getBoolean("home",true) != false) {
             deck.home()
             fromBrowser = savedInstanceState?.getBoolean("fromBrowser") ?: false
         }
-        if (savedInstanceState?.getBoolean("settings") == true) showPreferences()
+        if (savedInstanceState?.getBoolean("devices") == true) showDevices()
+        else if (savedInstanceState?.getBoolean("settings") == true) showPreferences()
         if (savedInstanceState?.containsKey("guide") == true) guide(savedInstanceState.getInt("guide"))
+        syncBack()
+    }
+
+    private val content get() = findViewById<FrameLayout>(android.R.id.content)
+    private val transitions by lazy { Panels(content,Gravity.END) }
+    private val navigation = BackNavigation(::previewBack) {
+        when {
+            help != null -> help?.back()
+            modal != null -> dismissModal()
+            preferences != null -> hidePreferences()
+            deck.expanded -> if (fromBrowser) switch(deck.recents.centered) else finish()
+            searchHeader.isVisible -> closeSearch()
+            else -> up()
+        }
+    }
+
+    private fun syncBack() {
+        navigation.isEnabled = !deck.expanded || fromBrowser || preferences != null || help != null || modal != null
+    }
+
+    private fun previewBack(): BackMotion? {
+        help?.let { guide ->
+            val hint = guide.getChildAt(0)
+            val sign = if (guide.page == 0) -1f else 1f
+            return BackMotion({ hint.translationY = sign*it*hint.height }) { commit ->
+                if (commit) guide.back()
+                hint.animate().translationY(0f).setDuration(160).start()
+            }
+        }
+        if (modal != null) return null
+        preferences?.let { page ->
+            return if (transitions.preview(deck,page,Direction.BACK,{ removePage(page) }))
+                transitions.backMotion() else null
+        }
+        if (!deck.expanded) {
+            if (searchHeader.isVisible) {
+                header.isVisible = true
+                searchHeader.background = ReverbDesign.windowBackdrop(colors)
+                val field = searchHeader
+                return BackMotion({ field.translationX = it*field.width }) { commit ->
+                    field.animate().translationX(if (commit) field.width.toFloat() else 0f).setDuration(140)
+                        .withEndAction {
+                            field.translationX = 0f
+                            field.background = null
+                            if (commit) closeSearch() else header.isVisible = false
+                        }.start()
+                }
+            }
+            parentPane()?.let { return changeFolder(it,true) }
+        }
+        val home = !deck.expanded
+        if (!deck.beginBack()) return null
+        return BackMotion(deck::seekBack) { commit ->
+            deck.endBack(commit)
+            if (home && commit) fromBrowser = false
+            syncBack()
+        }
+    }
+
+    private fun parentPane(): Pane? {
+        val pane = current
+        if (pane.device != null) return pane.device.parent()?.let { Pane(home,device=it) }
+        if (pane.apps || pane.dir == home && pane.mode == Mode.Local) return null
+        return pane.dir.parentFile?.let { Pane(it,pane.mode,analysis=pane.analysis && it.startsWith(home)) }
+    }
+
+    // The preview owns a separate list. Cancelling leaves the live pane and its scroll offset intact.
+    private fun changeFolder(destination: Pane, predictive: Boolean): BackMotion? {
+        transitions.cancel()
+        val next = Browser(false)
+        val host = FrameLayout(this).apply {
+            background = ReverbDesign.windowBackdrop(colors)
+            setPadding(deck.paddingLeft,deck.paddingTop,deck.paddingRight,deck.paddingBottom)
+            addView(next.screen,-1,-1)
+        }
+        content.addView(host,-1,-1)
+        next.loadPane(destination,false)
+        val frame = deck.page as NativeGroupLayout
+        val old = browser
+        fun discard() {
+            next.close()
+            content.removeView(host)
+        }
+        fun adopt() {
+            old.close()
+            frame.removeRow(old.screen)
+            host.removeView(next.screen)
+            frame.addRow(next.screen,NativeGroupLayout.LayoutParams(-1,-1))
+            browsers[index] = next
+            panes[index] = destination
+            updateCard(index,destination)
+            updateCounters()
+            content.removeView(host)
+            deck.visibility = View.VISIBLE
+            save()
+        }
+        if (!predictive) transitions.show(host,deck,Direction.BACK,::adopt)
+        else if (transitions.preview(host,deck,Direction.BACK,::adopt)) return transitions.backMotion(::discard)
+        else discard()
+        return null
     }
 
     private var fromBrowser = false
     private val resumed get() = lifecycle.currentState == Lifecycle.State.RESUMED
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean("settings",preferences != null)
+        outState.putBoolean("devices",preferences?.devices == true)
         outState.putBoolean("home",deck.expanded)
-        outState.putString("sending",sending?.path)
         outState.putBoolean("fromBrowser",fromBrowser)
         help?.let { outState.putInt("guide",it.page) }
         super.onSaveInstanceState(outState)
@@ -310,9 +403,11 @@ class MainActivity : ComponentActivity() {
         val view = Guide(this,environment,page) {
             (help?.parent as? ViewGroup)?.removeView(help)
             help = null
+            syncBack()
             prefs.edit().putInt("intro",3).apply()
         }
         help = view
+        syncBack()
         view.previewTarget = { deck.overview.findViewWithTag<View>("guide-preview") }
         view.onPage = { step ->
             val homePage = step == 0
@@ -375,7 +470,7 @@ class MainActivity : ComponentActivity() {
     private fun save() {
         val state = JSONArray()
         for (p in panes) state.put(JSONObject().put("dir",p.dir.path).put("mode",p.mode.name)
-            .put("apps",p.apps).put("q",p.query).put("scroll",p.scroll).put("sort",p.sort).put("offset",p.offset).put("analysis",p.analysis).put("mount",p.mount?.encode()))
+            .put("apps",p.apps).put("q",p.query).put("scroll",p.scroll).put("sort",p.sort).put("offset",p.offset).put("analysis",p.analysis).put("device",p.device?.encode()))
         prefs.edit().putString("panes",state.toString()).putInt("index",index).putBoolean("hidden",hidden).apply()
     }
     override fun onPause() { remember(); save(); super.onPause() }
@@ -386,7 +481,7 @@ class MainActivity : ComponentActivity() {
         if (waiting) { waiting = false; reloadAll(); dashboard?.refreshIfNeeded(true) }
         deck.post { intro() }
     }
-    override fun onDestroy() { dismissModal(); browsers.forEach { it.close() }; access.close(); super.onDestroy() }
+    override fun onDestroy() { transitions.close(); dismissModal(); browsers.forEach { it.close() }; access.close(); super.onDestroy() }
     private fun select(i: Int) {
         dismissModal()
         remember()
@@ -398,6 +493,7 @@ class MainActivity : ComponentActivity() {
     private fun switch(i: Int) {
         select(i)
         if (deck.expanded) deck.show(false)
+        syncBack()
     }
     private fun navigate(dir: File, mode: Mode = current.mode, apps: Boolean = false) {
         if (deck.expanded) deck.show(false)
@@ -405,13 +501,10 @@ class MainActivity : ComponentActivity() {
         reload()
     }
     private fun up() {
-        val p = current
+        val parent = parentPane()
         when {
-            p.mount != null -> p.mount.parent()?.let { browse(it) } ?: deck.show(true)
-            p.apps -> navigate(p.dir,p.mode)
-            p.dir == home && p.mode == Mode.Local -> { deck.show(true); fromBrowser = false }
-            p.dir.parentFile != null -> navigate(p.dir.parentFile!!)
-            else -> navigate(home,Mode.Local)
+            parent != null -> changeFolder(parent,false)
+            else -> { deck.show(true); fromBrowser = false; syncBack() }
         }
     }
 
@@ -468,9 +561,18 @@ class MainActivity : ComponentActivity() {
         load?.cancel()
         val token = AtomicBoolean()
         cancel = token
-        val card = cards[browsers.indexOf(this)]
+        val i = browsers.indexOf(this)
+        if (i >= 0) updateCard(i,p)
+        bindFolder(p,scan,token)
+    }
+
+    private fun updateCard(i: Int,p: Pane) {
+        val card = cards[i]
         (card.getChildAt(0) as TextView).text = p.name()
         card.contentDescription = "Open ${p.name()}"
+    }
+
+    private fun Browser.bindFolder(p: Pane, scan: Boolean, token: AtomicBoolean) {
         title.text = p.name()
         subtitle.text = p.path()
         subtitle.isVisible = !p.apps
@@ -489,23 +591,23 @@ class MainActivity : ComponentActivity() {
             return permission("Allow usage access") { settings(Settings.ACTION_USAGE_ACCESS_SETTINGS) }
         if (!p.apps && p.mode !in connected)
             return permission("Connect to ${p.mode}",::showPreferences)
-        if (p.mount == null && !p.apps && p.mode == Mode.Local && !filesAllowed())
+        if (p.device == null && !p.apps && p.mode == Mode.Local && !filesAllowed())
             return permission("Allow file access",::requestFiles)
         progress.visibility = View.VISIBLE
         load = lifecycleScope.launch {
             try {
                 val (entries, writable) = withContext(reads) {
-                    val allow = p.mount == null || (contentResolver.persistedUriPermissions.any {
-                        it.uri == p.mount.tree && it.isWritePermission
-                    } && remote.stat(p.mount.current.uri).flags and Doc.FLAG_DIR_SUPPORTS_CREATE != 0)
+                    val allow = p.device == null || (contentResolver.persistedUriPermissions.any {
+                        it.uri == p.device.tree && it.isWritePermission
+                    } && remote.stat(p.device.current.uri).flags and Doc.FLAG_DIR_SUPPORTS_CREATE != 0)
                     readRows(p,scan || p.analysis,token) to allow
                 }
                 rows = entries
                 canCreate = writable
                 list.isEnabled = true
                 search.isEnabled = true
-                filter(this@loadPane,p)
-                if (p === current && !deck.expanded) entryMotion.transitionTo(p.mount?.current?.uri ?: (p.dir to p.apps))
+                filter(this@bindFolder,p)
+                if (p === current && !deck.expanded) entryMotion.transitionTo(p.device?.current?.uri ?: (p.dir to p.apps))
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { permission(e.message ?: "Retry") { reload() } }
             finally { if (cancel === token) progress.visibility = View.INVISIBLE }
@@ -513,8 +615,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private suspend fun readRows(p: Pane, scan: Boolean, token: AtomicBoolean): List<Row> {
-        p.mount?.let { mount ->
-            val entries = remote.list(mount.current.uri).filter { hidden || !it.name.startsWith('.') }
+        p.device?.let { device ->
+            val entries = remote.list(device.current.uri).filter { hidden || !it.name.startsWith('.') }
             val ordered = if (p.sort == 1) entries.sortedByDescending { it.size } else
                 entries.sortedWith(compareBy<RemoteEntry> { !it.directory }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name })
             return ordered.map {
@@ -631,7 +733,7 @@ class MainActivity : ComponentActivity() {
                 if (!list.isEnabled) return@tap
                 val e = r.entry
                 when {
-                    r.remote != null -> if (r.remote.directory) browse(requireNotNull(current.mount).enter(r.remote))
+                    r.remote != null -> if (r.remote.directory) browse(requireNotNull(current.device).enter(r.remote))
                         else openDocument(r.remote)
                     r.app != null -> settings(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,r.app.id)
                     e == null -> Unit
@@ -664,22 +766,33 @@ class MainActivity : ComponentActivity() {
     private var preferences: Preferences? = null
     private var connecting: Mode? = null
 
-    private fun showPreferences() {
+    private fun showPreferences() = showPage(false)
+    private fun showDevices() = showPage(true)
+    private fun showPage(devices: Boolean) {
         dismissModal()
         if (preferences != null) return
         remember()
         search.clearFocus()
         WindowInsetsControllerCompat(window,deck).hide(WindowInsetsCompat.Type.ime())
         deck.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-        val page = Preferences()
+        val page = Preferences(devices)
         preferences = page
+        page.refresh()
         addContentView(page,ViewGroup.LayoutParams(-1,-1))
         page.requestApplyInsets()
+        transitions.show(page,deck,Direction.FORWARD)
+        syncBack()
     }
 
     private fun hidePreferences() {
         val page = preferences ?: return
+        transitions.show(deck,page,Direction.BACK) { removePage(page) }
+    }
+
+    private fun removePage(page: Preferences) {
+        page.loading?.cancel()
         preferences = null
+        syncBack()
         (page.parent as? ViewGroup)?.removeView(page)
         deck.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
     }
@@ -703,7 +816,7 @@ class MainActivity : ComponentActivity() {
         access.request(mode,::update)
     }
 
-    private inner class Preferences : LinearLayout(this@MainActivity) {
+    private inner class Preferences(val devices: Boolean) : LinearLayout(this@MainActivity) {
         private val body = line(true)
         private val advanced = mutableMapOf<Mode,NativeToggleRow>()
         private val permissions = mutableListOf<() -> Unit>()
@@ -722,7 +835,57 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        var loading: Job? = null
+        private fun showPeers() {
+            loading?.cancel()
+            val group = SettingsSection(context,colors,appearance.groupSurfaces.settingsGroup)
+            fun publish() {
+                body.removeAllViews()
+                body.addView(group.view,-1,-2)
+            }
+            fun accessRow() {
+                group.row("MySync",icon=glyph(Icon.Devices,colors.primary)) {
+                    val provider = packageManager.resolveContentProvider(SYNC_AUTHORITY,0)
+                    if (provider == null) toast("MySync is required")
+                    else runCatching {
+                        authorizeDevices.launch(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                            .putExtra(Docs.EXTRA_INITIAL_URI,Docs.buildRootUri(SYNC_AUTHORITY,"devices")))
+                    }.onFailure { toast("No folder picker available") }
+                }
+            }
+            if (catalog.grants().isEmpty()) {
+                accessRow()
+                publish()
+                return
+            }
+            if (body.childCount == 0) body.addView(ProgressBar(context),-1,dp(40))
+            loading = lifecycleScope.launch {
+                val peers = try { withContext(Dispatchers.IO) { catalog.all() } }
+                catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    group.row("Retry",icon=glyph(Icon.RestartAlt,muted)) { refresh() }
+                    accessRow()
+                    publish()
+                    return@launch
+                }
+                if (peers.isEmpty()) {
+                    group.row("No linked devices",icon=glyph(Icon.Devices,muted)) { refresh() }
+                }
+                for (device in peers) {
+                    val icon = getDrawable(R.drawable.mdi_monitor)!!.mutate().apply { setTint(colors.primary) }
+                    group.row(device.current.name,icon=icon) {
+                        transitions.show(deck,this@Preferences,Direction.BACK) {
+                            removePage(this@Preferences)
+                            browse(device)
+                        }
+                    }
+                }
+                publish()
+            }
+        }
+
         fun refresh() {
+            if (devices) return showPeers()
             permissions.forEach { it() }
             for ((mode,row) in advanced) widgets.bindToggle(row,mode in connected,connecting == null)
         }
@@ -730,7 +893,7 @@ class MainActivity : ComponentActivity() {
         init {
             orientation = VERTICAL
             isClickable = true
-            accessibilityPaneTitle = "Settings"
+            accessibilityPaneTitle = if (devices) "Devices" else "Settings"
             background = ReverbDesign.windowBackdrop(colors)
             ViewCompat.setOnApplyWindowInsetsListener(this) { v,insets ->
                 val b = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
@@ -740,7 +903,7 @@ class MainActivity : ComponentActivity() {
             val bar = line()
             bar.setPaddingRelative(dp(12),0,dp(12),0)
             bar.control(glyph(Icon.ArrowBack,muted),"Back",::hidePreferences)
-            bar.fill(widgets.text("Settings",heading=true).apply {
+            bar.fill(widgets.text(accessibilityPaneTitle.toString(),heading=true).apply {
                 gravity = Gravity.CENTER
                 setPaddingRelative(0,0,dp(48),0)
             })
@@ -748,6 +911,10 @@ class MainActivity : ComponentActivity() {
             body.setPaddingRelative(dp(16),dp(8),dp(16),dp(20))
             fill(ScrollView(context).apply { addView(body,-1,-2) })
 
+            if (!devices) buildSettings(bar)
+        }
+
+        private fun buildSettings(bar: View) {
             val browsing = section("Browsing")
             lateinit var files: NativeToggleRow
             files = browsing.append(widgets.toggle("Hidden files") { value ->
@@ -780,28 +947,24 @@ class MainActivity : ComponentActivity() {
             }
             val connections = section("Connections")
             connections.row("Connected apps",icon=glyph(Icon.Devices,muted)) { approvals(bar) }
-            packageManager.getLaunchIntentForPackage(syncPackage)?.let { intent ->
-                connections.row("Shared folders",icon=glyph(Icon.Share,muted)) { startActivity(intent) }
-            }
-            refresh()
         }
     }
 
     private fun tools() {
         val items = mutableListOf<Action>()
         if (!current.apps && current.mode == Mode.Local) {
-            val mount = current.mount
-            if (mount == null || browser.canCreate) clipboard?.let { clip ->
+            val device = current.device
+            if (device == null || browser.canCreate) clipboard?.let { clip ->
                 items += Action(if (clip.move) Icon.ContentCut else Icon.ContentCopy,"Paste ${clip.name}") {
-                    paste(clip,mount?.current?.uri ?: current.dir)
+                    paste(clip,device?.current?.uri ?: current.dir)
                 }
             }
-            if (mount == null || browser.canCreate) items += Action(Icon.Add,"New") { create() }
-            if (mount == null) items += Action(Icon.GraphicEq,if (current.analysis) "File view" else "Scan sizes") { scan() }
+            if (device == null || browser.canCreate) items += Action(Icon.Add,"New") { create() }
+            if (device == null) items += Action(Icon.GraphicEq,if (current.analysis) "File view" else "Scan sizes") { scan() }
         }
         if (!current.apps) {
             items += Action(Icon.FormatListBulleted,"Sort") {
-                choose(listOf("Name","Size","Modified").take(if (current.mount == null) 3 else 2).mapIndexed { n,s ->
+                choose(listOf("Name","Size","Modified").take(if (current.device == null) 3 else 2).mapIndexed { n,s ->
                     Action(if (n == current.sort) Icon.Check else Icon.RadioButtonUnchecked,s) {
                         current.analysis = false
                         current.sort = n
@@ -810,11 +973,6 @@ class MainActivity : ComponentActivity() {
                 })
             }
         }
-        current.mount?.let { mount ->
-            items += Action(Icon.Close,"Unmount ${mount.path.first().name}") { unmount(mount) }
-        }
-        items += Action(Icon.Folder,"Locations") { locations() }
-        items += Action(Icon.RestartAlt,"Refresh") { thumbnails.invalidate(); remember(); reload() }
         items += Action(Icon.Settings,"Settings",::showPreferences)
         items += Action(Icon.Info,"How to use") { guide() }
         choose(items)
@@ -827,17 +985,19 @@ class MainActivity : ComponentActivity() {
     }
     private fun locations(anchor: View = title) {
         val options = mutableListOf(
-            Action(Icon.Folder,"Internal storage") { navigate(home,Mode.Local) },
-            Action(Icon.Save,"Downloads") { navigate(File(home,"Download"),Mode.Local) },
-            Action(Icon.Devices,"App sizes") { navigate(current.dir,current.mode,true) }
+            Action(Icon.Folder,"Internal storage") { navigate(home,Mode.Local) }
         )
-        for (mount in mounts.all()) options += Action(Icon.Devices,mount.current.name) { browse(mount) }
-        options += Action(Icon.Devices,"Devices") { devices(anchor) }
-        for (mode in connected) if (mode != Mode.Local) options += Action(Icon.Folder,"/ · ${mode.name}") {
-            navigate(File("/"),mode)
-        }
+        if (Mode.Root in connected) options += Action(Icon.Folder,"Root") { navigate(File("/"),Mode.Root) }
+        options += Action(Icon.Devices,"Devices",::showDevices)
         options += Action(Icon.Edit,"Go to path") {
-            ask("Path",current.dir.path) { if (File(it).isAbsolute) navigate(File(it)) else toast("Use an absolute path") }
+            ask("Path",current.dir.path) { val file = File(it)
+                val mode = when {
+                    file.startsWith(home) -> Mode.Local
+                    Mode.Root in connected -> Mode.Root
+                    Mode.Shizuku in connected -> Mode.Shizuku
+                    else -> Mode.Local
+                }
+                if (file.isAbsolute) navigate(file,mode) else toast("Use an absolute path") }
         }
         choose(options,anchor)
     }
@@ -897,41 +1057,23 @@ class MainActivity : ComponentActivity() {
     }
 
     private val locationsHost by lazy { FrameLayout(this) }
-    private var locationState: Pair<List<Mount>,List<Mode>>? = null
+    private var rootListed: Boolean? = null
 
     private fun refreshLocations() {
-        val state = mounts.all() to connected.toList()
-        if (locationState == state) return
-        locationState = state
+        val root = Mode.Root in connected
+        if (rootListed == root) return
+        rootListed = root
         val locations = SettingsSection(this,colors,appearance.groupSurfaces.settingsGroup)
         fun icon(id: Int) = getDrawable(id)!!.mutate().apply { setTint(colors.primary) }
         fun open(path: File, mode: Mode = Mode.Local) {
-            val i = panes.indexOfFirst { it.dir == path && it.mode == mode && !it.apps && !it.analysis && it.mount == null }
+            val i = panes.indexOfFirst { it.dir == path && it.mode == mode && !it.apps && !it.analysis && it.device == null }
             if (i < 0) addPane(Pane(path,mode)) else switch(i)
         }
         locations.row("Internal storage",icon=icon(R.drawable.mdi_cellphone)) { open(home) }
-        locations.row("Downloads",icon=icon(R.drawable.mdi_folder_download)) { open(File(home,"Download")) }
-        for (mode in state.second) if (mode != Mode.Local) {
-            locations.row("/ · ${mode.name}",icon=icon(R.drawable.mdi_harddisk)) { open(File("/"),mode) }
-        }
-        for (mount in state.first) {
-            locations.row(mount.current.name,icon=icon(R.drawable.mdi_monitor)) { browse(mount) }
-        }
-        locations.row("Mount device",icon=icon(R.drawable.mdi_devices)) { mountDevice() }
-        locations.row("Share folders",icon=icon(R.drawable.mdi_share_variant)) { shareFolders() }
+        if (root) locations.row("Root",icon=icon(R.drawable.mdi_harddisk)) { open(File("/"),Mode.Root) }
+        locations.row("Devices",icon=icon(R.drawable.mdi_devices),onClick=::showDevices)
         locationsHost.removeAllViews()
         locationsHost.addView(locations.view,-1,-2)
-    }
-
-    private fun mountDevice() {
-        runCatching { pickMount.launch(picker(Intent.ACTION_OPEN_DOCUMENT_TREE)) }
-            .onFailure { toast("No folder picker available") }
-    }
-
-    private fun shareFolders() {
-        val intent = packageManager.getLaunchIntentForPackage(syncPackage)
-        if (intent != null) startActivity(intent)
-        else toast("Install MySync and link your devices in Centeral")
     }
 
     private fun overview() {
@@ -956,7 +1098,6 @@ class MainActivity : ComponentActivity() {
             choose(listOf(
                 Action(Icon.ContentCopy,"Duplicate pane") { addPane(current.copy()) },
                 Action(Icon.Info,"How to use") { guide() },
-                Action(Icon.Devices,"Copy from device") { pickFile.launch(picker(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")) },
                 Action(Icon.Settings,"Settings",::showPreferences)
             ),anchor)
         }
@@ -1072,19 +1213,19 @@ class MainActivity : ComponentActivity() {
     private fun create() {
         if (current.mode != Mode.Local || current.apps) return addPane(Pane(home))
         val parent = current.dir
-        val target = current.mount?.current?.uri
+        val target = current.device?.current?.uri
         choose(listOf(
             Action(Icon.Folder,"Folder") { ask("Folder") { write { if (target != null) remote.create(target,it,true) else FileOps.create(parent,it,true) } } },
             Action(Icon.Edit,"File") { ask("File") { write { if (target != null) remote.create(target,it,false) else FileOps.create(parent,it,false) } } },
             Action(Icon.Add,"Pane") { addPane(Pane(home)) }
         ))
     }
-    private fun browse(mount: Mount) {
+    private fun browse(device: DevicePath) {
         if (deck.expanded) {
-            val existing = panes.indexOfFirst { it.mount == mount }
-            if (existing < 0) addPane(Pane(home,mount=mount)) else switch(existing)
+            val existing = panes.indexOfFirst { it.device == device }
+            if (existing < 0) addPane(Pane(home,device=device)) else switch(existing)
         } else {
-            panes[index] = Pane(home,mount=mount)
+            panes[index] = Pane(home,device=device)
             reload()
         }
     }
@@ -1096,70 +1237,17 @@ class MainActivity : ComponentActivity() {
         }) { if (clipboard === clip) clipboard = null }
     }
 
-    private fun unmount(mount: Mount) {
-        if (writing) return toast("Transfer in progress")
-        try { mounts.forget(mount.tree) } catch (_: SecurityException) { /* Already revoked. */ }
-        for (i in panes.indices) if (panes[i].mount?.tree == mount.tree) panes[i] = Pane(home)
-        if (clipboard?.source is Uri) clipboard = null
-        thumbnails.invalidate()
-        refreshLocations()
-        reloadAll()
-    }
-
-    private val syncPackage = "dev.itsmesamey.mysync"
-    private fun picker(action: String) = Intent(action).apply {
-        putExtra(Docs.EXTRA_INITIAL_URI,Docs.buildRootUri("$syncPackage.documents","devices"))
-        if (action != Intent.ACTION_OPEN_DOCUMENT_TREE) addCategory(Intent.CATEGORY_OPENABLE)
-    }
-
-    private val pickMount = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+    private val authorizeDevices = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val intent = result.data
         val tree = intent?.data
-        if (result.resultCode == RESULT_OK && tree != null && Docs.isTreeUri(tree)) lifecycleScope.launch {
-            try {
-                val entry = withContext(Dispatchers.IO) { remote.stat(remote.root(tree)) }
-                require(entry.directory)
+        if (result.resultCode == RESULT_OK && tree != null) {
+            if (!deviceGrant(tree)) toast("Choose Devices in MySync")
+            else try {
                 val flags = intent.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
                 contentResolver.takePersistableUriPermission(tree,flags)
-                mounts.add(tree,entry.name)
-                refreshLocations()
-                browse(Mount(tree,listOf(Location(entry.uri,entry.name))))
-            } catch (e: Exception) { if (e !is CancellationException) toast("Cannot mount folder") }
+                preferences?.refresh()
+            } catch (_: SecurityException) { toast("Device access denied") }
         }
-    }
-
-    private val pickFile = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val file = result.data?.data
-        if (result.resultCode == RESULT_OK && file != null) lifecycleScope.launch {
-            try {
-                val doc = withContext(Dispatchers.IO) { remote.stat(file) }
-                clipboard = Clip(file,doc.name,false)
-                toast("Copied to clipboard")
-            } catch (e: Exception) { if (e !is CancellationException) toast("Cannot read file") }
-        }
-    }
-
-    private var sending: File? = null
-    private val send = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val source = sending
-        sending = null
-        val target = result.data?.data
-        if (result.resultCode == RESULT_OK && source != null && target != null)
-            write { remote.export(source,target,false) }
-    }
-    private fun sendFile(file: File) {
-        sending = file
-        send.launch(picker(Intent.ACTION_CREATE_DOCUMENT).setType(Preview.mime(file)).putExtra(Intent.EXTRA_TITLE,file.name))
-    }
-
-    private fun devices(anchor: View) {
-        val actions = mounts.all().map { mount ->
-            Action(Icon.Devices,mount.current.name) { browse(mount) }
-        }.toMutableList()
-        actions += Action(Icon.Add,"Mount device",::mountDevice)
-        actions += Action(Icon.ContentCopy,"Copy from device") { pickFile.launch(picker(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")) }
-        actions += Action(Icon.Share,"Share folders",::shareFolders)
-        choose(actions,anchor)
     }
 
     private fun approvals(anchor: View) {
@@ -1193,9 +1281,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun documentActions(doc: RemoteEntry, anchor: View) {
-        val mount = requireNotNull(current.mount)
+        val device = requireNotNull(current.device)
         val actions = mutableListOf(Action(Icon.ContentCopy,"Copy") { clipboard = Clip(doc.uri,doc.name,false) })
-        val editable = contentResolver.persistedUriPermissions.any { it.uri == mount.tree && it.isWritePermission }
+        val editable = contentResolver.persistedUriPermissions.any { it.uri == device.tree && it.isWritePermission }
         if (editable && doc.flags and Doc.FLAG_SUPPORTS_DELETE != 0) {
             actions += Action(Icon.ContentCut,"Move") { clipboard = Clip(doc.uri,doc.name,true) }
             actions += Action(Icon.Delete,"Delete") {
@@ -1208,9 +1296,9 @@ class MainActivity : ComponentActivity() {
         }
         if (editable && doc.flags and Doc.FLAG_SUPPORTS_RENAME != 0)
             actions += Action(Icon.Edit,"Rename") {
-                ask("Rename",doc.name) { write { remote.rename(mount.current.uri,doc.uri,it) } }
+                ask("Rename",doc.name) { write { remote.rename(device.current.uri,doc.uri,it) } }
             }
-        if (doc.directory) actions += Action(Icon.Add,"Open in new pane") { addPane(Pane(home,mount=mount.enter(doc))) }
+        if (doc.directory) actions += Action(Icon.Add,"Open in new pane") { addPane(Pane(home,device=device.enter(doc))) }
         else actions += Action(Icon.Share,"Open with") { openDocument(doc) }
         choose(actions,anchor)
     }
@@ -1263,7 +1351,6 @@ class MainActivity : ComponentActivity() {
             }
             options += Action(Icon.ContentCopy,"Copy") { clipboard = Clip(f,f.name,false) }
             options += Action(Icon.ContentCut,"Move") { clipboard = Clip(f,f.name,true) }
-            if (!entry.directory) options += Action(Icon.Devices,"Send to device") { sendFile(f) }
             options += Action(Icon.Edit,"Rename") { ask("Rename",f.name) { write { FileOps.rename(f,it) } } }
             options += Action(Icon.Save,"Compress") {
                 choose(Archives.writers.map { format ->

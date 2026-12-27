@@ -34,23 +34,22 @@ MyFM frontend source. No checked-in duplicate or fallback UI is kept.
 
 `target/release/myfm-core` is the Rust worker used by the Qt executable.
 
-## MySync and the Linux CLI
+## Devices and the Linux CLI
 
-Select **Devices → MySync** to mount linked Centeral devices at `~/MySync`. Right-click **MySync** to unmount or manage grants. Right-click a local folder and choose **Share with MySync**. Select **Read only** or **Read and write**. Write access includes deletion. Starting the service also activates existing grants for that account.
+Open **Devices → Linked devices** to browse Centeral devices. In one tab, copy or cut files and folders. Paste them in another tab with **Ctrl+V**. Double-clicking a remote file opens a temporary local copy. Changes to that copy stay local.
 
-Install FUSE 3, the Centeral provider with `/usr/bin/centeral-passwords` and `/usr/bin/centeral-folders`, and MySync's Linux desktop package. Check for the folder helper separately on older Centeral releases. MyFM uses the installed MySync drive, share approval helper and user service. These remain separate programs. The mount directory must be empty, owned by you and free of symlinks.
+Install Centeral with `/usr/bin/centeral-folders` on Linux. The other device controls which folders are available and writable. MyFM contacts it directly without mounting a drive.
 
 ```sh
-myfm mount
-myfm list mysync:/
-myfm list "mysync:/Phone/Photos"
-myfm copy "mysync:/Phone/Photos/example.jpg" ~/Pictures
-myfm move ./report.pdf "mysync:/Laptop/Documents"
+myfm open devices:/
+myfm list devices:/
+myfm list "devices:/Phone/Photos"
+myfm copy "devices:/Phone/Photos/example.jpg" ~/Pictures
+myfm move ./report.pdf "devices:/Laptop/Documents"
 myfm open ~/Downloads
-myfm unmount
 ```
 
-Use the actual names returned by `list` (a JSON array). Copy and move take one or more sources and an existing destination directory. A MySync path mounts the drive on demand. The remote device controls write access. A failed transfer can leave partial files.
+Use names returned by `list` (a JSON array). The CLI also accepts `mysync:/`. Copy and move take one or more sources and an existing destination directory. MyFM checks copied contents before deleting originals. A disconnected device can leave a partial transfer. Check both locations before retrying.
 
 Commands go to the running MyFM window under the same Linux user and runtime directory. When no window is open, file operations run without a display and `open` launches MyFM. The Linux CLI does not start an MCP server.
 
