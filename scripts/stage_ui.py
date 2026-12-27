@@ -12,9 +12,23 @@ import tempfile
 
 MIB = 1024 * 1024
 MODULE = Path("native/applications/myfm")
-SHARED = frozenset((Path("qt/include/smallthingz/icon_theme.hpp"),
-                    Path("qt/include/smallthingz/system_palette.hpp"),
-                    Path("qt/include/smallthingz/LICENSE-myted")))
+# Exact transitive header closure of DesktopUi, including its existing
+# shared icon/palette policy and MIT source notices. No other Qt modules
+# or applications enter MyFM's staged build/cache.
+SHARED = frozenset(Path(name) for name in (
+    "qt/include/smallthingz/desktop_ui.hpp",
+    "qt/include/smallthingz/desktop_theme.hpp",
+    "qt/include/smallthingz/icon_theme.hpp",
+    "qt/include/smallthingz/system_palette.hpp",
+    "qt/include/smallthingz/sharp_style.hpp",
+    "qt/include/smallthingz/tooltip.hpp",
+    "qt/include/smallthingz/surface_color.hpp",
+    "qt/include/smallthingz/surface_palette.hpp",
+    "qt/include/smallthingz/scroll_style.hpp",
+    "qt/include/smallthingz/widgets.hpp",
+    "qt/include/smallthingz/LICENSE-myted",
+    "qt/licenses/MyVid-MIT.txt",
+))
 
 
 def require(ok, message):

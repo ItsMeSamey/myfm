@@ -24,6 +24,15 @@ FILES = {
     "qt/include/smallthingz/icon_theme.hpp": b"fixture shared resolver",
     "qt/include/smallthingz/system_palette.hpp": b"fixture shared system palette",
     "qt/include/smallthingz/LICENSE-myted": b"fixture shared license",
+    "qt/include/smallthingz/desktop_ui.hpp": b"fixture shared controller",
+    "qt/include/smallthingz/desktop_theme.hpp": b"fixture shared theme revision",
+    "qt/include/smallthingz/sharp_style.hpp": b"fixture shared sharp style declaration",
+    "qt/include/smallthingz/tooltip.hpp": b"fixture shared tooltip policy",
+    "qt/include/smallthingz/surface_color.hpp": b"fixture shared tooltip surface",
+    "qt/include/smallthingz/surface_palette.hpp": b"fixture shared chrome palette",
+    "qt/include/smallthingz/scroll_style.hpp": b"fixture shared scrollbar style declaration",
+    "qt/include/smallthingz/widgets.hpp": b"fixture shared widget declarations",
+    "qt/licenses/MyVid-MIT.txt": b"fixture desktop theme provenance license",
 }
 
 
@@ -138,6 +147,16 @@ with tempfile.TemporaryDirectory(prefix="myfm-stage-ui-") as tmp:
     assert (palette_root / palette).read_bytes() == palette_changed[palette]
     assert (root / palette).read_bytes() == FILES[palette]
     assert set(cache.iterdir()) == {root, changed_root, shared_root, palette_root}
+    revision_changed = dict(FILES)
+    revision = "qt/include/smallthingz/desktop_theme.hpp"
+    revision_changed[revision] = b"changed shared effective revision policy"
+    f = "f" * 40
+    lock, sixth, _ = install_inputs(private, f, archive(f, revision_changed))
+    revision_root = stage_ui.stage(lock, sixth, cache)
+    assert revision_root not in (root, changed_root, shared_root, palette_root)
+    assert (revision_root / revision).read_bytes() == revision_changed[revision]
+    assert (root / revision).read_bytes() == FILES[revision]
+    assert set(cache.iterdir()) == {root, changed_root, shared_root, palette_root, revision_root}
     print("MYFM_STAGE_SHARED_INPUT_DIGEST_PASS", flush=True)
     lock, third, _ = install_inputs(private, c, archive(c, changed))
     (changed_root / (MODULE + "main.cpp")).write_bytes(b"bad cache")
@@ -186,9 +205,9 @@ with tempfile.TemporaryDirectory(prefix="myfm-stage-ui-") as tmp:
     lock, bad_path, _ = install_inputs(private, b, archive(b, incomplete))
     rejects(lambda: stage_ui.stage(lock, bad_path, cache))
     assert fingerprint(cache) == altered
-    for required in ("qt/include/smallthingz/icon_theme.hpp",
-                     "qt/include/smallthingz/system_palette.hpp",
-                     "qt/include/smallthingz/LICENSE-myted"):
+    # Every explicitly admitted controller dependency is required, not
+    # just the umbrella include. A malformed archive must not create caches.
+    for required in sorted(str(path) for path in stage_ui.SHARED):
         incomplete = dict(FILES)
         del incomplete[required]
         lock, bad_path, _ = install_inputs(private, b, archive(b, incomplete))

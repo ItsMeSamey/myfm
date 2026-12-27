@@ -2,7 +2,7 @@
 pkgname=itsmesamey.myfm
 conflicts=('myfm')
 pkgver=0.1.0
-pkgrel=58
+pkgrel=59
 pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
@@ -114,6 +114,8 @@ check(){
 }
 package(){
  cd "$startdir"
+ # The exact staged shared UI introduces desktop theme/style MIT notices.
+ _stage_myfm_ui || return 1
  install -Dm755 build/myfm "$pkgdir/usr/bin/myfm"
  install -Dm755 target/release/myfm-core "$pkgdir/usr/lib/myfm/myfm-core"
  install -Dm644 packaging/myfm.desktop "$pkgdir/usr/share/applications/myfm.desktop"
@@ -121,6 +123,8 @@ package(){
  install -Dm644 packaging/myfm.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myfm.svg"
  install -Dm644 packaging/myfm-usage.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myfm-usage.svg"
  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+ install -Dm644 "$SMALLTHINGZ_UI/qt/include/smallthingz/LICENSE-myted" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-SHARED-MYTED" || return 1
+ install -Dm644 "$SMALLTHINGZ_UI/qt/licenses/MyVid-MIT.txt" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-SHARED-MYVID" || return 1
  install -Dm644 THIRD_PARTY_LICENSES "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_LICENSES"
  # Same source notices cover the shared disk-usage implementation without
  # pulling the standalone TUI executable or its dependencies into MyFM.
