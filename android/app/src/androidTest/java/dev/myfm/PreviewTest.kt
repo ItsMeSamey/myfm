@@ -23,7 +23,7 @@ class PreviewTest {
         val app = runner.targetContext
         val dir = Files.createTempDirectory(app.cacheDir.toPath(),"preview").toFile()
         val activity = runner.startActivitySync(Intent(app,MainActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
         try {
             val text = File(dir,"note.txt").apply { writeText("preview fixture") }
             val image = File(dir,"photo.png")

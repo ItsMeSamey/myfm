@@ -29,10 +29,12 @@ class BrowserTest {
             val search = deck.page.descendants.filterIsInstance<EditText>().first()
             assertEquals(dark,activity.isDark())
             assertEquals(colors.ink,search.currentTextColor)
-            assertEquals(colors.field,(search.background as android.graphics.drawable.ColorDrawable).color)
+            assertTrue(search is smallthingz.ui.components.NativeTextField)
             assertTrue(deck.background is smallthingz.ui.graphics.NoiseDrawable)
-            assertTrue(deck.page.descendants.any { it is smallthingz.ui.components.NativeToolbarContentAction })
-            deck.show(true)
+            assertTrue(deck.page.descendants.any { it is smallthingz.ui.reverb.ReverbToolbarActionView })
+            assertTrue(deck.expanded)
+            assertFalse(search.isShown)
+            assertTrue(deck.overview.descendants.any { it is StorageOverview })
             settle()
             assertTrue(deck.overview.descendants.any { it.isSelected })
         } finally { controller.pause().stop().destroy() }
@@ -47,6 +49,10 @@ class BrowserTest {
         val deck = activity.deck()
         settle()
         assertEquals(2,deck.count)
+        assertTrue(deck.expanded)
+        assertTrue(deck.overview.descendants.any { it is android.widget.HorizontalScrollView })
+        deck.show(false)
+        settle()
         // Pinch over the list, then release the second pointer.
         val props = Array(2) { i -> MotionEvent.PointerProperties().apply {
             id = i

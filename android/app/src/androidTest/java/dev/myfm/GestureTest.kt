@@ -27,7 +27,7 @@ class GestureTest {
         return null
     }
 
-    private fun gesture(pinch: Boolean = false, direction: Int = 1, skip: Boolean = false) {
+    private fun gesture(pinch: Boolean = false, direction: Int = 1, skip: Boolean = false, spread: Boolean = false) {
         val down = SystemClock.uptimeMillis()
         val fingers = Array(2) { i -> MotionEvent.PointerProperties().apply {
             id = i
@@ -37,7 +37,7 @@ class GestureTest {
             val coords = Array(2) { i -> MotionEvent.PointerCoords().apply {
                 pressure = 1f
                 size = .1f
-                x = root.width * (.5f + if (pinch) (2*i-1)*(.31f-.2f*t) else direction*(.31f-.62f*t))
+                x = root.width * (.5f + if (pinch) (2*i-1)*(if (spread) .11f+.2f*t else .31f-.2f*t) else direction*(.31f-.62f*t))
                 y = root.height*.61f - if (skip) (t-.45f).coerceAtLeast(0f)*145*app.resources.displayMetrics.density else 0f
             } }
             val e = MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,count,fingers,coords,
@@ -79,10 +79,18 @@ class GestureTest {
             assertNotNull(find(root,"Pane $expected of 4"))
         }
         try {
-            prefs.edit().remove("panes").remove("index").commit()
+            prefs.edit().putInt("intro",3).remove("panes").remove("index").commit()
+            fun enterPane(number: Int) {
+                runner.runOnMainSync {
+                    val card = requireNotNull(find(root,"Preview $number"))
+                    check((card.parent as View).performClick())
+                }
+                settle()
+            }
             launch()
+            enterPane(1)
             repeat(2) {
-                gesture(pinch=true)
+                gesture(pinch=true,spread=it==1)
                 runner.runOnMainSync { requireNotNull(find(root,"Add pane")) { "Pinch did not open overview" }.performClick() }
                 settle()
             }
@@ -98,7 +106,7 @@ class GestureTest {
                 gesture(skip=true)
                 position(4)
                 gesture(pinch=true)
-                runner.runOnMainSync { requireNotNull(find(root,"Add pane")); activity.onBackPressed() }
+                runner.runOnMainSync { requireNotNull(find(root,"Preview 4")); requireNotNull(find(root,"Add pane")); activity.onBackPressed() }
                 settle()
                 position(4)
             }
@@ -111,6 +119,10 @@ class GestureTest {
             runner.runOnMainSync { activity.finish() }
             settle()
             launch()
+            runner.runOnMainSync {
+                assertTrue((requireNotNull(find(root,"Preview 4")).parent as View).isSelected)
+            }
+            enterPane(4)
             position(4)
         } finally {
             if (::activity.isInitialized) runner.runOnMainSync { activity.finish() }

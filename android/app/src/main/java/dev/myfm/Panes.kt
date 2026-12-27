@@ -18,6 +18,9 @@ class Panes(context: Context) : FrameLayout(context) {
     var expanded = false
         private set
     var onOverview: () -> Unit = {}
+    var onOpened: () -> Unit = {}
+    var onClosed: () -> Unit = {}
+    var onSlideEnd: () -> Unit = {}
     var onPeek: (Int) -> Unit = {}
     var onSwitch: (Int) -> Unit = {}
     private val ease = PathInterpolator(.2f, .82f, .14f, 1f)
@@ -71,13 +74,38 @@ class Panes(context: Context) : FrameLayout(context) {
         return super.dispatchTouchEvent(e)
     }
 
+    private fun View.layer(enable: Boolean) {
+        if (isHardwareAccelerated) setLayerType(if (enable) LAYER_TYPE_HARDWARE else LAYER_TYPE_NONE,null)
+    }
+
     private fun prepare() {
+        page.layer(true)
+        overview.layer(true)
+        offsetX = 0f
+        offsetY = 0f
         onOverview()
         overview.visibility = VISIBLE
         zoom(0f)
     }
 
+    private var offsetX = 0f
+    private var offsetY = 0f
+    private val point = IntArray(2)
+    fun focusPreview(card: View) {
+        if (!card.isLaidOut) return
+        card.getLocationInWindow(point)
+        val cx = point[0]+card.width*.5f
+        val cy = point[1]+card.height*.5f
+        getLocationInWindow(point)
+        offsetX = cx-point[0]-paddingLeft-(width-paddingLeft-paddingRight)*.5f
+        offsetY = cy-point[1]-paddingTop-(height-paddingTop-paddingBottom)*.5f
+        if (expanded) { page.translationX = offsetX; page.translationY = offsetY }
+    }
     private fun zoom(t: Float) {
+        if (t > 0 && !expanded && offsetY == 0f)
+            overview.findViewWithTag<View>("guide-preview")?.let(::focusPreview)
+        page.translationX = offsetX*t
+        page.translationY = offsetY*t
         page.visibility = VISIBLE
         page.alpha = 1f-t
         page.scaleX = 1f-.32f*t
@@ -87,17 +115,30 @@ class Panes(context: Context) : FrameLayout(context) {
         overview.scaleY = overview.scaleX
     }
 
+    fun home() {
+        onOverview()
+        expanded = true
+        overview.visibility = VISIBLE
+        zoom(1f)
+        page.visibility = GONE
+    }
+
     fun show(open: Boolean) {
         if (settling) return
         if (open && overview.visibility != VISIBLE) prepare()
+        page.layer(true)
+        overview.layer(true)
         expanded = open
         settling = true
         page.visibility = VISIBLE
         val scale = if (open) .68f else 1f
-        page.animate().scaleX(scale).scaleY(scale).alpha(if (open) 0f else 1f)
+        page.animate().translationX(if (open) offsetX else 0f).translationY(if (open) offsetY else 0f).scaleX(scale).scaleY(scale).alpha(if (open) 0f else 1f)
             .setDuration(245).setInterpolator(ease).withEndAction {
-                if (open) page.visibility = GONE else overview.visibility = GONE
+                page.layer(false)
+                overview.layer(false)
+                if (open) page.visibility = GONE else { overview.visibility = GONE; onClosed() }
                 settling = false
+                if (open) onOpened()
             }.start()
         val zoom = if (open) 1f else .9f
         overview.animate().alpha(if (open) 1f else 0f).scaleX(zoom).scaleY(zoom)
@@ -106,8 +147,12 @@ class Panes(context: Context) : FrameLayout(context) {
 
     private fun drag(e: MotionEvent) {
         val dx = (e.x - x).coerceIn(-width.toFloat(), width.toFloat())
-        val step = skips((y-e.y)/density, count) * if (dx < 0) 1 else -1
+        val rise = (y-e.y)/density
+        val previous = abs(delta)
+        val bias = if (previous <= 1) 0f else if (rise < (previous-1)*56f) 5f else 0f
+        val step = skips(rise+bias,count) * if (dx < 0) 1 else -1
         if (step != delta) {
+            if (delta == 0) { page.layer(true); next.layer(true) }
             if (delta != 0) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             delta = step
             onPeek(step)
@@ -128,7 +173,7 @@ class Panes(context: Context) : FrameLayout(context) {
         val cancel = e.actionMasked == MotionEvent.ACTION_CANCEL
         if (pinching) {
             if (e.actionMasked == MotionEvent.ACTION_MOVE && e.pointerCount >= 2)
-                zoom(((if (expanded) 1f else 0f) + (1f - distance(e) / span) * 2.5f).coerceIn(0f,1f))
+                zoom((if (expanded) 1f - (distance(e)/span-1f)*2.5f else abs(1f-distance(e)/span)*2.5f).coerceIn(0f,1f))
             if (cancel || e.actionMasked == MotionEvent.ACTION_POINTER_UP || e.actionMasked == MotionEvent.ACTION_UP) {
                 pinching = false
                 show(if (cancel) expanded else overview.alpha > .36f)
@@ -146,6 +191,9 @@ class Panes(context: Context) : FrameLayout(context) {
                 next.animate().translationX(if (commit) 0f else side).setDuration(duration).setInterpolator(ease).start()
                 page.animate().translationX(if (commit) -side*.82f else 0f).alpha(if (commit) 0f else 1f)
                     .scaleX(1f).scaleY(1f).setDuration(duration).setInterpolator(ease).withEndAction {
+                        page.layer(false)
+                        next.layer(false)
+                        onSlideEnd()
                         if (commit) onSwitch(delta)
                         page.translationX = 0f
                         page.alpha = 1f

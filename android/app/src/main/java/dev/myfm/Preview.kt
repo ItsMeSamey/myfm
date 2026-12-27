@@ -11,9 +11,10 @@ import android.view.Gravity
 import android.view.View
 import android.webkit.MimeTypeMap
 import android.widget.*
-import androidx.activity.ComponentDialog
+import androidx.activity.ComponentActivity
+import androidx.activity.addCallback
 import androidx.core.content.FileProvider
-import androidx.core.view.WindowCompat
+import android.view.ViewGroup
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.ViewCompat
 import androidx.lifecycle.*
@@ -42,7 +43,7 @@ object Preview {
         }
     }
 
-    fun open(activity: Activity, file: File) {
+    fun open(activity: ComponentActivity, file: File) {
         val type = mime(file)
         val kind = when (type) {
             "application/pdf" -> "pdf"
@@ -53,8 +54,13 @@ object Preview {
         Viewer(activity, file).display(kind)
     }
 
-    private class Viewer(val host: Activity, val file: File) :
-        ComponentDialog(host, R.style.MyFm), DefaultLifecycleObserver {
+    private class Viewer(val host: ComponentActivity, val file: File) : DefaultLifecycleObserver {
+        private val context get() = host
+        private val scope = MainScope()
+        private val back = host.onBackPressedDispatcher.addCallback { dismiss() }
+        private val content = host.findViewById<ViewGroup>(android.R.id.content)
+        private val browser = content.getChildAt(0)
+        private val isShowing get() = root.parent != null
         private val colors = host.palette()
         private val density = host.resources.displayMetrics.density
         private fun dp(n: Int) = (n * density).toInt()
@@ -78,7 +84,6 @@ object Preview {
             }
 
         fun display(kind: String) {
-            WindowCompat.setDecorFitsSystemWindows(window!!, false)
             ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
                 val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
                 v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
@@ -94,20 +99,26 @@ object Preview {
             })
             root.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
             body.addView(busy, FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER))
-            setContentView(root)
-            val owner = host as? LifecycleOwner
-            owner?.lifecycle?.addObserver(this)
-            setOnDismissListener {
-                owner?.lifecycle?.removeObserver(this)
-                player?.stopPlayback()
-            }
-            show()
+            browser.visibility = View.GONE
+            content.addView(root,-1,-1)
+            root.requestApplyInsets()
+            host.lifecycle.addObserver(this)
             when (kind) {
                 "audio", "video" -> play(kind == "audio")
                 "pdf" -> pdf()
                 "text" -> textPreview()
                 else -> image()
             }
+        }
+
+        private fun dismiss() {
+            if (!isShowing) return
+            back.remove()
+            scope.cancel()
+            host.lifecycle.removeObserver(this)
+            player?.stopPlayback()
+            content.removeView(root)
+            browser.visibility = View.VISIBLE
         }
 
         override fun onStop(owner: LifecycleOwner) { player?.pause() }
@@ -119,7 +130,7 @@ object Preview {
             external(host, file)
         }
 
-        private fun <T> load(read: () -> T, bind: (T) -> Unit) = lifecycleScope.launch {
+        private fun <T> load(read: () -> T, bind: (T) -> Unit) = scope.launch {
             busy.visibility = View.VISIBLE
             try {
                 bind(withContext(Dispatchers.IO) { read() })
@@ -140,7 +151,7 @@ object Preview {
             body.addView(ImageView(context).apply { setImageDrawable(drawable) })
             if (drawable is Animatable) {
                 drawable.start()
-                lifecycleScope.launch { try { awaitCancellation() } finally { drawable.stop() } }
+                scope.launch { try { awaitCancellation() } finally { drawable.stop() } }
             }
         }
 

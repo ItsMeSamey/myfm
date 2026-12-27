@@ -44,3 +44,12 @@ internal fun Context.iconAction(icon: MaterialRoundedIcon, description: String, 
         bindAction(density,style.minimumTargetDp,tint,click)
     }
 }
+
+internal object MenuIcons : smallthingz.ui.components.NativeMenuIcons<MaterialRoundedIcon> {
+    override val check = MaterialRoundedIcon.Check
+    override fun create(context: Context, icon: MaterialRoundedIcon, color: Int) =
+        ImageView(context).also { bind(it,icon,color) }
+    override fun bind(view: View, icon: MaterialRoundedIcon, color: Int) {
+        (view as ImageView).setImageDrawable(MaterialRoundedIconDrawable(icon,view.resources.displayMetrics.density,color))
+    }
+}

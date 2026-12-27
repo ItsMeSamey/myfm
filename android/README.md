@@ -4,12 +4,18 @@ Android 9 or later, ARM64. The Android and desktop apps share the Rust scanner i
 
 | Gesture | Action |
 | --- | --- |
-| Pinch in or tap the pane counter | Open panes and tools |
-| Spread two fingers or tap a pane | Return to files |
+| Pinch in, spread or tap the pane counter | Return to Home |
+| Spread in overview or tap a preview | Return to files |
 | Swipe sideways | Switch panes and wrap at either end |
 | Drag up during a swipe | Skip another pane every 56 dp |
 | Tap the path | Change location or access mode |
+| Tap search | Replace the header with a filter. Close to clear it. |
+| Tap ⋮ | Create, scan, sort, paste or replay **How to use** |
 | Hold a file | File actions |
+
+Home shows the saved panes in one horizontal strip. Tap a preview to open it. The storage ring shows device usage. Select Folders or Apps for the five largest entries. Folder sizes reflect the files MyFM can read.
+
+First launch offers file and usage access separately before showing gesture hints over the live interface. Replay the hints from ⋮ → How to use.
 
 Each pane saves its location, sort order, filter and first visible row. Elevated panes require reconnection after restart. The system grants file access, usage access and package installation separately. Shizuku and root support browsing and reading. Elevated previews use up to 256 MiB of private cache.
 
