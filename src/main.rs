@@ -957,6 +957,7 @@ fn main() -> ExitCode {
             }
             "trash-transfer-describe" => trash::transfer_describe(&a[2..]),
             "trash-transfer-paste" => trash::transfer_paste(arg(2)?, arg(3)?, &a[4..]),
+            "trash-transfer-paste-task" => trash::transfer_paste_controlled(arg(2)?,arg(3)?,&a[4..],Some(&task_control::Control::start())),
             "trash-folder-summary" | "trash-folder-summary-progress" => trash::summarize_folder(arg(2)?,arg(3)?,arg(4)?,arg(5)?,arg(6)?,arg(1)?.ends_with("-progress")),
             "trash-browse" => trash::browse(arg(2)?, arg(3)?, arg(4)?),
             "trash-browse-receipts" => trash::browse_receipts(arg(2)?, arg(3)?, arg(4)?, arg(5)?),

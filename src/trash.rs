@@ -1049,7 +1049,16 @@ fn transfer_item(listed: &HashMap<String,Value>, row: &Value, dest: &Path, movin
     Ok((target, None))
 }
 pub fn transfer_paste(mode: &str, destination: &str, descriptors: &[String]) -> Result<(), String> {
-    use std::io::Write;
+    transfer_paste_controlled(mode,destination,descriptors,None)
+}
+pub(super) fn transfer_paste_controlled(mode:&str,destination:&str,descriptors:&[String],control:Option<&super::task_control::Control>)->Result<(),String>{
+    // Same boundary contract as ordinary Move: a started Trash item is
+    // one transaction through staging, publication and possible source
+    // cleanup. Never stop its cp/rename/deletion midway.
+    if control.is_some_and(|c| !c.boundary()) {return Ok(());}
+    let emit=|line:std::fmt::Arguments<'_>|{
+        if let Some(c)=control { c.send_line(line) } else { super::task_control::write_line(line) }
+    };
     let moving = match mode { "move"=>true,"copy"=>false,_=>return Err("Invalid Trash clipboard operation".into()) };
     let dest = Path::new(destination).canonicalize().map_err(|e| e.to_string())?;
     if !dest.is_dir() || roots().iter().any(|(r,_)| r.canonicalize().is_ok_and(|p| dest.starts_with(p))) {
@@ -1072,32 +1081,35 @@ pub fn transfer_paste(mode: &str, destination: &str, descriptors: &[String]) -> 
         }
     }
     if rows.is_empty() { return Err("Empty Trash clipboard".into()); }
+    if control.is_some_and(|c| !c.boundary()) {return Ok(());}
     let listed=transfer_listing();
     let mut errors = Vec::new();
     for (i,row) in rows.iter().enumerate() {
+        // Cancellation retains earlier committed items and errors; a
+        // clean stop never consumes an unstarted Trash capability.
+        if control.is_some_and(|c| !c.boundary()) {break;}
         match transfer_item(&listed,row,&dest_fd,moving) {
             Ok((target, warning)) => {
                 if moving {
-                    println!("trash-consumed {i}");
+                    let _=emit(format_args!("trash-consumed {i}"));
                     let stored=row["stored"].as_str().unwrap();
                     let old=row["root"].as_str().unwrap();
                     let now=fs::symlink_metadata(stored).ok().map(|m|browse_identity(&m))
                         .filter(|id|same_object(id,old)).unwrap_or_default();
-                    println!("trash-root {}",json!({"stored":stored,"old":old,"identity":now}));
+                    let _=emit(format_args!("trash-root {}",json!({"stored":stored,"old":old,"identity":now})));
                 }
                 let actual = dest.join(target.file_name().unwrap());
-                println!("changed {}",json!({"path":actual,"recursive":true}));
+                let _=emit(format_args!("changed {}",json!({"path":actual,"recursive":true})));
                 if !moving && fs::symlink_metadata(&target).is_ok_and(|m| m.is_file()||m.file_type().is_symlink()) {
                     if let Ok(identity) = super::undo::identity(&target) {
-                        println!("undo-copy {}",json!({"from":actual,"identity":identity}));
+                        let _=emit(format_args!("undo-copy {}",json!({"from":actual,"identity":identity})));
                     }
                 }
                 if let Some(warning) = warning { errors.push(warning); }
             }
             Err(e) => errors.push(format!("{}: {e}",row["name"].as_str().unwrap_or("Trash item"))),
         }
-        println!("{} {}",i+1,rows.len());
-        let _ = io::stdout().flush();
+        let _=emit(format_args!("{} {}",i+1,rows.len()));
     }
     if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
 }
