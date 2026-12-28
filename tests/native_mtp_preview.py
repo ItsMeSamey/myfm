@@ -12,12 +12,12 @@ def run(a):
  worker=install/'target/release/myfm-core';worker.write_text('#!/usr/bin/python3\n'+WORKER.read_text());worker.chmod(0o700)
  d=Desktop(root,a.wm,str(a.weston),a.parent_pid,a.parent_mnt,use_portal=False)
  try:
-  base=root/'preview';base.mkdir(mode=0o700);env=dict(d.env,WAYLAND_DEBUG='client',QT_QPA_PLATFORMTHEME='xdgdesktopportal',MYFM_PRIVATE_DRAG_TEST='1',MYFM_PRIVATE_DND_ROOT=str(root),MYFM_TEST_TRASH_HOME_ONLY='1',MYFM_MTP_RW_REAL_CORE=str(a.core),MYFM_MTP_RW_TEST_DIR=str(base),MYFM_MTP_RW_AUDIT=str(base/'mtp-audit.jsonl'))
+  base=root/'preview';base.mkdir(mode=0o700);env=dict(d.env,WAYLAND_DEBUG='client',QT_QPA_PLATFORMTHEME='xdgdesktopportal',MYFM_PRIVATE_DRAG_TEST='1',MYFM_PRIVATE_DND_ROOT=str(root),MYFM_TEST_TRASH_HOME_ONLY='1',MYFM_MTP_RW_REAL_CORE=str(a.core),MYFM_MTP_RW_TEST_DIR=str(base),MYFM_MTP_RW_AUDIT=str(base/'mtp-audit.jsonl'),MYFM_MTP_PREVIEW_MODE=a.mode)
   for key,name in (('HOME','home'),('XDG_CONFIG_HOME','config'),('XDG_DATA_HOME','data'),('XDG_CACHE_HOME','cache'),('XDG_STATE_HOME','state'),('TMPDIR','tmp')):
    path=base/name;path.mkdir(mode=0o700);env[key]=str(path)
   apps=base/'data/applications';apps.mkdir();(base/'data/mime').symlink_to('/usr/share/mime',target_is_directory=True)
   receipt=base/'opened.json';recorder=base/'recorder';recorder.write_text('#!/usr/bin/python3\nimport pathlib,sys,json\np=pathlib.Path(sys.argv[1]);pathlib.Path('+repr(str(receipt))+').write_text(json.dumps({"name":p.name,"bytes":p.read_bytes().hex(),"private":p.is_relative_to(pathlib.Path('+repr(str(base/'tmp'))+'))}))\n');recorder.chmod(0o700)
-  (apps/'recorder.desktop').write_text('[Desktop Entry]\nType=Application\nName=Preview fixture\nExec='+str(recorder)+' %F\nMimeType=text/plain;\n');(apps/'mimeinfo.cache').write_text('[MIME Cache]\ntext/plain=recorder.desktop;\n');(base/'config/mimeapps.list').write_text('[Default Applications]\ntext/plain=recorder.desktop;\n')
+  (apps/'recorder.desktop').write_text('[Desktop Entry]\nType=Application\nName=Preview fixture\nExec='+str(recorder)+' %F\nMimeType=text/plain;application/x-zerosize;\n');(apps/'mimeinfo.cache').write_text('[MIME Cache]\ntext/plain=recorder.desktop;\napplication/x-zerosize=recorder.desktop;\n');(base/'config/mimeapps.list').write_text('[Default Applications]\ntext/plain=recorder.desktop;\napplication/x-zerosize=recorder.desktop;\n')
   env.update(XDG_DATA_DIRS=str(base/'no-system-data'),XDG_CONFIG_DIRS=str(base/'no-system-config'))
   c=d.client(exe,'mtp:/99/1/3/4',env,dict(ready=str(base/'points.json'),kind='blank',tag='preview',names=['alpha.txt']))
   d.ipc('focus',id=c[1]);x,y=d.geometry(c,'source');d.ipc('pointer',x=x,y=y)
@@ -25,16 +25,17 @@ def run(a):
   audit=base/'mtp-audit.jsonl'
   def events():return [json.loads(line) for line in audit.read_text().splitlines()] if audit.exists() else []
   result=wait(lambda:json.loads(receipt.read_text()) if receipt.exists() else None,'real local preview launch',8)
-  assert result=={'name':'alpha.txt','bytes':b'alpha'.hex(),'private':True},result
-  rows=events();gets=[e for e in rows if e.get('op')=='get' and e.get('result')=='ok'];assert len(gets)==1 and gets[0]['object']==41,rows
+  assert result=={'name':'alpha.txt','bytes':(b'' if a.mode=='zero' else b'alpha').hex(),'private':True},result
+  rows=events();gets=[e for e in rows if e.get('op')=='preview-get' and e.get('result')=='ok'];assert len(gets)==1 and gets[0]['object']==41,rows
   assert sum(e.get('op')=='open' for e in rows)==1 and not any(e['op'] in ('unexpected-stateless','unexpected-external-open','delete','delete-tree','put','rename') for e in rows),rows
   assert any(e['op']=='pin' and e.get('uri','').endswith('/41') and str(e.get('issued'))==str(gets[0].get('ticket')) for e in rows),rows
-  print('NATIVE_MTP_SESSION_PREVIEW_PASS real double click, exact private bytes, one device session',flush=True)
+  print(f'NATIVE_MTP_SESSION_PREVIEW_PASS {a.mode} real double click, exact private bytes, one device session',flush=True)
   d.stop(c)
  finally:d.close()
 
 if __name__=='__main__':
  p=argparse.ArgumentParser()
  for name in ('root','gui','core','wm','weston'):p.add_argument('--'+name,type=pathlib.Path,required=True)
+ p.add_argument('--mode',choices=('good','unknown','zero'),default='good')
  for name in ('pid','mnt','net'):p.add_argument('--parent-'+name,required=True)
  run(p.parse_args())

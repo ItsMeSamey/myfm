@@ -193,6 +193,7 @@ entries = {
     43: ["Empty", b"", 1],
     51: ["protected.txt", b"protected", 4|128],
 }
+if os.environ.get("MYFM_MTP_PREVIEW_MODE")=="zero":entries[41][1]=b""
 folder_trees = {43: {}}
 if cut_mode:
     assert cut_mode in ("clean","partial","uncertain","lost","replacement")
@@ -281,7 +282,7 @@ try:
                         if (fixture/"read-stall-release").exists():break
                         time.sleep(.01)
                     else:sys.exit(98)
-                listing=[(name,len(data),flags,obj) for obj,(name,data,flags) in entries.items() if obj != 51]
+                listing=[(name,0 if obj==41 and os.environ.get("MYFM_MTP_PREVIEW_MODE")=="unknown" else len(data),flags,obj) for obj,(name,data,flags) in entries.items() if obj != 51]
                 if nav_mode and req.get("listing"):
                     frame(request,4,rows(listing[:1]))
                     gate=next((kind for kind in ("close","depart") if
@@ -389,14 +390,14 @@ try:
             counts=summary(contents);counts["sourceUnknownSizes"]=0
             if req.get("progress"):frame(request,3,struct.pack("<QQ",counts["files"]+counts["folders"],counts["files"]+counts["folders"]))
             audit(**event,object=obj,result="ok",counts=counts);clipboard_barrier();frame(request,0,json.dumps(counts).encode());continue
-        if op in ("get","delete","rename"):
+        if op in ("get","preview-get","delete","rename"):
             receipt=tickets.get(str(token)) if token is not None else None
             obj=int(uri.rsplit("/",1)[1]);prefix=readonly if obj==51 else writable
             admitted=(receipt==(uri,obj)) if token is not None else (latest==(readonly if obj==51 else owned) and uri==f"{prefix}/{obj}")
             if obj not in entries or not admitted:
                 audit(**event,result="rejected");frame(request,1,b"stale object");continue
             name,data,flags=entries[obj]
-            if op=="get":
+            if op in ("get","preview-get"):
                 if nav_fail and endpoint=="mtp:/99/1":
                     audit(**event,result="transport-lost");time.sleep(.35);sys.exit(0)
                 if nav_mode:time.sleep(.45)
@@ -406,7 +407,7 @@ try:
                         if (fixture/"preview-get-release").exists():break
                         time.sleep(.01)
                     else:sys.exit(98)
-                if token is None:
+                if token is None and (op=="preview-get" or os.environ.get("MYFM_MTP_PREVIEW_MODE")):
                     audit(**event,object=obj,result="unpinned-preview-rejected");frame(request,1,b"Missing exact object ticket");continue
                 assert not flags&1, event
                 dest=local(path);stage=local(req["stage"])

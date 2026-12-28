@@ -104,6 +104,25 @@ static int session_progress(uint64_t const sent,uint64_t const total,void const 
  if(session_cancelled)return 1;
  return p&&p->callback?p->callback(p->ctx,sent,total):0;
 }
+/* Preview transfers have an independent hard byte ceiling, including when
+ * the device metadata has no usable size. Check each chunk before writing;
+ * the ordinary file-descriptor download path remains unbounded. */
+#define PREVIEW_LIMIT (UINT64_C(8)*1024*1024*1024)
+struct preview_sink {int fd;uint64_t count,limit;int exceeded,failed;};
+static uint16_t preview_put(void*params,void*priv,uint32_t sendlen,unsigned char*data,uint32_t*putlen){
+ (void)params;struct preview_sink*s=priv;*putlen=0;
+ if(session_cancelled)return LIBMTP_HANDLER_RETURN_CANCEL;
+ if(s->failed)return LIBMTP_HANDLER_RETURN_ERROR;
+ if(s->exceeded||s->count>s->limit||sendlen>s->limit-s->count){s->exceeded=1;return LIBMTP_HANDLER_RETURN_CANCEL;}
+ while(*putlen<sendlen){
+  if(session_cancelled)return LIBMTP_HANDLER_RETURN_CANCEL;
+  ssize_t n=write(s->fd,data+*putlen,sendlen-*putlen);
+  if(n<0&&errno==EINTR)continue;
+  if(n<=0){s->failed=1;return LIBMTP_HANDLER_RETURN_ERROR;}
+  *putlen+=(uint32_t)n;s->count+=(uint64_t)n;
+ }
+ return LIBMTP_HANDLER_RETURN_OK;
+}
 void mtp_session_install_cancel(void){struct sigaction sa={0};sa.sa_handler=session_signal;sigemptyset(&sa.sa_mask);sigaction(SIGTERM,&sa,NULL);}
 int mtp_session_cancelled(void){return session_cancelled!=0;}
 /* The Rust worker duplicates protocol stdout once and redirects descriptor
@@ -158,7 +177,8 @@ static int session_folder_valid(LIBMTP_mtpdevice_t*d,unsigned storage,unsigned f
 }
 /* op: 0 list, 1 download, 2 upload, 3 mkdir, 4 rename, 5 delete,
  * 6 strict tree listing (every object must report its storage and parent),
- * 7 inspect a single exact storage/parent object without relisting siblings.
+ * 7 inspect a single exact storage/parent object without relisting siblings,
+ * 8 bounded read-only preview of a pinned regular object.
  * -2 means the session is no longer safe (cancel/transport/PTP error).
  * -3 means a non-empty folder cannot be deleted. Never recursively delete.
  * Requests are never automatically repeated after an operation begins. */
@@ -179,6 +199,15 @@ int mtp_session_request(void *handle,unsigned storage,unsigned parent,unsigned o
   else {LIBMTP_file_t*f=session_object(d,storage,parent,expected_parent,expected);
    if(f){int folder=f->filetype==LIBMTP_FILETYPE_FOLDER;LIBMTP_destroy_file_t(f);if(!folder)r=LIBMTP_Get_File_To_File_Descriptor(d,parent,fd,session_progress,&transfer);}
   }
+ }
+ else if(op==8&&fd>=0&&expected){
+  LIBMTP_file_t*f=session_object(d,storage,parent,expected_parent,expected);
+  if(f){int folder=f->filetype==LIBMTP_FILETYPE_FOLDER;LIBMTP_destroy_file_t(f);if(!folder){
+   struct preview_sink sink={.fd=fd,.limit=PREVIEW_LIMIT};
+   r=LIBMTP_Get_File_To_Handler(d,parent,preview_put,&sink,session_progress,&transfer);
+   if(sink.exceeded)r=-5;else if(sink.failed)r=-1;
+   else if(!r&&emit(ctx,expected->name,sink.count,expected->mtime,0,parent))r=-1;
+  }}
  }
  else if(op==2&&fd>=0&&name&&session_folder_valid(d,storage,parent,expected_parent,expected)){
   LIBMTP_file_t*f=LIBMTP_new_file_t();

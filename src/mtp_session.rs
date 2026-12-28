@@ -248,6 +248,9 @@ impl Device {
         if r == -4 {
             return Err(rejected("MTP storage is read-only for this operation"));
         }
+        if r == -5 {
+            return Err(rejected("Device file exceeds the 8 GiB private preview limit; use Copy to download it"));
+        }
         if r == -3 {
             return Err(rejected("MTP folder is not empty; recursive deletion is not supported"));
         }
@@ -606,11 +609,11 @@ impl RegularStage {
         if linked {self.remove_owned_payload();}
         Ok(())
     }
-    fn cut_identity(&self,completed:&fs::Metadata,expected:u64)->Result<String,(u32,String)> {
-        // The directory that was synced must still be the visible parent;
+    fn publication_identity(&self,completed:&fs::Metadata,expected:u64)->Result<String,(u32,String)> {
+        // The pinned directory must still be the visible parent;
         // the actual payload must retain its pre-publication size/mtime.
         // Ctime can change due to publication/link removal, so derive the
-        // final authorization only from the pinned file after both checks.
+        // final local identity only from the pinned file after both checks.
         let original=self.file.metadata().map_err(|e|rejected(e.to_string()))?;
         let current=fs::symlink_metadata(&self.destination).map_err(|e|rejected(e.to_string()))?;
         let parent=fs::metadata(self.destination.parent().ok_or_else(||rejected("Missing destination parent"))?).map_err(|e|rejected(e.to_string()))?;
@@ -662,7 +665,25 @@ fn download(device: &Device, ids: &[u32], expected: u64, dest: &Path, stage: &Pa
     stage.publish(&completed)?;
     if !durable {return Ok(None);}
     File::open(format!("/proc/self/fd/{}",stage.parent.as_raw_fd())).and_then(|d|d.sync_all()).map_err(|e|rejected(e.to_string()))?;
-    stage.cut_identity(&completed,expected).map(Some)
+    stage.publication_identity(&completed,expected).map(Some)
+}
+const PREVIEW_LIMIT:u64=8*1024*1024*1024;
+fn preview_download(device:&Device, ids:&[u32], receipt:&Receipt, dest:&Path, stage:&Path, expected_root:Option<DirectoryIdentity>, expected_parent:Option<DirectoryIdentity>, progress:Option<&mut Progress<'_>>) -> Result<String,(u32,String)> {
+    let expected=receipt.size;
+    let known=expected!=0&&expected!=u32::MAX as u64&&expected!=u64::MAX;
+    if known&&expected>PREVIEW_LIMIT{return Err(rejected("Device file exceeds the 8 GiB private preview limit; use Copy to download it"));}
+    let mut stage=RegularStage::create(dest,stage,expected_root,expected_parent)?;
+    let received=device.request_checked(ids[2],ids[3],8,stage.file.as_raw_fd(),None,0,receipt.parent,Some(receipt),progress)?;
+    let count=received.entries.first().filter(|entry|received.entries.len()==1&&entry.reserved==receipt.id&&received.name(entry)==receipt.name.as_slice()&&entry.flags&1==0)
+        .map(|entry|entry.size).ok_or_else(||rejected("Device did not confirm the exact preview byte count"))?;
+    let completed=stage.file.metadata().map_err(|e|rejected(e.to_string()))?;
+    let actual=completed.len();
+    if actual!=count||actual>PREVIEW_LIMIT||(known&&actual!=expected){return Err(rejected("MTP preview size changed or exceeded its private byte limit"));}
+    stage.publish(&completed)?;
+    // A preview is a read-only export, not a durable cut authorization.
+    // The receipt identifies the actual published local inode, even if the
+    // device advertised an unknown or genuinely zero-byte file size.
+    stage.publication_identity(&completed,actual)
 }
 fn fresh_listing(device:&Device, storage:u32, parent:u32)->Result<Rows,(u32,String)> {
     let rows=device.request(storage,parent,0,-1,None,0)?;
@@ -942,6 +963,18 @@ pub fn run(mount: &str) -> Result<(), String> {
                     admission.tickets.remove(&token);
                     Ok(Reply::Empty)
                 }
+                "preview-get" => {
+                    let token=ticket.ok_or_else(||rejected("Missing MTP preview ticket"))?;
+                    let receipt=admission.object(&ids,Some(token)).filter(|r|!r.folder)
+                        .ok_or_else(||rejected("Unknown or stale MTP preview ticket"))?;
+                    validate_receipt(&device,&receipt)?;
+                    let mut progress=Progress{id,out:&mut out,last:None,failed:false};
+                    Ok(Reply::Identity(preview_download(&device,&ids,&receipt,Path::new(path),
+                        Path::new(request["stage"].as_str().unwrap_or("")),
+                        DirectoryIdentity::parse(request.get("stageIdentity"))?,
+                        DirectoryIdentity::parse(request.get("parentIdentity"))?,
+                        wants_progress.then_some(&mut progress))?))
+                }
                 "get" => {
                     let receipt=if ticket.is_some() {
                         let receipt=admission.object(&ids,ticket).filter(|r|!r.folder)
@@ -1043,7 +1076,7 @@ mod regular_stage_tests {
             stage.file.write_all(b"test").unwrap();stage.file.sync_all().unwrap();
             let completed=stage.file.metadata().unwrap();stage.publish(&completed).unwrap();
             File::open(format!("/proc/self/fd/{}",stage.parent.as_raw_fd())).unwrap().sync_all().unwrap();
-            assert!(stage.cut_identity(&completed,4).is_ok());
+            assert!(stage.publication_identity(&completed,4).is_ok());
             if change=="parent" {
                 let moved=root.join("parent-moved");fs::rename(&parent,&moved).unwrap();fs::create_dir(&parent).unwrap();
                 fs::hard_link(moved.join("target.bin"),&dest).unwrap();
@@ -1054,7 +1087,7 @@ mod regular_stage_tests {
                 let before=completed.modified().unwrap();
                 f.set_times(fs::FileTimes::new().set_modified(before-std::time::Duration::from_secs(10))).unwrap();
             }
-            assert!(stage.cut_identity(&completed,4).is_err());
+            assert!(stage.publication_identity(&completed,4).is_err());
             assert!(dest.exists());
         }
     }

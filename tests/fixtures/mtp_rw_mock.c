@@ -67,6 +67,7 @@ LIBMTP_mtpdevice_t *LIBMTP_Open_Raw_Device_Uncached(LIBMTP_raw_device_t *raw){
     add(11,7,ROOT,"Owned",1,NULL,0);add(12,7,ROOT,"Other",1,NULL,0);
     add(13,7,11,"Empty",1,NULL,0);add(14,7,11,"Nested",1,NULL,0);
     add(43,7,11,"Existing.bin",0,"existing",8);add(44,7,11,"other.txt",0,"other",5);
+    if(mode("preview-empty"))find(43)->size=0;
     add(51,7,14,"nested-keep.bin",0,"keep",4);add(52,7,12,"outside-keep.bin",0,"outside",7);
     add(60,8,ROOT,"Other storage keep",0,"foreign",7);
     return calloc(1,sizeof(LIBMTP_mtpdevice_t));
@@ -106,7 +107,7 @@ LIBMTP_file_t *LIBMTP_Get_Filemetadata(LIBMTP_mtpdevice_t*d,uint32_t id){
         if(access(release,F_OK)!=0||mode("failed-listing")){fail(LIBMTP_ERROR_GENERAL);return NULL;}
     }
     LIBMTP_file_t*f=LIBMTP_new_file_t();if(!f)abort();f->item_id=id;f->storage_id=x->storage;
-    f->parent_id=x->parent==ROOT?0:x->parent;f->filename=strdup(x->name);f->filetype=x->folder?LIBMTP_FILETYPE_FOLDER:LIBMTP_FILETYPE_UNKNOWN;f->filesize=x->size;f->modificationdate=x->mtime;return f;
+    f->parent_id=x->parent==ROOT?0:x->parent;f->filename=strdup(x->name);f->filetype=x->folder?LIBMTP_FILETYPE_FOLDER:LIBMTP_FILETYPE_UNKNOWN;f->filesize=id==43&&mode("preview-unknown")?0:x->size;f->modificationdate=x->mtime;return f;
 }
 static int valid_parent(uint32_t storage,uint32_t parent){
     if(parent_id(parent)==ROOT)return storage==7;
@@ -137,6 +138,14 @@ int LIBMTP_Send_File_From_File_Descriptor(LIBMTP_mtpdevice_t*d,int fd,LIBMTP_fil
 int LIBMTP_Get_File_To_File_Descriptor(LIBMTP_mtpdevice_t*d,uint32_t id,int fd,LIBMTP_progressfunc_t cb,void const*ctx){
     (void)d;external_change();audit("get-attempt %u",id);struct object*x=find(id);if(!x||x->folder)return fail(LIBMTP_ERROR_GENERAL);
     size_t done=0;while(done<x->size){ssize_t w=write(fd,x->data+done,x->size-done);if(w<0&&errno==EINTR)continue;if(w<=0)return fail(LIBMTP_ERROR_GENERAL);done+=(size_t)w;if(cb&&cb(done,x->size,ctx))return fail(LIBMTP_ERROR_CANCELLED);}return 0;
+}
+int LIBMTP_Get_File_To_Handler(LIBMTP_mtpdevice_t*d,uint32_t id,MTPDataPutFunc put,void*priv,LIBMTP_progressfunc_t cb,void const*ctx){
+    (void)d;external_change();audit("preview-attempt %u",id);struct object*x=find(id);if(!x||x->folder)return fail(LIBMTP_ERROR_GENERAL);
+    size_t done=0;while(done<x->size){uint32_t chunk=(uint32_t)(x->size-done);if(chunk>3)chunk=3;uint32_t n=0;
+        uint16_t status=put(NULL,priv,chunk,x->data+done,&n);
+        if(status!=LIBMTP_HANDLER_RETURN_OK||n!=chunk)return fail(status==LIBMTP_HANDLER_RETURN_CANCEL?LIBMTP_ERROR_CANCELLED:LIBMTP_ERROR_GENERAL);
+        done+=n;if(cb&&cb(done,x->size,ctx))return fail(LIBMTP_ERROR_CANCELLED);
+    }if(mode("preview-short"))return fail(LIBMTP_ERROR_GENERAL);return 0;
 }
 uint32_t LIBMTP_Create_Folder(LIBMTP_mtpdevice_t*d,char*name,uint32_t parent,uint32_t storage){
     (void)d;external_change();audit("mkdir-attempt %u %u %s",storage,parent,name);
