@@ -54,7 +54,11 @@ import smallthingz.ui.icons.MaterialRoundedIconDrawable
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
+private val scannerUsed = AtomicBoolean()
+private fun expireSizes() { if (scannerUsed.get()) Scanner.invalidate() }
+
 object Scanner {
+    @JvmStatic external fun invalidate()
     init { System.loadLibrary("myfm_android") }
     @JvmStatic external fun scan(path: String, cancel: AtomicBoolean): String
 }
@@ -63,7 +67,7 @@ private data class Pane(var dir: File, var mode: Mode = Mode.Local, var apps: Bo
                         var query: String = "", var scroll: Int = 0, var sort: Int = 0, var offset: Int = 0, var analysis: Boolean = false, val device: DevicePath? = null,
                         val archive: ArchiveLocation? = null, val previous: Pane? = null, val trash: Boolean = false)
 private data class Row(val name: String, val info: String, val bytes: Long, val icon: Icon,
-                       val entry: Entry? = null, val app: AppUsage? = null, val remote: RemoteEntry? = null, val discarded: TrashItem? = null, val folder: Boolean = false)
+                       val entry: Entry? = null, val app: AppUsage? = null, val remote: RemoteEntry? = null, val discarded: TrashItem? = null, val folder: Boolean = false, val partial: Boolean = false)
 private typealias Action = Triple<Icon,String,()->Unit>
 
 class MainActivity : ComponentActivity() {
@@ -97,6 +101,8 @@ class MainActivity : ComponentActivity() {
     private val searchHeader get() = browser.searchHeader
     private val progress get() = browser.progress
     private data class ViewKey(val uri: Uri, val sort: Int, val hidden: Boolean)
+    private companion object { val history = SizeHistory() }
+    private var stopped = false
     private val recent = ListingCache<ViewKey,Row>(SystemClock::elapsedRealtime)
     private val reads = Dispatchers.IO.limitedParallelism(2)
 
@@ -116,6 +122,7 @@ class MainActivity : ComponentActivity() {
         val searchHeader = line()
         var rows = emptyList<Row>()
         var canCreate = false
+        var hasSizes = false
         var load: Job? = null
         var cancel = AtomicBoolean()
         fun close() {
@@ -357,9 +364,10 @@ class MainActivity : ComponentActivity() {
     private fun parentPane(): Pane? {
         val pane = current
         pane.archive?.let { return pane.previous ?: Pane(pane.dir,archive=it.parent()) }
+        pane.previous?.let { return it }
         if (pane.device != null) return pane.device.parent()?.let { Pane(home,device=it) }
         if (pane.trash || pane.apps || pane.dir == home && pane.mode == Mode.Local) return null
-        return pane.dir.parentFile?.let { Pane(it,pane.mode,analysis=pane.analysis && it.startsWith(home)) }
+        return pane.dir.parentFile?.let { Pane(it,pane.mode,analysis=pane.analysis && (it.startsWith(home) || it.path.startsWith("/storage/"))) }
     }
 
     // The preview owns a separate list. Cancelling leaves the live pane and its scroll offset intact.
@@ -484,14 +492,20 @@ class MainActivity : ComponentActivity() {
             .put("trash",p.trash).put("apps",p.apps).put("q",p.query).put("scroll",p.scroll).put("sort",p.sort).put("offset",p.offset).put("analysis",p.analysis).put("device",p.device?.encode()).put("archive",p.archive?.encode()))
         prefs.edit().putString("panes",state.toString()).putInt("index",index).apply()
     }
-    override fun onStop() { recent.clear(); super.onStop() }
+    override fun onStop() { stopped = true; recent.clear(); super.onStop() }
     override fun onPause() { remember(); save(); super.onPause() }
     override fun onResume() {
         super.onResume()
         preferences?.refresh()
         refreshLocations()
         refreshPeers()
+        if (stopped) expireSizes()
         if (waiting) { waiting = false; reloadAll(); dashboard?.refreshIfNeeded(true) }
+        else if (stopped) {
+            for (i in panes.indices) if (panes[i].analysis || panes[i].apps || browsers[i].hasSizes)
+                browsers[i].loadPane(panes[i],false)
+        }
+        stopped = false
         deck.post { intro() }
     }
     override fun onDestroy() { transitions.close(); dismissModal(); browsers.forEach { it.close() }; access.close(); super.onDestroy() }
@@ -510,7 +524,9 @@ class MainActivity : ComponentActivity() {
     }
     private fun navigate(dir: File, mode: Mode = current.mode, apps: Boolean = false) {
         if (deck.expanded) deck.show(false)
-        panes[index] = Pane(dir,mode,apps,analysis=current.analysis && !apps && mode == Mode.Local && dir.startsWith(home))
+        val analyze = current.analysis && !apps && mode == Mode.Local && (dir.startsWith(home) || dir.path.startsWith("/storage/"))
+        val parent = current.takeIf { analyze && dir.parentFile == it.dir }?.also { remember() }
+        panes[index] = Pane(dir,mode,apps,analysis=analyze,previous=parent)
         reload()
     }
     private fun up() {
@@ -596,6 +612,7 @@ class MainActivity : ComponentActivity() {
         searchHeader.isVisible = !header.isVisible
         rows = emptyList()
         canCreate = false
+        hasSizes = false
         adapter.submit(emptyList())
         list.isEnabled = false
         empty.isVisible = false
@@ -612,7 +629,9 @@ class MainActivity : ComponentActivity() {
         val key = device?.let { ViewKey(it.current.uri,p.sort,hidden) }
         val cached = key?.let(recent::peek)
         fun display(data: List<Row>) {
+            if (list.isEnabled && p === current) remember()
             rows = data
+            hasSizes = data.any { it.entry?.directory == true && it.bytes >= 0 }
             list.isEnabled = true
             search.isEnabled = true
             filter(this,p)
@@ -621,13 +640,17 @@ class MainActivity : ComponentActivity() {
         load = lifecycleScope.launch {
             try {
                 val entries = withContext(if (key == null) reads else Dispatchers.IO) {
-                    if (key == null) readRows(p,(scan || p.analysis) && scoped == null,token,scoped,readers)
+                    if (key == null) readRows(p,scan,token,scoped,readers) { snapshot ->
+                        withContext(Dispatchers.Main) {
+                            if (cancel === token && !token.get() && (!p.apps || AppSizes.allowed(this@MainActivity))) {
+                                display(snapshot)
+                                progress.visibility = View.INVISIBLE
+                            }
+                        }
+                    }
                     else recent.get(key) { deviceRows(key) }
                 }
-                if (cached != entries) {
-                    if (cached != null && p === current) remember()
-                    display(entries)
-                }
+                if (!list.isEnabled || rows != entries) display(entries)
                 canCreate = p.archive == null && (device == null || device.path.size > 1 &&
                     (device.current.flags ?: withContext(Dispatchers.IO) { remote.stat(device.current.uri).flags }) and Doc.FLAG_DIR_SUPPORTS_CREATE != 0)
                 if (p === current && !deck.expanded) entryMotion.transitionTo(p.archive ?: p.device?.current?.uri ?: (p.dir to p.apps))
@@ -648,7 +671,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private suspend fun readRows(p: Pane, scan: Boolean, token: AtomicBoolean, scoped: AndroidFolder?, readers: Set<Mode>): List<Row> {
+    private suspend fun readRows(p: Pane, scan: Boolean, token: AtomicBoolean, scoped: AndroidFolder?, readers: Set<Mode>,
+                                 preview: suspend (List<Row>) -> Unit): List<Row> {
         if (p.trash) {
             val dates = java.text.DateFormat.getDateTimeInstance(2,3)
             return SharedTrash.list(this).map {
@@ -657,19 +681,23 @@ class MainActivity : ComponentActivity() {
                     Icon.Delete,discarded=it,folder=dir)
             }
         }
-        return if (p.apps) AppSizes.scan(this@MainActivity,scan).map {
-            Row(it.name,"${size(it.bytes-it.data-it.cache)} app · ${size(it.data)} data · ${size(it.cache)} cache",it.bytes,Icon.Devices,app=it)
-        } else {
-            val dates = java.text.DateFormat.getDateTimeInstance(2,3)
-            val files = if (scoped != null) androidEntries(readers,{ scoped.granted(contentResolver,p.dir) }) { access.list(p.dir,it) } else p.archive?.let { it.source.tree(archiveCache).list(it.folder) } ?: access.list(p.dir,p.mode)
-            val sizes = HashMap<String,Long>()
-            var errors = 0
-            if (scan) {
-                val result = JSONObject(Scanner.scan(p.dir.canonicalPath,token))
-                val items = result.getJSONArray("rows")
-                errors = result.getInt("errors")
-                repeat(items.length()) { val r = items.getJSONArray(it); sizes[r.getString(0)] = r.getLong(1) }
+        if (p.apps) {
+            fun appRows(packages: List<AppUsage>) = packages.map {
+                Row(it.name,"${size(it.bytes-it.data-it.cache)} app · ${size(it.data)} data · ${size(it.cache)} cache",it.bytes,Icon.Devices,app=it)
             }
+            val saved = AppSizes.cached(this)
+            if (saved.isNotEmpty()) preview(appRows(saved))
+            return appRows(AppSizes.scan(this,scan))
+        }
+        val files = when {
+            scoped != null -> androidEntries(readers,{ scoped.granted(contentResolver,p.dir) }) { access.list(p.dir,it) }
+            p.archive != null -> p.archive.source.tree(archiveCache).list(p.archive.folder)
+            else -> access.list(p.dir,p.mode)
+        }
+        val path = if (p.mode == Mode.Local && scoped == null && p.archive == null) p.dir.canonicalPath else null
+        val saved = path?.let { history.read(it,files) }
+        fun format(sizes: Map<String,Long>, partial: Set<String> = emptySet()): List<Row> {
+            val dates = java.text.DateFormat.getDateTimeInstance(2,3)
             val data = files.filter { !it.file.name.equals(".MyFM-Trash",true) && (hidden || !it.file.name.startsWith('.')) }.map {
                 val icon = when {
                     it.directory -> Icon.Folder
@@ -681,15 +709,31 @@ class MainActivity : ComponentActivity() {
                         else -> Icon.FormatListBulleted
                     }
                 }
-                Row(it.file.name,if (it.modified <= 0) "" else dates.format(java.util.Date(it.modified)),sizes[it.file.name] ?: if (it.directory) -1 else it.size,icon,it)
+                Row(it.file.name,if (it.modified <= 0) "" else dates.format(java.util.Date(it.modified)),if (it.directory) sizes[it.file.name] ?: -1 else it.size,icon,it,partial=it.file.name in partial)
             }
-            if (errors > 0) withContext(Dispatchers.Main) { toast("$errors scan errors") }
-            when {
-                scan || p.sort == 1 -> data.sortedByDescending { it.bytes }
+            return when {
+                p.analysis || p.sort == 1 -> data.sortedByDescending { it.bytes }
                 p.sort == 2 -> data.sortedByDescending { it.entry!!.modified }
                 else -> data.sortedWith(compareBy<Row> { !it.entry!!.directory }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name })
             }
         }
+        if (path == null || !p.analysis && saved == null) return format(emptyMap())
+        if (saved != null) preview(format(saved.sizes,saved.partial))
+        currentCoroutineContext().ensureActive()
+        scannerUsed.set(true)
+        val result = JSONObject(Scanner.scan(path,token))
+        currentCoroutineContext().ensureActive()
+        val items = result.getJSONArray("rows")
+        val sizes = HashMap<String,Long>()
+        val partial = mutableSetOf<String>()
+        repeat(items.length()) {
+            val row = items.getJSONArray(it)
+            val name = row.getString(0)
+            sizes[name] = row.getLong(1)
+            if (row.optLong(2) > 0) partial += name
+        }
+        history.save(path,files,sizes,partial,token)
+        return format(sizes,partial)
     }
 
     private fun matching(rows: List<Row>, q: String) =
@@ -703,7 +747,7 @@ class MainActivity : ComponentActivity() {
         adapter.submit(data,chart)
         if (chart) {
             subtitle.isVisible = true
-            subtitle.text = "${data.size} · ${size(data.sumOf { it.bytes.coerceAtLeast(0) })}"
+            subtitle.text = "${data.size} · ${if (data.any { it.partial }) "≥ " else ""}${size(data.sumOf { it.bytes.coerceAtLeast(0) })}"
         }
         layout.scrollToPositionWithOffset(p.scroll.coerceIn(0,maxOf(0,data.lastIndex)),p.offset)
         empty.setOnClickListener(null)
@@ -767,7 +811,7 @@ class MainActivity : ComponentActivity() {
             if (maximum > 0) bar.share = r.bytes.coerceAtLeast(0).toFloat()/maximum
             info.isVisible = r.info.isNotEmpty() && (maximum == 0L || r.app != null)
             info.text = r.info
-            bytes.text = if (r.bytes < 0) "" else size(r.bytes)
+            bytes.text = if (r.bytes < 0) "" else (if (r.partial) "≥ " else "") + size(r.bytes)
             image.setImageDrawable(r.drawable())
             if (showThumbnails) thumbnails.bind(image,r.entry?.takeIf { direct && it.reader == Mode.Local && it.document == null },r.app,r.remote)
             else thumbnails.clear(image)
@@ -1033,7 +1077,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         items += Action(Icon.Folder,"Locations") { locations() }
-        items += Action(Icon.RestartAlt,"Refresh") { recent.clear(); current.archive?.source?.refresh(); thumbnails.invalidate(); remember(); reload(current.apps) }
+        items += Action(Icon.RestartAlt,"Refresh") { expireSizes(); recent.clear(); current.archive?.source?.refresh(); thumbnails.invalidate(); remember(); reload(current.apps) }
         items += Action(Icon.Settings,"Settings",::showPreferences)
         items += Action(Icon.Info,"How to use") { guide() }
         choose(items)
@@ -1578,7 +1622,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             try { withContext(Dispatchers.IO) { work() }; done() }
             catch (e: Exception) { if (e !is CancellationException) toast(e.message ?: "Operation failed") }
-            finally { recent.clear(); writing = false; if (!isDestroyed) { remember(); reloadAll() } }
+            finally { recent.clear(); expireSizes(); writing = false; if (!isDestroyed) { remember(); reloadAll() } }
         }
     }
     private fun actions(entry: Entry, anchor: View) {

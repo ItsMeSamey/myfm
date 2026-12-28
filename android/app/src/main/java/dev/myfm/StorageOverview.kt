@@ -160,8 +160,33 @@ internal class StorageOverview(
         super.onDetachedFromWindow()
     }
 
+    private fun showApps(packages: List<AppUsage>) {
+        val total = packages.sumOf { it.bytes }
+        if (total > 0) {
+            val data = packages.sumOf { it.data }
+            val cache = packages.sumOf { it.cache }
+            val parts = longArrayOf(total-data-cache,data,cache)
+            appParts = FloatArray(parts.size) { parts[it].toFloat()/total }
+            apps.text = size(total)
+            for (i in parts.indices) amounts[i].text = size(parts[i])
+            ViewCompat.setStateDescription(appRow,keys.indices.joinToString(prefix="${apps.text}, ") {
+                "${keys[it]} ${amounts[it].text}"
+            })
+            breakdown.visibility = VISIBLE
+            ring.invalidate()
+        } else {
+            apps.text = ""
+            breakdown.visibility = GONE
+            ViewCompat.setStateDescription(appRow,null)
+        }
+    }
+
+    private var access = false
     fun refreshIfNeeded(force: Boolean = false) {
-        if (!force && (work?.isActive == true || updated != 0L && SystemClock.elapsedRealtime()-updated < 60000)) return
+        val permitted = AppSizes.allowed(context)
+        if (!force && access == permitted && (work?.isActive == true || updated != 0L && SystemClock.elapsedRealtime()-updated < 60000)) return
+        access = permitted
+        if (!access) showApps(emptyList())
         work?.cancel()
         work = scope.launch {
             val disk = withContext(Dispatchers.IO) {
@@ -174,27 +199,15 @@ internal class StorageOverview(
                 ViewCompat.setStateDescription(diskRow,usage.text)
                 ticks.invalidate()
             }
+            if (access && breakdown.visibility != VISIBLE) {
+                val cached = withContext(Dispatchers.IO) { AppSizes.cached(context) }
+                if (cached.isNotEmpty() && AppSizes.allowed(context)) showApps(cached)
+            }
             val packages = try { withContext(Dispatchers.IO) { AppSizes.scan(context,force) } }
             catch (e: CancellationException) { throw e }
             catch (_: Exception) { emptyList() }
-            val total = packages.sumOf { it.bytes }
-            if (total > 0) {
-                val data = packages.sumOf { it.data }
-                val cache = packages.sumOf { it.cache }
-                val parts = longArrayOf(total-data-cache,data,cache)
-                appParts = FloatArray(parts.size) { parts[it].toFloat()/total }
-                apps.text = size(total)
-                for (i in parts.indices) amounts[i].text = size(parts[i])
-                ViewCompat.setStateDescription(appRow,keys.indices.joinToString(prefix="${apps.text}, ") {
-                    "${keys[it]} ${amounts[it].text}"
-                })
-                breakdown.visibility = VISIBLE
-                ring.invalidate()
-            } else {
-                apps.text = ""
-                breakdown.visibility = GONE
-                ViewCompat.setStateDescription(appRow,null)
-            }
+            if (!AppSizes.allowed(context)) showApps(emptyList())
+            else if (packages.isNotEmpty()) showApps(packages)
             updated = SystemClock.elapsedRealtime()
         }
     }

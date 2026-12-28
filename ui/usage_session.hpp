@@ -4,6 +4,7 @@
 #include <QJsonDocument>
 #include <functional>
 #include <utility>
+#include "usage_snapshots.hpp"
 
 // The retiring worker has no observers when its input is closed. A fresh
 // worker starts with an empty arena, so retain only the latest request and
@@ -52,12 +53,13 @@ public:
 // not start filesystem walks; request/epoch IDs prevent stale path publication.
 class UsageSession final:public QObject{
 public:
+ UsageSnapshots snapshots;
  using Receiver=std::function<void(QJsonObject)>;
  explicit UsageSession(QString binary,QObject*parent):QObject(parent),core(std::move(binary)){
   idle.setSingleShot(true);idle.setInterval(30000);connect(&idle,&QTimer::timeout,this,[this]{if(receivers.isEmpty()&&worker){closing=true;worker->closeWriteChannel();}});
  }
  quint64 attach(Receiver receive){idle.stop();const auto id=++serial;receivers.insert(id,std::move(receive));return id;}
- void detach(quint64 id){receivers.remove(id);const auto request=requests.take(id);if(worker)command({{"op","unsubscribe"},{"id",QJsonValue(qint64(id))},{"request",QJsonValue(qint64(request))}});if(receivers.isEmpty()&&worker)idle.start();}
+ void detach(quint64 id){snapshots.detach(id);receivers.remove(id);const auto request=requests.take(id);if(worker)command({{"op","unsubscribe"},{"id",QJsonValue(qint64(id))},{"request",QJsonValue(qint64(request))}});if(receivers.isEmpty()&&worker)idle.start();}
  void subscribe(quint64 id,quint64 request,const QString&path,bool cross,bool force){if(retired||!receivers.contains(id))return;requests.insert(id,request);ensure();command({{"op","subscribe"},{"version",1},{"id",QJsonValue(qint64(id))},{"request",QJsonValue(qint64(request))},{"path",path},{"cross_mounts",cross},{"force",force}});}
  // Summary-only views still demand the same shared scan and can re-use
  // an in-flight covering scan, but receive no child row batches.
@@ -68,7 +70,7 @@ public:
            {"expected_dev",dev},{"expected_ino",ino}});
  }
  void action(quint64 id,const QString&op){if(worker&&receivers.contains(id))command({{"op",op},{"id",QJsonValue(qint64(id))},{"request",QJsonValue(qint64(requests.value(id)))}});}
- void invalidate(const QString&path,bool recursive){if(worker&&path.startsWith('/'))command({{"op","invalidate"},{"path",path},{"recursive",recursive}});}
+ void invalidate(const QString&path,bool recursive){snapshots.invalidate(path,recursive);if(worker&&path.startsWith('/'))command({{"op","invalidate"},{"path",path},{"recursive",recursive}});}
  void retire(){retired=true;idle.stop();receivers.clear();requests.clear();queued.clear();if(worker)worker->closeWriteChannel();}
 private:
  QString core;QProcess*worker=nullptr;QHash<quint64,Receiver> receivers;QHash<quint64,quint64> requests;UsageClosingReplay queued;QTimer idle;quint64 serial=0;bool retired=false,closing=false,drainQueued=false;

@@ -21,6 +21,8 @@ Choose **⋮ → Settings** from Home or a folder to control hidden files, thumb
 
 Each pane saves its location, sort order, filter and first visible row. Elevated panes require reconnection after restart. The system grants file access, usage access and package installation separately. Shizuku and root support browsing and reading. Elevated previews use up to 256 MiB of private cache.
 
+**Scan sizes** keeps recent local folder totals in memory across panes and Back. **Refresh** measures again. The results disappear when the process exits.
+
 ## Build on Linux x86-64
 
 Install JDK 21, Android SDK 37.0, Build Tools 37.0.0, NDK 27.2.12479018 and stable Rust. Set `ANDROID_HOME` to the SDK directory.

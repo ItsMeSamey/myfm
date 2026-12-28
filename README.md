@@ -84,6 +84,8 @@ Right-click **Trash → Trash Details** for the total size, usage per mounted vo
 
 Each item stays on its source mount. MyFM uses the home Trash on that filesystem and a private freedesktop Trash on other volumes. All mounted Trash locations appear together. If a safe local Trash is unavailable, the operation stops and the original stays in place.
 
+Disk usage tabs keep recent results in memory while MyFM runs. Returning to a folder shows its last totals while they are checked. Refresh forces a new scan.
+
 ## Standalone disk usage (`ldu`)
 
 The same incremental, RAM-only Rust scanner powers MyFM's disk-usage tabs and the standalone terminal tool. Build it without Qt using `cargo build --locked --release -p ldu-tui --bin ldu`, or use the independent [Arch package recipe](packaging/aur/ldu/README.md). The current TUI package targets Linux.

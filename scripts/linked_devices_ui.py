@@ -160,5 +160,25 @@ replace('// The native toolbar action is only exposed at the Trash root and is',
  },[&]{QMetaObject::invokeMethod(side,"customContextMenuRequested",Qt::DirectConnection,Q_ARG(QPoint,side->visualItemRect(trashItem).center()));})){app.exit(115);return;}
  // The native toolbar action is only exposed at the Trash root and is''')
 text = text.replace('side->topLevelItem(3)', 'side->topLevelItem(4)').replace('side->topLevelItem(2)', 'side->topLevelItem(3)')
+# Project completed scans into a separate read-only model until fresh rows finish.
+replace('#include "usage_panel.hpp"', '#include "myfm-usage-panel.hpp"')
+main = text
+text = source.with_name("usage_panel.hpp").read_text()
+replace("struct Row{quint64 node=0,allocated=0,apparent=0,items=0,errors=0;QString name;bool dir=false,done=false,safe=false,excluded=false;};",
+        "using Row=UsageSnapshotRow;")
+replace(" void syncProjection(){", '#include "usage_preview.inc"\n void syncProjection(){')
+replace("QStringList selection()const{", "QStringList selection()const{if(previous)return {};")
+after("void context(QPoint point){", "if(previous)return;")
+after("model->setApparent(checked);", "if(previous)previous->setApparent(checked);")
+replace("this](QModelIndex i){const auto*r=model->at", "this](QModelIndex i){if(previous)return;const auto*r=model->at")
+replace("session->subscribe(id,++request,path,", "++request;requestPrevious();session->subscribe(id,request,path,")
+replace("summary->setText(title);", 'if(previous)title="↻ "+QLocale().formattedDataSize(previous->total());summary->setText(title);')
+after('if(type=="worker_error"){', 'hidePrevious();')
+after('if(resolved.startsWith(\'/\')&&resolved!=path){', 'hidePrevious();')
+replace('message=o.value("message").toString();flush();if(projectionExposed', 'message=o.value("message").toString();flush();snapshotState();if(projectionExposed')
+panel = output.with_name("myfm-usage-panel.hpp")
+if not panel.exists() or panel.read_text() != text:
+    panel.write_text(text)
+text = main
 if not output.exists() or output.read_text() != text:
     output.write_text(text)

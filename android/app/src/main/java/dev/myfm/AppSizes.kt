@@ -29,20 +29,32 @@ object AppSizes {
     }
 
     private val lock = Mutex()
-    private var snapshot = emptyList<AppUsage>()
+    @Volatile private var snapshot = emptyList<AppUsage>()
     private var expires = 0L
 
+    private fun permitted(context: Context): Boolean {
+        if (allowed(context)) return true
+        snapshot = emptyList()
+        return false
+    }
+
+    // IO thread. A preview must never wait for an in-flight StorageStats scan.
+    fun cached(context: Context): List<AppUsage> {
+        if (!permitted(context)) return emptyList()
+        return snapshot
+    }
+
     suspend fun scan(context: Context, force: Boolean = false): List<AppUsage> = lock.withLock {
-        if (!allowed(context)) {
-            snapshot = emptyList()
-            expires = 0L
-            throw SecurityException("Usage access required")
-        }
-        if (force || SystemClock.elapsedRealtime() >= expires) {
-            snapshot = collect(context)
-            expires = SystemClock.elapsedRealtime() + 60_000
-        }
-        snapshot
+        if (!permitted(context)) throw SecurityException("Usage access required")
+        val recent = snapshot
+        if (!force && recent.isNotEmpty() && SystemClock.elapsedRealtime() < expires) return@withLock recent
+        val rows = collect(context)
+        currentCoroutineContext().ensureActive()
+        if (!permitted(context)) throw SecurityException("Usage access required")
+        snapshot = rows
+        expires = SystemClock.elapsedRealtime() + 60_000
+        if (!permitted(context)) throw SecurityException("Usage access required")
+        rows
     }
 
     @Suppress("DEPRECATION")
@@ -62,7 +74,7 @@ object AppSizes {
             } catch (_: IOException) {
                 continue
             } catch (e: SecurityException) {
-                if (!allowed(context)) throw e
+                if (!permitted(context)) throw e
                 continue
             }
             // Android includes cache in dataBytes. Display each byte only once.
