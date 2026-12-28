@@ -1,5 +1,6 @@
 // Self-host the worker fixture to exercise the asynchronous Qt dialog offscreen.
 #include "../ui/trash_details.hpp"
+#include <QtTest>
 #include <cassert>
 
 int main(int argc,char **argv) {
@@ -37,5 +38,35 @@ int main(int argc,char **argv) {
     assert(copy && copy->isEnabled());
     copy->click();
     assert(QApplication::clipboard()->text()=="/home/a/B");
-    puts("Trash summary, per-volume paths, item sizes, partial totals and copy passed");
+    details.resize(1100,440);
+    QApplication::processEvents();
+    auto *header=tree->header();
+    assert(!header->stretchLastSection());
+    QList<int> widths;
+    for (int i=0;i<3;++i) {
+        assert(header->sectionResizeMode(i)==QHeaderView::Interactive);
+        const int before=header->sectionSize(i);
+        const QPoint edge(header->sectionViewportPosition(i)+before-1,header->height()/2);
+        QTest::mousePress(header->viewport(),Qt::LeftButton,Qt::NoModifier,edge);
+        QTest::mouseMove(header->viewport(),edge+QPoint(26,0),5);
+        QTest::mouseRelease(header->viewport(),Qt::LeftButton,Qt::NoModifier,edge+QPoint(26,0));
+        QApplication::processEvents();
+        assert(header->sectionSize(i)>before+10);
+        widths << header->sectionSize(i);
+    }
+    auto *refreshButton=static_cast<QPushButton*>(nullptr);
+    for(auto *button:buttons->findChildren<QPushButton*>())
+        if(button->text()=="Refresh")refreshButton=button;
+    assert(refreshButton);
+    refreshButton->click();
+    timer.restart();
+    while(tree->topLevelItemCount()==0 && timer.elapsed()<5000)
+        app.processEvents(QEventLoop::AllEvents,20);
+    assert(tree->topLevelItemCount()==2);
+    for(int i=0;i<3;++i)assert(header->sectionSize(i)==widths[i]);
+    details.resize(260,300);
+    QApplication::processEvents();
+    assert(tree->horizontalScrollMode()==QAbstractItemView::ScrollPerPixel);
+    assert(tree->horizontalScrollBar()->maximum()>0);
+    puts("Trash summary, per-volume paths, item sizes, partial totals, copy, all three native header drags, refresh and narrow scrolling passed");
 }
