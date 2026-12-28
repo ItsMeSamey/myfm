@@ -89,7 +89,7 @@ with tempfile.TemporaryDirectory(dir=ROOT/'.tmp',prefix='virtual-drop-receipt-')
  assert not (move_dest/'move-a').exists() and (move_dest/'move-b').read_bytes()==b'independent conflict'
  assert (files/'move-a').exists() and (infos/'move-a.trashinfo').exists()
  (move_dest/'move-b').unlink()
- # Nested and cross-mount Move explicitly refused, never auto-copy.
+ # Malformed nested receipt and cross-mount Move refused, never auto-copy.
  bad=[dict(mr[0],relative='nested')]
  run(receipt('trash',move_dest,bad,'move'),False);assert not list(move_dest.iterdir())
  with tempfile.TemporaryDirectory(prefix='myfm-virtual-move-cross-',dir='/dev/shm') as other:
@@ -97,5 +97,5 @@ with tempfile.TemporaryDirectory(dir=ROOT/'.tmp',prefix='virtual-drop-receipt-')
  run(receipt('trash',move_dest,mr,'move'),True)
  assert (move_dest/'move-a').read_bytes()==b'move a' and (move_dest/'move-b').read_bytes()==b'move b'
  assert all(not (files/n).exists() and not (infos/(n+'.trashinfo')).exists() for n in ('move-a','move-b'))
- print('VIRTUAL_DROP_RECEIPT_PASS checked Copy and same-mount full-item Move; stale source/destination, cp race, preflight conflict, unsupported nested/cross-mount Move')
+ print('VIRTUAL_DROP_RECEIPT_PASS checked Copy and same-mount full-item Move; stale source/destination, cp race, preflight conflict, malformed nested receipt/unsupported cross-mount Move')
 

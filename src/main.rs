@@ -1121,6 +1121,7 @@ fn main() -> ExitCode {
             "undo-move" => undo::reverse(Path::new(arg(2)?), Path::new(arg(3)?), arg(4)?),
             "undo-copy" => undo::uncopy(Path::new(arg(2)?), arg(3)?),
             "undo-trash" => trash::undo_restore(arg(2)?,arg(3)?,arg(4)?,arg(5)?),
+            "undo-trash-nested" => trash::undo_nested_move(arg(2)?),
             "rename" => {
                 let s = std::ffi::CString::new(arg(2)?).map_err(|e| e.to_string())?;
                 let d = std::ffi::CString::new(arg(3)?).map_err(|e| e.to_string())?;

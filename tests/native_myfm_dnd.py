@@ -444,6 +444,38 @@ os.execv(real,[real,*a])
                 if action=="move":assert not stored.exists() and not (trash/"info"/(src.name+".trashinfo")).exists()
                 else:assert stored.read_bytes()==data and (trash/"info"/(src.name+".trashinfo")).is_file()
                 d.stop(a)
+            elif name in ("trash-nested-move","trash-nested-cancel"):
+                env=client_env(case,"app")
+                trash=pathlib.Path(env["XDG_DATA_HOME"])/"Trash"
+                stored=trash/"files"/"folder";stored.mkdir(parents=True);(trash/"info").mkdir()
+                owned=file(stored/src.name,data);meta=file(trash/"info"/"folder.trashinfo",
+                     ("[Trash Info]\nPath="+urllib.parse.quote(str(local/"folder"))+"\nDeletionDate=2026-12-24T00:00:00\n").encode())
+                before=meta.stat();dest=pathlib.Path(env["HOME"]);choice=case/"choice.json";ready=case/"app.json"
+                a=d.client(exe,"trash:/",env,dict(ready=str(ready),kind="sidebar",tag=case.name+"-app",
+                     names=[src.name],destination=str(dest),choiceReady=str(choice),trashFolder="folder"))
+                # Geometry only came from actual root row. Physical double
+                # click must enter the real nested route before native drag.
+                d.ipc("focus",id=a[1]);x,y=d.geometry(a,"source");d.ipc("pointer",x=x,y=y);time.sleep(.08)
+                for _ in range(2):
+                    d.ipc("button",code=272,pressed=True);time.sleep(.035);d.ipc("button",code=272,pressed=False);time.sleep(.07)
+                def nested_ready():
+                    try:return json.loads(ready.read_text()).get("nested") is True
+                    except (FileNotFoundError,json.JSONDecodeError):return False
+                wait(nested_ready,"real nested Trash navigation",5)
+                d.drag(a,a,settle=1.2)
+                action="move" if name=="trash-nested-move" else "cancel"
+                choose_virtual(choice,dest/src.name,action)
+                if action=="cancel":time.sleep(.3);assert owned.read_bytes()==data and not (dest/src.name).exists()
+                else:
+                    wait(lambda:contents(dest/src.name,data) and not owned.exists(),"real nested Trash move")
+                    assert stored.is_dir() and meta.stat().st_ino==before.st_ino
+                    # Real Ctrl+Z, not fixture callback. Wait for exact
+                    # app operation worker's normal completion/refresh.
+                    d.ipc("focus",id=a[1]);time.sleep(.3)
+                    d.ipc("key",code=29,pressed=True);d.ipc("key",code=44,pressed=True);d.ipc("key",code=44,pressed=False);d.ipc("key",code=29,pressed=False)
+                    wait(lambda:contents(owned,data) and not (dest/src.name).exists(),"real nested Trash Undo")
+                after=meta.stat();assert (after.st_ino,after.st_ctime_ns,after.st_size)==(before.st_ino,before.st_ctime_ns,before.st_size)
+                d.stop(a)
             elif name=="mtp-out":
                 env=client_env(case,"app",mtp=True)
                 dest=pathlib.Path(env["HOME"])
@@ -692,7 +724,7 @@ def main():
     parser.add_argument("--same-process-only",action="store_true")
     parser.add_argument("--cases",nargs="+",default=["local-folder","local-cross","local-sidebar","local-tab",
                                                          "local-move","local-cancel","local-self-copy","local-self-noop","local-blank-feedback","local-descendant","local-special",
-                                                        "local-trash","archive-sidebar","archive-sidebar-invalid","archive-sidebar-cancel","archive-cross","trash-out","trash-out-move","trash-out-cancel","trash-out-conflict","mtp-out","mtp-in",
+                                                        "local-trash","archive-sidebar","archive-sidebar-invalid","archive-sidebar-cancel","archive-cross","trash-out","trash-out-move","trash-out-cancel","trash-out-conflict","trash-nested-move","trash-nested-cancel","mtp-out","mtp-in",
                                                         "mtp-cooperative-copy","mtp-cooperative-conflict","mtp-cooperative-cancel","mtp-clipboard-repeat","mtp-clipboard-active-replacement"])
     a=parser.parse_args()
     if a.inside:

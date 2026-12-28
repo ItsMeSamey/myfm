@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+mod nested_move;
 use std::{
     collections::{HashMap,HashSet},
     env, fs, io,
@@ -1345,6 +1346,7 @@ fn transfer_item(listed: &HashMap<String,Value>, row: &Value, dest: &Path, movin
     }
     Ok((target, None))
 }
+pub fn undo_nested_move(raw:&str)->Result<(),String>{nested_move::undo(raw)}
 pub fn transfer_paste(mode: &str, destination: &str, descriptors: &[String]) -> Result<(), String> {
     transfer_paste_controlled(mode,destination,descriptors,None)
 }
@@ -1387,10 +1389,18 @@ fn transfer_paste_impl(mode:&str,destination:&str,descriptors:&[String],control:
     if rows.is_empty() { return Err("Empty Trash clipboard".into()); }
     if control.is_some_and(|c| !c.boundary()) {return Ok(());}
     let listed=transfer_listing();
+    let mut nested_state=nested_move::State::default();
+    let mut nested=HashMap::new();
+    let mut blocked_roots=HashSet::new();
     if let Some(pinned)=checked.filter(|_|moving){
         let mut targets=HashSet::new();
-        for row in &rows{
-            let (_,name)=checked_virtual_move_entry(&listed,row,pinned)?;
+        for (i,row) in rows.iter().enumerate(){
+            let name=if descriptor(row,"relative")?.is_empty(){
+                checked_virtual_move_entry(&listed,row,pinned)?.1
+            }else{
+                let src=nested_move::Source::admit(&listed,row,pinned,&mut nested_state)?;
+                let name=src.name().to_owned();nested.insert(i,src);name
+            };
             if !targets.insert(name){return Err("Duplicate drag Move destination".into());}
         }
     }
@@ -1400,15 +1410,31 @@ fn transfer_paste_impl(mode:&str,destination:&str,descriptors:&[String],control:
         // clean stop never consumes an unstarted Trash capability.
         if control.is_some_and(|c| !c.boundary()) {break;}
         if let Some(pinned)=checked{pinned.check()?;}
-        match transfer_item(&listed,row,&dest_fd,moving,checked) {
+        let mut nested_receipt=None;
+        let outcome=if let Some(source)=nested.get(&i){
+            let stored=descriptor(row,"stored")?;
+            if blocked_roots.contains(stored){Err("Earlier nested move left this Trash root uncertain; remaining children retained".into())}
+            else{match source.execute(checked.expect("checked nested Move"),&mut nested_state,||{}){
+                Ok((target,undo,update))=>{nested_receipt=Some((undo,update));Ok((target,None))}
+                Err(e)=>{blocked_roots.insert(stored.to_owned());Err(e)}
+            }}
+        }else{transfer_item(&listed,row,&dest_fd,moving,checked)};
+        match outcome {
             Ok((target, warning)) => {
                 if moving {
                     let _=emit(format_args!("trash-consumed {i}"));
                     let stored=row["stored"].as_str().unwrap();
                     let old=row["root"].as_str().unwrap();
-                    let now=fs::symlink_metadata(stored).ok().map(|m|browse_identity(&m))
-                        .filter(|id|same_object(id,old)).unwrap_or_default();
-                    let _=emit(format_args!("trash-root {}",json!({"stored":stored,"old":old,"identity":now})));
+                    if let Some((undo,update))=nested_receipt{
+                        // Exact transitions only; the old generic Trash
+                        // dev/inode refresh may revive other stale aliases.
+                        let _=emit(format_args!("nested-root-update {update}"));
+                        let _=emit(format_args!("undo-trash-nested {undo}"));
+                    }else{
+                        let now=fs::symlink_metadata(stored).ok().map(|m|browse_identity(&m))
+                            .filter(|id|same_object(id,old)).unwrap_or_default();
+                        let _=emit(format_args!("trash-root {}",json!({"stored":stored,"old":old,"identity":now})));
+                    }
                 }
                 let actual = dest.join(target.file_name().unwrap());
                 let _=emit(format_args!("changed {}",json!({"path":actual,"recursive":true})));

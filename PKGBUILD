@@ -2,7 +2,7 @@
 pkgname=itsmesamey.myfm
 conflicts=('myfm')
 pkgver=0.1.0
-pkgrel=86
+pkgrel=87
 pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
@@ -62,6 +62,7 @@ check(){
  python3 -B tests/trash_info_spec.py || return 1
  python3 -B tests/ui_trash_transfer_controls.py || return 1
  python3 -B tests/virtual_drop_receipt.py || return 1
+ python3 -B tests/nested_trash_move.py || return 1
  python3 -B tests/ui_virtual_drop_choice.py || return 1
  MYFM_TEST_LOCAL_ARCHIVE_UI=1 python3 -B tests/local_archive_receipt.py || return 1
  c++ -std=c++20 -fPIC tests/trash_details.cpp -o "$sandbox/trash_details" $(pkg-config --cflags --libs Qt6Widgets Qt6Test) || return 1
