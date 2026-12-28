@@ -70,6 +70,10 @@ myfm-devices access off "$HOME"
 
 Volume roots use disk labels. A separate Downloads volume still appears under Home as Downloads. Each nested volume honors its own access setting. Readable `/boot` is read-only. Linked devices can mount eligible data partitions and unmount only those mounted through this service. Linux handles disk authorization.
 
+For unattended mounting, configure the specific data partition for user mounting on Linux. MyFM uses UDisks and keeps system volumes protected. A graphical PolicyKit agent must be running for interactive desktop authorization.
+
+When the parent directory prevents normal deletion, MyFM offers administrator review for a single protected entry. The PC shows the exact path and requires separate confirmation for permanent removal. A folder must be empty. Linked devices can request review on the PC. The device service never runs the administrator helper.
+
 The PC’s **Trash** lets linked devices restore or permanently delete items. The original folder must still exist and allow writes. Folders with protected contents stay hidden. Restore never replaces an existing file.
 
 Volume browsing includes ordinary dotfiles. Links, private configuration directories and common credential files are excluded. Other files can contain personal information. Android exposes mounted shared storage once Centeral has All files access and MyFM has connected. Both devices require Centeral.

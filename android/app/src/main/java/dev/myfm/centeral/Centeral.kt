@@ -90,5 +90,8 @@ internal class Centeral(private val context: Context) : Folders {
     }
 
     override fun change(op: String, id: String, fields: JSONObject.() -> Unit) =
-        JSONObject(exchange(request(op, id).apply(fields)).decodeToString()).also { check(!it.has("error")) }
+        JSONObject(exchange(request(op, id).apply(fields)).decodeToString()).also {
+            if (it.optString("error") == "desktop_review") error("Review this file on the PC")
+            check(!it.has("error")) { "Device declined the operation" }
+        }
 }

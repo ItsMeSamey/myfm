@@ -16,6 +16,7 @@ def after(anchor, extra):
 
 after('#include "directory_self_watch.hpp"', '''
 #include "desktop_cli.hpp"
+#include "admin_review.hpp"
 #include "linked_devices.hpp"''')
 after('int main(int argc,char**argv){', '''
  if (auto status = DesktopCli::dispatch(argc, argv)) return *status;''')
@@ -81,6 +82,13 @@ after('void operation(QString op){if(mtpBusy||!stableRows())return;', '''
  if(LinkedDevices::inside(path)||(op=="paste"&&path.startsWith('/')&&!activeUsage()&&ownsDeviceClipboard())){
   deviceOperation(op);return;
  }''')
+# Let the installed UI run its existing identity probe and explicit permanent
+# deletion confirmation. Never turn a batch or a failed Trash job into a retry.
+replace('if(op=="trash")batch("trash","",paths);else confirmPermanentDelete(paths);', """
+ if(paths.size()==1 && privilegedAvailable() && needsAdminReview(paths.first())){
+  privilegedDelete(paths.first());return;
+ }
+ if(op=="trash")batch("trash","",paths);else confirmPermanentDelete(paths);""")
 replace('if(path.startsWith(\'/\')||path.startsWith("mtp:/"))operation("mkdir");',
         'if(path.startsWith(\'/\')||path.startsWith("mtp:/")||LinkedDevices::inside(path))operation("mkdir");')
 replace('path.startsWith("mtp:/")))operation("delete");',

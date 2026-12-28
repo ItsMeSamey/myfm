@@ -62,7 +62,7 @@ Hold a file or folder and choose **Move to Trash**. The original device keeps it
 
 Android checks shared storage daily for items older than 30 days. Android can defer this job. Root-only and document-provider paths have no Trash. Linux uses its desktop Trash policy.
 
-A Linux device lists its partitions by label. Tap an unmounted data partition and select **Mount**. Linux may ask for authorization. Hold a partition mounted this way to unmount it. Ordinary dotfiles are visible by default. Recent listings stay in memory while browsing. **Refresh** bypasses the cache.
+A Linux device lists its partitions by label. Tap an unmounted data partition and select **Mount**. Linux may ask for authorization. To require the Android screen lock as well, enable **Settings → Connections → Unlock to mount or unmount**. The phone never receives the Linux password. For a protected PC item, review the deletion on the PC. Hold a partition mounted this way to unmount it. Ordinary dotfiles are visible by default. Recent listings stay in memory while browsing. **Refresh** bypasses the cache.
 
 ## Control MCP on Android
 

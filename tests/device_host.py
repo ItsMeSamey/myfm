@@ -223,6 +223,14 @@ class Shares(unittest.TestCase):
         self.assertEqual(self.query('roots'),[self.external])
 
 
+    def test_review_never_deletes(self):
+        from unittest.mock import patch
+        file = self.query("create",self.root,name="review",mime="text/plain")
+        with patch.object(self.share,"desktop_review",return_value=True):
+            for op in ("trash","delete"):
+                self.assertEqual(self.query(op,file),dict(ok=False,error="desktop_review"))
+                self.assertTrue((self.path/"review").is_file())
+
     def test_trash(self):
         from unittest.mock import patch
         core = Path(os.getenv('MYFM_CORE',Path(__file__).resolve().parents[1]/'target/release/myfm-core'))

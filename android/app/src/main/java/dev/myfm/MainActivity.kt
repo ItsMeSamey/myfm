@@ -956,6 +956,14 @@ class MainActivity : ComponentActivity() {
                 advanced[mode] = elevated.append(widgets.toggle(mode.name) { setAccess(mode,it) })
             }
             val connections = section("Connections")
+            lateinit var confirmDisk: NativeToggleRow
+            confirmDisk = connections.append(widgets.toggle("Unlock to mount or unmount") { enabled ->
+                val secure = getSystemService(android.app.KeyguardManager::class.java).isDeviceSecure
+                if (enabled && !secure) toast("Set a screen lock first")
+                prefs.edit().putBoolean("unlockDisks",enabled && secure).apply()
+                widgets.bindToggle(confirmDisk,enabled && secure)
+            })
+            widgets.bindToggle(confirmDisk,prefs.getBoolean("unlockDisks",false))
             if (packageManager.resolveContentProvider("com.smallthingz.centeral.folders",0) != null)
                 connections.row("Device access",icon=glyph(Icon.Devices,muted)) { deviceAccess(bar) }
             connections.row("Connected apps",icon=glyph(Icon.Devices,muted)) { approvals(bar) }
@@ -1386,7 +1394,29 @@ class MainActivity : ComponentActivity() {
         runCatching { startActivity(intent) }.onFailure { toast("Cannot open file") }
     }
 
+    // Only Android handles the screen credential. A recreated activity drops the pending action.
+    private var pendingDisk: Pair<Pane,RemoteEntry>? = null
+    private val unlockDisk = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val (pane,doc) = pendingDisk ?: return@registerForActivityResult
+        pendingDisk = null
+        if (result.resultCode == RESULT_OK && current === pane && !deck.expanded && !writing)
+            applyPartitionChange(doc)
+    }
+
+    @Suppress("DEPRECATION")
     private fun changePartition(doc: RemoteEntry) {
+        if (!prefs.getBoolean("unlockDisks",false)) return applyPartitionChange(doc)
+        if (pendingDisk != null || writing) return
+        val action = if (doc.partition?.mounted == true) "Unmount" else "Mount"
+        val intent = getSystemService(android.app.KeyguardManager::class.java)
+            .createConfirmDeviceCredentialIntent("$action ${doc.name}",current.device?.current?.name)
+            ?: return toast("Set a screen lock first")
+        pendingDisk = current to doc
+        try { unlockDisk.launch(intent) }
+        catch (_: android.content.ActivityNotFoundException) { pendingDisk = null; toast("Screen lock unavailable") }
+    }
+
+    private fun applyPartitionChange(doc: RemoteEntry) {
         val source = current
         val device = requireNotNull(source.device)
         var mounted: RemoteEntry? = null
