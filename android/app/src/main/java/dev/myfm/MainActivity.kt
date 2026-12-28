@@ -123,7 +123,7 @@ class MainActivity : ComponentActivity() {
         val searchHeader = line()
         var rows = emptyList<Row>()
         var boundPane: Pane? = null
-        val selection = PaneSelection<Pane,FileSelectionKey,Row>()
+        val selection = PaneSelection<Pane,FileSelectionKey,Row> { p,row -> row.copyKind(p) != null }
         var selectionReady = false
         val selectionCopy = this@MainActivity.iconAction(Icon.ContentCopy,"Copy selected",ink) {
             copySelection()
@@ -826,17 +826,32 @@ class MainActivity : ComponentActivity() {
         else -> null
     }
 
-    /** Use the same source types and compatibility rules as existing single-file Copy actions. */
-    private fun Row.copyClip(p: Pane): Clip? {
+    private enum class CopyKind { REMOTE, ARCHIVE, LOCAL }
+
+    /** Same compatibility rules for the toolbar and actual Copy, without allocating any clips. */
+    private fun Row.copyKind(p: Pane): CopyKind? {
         val doc = remote
         val e = entry
         return when {
-            doc != null && !doc.trashed && !doc.bin && doc.partition == null -> Clip(doc.uri,doc.name,false)
-            e != null && p.archive != null -> Clip(ArchiveLocation(p.archive.source,e.file.path),e.file.name,false)
-            e != null && p.mode == Mode.Local && e.reader == Mode.Local && e.document == null ->
-                Clip(e.file,e.file.name,false)
+            doc != null && !doc.trashed && !doc.bin && doc.partition == null -> CopyKind.REMOTE
+            e != null && p.archive != null -> CopyKind.ARCHIVE
+            e != null && p.mode == Mode.Local && e.reader == Mode.Local && e.document == null -> CopyKind.LOCAL
             else -> null
         }
+    }
+
+    private fun Row.copyClip(p: Pane): Clip? = when (copyKind(p)) {
+        CopyKind.REMOTE -> requireNotNull(remote).let { Clip(it.uri,it.name,false) }
+        CopyKind.ARCHIVE -> requireNotNull(entry).let {
+            Clip(ArchiveLocation(requireNotNull(p.archive).source,it.file.path),it.file.name,false)
+        }
+        CopyKind.LOCAL -> requireNotNull(entry).let { Clip(it.file,it.file.name,false) }
+        null -> null
+    }
+
+    private fun Browser.canCopySelection(): Boolean {
+        val p = boundPane ?: return false
+        return selectionReady && list.isEnabled && selection.canMapAvailable(p)
     }
 
     private fun Browser.selectedClips(): List<Clip>? {
@@ -849,7 +864,7 @@ class MainActivity : ComponentActivity() {
         val n = selection.size
         selectionBar.isVisible = n > 0
         if (n > 0) selectionBar.bindSelectionToolbar(environment.theme,"$n selected")
-        selectionCopy.isEnabled = n > 0 && selectedClips() != null
+        selectionCopy.isEnabled = canCopySelection()
         selectionCopy.alpha = if (selectionCopy.isEnabled) 1f else .4f
     }
 

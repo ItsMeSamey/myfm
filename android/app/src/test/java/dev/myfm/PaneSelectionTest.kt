@@ -97,4 +97,98 @@ class PaneSelectionTest {
         assertEquals(0,selection.size)
         assertNull(selection.available(owner))
     }
+
+    @Test fun toolbarAdmissionChecksEachAdditionOnceAndNeverMaterializesClips() {
+        val owner=Pane("/source")
+        var eligibilityChecks=0
+        var converted=0
+        val n=20_000
+        val selection=PaneSelection<Pane,FileSelectionKey,Item> { pane,item ->
+            assertSame(owner,pane)
+            eligibilityChecks++
+            item.copyable
+        }
+        selection.bind(owner)
+        assertFalse(selection.canMapAvailable(owner))
+        val entries=List(n) { file("item-$it") }
+        for ((i,item) in entries.withIndex()) {
+            assertEquals(true,selection.toggle(owner,item.key,item))
+            assertTrue(selection.canMapAvailable(owner))
+            assertTrue(selection.canMapAvailable(owner))
+            assertEquals(i+1,eligibilityChecks)
+            assertEquals(0,converted)
+        }
+        val actual=selection.mapAvailable(owner) { converted++; it.name }
+        assertEquals(n,actual?.size)
+        assertEquals(n,converted)
+        assertEquals(n,eligibilityChecks) // the explicit converter validates/materializes, not the cached predicate
+        for ((i,item) in entries.withIndex()) {
+            assertEquals(false,selection.toggle(owner,item.key,item))
+            assertEquals(i<n-1,selection.canMapAvailable(owner))
+        }
+        assertEquals(n,eligibilityChecks)
+        assertEquals(0,selection.size)
+    }
+
+    @Test fun eligibilityTracksHiddenRestorationMixedRowsAndExactOwners() {
+        val owner=Pane("linked")
+        val other=Pane("linked") // equal route, different owner
+        var checks=0
+        var converted=0
+        val selection=PaneSelection<Pane,FileSelectionKey,Item> { _,item -> checks++; item.copyable }
+        val visible=remote("host-one","visible")
+        val hidden=remote("host-one",".hidden")
+        val incompatible=remote("host-two","visible").copy(copyable=false)
+        selection.bind(owner)
+        selection.toggle(owner,visible.key,visible)
+        selection.toggle(owner,hidden.key,hidden)
+        assertTrue(selection.canMapAvailable(owner))
+        assertFalse(selection.canMapAvailable(other))
+        selection.toggle(owner,incompatible.key,incompatible)
+        assertFalse(selection.canMapAvailable(owner))
+        assertNull(selection.mapAvailable(owner) { converted++; it.name })
+        assertEquals(0,converted)
+        selection.toggle(owner,incompatible.key,incompatible)
+        assertTrue(selection.canMapAvailable(owner))
+        assertFalse(selection.reconcile(owner,snapshot(visible)) { it.name.startsWith('.') })
+        assertTrue(selection.contains(owner,hidden.key))
+        assertFalse(selection.canMapAvailable(owner))
+        assertNull(selection.mapAvailable(owner) { converted++; it.name })
+        assertEquals(0,converted)
+        assertFalse(selection.reconcile(owner,snapshot(visible)) { it.name.startsWith('.') }) // still hidden
+        assertFalse(selection.canMapAvailable(owner))
+        assertFalse(selection.reconcile(owner,snapshot(visible,hidden.copy(copyable=false))) { false })
+        assertFalse(selection.canMapAvailable(owner))
+        assertFalse(selection.reconcile(owner,snapshot(visible,hidden)) { false })
+        assertTrue(selection.canMapAvailable(owner))
+        // Even a cache-admitted set must fail closed when the action-time mapping rejects a value.
+        assertNull(selection.mapAvailable(owner) { converted++; if (it.key==hidden.key) null else it.name })
+        assertEquals(2,converted)
+        assertTrue(selection.canMapAvailable(owner))
+        assertEquals(listOf(visible.name,hidden.name),selection.mapAvailable(owner) { it.name })
+        val before=checks
+        assertNull(selection.toggle(other,visible.key,visible))
+        assertFalse(selection.reconcile(other,snapshot(incompatible)) { false })
+        selection.clear(other)
+        assertEquals(before,checks)
+        assertTrue(selection.canMapAvailable(owner))
+        // Removing a blocked unavailable item restores the surviving eligible set.
+        selection.reconcile(owner,snapshot(visible)) { it.name.startsWith('.') }
+        assertFalse(selection.canMapAvailable(owner))
+        assertEquals(false,selection.toggle(owner,hidden.key,hidden))
+        assertTrue(selection.canMapAvailable(owner))
+        selection.toggle(owner,incompatible.key,incompatible)
+        assertFalse(selection.canMapAvailable(owner))
+        selection.clear(owner)
+        assertFalse(selection.canMapAvailable(owner))
+        selection.toggle(owner,visible.key,visible)
+        assertTrue(selection.canMapAvailable(owner))
+        selection.toggle(owner,incompatible.key,incompatible)
+        selection.bind(other)
+        assertFalse(selection.canMapAvailable(other))
+        selection.toggle(other,visible.key,visible)
+        assertTrue(selection.canMapAvailable(other))
+        selection.close()
+        assertFalse(selection.canMapAvailable(other))
+    }
 }
