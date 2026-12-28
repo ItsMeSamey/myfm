@@ -61,6 +61,7 @@ struct Node {
     bool trashable=false, trashed=false;
     qint64 trashedAt=0;
     QString thumbnailVersion;
+    QString mime;
     bool trash() const { return path.count('/')==2 && id.endsWith(".trash"); }
     bool remote() const {return inside(path);}
 };
@@ -72,7 +73,7 @@ static Node parse(const QJsonObject &obj, const QString &parent) {
             write&&obj["delete"].toBool(true),obj["trash"].toBool(true),obj["trashed"].toBool(),
             obj["trashedAt"].toInteger()/1000,
             !dir&&!obj["trashed"].toBool()&&thumbnailVersion(obj["thumbnailVersion"].toString())
-                ?obj["thumbnailVersion"].toString():QString()};
+                ?obj["thumbnailVersion"].toString():QString(),obj["mime"].toString()};
 }
 static Node local(const QString &path) {
     struct stat s{};
@@ -165,9 +166,17 @@ Listing list(const QString &path, const Folder &hint) {
                 if (entry.trashable && !entry.trashed) out.trashable.insert(entry.path);
             }
             if (entry.dir && !entry.trashed) out.folders.insert(entry.path,Folder{entry.id,entry.writable});
+            // The existing variable icon arena carries a remote MIME hint.
+            // No fixed per-row cost, no arbitrary path or command. Generic,
+            // oversized, or malformed MIME strings do not aid classification.
+            QByteArray hint;
+            if(!entry.dir&&entry.mime!="application/octet-stream"&&entry.mime.size()<=255&&
+               entry.mime.count('/')==1&&!entry.mime.startsWith('/')&&!entry.mime.endsWith('/')&&
+               std::all_of(entry.mime.cbegin(),entry.mime.cend(),[](QChar c){return c.unicode()>32&&c.unicode()<127;}))
+                hint=entry.mime.toLatin1();
             data<<quint64(qMax<qint64>(entry.size,0))<<entry.trashedAt<<quint32(names.size())<<quint32(raw.size())
-                <<quint32(entry.dir)<<quint32(0);
-            names+=raw;
+                <<quint32(quint32(entry.dir)|(quint32(hint.size())<<8))<<quint32(0);
+            names+=raw;names+=hint;
         }
         out.packet+=names;
     } catch (const QString &e) {out.error=e;}

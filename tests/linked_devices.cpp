@@ -140,6 +140,37 @@ int main() {
     assert(capabilities.error.isEmpty() && capabilities.names.size()==4);
     assert(capabilities.thumbnailVersions.size()==1 && capabilities.thumbnailVersions.value(docs+"/image.png")==v);
     assert(!capabilities.thumbnailVersions.contains(docs+"/legacy.png"));
+    // Variable MIME hints use the same little-endian packed row/name arena
+    // consumed by Rust; fixed 32-byte records and low flags stay unchanged.
+    auto packetHints=[](const QByteArray&packet){
+        QHash<QByteArray,QByteArray> hints;
+        const auto*raw=reinterpret_cast<const uchar*>(packet.constData());
+        const auto rows=qFromLittleEndian<quint32>(raw);
+        const auto arena=4+qsizetype(rows)*32;assert(arena<=packet.size());
+        for(quint32 i=0;i<rows;++i){
+            const auto*r=raw+4+32*i;const auto offset=qFromLittleEndian<quint32>(r+16),
+                len=qFromLittleEndian<quint32>(r+20),flags=qFromLittleEndian<quint32>(r+24);
+            assert(arena+offset+len+(flags>>8)<=packet.size());
+            hints.insert(packet.mid(arena+offset,len),packet.mid(arena+offset+len,flags>>8));
+            assert(!(flags&1)||!(flags>>8));
+        }
+        return hints;
+    };
+    const auto hints=packetHints(capabilities.packet);
+    assert(hints.value("legacy.png")=="image/png" && hints.value("wrong.png")=="image/png" &&
+           hints.value("image.png")=="image/png" && hints.contains("directory") && hints.value("directory").isEmpty());
+    request=[&](QJsonObject q)->QByteArray{
+        assert(q["op"]=="list" && q["id"]==validPeer+".folder");
+        QJsonArray rows;for(const auto&pair:QList<QPair<QString,QString>>{
+            {"extensionless","application/pdf"},{"slides.pptx","application/zip"},{"unknown","application/octet-stream"},
+            {"malformed","/etc/passwd"},{"oversized","text/"+QString(256,'x')}})
+            rows.append(QJsonObject{{"name",pair.first},{"id",validPeer+"."+pair.first},{"mime",pair.second},{"writable",false},{"size",123}});
+        return QJsonDocument(rows).toJson();
+    };
+    const auto names=packetHints(list(docs,{validPeer+".folder",false}).packet);
+    assert(names.size()==5 && names.value("extensionless")=="application/pdf" && names.value("slides.pptx")=="application/zip");
+    for(const auto&name:QList<QByteArray>{"unknown","malformed","oversized"})assert(names.contains(name)&&names.value(name).isEmpty());
+
     QByteArray png=QByteArray::fromHex("89504e470d0a1a0a0000000d4948445200000080000000480802000000");
     png.append(QByteArray(10,'x')); // transport checks dimensions only; decoder validates image content
     int thumbCalls=0;bool oversized=false;
