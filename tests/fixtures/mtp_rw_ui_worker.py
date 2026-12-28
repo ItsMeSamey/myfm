@@ -400,7 +400,15 @@ try:
                 if nav_fail and endpoint=="mtp:/99/1":
                     audit(**event,result="transport-lost");time.sleep(.35);sys.exit(0)
                 if nav_mode:time.sleep(.45)
-                assert not flags&1 and token is not None, event
+                if os.environ.get("MYFM_MTP_PREVIEW_MODE")=="stale":
+                    (fixture/"preview-get-started").touch(exist_ok=False)
+                    for _ in range(500):
+                        if (fixture/"preview-get-release").exists():break
+                        time.sleep(.01)
+                    else:sys.exit(98)
+                if token is None:
+                    audit(**event,object=obj,result="unpinned-preview-rejected");frame(request,1,b"Missing exact object ticket");continue
+                assert not flags&1, event
                 dest=local(path);stage=local(req["stage"])
                 assert stage.parent.parent==dest.parent and stage.name=="payload.part" and stage.parent.name.startswith(".myfm-mtp-")
                 st_root=stage.parent.stat();parent_stat=dest.parent.stat()
@@ -421,7 +429,7 @@ try:
                 os.link(stage,dest);stage.unlink()
                 if req.get("progress"):frame(request,3,struct.pack("<QQ",len(data),len(data)))
                 st=dest.lstat();sec,ns=divmod(st.st_ctime_ns,10**9)
-                inode=st.st_ino+1 if bad_receipt and obj==42 else st.st_ino
+                inode=st.st_ino+1 if (bad_receipt and obj==42) or os.environ.get("MYFM_MTP_PREVIEW_MODE")=="bad" else st.st_ino
                 identity=f"{st.st_dev}:{inode}:{sec}:{ns}:{st.st_size}:{st.st_mode}"
                 audit(**event,object=obj,result="ok",bad_receipt=bad_receipt and obj==42)
                 get_count+=1;clipboard_barrier()
