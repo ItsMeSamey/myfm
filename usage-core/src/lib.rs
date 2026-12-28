@@ -782,7 +782,11 @@ impl Arena {
         self.edit_directory(id, |d| {
             d.generation = d.generation.wrapping_add(1).max(1);
             d.inflight = false;
-            d.queued = false;
+            // The frontier owns an exact live node token, not the old
+            // listing generation. If already queued, that token remains
+            // the single pending claim for the new generation. Only claim
+            // may clear it; otherwise repeated invalidation duplicates the
+            // same directory and grows scheduler memory without bound.
             d.work = None;
         });
         self.set_state(id, Listing::Unknown, 0);
@@ -4135,6 +4139,59 @@ mod tests {
             assert_eq!(a.live(token),Some(first));
             assert_eq!(a.name(first),b"first");
         }
+    }
+    #[test]
+    fn repeated_recursive_invalidation_keeps_one_frontier_owner_per_live_directory() {
+        let mut e=Engine::new(MAX_CACHE,1);
+        let root=e.arena.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();e.arena.root=Some(root);
+        for i in 0..32u64{
+            let child=e.arena.allocate(root,format!("dir{i:03}").as_bytes(),fake_meta(1,i+2,true,false,1)).unwrap();
+            e.arena.add_child(root,child,false);
+        }
+        let root_token=e.arena.token(root);
+        e.subs.insert(1,Subscription{epoch:1,request:1,resolving:false,path:"/owned-synthetic".into(),
+            root:Some(root_token),expected:None,cross:true,summary_only:true,force_pending:false,
+            mode:Mode::Active,revision:0,status:"scanning",reset:false});
+        e.seed(root,true);
+        assert_eq!(e.frontier.len(),33);
+        let initial:HashSet<_>=e.frontier.iter().copied().collect();
+        assert_eq!(initial.len(),33);
+        for _ in 0..64{e.force(root,true,true);}
+        assert_eq!(e.frontier.len(),33,"duplicate pending claims after recursive invalidation");
+        assert_eq!(e.frontier.iter().copied().collect::<HashSet<_>>(),initial);
+        let (tx,rx)=mpsc::sync_channel(1);
+        e.claim(&tx);
+        let Job::Scan{token,generation,..}=rx.try_recv().unwrap()else{panic!("expected original scan");};
+        assert_eq!(token,root_token);assert_eq!(e.frontier.len(),32);
+        e.force(root,true,true);
+        let current_generation=e.arena.directory(root).generation;
+        assert_ne!(generation,current_generation);
+        assert_eq!(e.frontier.len(),33);
+        assert_eq!(e.frontier.iter().filter(|&&t|t==root_token).count(),1);
+        // Return an actual old-generation message after reset. Its invented
+        // child must not be merged into the new root, and the queued latest
+        // claim must remain owned until worker admission.
+        let stale=ListingChunk{names:b"stale".to_vec(),entries:vec![Entry{offset:0,len:5,
+            meta:fake_meta(1,10_000,false,false,7)}],errors:0,cursor:None,finished:true,
+            fatal:None,directory_meta:None,opened_membership:None};
+        e.inflight-=1;e.merge(root_token,generation,stale);
+        assert!(e.arena.find(root,b"stale").is_none());
+        assert!(e.arena.directory(root).queued);assert_eq!(e.arena.directory(root).generation,current_generation);
+        let mut claimed=HashSet::new();
+        for _ in 0..33{
+            e.claim(&tx);
+            let Job::Scan{token,generation,..}=rx.try_recv().unwrap()else{panic!("expected current scan");};
+            assert!(claimed.insert(token),"same directory claimed twice");
+            let id=e.arena.live(token).unwrap();assert!(!e.arena.directory(id).queued);
+            if token==root_token{
+                assert_eq!(generation,current_generation);
+                assert!(e.frontier.is_empty());
+                break;
+            }
+            e.inflight-=1;e.merge(token,generation,ListingChunk{names:vec![],entries:vec![],
+                errors:0,cursor:None,finished:true,fatal:None,directory_meta:None,opened_membership:None});
+        }
+        assert_eq!(claimed,initial);
     }
     #[test]
     fn pressure_cached_ensure_reclaims_cold_sibling_and_replaces_exact_directory() {
