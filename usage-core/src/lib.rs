@@ -108,6 +108,45 @@ impl Totals {
         f!(allocated, apparent, items, errors, pending, links);
     }
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum HardlinkAllocation{Seen,Depth}
+struct HardlinkFrame{id:Id,next:usize}
+struct HardlinkScratch{
+    seen:HashSet<Key>,
+    frames:Vec<HardlinkFrame>,
+    sealed:bool,
+    #[cfg(test)] fail:Option<HardlinkAllocation>,
+}
+impl HardlinkScratch{
+    fn new()->Self{Self{seen:HashSet::new(),frames:Vec::new(),sealed:false,#[cfg(test)]fail:None}}
+    fn growth(&self,_kind:HardlinkAllocation)->io::Result<usize>{
+        if self.sealed{return Err(io::Error::other("Usage hardlink projection changed after preflight"))}
+        #[cfg(test)] if self.fail==Some(_kind){return Ok(usize::MAX)}
+        Ok(1)
+    }
+    fn insert(&mut self,key:Key)->io::Result<bool>{
+        if self.seen.len()==self.seen.capacity(){
+            if self.seen.contains(&key){return Ok(false)}
+            let extra=self.growth(HardlinkAllocation::Seen)?;
+            self.seen.try_reserve(extra).map_err(|_|io::Error::other("Usage hardlink identity allocation failed; scanner retired"))?;
+        }
+        Ok(self.seen.insert(key))
+    }
+    fn push(&mut self,id:Id,next:usize)->io::Result<()>{
+        if self.frames.len()==self.frames.capacity(){
+            let extra=self.growth(HardlinkAllocation::Depth)?;
+            self.frames.try_reserve(extra).or_else(|_|self.frames.try_reserve_exact(extra))
+                .map_err(|_|io::Error::other("Usage hardlink depth allocation failed; scanner retired"))?;
+        }
+        self.frames.push(HardlinkFrame{id,next});
+        Ok(())
+    }
+    fn seal(&mut self){
+        // Both containers retain proved sufficient capacity. The exact
+        // immutable same-view traversal can now run with no growth.
+        self.seen.clear();self.frames.clear();self.sealed=true;
+    }
+}
 // Membership changes can leave a directory's blocks/length unchanged.
 // Keep exact seconds and subsecond values, including ctime so restoring the
 // mtime does not fool a future explicit subscription.
@@ -349,6 +388,8 @@ struct Arena {
     batch: Option<Id>,
     retirement_failed: bool,
     #[cfg(test)]
+    hardlink_fail_allocation:Option<HardlinkAllocation>,
+    #[cfg(test)]
     retirement_fail_index: Option<RetirementIndex>,
 }
 impl Arena {
@@ -373,6 +414,8 @@ impl Arena {
             changed: Vec::new(),
             batch: None,
             retirement_failed: false,
+            #[cfg(test)]
+            hardlink_fail_allocation:None,
             #[cfg(test)]
             retirement_fail_index: None,
         }
@@ -1036,34 +1079,60 @@ impl Arena {
         );
         Ok((new, old_token))
     }
-    fn hardlinks(&self, id: Id, cross: bool, seen: &mut HashSet<Key>, totals: &mut Totals) {
-        // Only visit branches containing hardlinks. Normal files have no
-        // identity allocation and are already counted by subtree totals.
-        let mut stack = vec![id];
-        while let Some(i) = stack.pop() {
-            let n = self.node(i);
-            if n.link() {
-                if seen.insert(self.key(i)) {
-                    totals.allocated = totals.allocated.saturating_add(n.allocated.get());
-                    totals.apparent = totals.apparent.saturating_add(n.apparent.get());
+    fn hardlink_scratch(&self)->HardlinkScratch{
+        let scratch=HardlinkScratch::new();
+        #[cfg(test)] let scratch=HardlinkScratch{fail:self.hardlink_fail_allocation,..scratch};
+        scratch
+    }
+    fn hardlinks(&self, root: Id, cross: bool, scratch: &mut HardlinkScratch, totals: &mut Totals)->io::Result<()> {
+        // Visit only branches containing hardlinks in the same reverse
+        // child order as the original LIFO traversal. Scratch frames are
+        // proportional to depth, not the number of aliases in a directory.
+        scratch.frames.clear();
+        let mut id=root;
+        loop {
+            let n=self.nodes.get(id as usize).filter(|n|n.live()).ok_or_else(||io::Error::other("Invalid usage hardlink node"))?;
+            if n.link(){
+                if scratch.insert(self.key(id))?{
+                    totals.allocated=totals.allocated.saturating_add(n.allocated.get());
+                    totals.apparent=totals.apparent.saturating_add(n.apparent.get());
                 }
-                continue;
+            }else if n.dir(){
+                let count=self.directory(id).children.len();
+                if count!=0{scratch.push(id,count)?;}
             }
-            if !n.dir() {
-                continue;
-            }
-            let d = self.directory(i);
-            for &c in &d.children {
-                if !cross && self.key(c).dev != d.key.dev {
-                    continue;
+            loop {
+                let Some(frame)=scratch.frames.last_mut()else{return Ok(())};
+                if frame.next==0{scratch.frames.pop();continue;}
+                frame.next-=1;
+                let d=self.directory(frame.id);
+                let child=*d.children.get(frame.next).ok_or_else(||io::Error::other("Invalid usage hardlink membership"))?;
+                if !self.nodes.get(child as usize).is_some_and(|n|n.live()&&n.parent==frame.id&&child!=root){
+                    return Err(io::Error::other("Invalid usage hardlink backlink"))
                 }
-                let a = self.totals(c);
-                if (if cross { a.1 } else { a.0 }).links != 0 {
-                    stack.push(c);
-                }
+                if !cross&&self.key(child).dev!=d.key.dev{continue;}
+                let pair=self.totals(child);
+                if (if cross{pair.1}else{pair.0}).links!=0{id=child;break;}
             }
         }
     }
+    fn hardlink_row_preflight(&self,root:Id,cross:bool)->io::Result<HardlinkScratch>{
+        let mut scratch=self.hardlink_scratch();
+        let d=self.directory(root);
+        for &child in &d.children{
+            if !self.nodes.get(child as usize).is_some_and(|n|n.live()&&n.parent==root&&child!=root){
+                return Err(io::Error::other("Invalid usage hardlink row backlink"))
+            }
+            if !cross&&self.key(child).dev!=d.key.dev{continue;}
+            let pair=self.totals(child);
+            let mut total=if cross{pair.1}else{pair.0};
+            if total.links!=0{self.hardlinks(child,cross,&mut scratch,&mut total)?;}
+        }
+        scratch.seal();
+        Ok(scratch)
+    }
+
+
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2514,22 +2583,32 @@ impl Engine {
             let epoch = s.epoch;
             let cross = s.cross;
             let reset = s.reset;
+            // The sole scheduler owns this immutable arena snapshot
+            // for the duration of publish(), including sink backpressure.
+            // Preflight exact hardlink scratch before any begin/remove/row
+            // for this view. Summary has no second pass: compute once.
+            let summary=if s.summary_only{
+                let totals=if let Some(&total)=summary_totals.get(&(root,cross)){total}else{
+                    let pair=self.arena.totals(root);
+                    let mut total=if cross{pair.1}else{pair.0};
+                    total.replace(self.arena.node(root).own(),Totals::default());
+                    if total.links!=0{
+                        self.arena.hardlinks(root,cross,&mut self.arena.hardlink_scratch(),&mut total)?;
+                    }
+                    summary_totals.insert((root,cross),total);total
+                };
+                Some(totals)
+            }else{None};
+            let mut hardlink_scratch=if summary.is_none()&&(if cross{self.arena.directory(root).all()}else{self.arena.directory(root).same}).links!=0{
+                Some(self.arena.hardlink_row_preflight(root,cross)?)
+            }else{None};
+            if self.arena.directory(root).rev!=rev{
+                return Err(io::Error::other("Usage hardlink snapshot changed before publication"))
+            }
             if reset {
                 out.begin(view, epoch, s.request, &s.path, Some((self.arena.key(root),self.arena.token(root))))?;
             }
-            if s.summary_only {
-                // Exclude the selected folder entry itself, exactly as the
-                // sum of the ordinary UsageRows children. Reuse this scalar
-                // projection across duplicate dialogs during one publish.
-                let totals = *summary_totals.entry((root,cross)).or_insert_with(|| {
-                    let pair = self.arena.totals(root);
-                    let mut total = if cross { pair.1 } else { pair.0 };
-                    total.replace(self.arena.node(root).own(),Totals::default());
-                    if total.links != 0 {
-                        self.arena.hardlinks(root,cross,&mut HashSet::new(),&mut total);
-                    }
-                    total
-                });
+            if let Some(totals)=summary {
                 let status = if totals.pending != 0 { "scanning" }
                     else if totals.errors != 0 { "error" } else { "complete" };
                 let message = self.fatal.get(&self.arena.token(root)).map(String::as_str)
@@ -2569,7 +2648,6 @@ impl Engine {
             } else {
                 changed
             };
-            let mut seen = HashSet::new();
             let mut batch = 0usize;
             for &child in children {
                 let n = self.arena.node(child);
@@ -2584,7 +2662,8 @@ impl Engine {
                 };
                 let has_links = total.links != 0;
                 if has_links {
-                    self.arena.hardlinks(child, cross, &mut seen, &mut total);
+                    let scratch=hardlink_scratch.as_mut().ok_or_else(||io::Error::other("Usage hardlink preflight missing"))?;
+                    self.arena.hardlinks(child,cross,scratch,&mut total)?;
                 }
                 if !reset && totals.links != 0 && !has_links && changed.binary_search(&child).is_err() {
                     continue;
@@ -4072,6 +4151,119 @@ mod tests {
             membership: Membership::default(),
         }
     }
+    // Keep the superseded exact traversal only as a comparison oracle.
+    fn old_hardlink_walk(a:&Arena,id:Id,cross:bool,seen:&mut HashSet<Key>,totals:&mut Totals)->usize{
+        let mut stack=vec![id];let mut peak=stack.capacity();
+        while let Some(i)=stack.pop(){
+            let n=a.node(i);
+            if n.link(){
+                if seen.insert(a.key(i)){
+                    totals.allocated=totals.allocated.saturating_add(n.allocated.get());
+                    totals.apparent=totals.apparent.saturating_add(n.apparent.get());
+                }
+                continue;
+            }
+            if !n.dir(){continue;}
+            let d=a.directory(i);
+            for &c in &d.children{
+                if !cross&&a.key(c).dev!=d.key.dev{continue;}
+                let pair=a.totals(c);
+                if (if cross{pair.1}else{pair.0}).links!=0{stack.push(c);}
+            }
+            peak=peak.max(stack.capacity());
+        }
+        peak
+    }
+    #[test]
+    fn hardlink_wide_aliases_exact_reverse_order_mounts_and_sealed_scratch(){
+        let mut a=Arena::new(Budget::fixed(MAX_CACHE));
+        let root=a.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();a.root=Some(root);
+        let alpha=a.allocate(root,b"alpha",fake_meta(1,2,true,false,1)).unwrap();a.add_child(root,alpha,false);
+        let beta=a.allocate(root,b"beta",fake_meta(1,3,true,false,1)).unwrap();a.add_child(root,beta,false);
+        let mount=a.allocate(root,b"mount",fake_meta(2,4,true,false,1)).unwrap();a.add_child(root,mount,false);
+        let nested=a.allocate(mount,b"nested",fake_meta(1,5,true,false,1)).unwrap();a.add_child(mount,nested,false);
+        const ALIASES:usize=8192;const UNIQUE:usize=4096;
+        for i in 0..ALIASES{
+            // Differing observed sizes for the same synthetic inode
+            // intentionally verify old reverse-child attribution exactly.
+            let id=a.allocate(alpha,format!("alias{i:05}").as_bytes(),fake_meta(1,777,false,true,i as u64+2)).unwrap();
+            a.add_child(alpha,id,false);
+        }
+        for i in 0..UNIQUE{
+            let id=a.allocate(beta,format!("unique{i:05}").as_bytes(),fake_meta(1,i as u64+10_000,false,true,7)).unwrap();
+            a.add_child(beta,id,false);
+        }
+        for (parent,name,dev,ino,bytes) in [(beta,b"duplicate".as_slice(),1,777,99),(mount,b"other".as_slice(),2,777,21),(nested,b"nested".as_slice(),1,777,31)]{
+            let id=a.allocate(parent,name,fake_meta(dev,ino,false,true,bytes)).unwrap();a.add_child(parent,id,false);
+        }
+        let mut one=a.hardlink_scratch();let mut total=a.totals(alpha).1;
+        a.hardlinks(alpha,true,&mut one,&mut total).unwrap();
+        assert_eq!(one.seen.len(),1);assert!(one.seen.capacity()<=3);assert!(one.frames.capacity()<=4);
+        assert_eq!(total.allocated,ALIASES as u64+2); // folder entry + final alias
+        for cross in [false,true]{
+            let old_start=Instant::now();let mut seen=HashSet::new();let mut old=Vec::new();let mut old_depth=0;
+            for &id in &a.directory(root).children{
+                if !cross&&a.key(id).dev!=a.directory(root).key.dev{continue;}
+                let pair=a.totals(id);let mut total=if cross{pair.1}else{pair.0};
+                old_depth=old_depth.max(old_hardlink_walk(&a,id,cross,&mut seen,&mut total));old.push((id,total));
+            }
+            let old_time=old_start.elapsed();
+            let start=Instant::now();let mut scratch=a.hardlink_row_preflight(root,cross).unwrap();
+            let capacities=(scratch.seen.capacity(),scratch.frames.capacity());
+            assert!(scratch.sealed&&scratch.seen.is_empty());assert!(capacities.1<=4);
+            let mut actual=Vec::new();
+            for &id in &a.directory(root).children{
+                if !cross&&a.key(id).dev!=a.directory(root).key.dev{continue;}
+                let pair=a.totals(id);let mut total=if cross{pair.1}else{pair.0};
+                if total.links!=0{a.hardlinks(id,cross,&mut scratch,&mut total).unwrap();}
+                actual.push((id,total));
+            }
+            let new_time=start.elapsed();
+            assert_eq!(actual,old);assert_eq!(scratch.seen,seen);
+            assert_eq!((scratch.seen.capacity(),scratch.frames.capacity()),capacities);
+            assert_eq!(seen.len(),UNIQUE+1+usize::from(cross));assert!(old_depth>=ALIASES);
+            eprintln!("hardlink scratch cross={cross} aliases={ALIASES} unique={} old_stack_slots={old_depth} fixed_depth_slots={} seen_capacity={} old_us={} two_pass_us={}",
+                seen.len(),capacities.1,capacities.0,old_time.as_micros(),new_time.as_micros());
+        }
+    }
+    #[test]
+    fn hardlink_preflight_failure_never_begins_or_emits_partial_view(){
+        fn fixture(summary:bool,links:bool,reset:bool,kind:HardlinkAllocation)->Engine{
+            let mut e=Engine::new(MAX_CACHE,1);
+            let root=e.arena.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();e.arena.root=Some(root);
+            let folder=e.arena.allocate(root,b"folder",fake_meta(1,2,true,false,1)).unwrap();e.arena.add_child(root,folder,false);
+            let leaf=e.arena.allocate(folder,b"leaf",fake_meta(1,3,false,links,22)).unwrap();e.arena.add_child(folder,leaf,false);
+            e.arena.set_state(folder,Listing::Done,0);e.arena.set_state(root,Listing::Done,0);
+            let token=e.arena.token(root);
+            e.subs.insert(1,Subscription{epoch:1,request:1,resolving:false,path:"/owned-synthetic".into(),
+                root:Some(token),expected:None,cross:true,summary_only:summary,force_pending:false,
+                mode:Mode::Active,revision:0,status:"scanning",reset});
+            if !reset{e.removals.push((token,12345));}
+            e.arena.hardlink_fail_allocation=Some(kind);e
+        }
+        for kind in [HardlinkAllocation::Seen,HardlinkAllocation::Depth]{
+            for summary in [false,true]{
+                for reset in [false,true]{
+                    let mut e=fixture(summary,true,reset,kind);let mut out=Vec::new();
+                    assert!(e.publish(&mut out).unwrap_err().to_string().contains("allocation failed"));
+                    assert!(out.is_empty());assert_eq!(e.subs[&1].revision,0);
+                }
+            }
+            let mut e=fixture(false,true,true,kind);let(events,event_rx)=mpsc::sync_channel(32);
+            let mut native=NativeSink{events,wake:Arc::new(create_wake().unwrap()),rows:None};
+            assert!(e.publish(&mut native).is_err());assert!(native.rows.is_none());drop(native);
+            assert!(matches!(event_rx.try_recv(),Err(mpsc::TryRecvError::Disconnected)));
+            // Ordinary no-hardlink view still publishes normally despite
+            // both hardlink-only allocation boundary injections.
+            let mut ordinary=fixture(false,false,true,kind);let mut out=Vec::new();
+            ordinary.publish(&mut out).unwrap();
+            let events=expand_events(&out);assert!(events.iter().any(|x|x["type"]=="row"));
+            assert!(events.iter().any(|x|x["type"]=="state"&&x["status"]=="complete"));
+        }
+        let mut summary=fixture(true,true,true,HardlinkAllocation::Seen);summary.arena.hardlink_fail_allocation=None;
+        let mut out=Vec::new();summary.publish(&mut out).unwrap();
+        let events=expand_events(&out);assert!(events.iter().any(|x|x["type"]=="summary"&&x["allocated"]=="23"&&x["status"]=="complete"));
+    }
     #[test]
     fn compact_node_sizes_are_exact_and_unpadded() {
         assert_eq!(std::mem::size_of::<SizeParts>(), 8);
@@ -4123,7 +4315,7 @@ mod tests {
         assert_eq!(a.keys.len(), 1); // only the cross-device leaf
         assert_eq!(a.wide_inodes.len(), 1); // one same-device wide inode
         let mut totals = a.totals(folder).1;
-        a.hardlinks(folder, true, &mut HashSet::new(), &mut totals);
+        a.hardlinks(folder,true,&mut a.hardlink_scratch(),&mut totals).unwrap();
         assert_eq!(totals.allocated, 36); // own 1 + wide 12 + other 13 + one hardlink 10
         a.reset_listing(folder);
         assert!(a.directory(folder).work.is_none());
