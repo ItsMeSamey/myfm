@@ -1391,6 +1391,8 @@ struct Engine {
     removals: Vec<(u64, u64)>,
     dirty: bool,
     fatal: HashMap<u64, String>,
+    #[cfg(test)]
+    traversal_fail_depth:Option<usize>,
 }
 impl Engine {
     #[cfg(test)]
@@ -1408,6 +1410,8 @@ impl Engine {
             removals: Vec::new(),
             dirty: false,
             fatal: HashMap::new(),
+            #[cfg(test)]
+            traversal_fail_depth:None,
         }
     }
     fn root(&self, s: &Subscription) -> Option<Id> {
@@ -1445,20 +1449,54 @@ impl Engine {
         self.arena.directory_mut(id).queued = true;
         self.frontier.push_back(self.arena.token(id));
     }
-    fn seed(&mut self, root: Id, cross: bool) {
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            let d = self.arena.directory(id);
-            if (if cross { d.all() } else { d.same }).pending == 0 {
-                continue;
+    // Reverse child order matches the old LIFO traversal without
+    // materializing every sibling in a temporary stack. A frame retains
+    // just one ancestor and its next child cursor, independent of width.
+    // Callbacks may reset listing metadata but cannot change child membership.
+    fn walk_cached_dirs(&mut self, root: Id, cross: bool, inherited: bool,
+        mut visit: impl FnMut(&mut Self,Id,bool)->io::Result<Option<bool>>) -> io::Result<usize> {
+        struct Frame { id: Id, next: usize, covered: bool }
+        let mut frames=Vec::<Frame>::new();
+        let mut current=(root,inherited);
+        loop {
+            let (id,covered)=current;
+            if !self.arena.nodes.get(id as usize).is_some_and(|n|n.live()&&n.dir()){
+                return Err(io::Error::other("Invalid usage traversal directory; scanner retired"))
             }
-            for &c in &d.children {
-                if self.arena.node(c).dir() && (cross || self.arena.key(c).dev == d.key.dev) {
-                    stack.push(c);
+            if let Some(covered)=visit(self,id,covered)? {
+                let count=self.arena.directory(id).children.len();
+                if count!=0 {
+                    let additional=1;
+                    #[cfg(test)]
+                    let additional=if self.traversal_fail_depth==Some(frames.len()){usize::MAX}else{additional};
+                    frames.try_reserve(additional).map_err(|_|io::Error::other("Usage traversal scratch allocation failed; scanner retired"))?;
+                    frames.push(Frame{id,next:count,covered});
                 }
             }
-            self.queue(id);
+            loop {
+                let Some(frame)=frames.last_mut() else{return Ok(frames.capacity())};
+                if frame.next==0 {frames.pop();continue;}
+                frame.next-=1;
+                let d=self.arena.directory(frame.id);
+                let child=*d.children.get(frame.next).ok_or_else(||io::Error::other("Usage traversal membership changed; scanner retired"))?;
+                let node=self.arena.nodes.get(child as usize).filter(|n|n.live()&&n.parent==frame.id&&child!=root)
+                    .ok_or_else(||io::Error::other("Invalid usage traversal backlink; scanner retired"))?;
+                if !node.dir(){continue;}
+                let same=self.arena.key(child).dev==d.key.dev;
+                if cross||same {
+                    current=(child,frame.covered&&same);
+                    break;
+                }
+            }
         }
+    }
+    fn seed(&mut self, root: Id, cross: bool) -> io::Result<()> {
+        self.walk_cached_dirs(root,cross,false,|engine,id,_|{
+            let d=engine.arena.directory(id);
+            if (if cross {d.all()} else {d.same}).pending==0{return Ok(None)}
+            engine.queue(id);
+            Ok(Some(false))
+        }).map(|_|())
     }
     fn reclaim(&mut self, protect: Id) -> io::Result<()> {
         self.arena.check_retirement()?;
@@ -1646,28 +1684,22 @@ impl Engine {
             Ok(parent)
         }
     }
-    fn force(&mut self, root: Id, cross: bool, cancel_inflight: bool) {
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            let d = self.arena.directory(id);
-            for &c in &d.children {
-                if self.arena.node(c).dir() && (cross || self.arena.key(c).dev == d.key.dev) {
-                    stack.push(c);
-                }
+    fn force(&mut self, root: Id, cross: bool, cancel_inflight: bool) -> io::Result<()> {
+        self.walk_cached_dirs(root,cross,false,|engine,id,_|{
+            if cancel_inflight||matches!(engine.arena.directory(id).state,Listing::Done|Listing::Error){
+                engine.arena.reset_listing(id);
+                engine.work.remove(&engine.arena.token(id));
+                engine.queue(id);
             }
-            if cancel_inflight || matches!(d.state, Listing::Done | Listing::Error) {
-                self.arena.reset_listing(id);
-                self.work.remove(&self.arena.token(id));
-                self.queue(id);
-            }
-        }
+            Ok(Some(false))
+        }).map(|_|())
     }
     // A forced Properties summary needs a fresh view of uncovered cache,
     // but must not repeat completed work within another current traversal.
     // Collect only the bounded set of overlapping scan roots. Propagate
     // partition-only coverage over same-device edges, rather than testing
     // every cached node against every subscription or a device ID alone.
-    fn force_summary(&mut self, view: u64, root: Id, cross: bool) {
+    fn force_summary(&mut self, view: u64, root: Id, cross: bool) -> io::Result<()> {
         let mut inherited = false;
         let mut protected = HashMap::<Id, bool>::new();
         for (&other, sub) in &self.subs {
@@ -1683,7 +1715,7 @@ impl Engine {
             }
             if self.arena.contains(scan_root, root, sub.cross) {
                 if sub.cross || !cross {
-                    return; // this whole requested traversal is covered
+                    return Ok(()); // this whole requested traversal is covered
                 }
                 inherited = true;
             } else if self.arena.contains(root, scan_root, cross) {
@@ -1691,36 +1723,21 @@ impl Engine {
             }
         }
         if !inherited && protected.is_empty() {
-            self.force(root, cross, false);
-            return;
+            return self.force(root,cross,false);
         }
-        let mut stack = vec![(root, inherited)];
-        while let Some((id, mut same_covered)) = stack.pop() {
-            if let Some(&covers_mounts) = protected.get(&id) {
-                if covers_mounts {
-                    continue; // all descendants share that scan
-                }
-                same_covered = true;
+        self.walk_cached_dirs(root,cross,inherited,|engine,id,mut same_covered|{
+            if let Some(&covers_mounts)=protected.get(&id){
+                if covers_mounts{return Ok(None)}
+                same_covered=true;
             }
-            if same_covered && !cross {
-                continue;
+            if same_covered&&!cross{return Ok(None)}
+            if !same_covered&&matches!(engine.arena.directory(id).state,Listing::Done|Listing::Error){
+                engine.arena.reset_listing(id);
+                engine.work.remove(&engine.arena.token(id));
+                engine.queue(id);
             }
-            let d = self.arena.directory(id);
-            for &child in &d.children {
-                if !self.arena.node(child).dir() {
-                    continue;
-                }
-                let same_device = self.arena.key(child).dev == d.key.dev;
-                if cross || same_device {
-                    stack.push((child, same_covered && same_device));
-                }
-            }
-            if !same_covered && matches!(d.state, Listing::Done | Listing::Error) {
-                self.arena.reset_listing(id);
-                self.work.remove(&self.arena.token(id));
-                self.queue(id);
-            }
-        }
+            Ok(Some(same_covered))
+        }).map(|_|())
     }
     fn claim(&mut self, tx: &mpsc::SyncSender<Job>) {
         while self.inflight < self.workers {
@@ -2040,12 +2057,12 @@ impl Engine {
                         self.arena.touch(root);
                         if force {
                             if summary_only {
-                                self.force_summary(view, root, cross);
+                                self.force_summary(view, root, cross)?;
                             } else {
-                                self.force(root, cross, false);
+                                self.force(root, cross, false)?;
                             }
                         }
-                        self.seed(root, cross);
+                        self.seed(root, cross)?;
                     } else if !self.subs[&view].resolving {
                         let s = self.subs.get_mut(&view).unwrap();
                         s.resolving = true;
@@ -2077,7 +2094,7 @@ impl Engine {
             }
             "invalidate" => {
                 if let Some(path) = native_path.or_else(|| v["path"].as_str().map(PathBuf::from)) {
-                    self.invalidate(&path, v["recursive"].as_bool().unwrap_or(false));
+                    self.invalidate(&path, v["recursive"].as_bool().unwrap_or(false))?;
                 }
             }
             _ => {}
@@ -2108,11 +2125,11 @@ impl Engine {
             self.work.remove(&token);
         }
     }
-    fn invalidate(&mut self, path: &Path, recursive: bool) {
+    fn invalidate(&mut self, path: &Path, recursive: bool) -> io::Result<()> {
         // Only touch cached paths and the affected immediate directory.
         // Symlink metadata is never followed for a child.
         if !path.is_absolute() {
-            return;
+            return Ok(());
         }
         let old = self.arena.lookup(path);
         // A delayed child notification can follow a directory-to-file replacement.
@@ -2169,7 +2186,7 @@ impl Engine {
         }
         match (old, metadata) {
             (Some(id), Err(e)) if e.kind() == io::ErrorKind::NotFound => {
-                let Ok((p,t)) = self.arena.detach(id) else { return; };
+                let Ok((p,t)) = self.arena.detach(id) else { return Ok(()); };
                 self.removals.push((p, t));
                 if let Some(p) = parent {
                     self.queue(p);
@@ -2187,7 +2204,7 @@ impl Engine {
                             Err(_)=>{
                                 // Never leave the old observation marked as
                                 // complete when the replacement cannot fit.
-                                if self.arena.retirement_failed{return;}
+                                if self.arena.retirement_failed{return Ok(());}
                                 self.arena.reset_listing(p);
                                 self.queue(p);
                             }
@@ -2197,11 +2214,11 @@ impl Engine {
                     self.arena.update_meta(id, m);
                     if m.dir {
                         if recursive {
-                            self.force(id, true, true);
+                            self.force(id, true, true)?;
                         } else {
                             self.arena.reset_listing(id);
                         }
-                        self.seed(id, true);
+                        self.seed(id, true)?;
                     }
                 }
             }
@@ -2229,6 +2246,7 @@ impl Engine {
             _ => {}
         }
         self.dirty = true;
+        Ok(())
     }
     fn resolved(
         &mut self,
@@ -2257,12 +2275,12 @@ impl Engine {
                     let force = std::mem::take(&mut s.force_pending);
                     if force {
                         if summary_only {
-                            self.force_summary(view, id, cross);
+                            self.force_summary(view, id, cross)?;
                         } else {
-                            self.force(id, cross, false);
+                            self.force(id, cross, false)?;
                         }
                     }
-                    self.seed(id, cross);
+                    self.seed(id, cross)?;
                 }
             }
             Err(e) => {
@@ -2272,7 +2290,7 @@ impl Engine {
                 ) {
                     let path = self.subs[&view].path.clone();
                     if self.arena.lookup(&path).is_some() {
-                        self.invalidate(&path, false);
+                        self.invalidate(&path, false)?;
                     }
                 }
                 self.arena.check_retirement()?;
@@ -4181,6 +4199,91 @@ mod tests {
         }
     }
     #[test]
+    fn traversal_width_independent_exact_reverse_order_and_frontier() {
+        let mut e=Engine::new(MAX_CACHE,1);
+        let root=e.arena.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();e.arena.root=Some(root);
+        const W:usize=8192;
+        for i in 0..W{
+            let dev=if i%4==0{2}else{1};
+            let child=e.arena.allocate(root,format!("dir{i:05}").as_bytes(),fake_meta(dev,i as u64+2,true,false,1)).unwrap();
+            e.arena.add_child(root,child,false);
+        }
+        e.subs.insert(1,Subscription{epoch:1,request:1,resolving:false,path:"/owned-synthetic".into(),
+            root:Some(e.arena.token(root)),expected:None,cross:true,summary_only:true,force_pending:false,
+            mode:Mode::Active,revision:0,status:"scanning",reset:false});
+        for cross in [false,true]{
+            // Actual superseded LIFO traversal, retained in the test only.
+            let mut old=vec![root];let mut expected=Vec::new();let mut old_peak=old.capacity();
+            while let Some(id)=old.pop(){
+                let d=e.arena.directory(id);
+                for &child in &d.children {
+                    if e.arena.node(child).dir()&&(cross||e.arena.key(child).dev==d.key.dev){old.push(child)}
+                }
+                old_peak=old_peak.max(old.capacity());expected.push(id);
+            }
+            let mut actual=Vec::new();
+            let cap=e.walk_cached_dirs(root,cross,false,|_,id,_|{actual.push(id);Ok(Some(false))}).unwrap();
+            assert_eq!(actual,expected);
+            assert!(old_peak>=W*3/4);assert!(cap<=4,"width scratch capacity {cap}");
+            if cross {
+                let expected=expected.iter().map(|&id|e.arena.token(id)).collect::<Vec<_>>();
+                e.seed(root,true).unwrap();
+                assert_eq!(e.frontier.iter().copied().collect::<Vec<_>>(),expected);
+                // Repeated recursive refresh must preserve one original
+                // queue claim per node, including exact order.
+                e.force(root,true,true).unwrap();
+                assert_eq!(e.frontier.iter().copied().collect::<Vec<_>>(),expected);
+            }
+        }
+    }
+    #[test]
+    fn traversal_deep_mixed_mount_coverage_and_fallible_scratch_growth(){
+        let mut e=Engine::new(MAX_CACHE,1);
+        let root=e.arena.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();e.arena.root=Some(root);
+        let mut parent=root;let mut expected=vec![root];
+        for i in 0..128{
+            let dev=if i%16==8{2}else{e.arena.key(parent).dev};
+            let child=e.arena.allocate(parent,b"child",fake_meta(dev,i+2,true,false,1)).unwrap();
+            e.arena.add_child(parent,child,false);expected.push(child);parent=child;
+        }
+        let mut actual=Vec::new();
+        let cap=e.walk_cached_dirs(root,true,true,|_,id,covered|{actual.push((id,covered));Ok(Some(covered))}).unwrap();
+        assert_eq!(actual.iter().map(|(id,_)|*id).collect::<Vec<_>>(),expected);
+        assert!(actual[..9].iter().all(|(_,c)|*c));
+        assert!(actual[9..].iter().all(|(_,c)|!*c));
+        assert!(cap>=128&&cap<=256);
+        let mut partition=Vec::new();
+        e.walk_cached_dirs(root,false,false,|_,id,_|{partition.push(id);Ok(Some(false))}).unwrap();
+        assert_eq!(partition,expected[..9]);
+        e.traversal_fail_depth=Some(4);
+        let err=e.force(root,true,true).unwrap_err();
+        assert!(err.to_string().contains("scratch allocation failed"));
+        // The caller propagates this Result through the existing worker
+        // boundary rather than panicking or publishing partial results.
+        e.traversal_fail_depth=None;
+        let cap=e.walk_cached_dirs(root,true,false,|_,_,_|Ok(Some(false))).unwrap();
+        assert!(cap<=256);
+    }
+    #[test]
+    fn traversal_scratch_failure_retires_worker_without_partial_projection(){
+        let mut e=Engine::new(MAX_CACHE,1);
+        let root=e.arena.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();e.arena.root=Some(root);
+        let child=e.arena.allocate(root,b"child",fake_meta(1,2,true,false,1)).unwrap();
+        e.arena.add_child(root,child,false);
+        e.subs.insert(1,Subscription{epoch:1,request:1,resolving:false,path:"/owned-synthetic".into(),
+            root:Some(e.arena.token(root)),expected:None,cross:true,summary_only:false,force_pending:true,
+            mode:Mode::Paused,revision:0,status:"paused",reset:false});
+        e.traversal_fail_depth=Some(0);
+        let (tx,rx)=mpsc::sync_channel(1);
+        tx.send(Message::Command(json!({"op":"resume","id":1,"request":1}))).unwrap();
+        let (jobs,job_rx)=mpsc::sync_channel(1);
+        let mut out=Vec::new();
+        let error=run_engine_from(e,rx,jobs,&mut out,None).unwrap_err();
+        assert!(error.to_string().contains("scratch allocation failed"));
+        assert!(out.is_empty(),"partially resumed scan must not publish");
+        assert!(job_rx.try_recv().is_err(),"no scan job from partially resumed owner");
+    }
+    #[test]
     fn repeated_recursive_invalidation_keeps_one_frontier_owner_per_live_directory() {
         let mut e=Engine::new(MAX_CACHE,1);
         let root=e.arena.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();e.arena.root=Some(root);
@@ -4192,18 +4295,18 @@ mod tests {
         e.subs.insert(1,Subscription{epoch:1,request:1,resolving:false,path:"/owned-synthetic".into(),
             root:Some(root_token),expected:None,cross:true,summary_only:true,force_pending:false,
             mode:Mode::Active,revision:0,status:"scanning",reset:false});
-        e.seed(root,true);
+        e.seed(root,true).unwrap();
         assert_eq!(e.frontier.len(),33);
         let initial:HashSet<_>=e.frontier.iter().copied().collect();
         assert_eq!(initial.len(),33);
-        for _ in 0..64{e.force(root,true,true);}
+        for _ in 0..64{e.force(root,true,true).unwrap();}
         assert_eq!(e.frontier.len(),33,"duplicate pending claims after recursive invalidation");
         assert_eq!(e.frontier.iter().copied().collect::<HashSet<_>>(),initial);
         let (tx,rx)=mpsc::sync_channel(1);
         e.claim(&tx);
         let Job::Scan{token,generation,..}=rx.try_recv().unwrap()else{panic!("expected original scan");};
         assert_eq!(token,root_token);assert_eq!(e.frontier.len(),32);
-        e.force(root,true,true);
+        e.force(root,true,true).unwrap();
         let current_generation=e.arena.directory(root).generation;
         assert_ne!(generation,current_generation);
         assert_eq!(e.frontier.len(),33);
@@ -4317,7 +4420,7 @@ mod tests {
         let fresh=f.0.join("fresh");fs::write(&fresh,b"new exact bytes").unwrap();fs::rename(&fresh,&path).unwrap();
         assert!(!e.arena.matches(old,Meta::from(fs::metadata(&path).unwrap())));
         e.arena.budget=Budget::fixed(e.arena.estimate());
-        e.invalidate(&path,false);
+        e.invalidate(&path,false).unwrap();
         assert_eq!(e.arena.live(old_token),Some(old));
         assert_eq!(e.arena.directory(parent).state,Listing::Unknown);
         assert_eq!(e.arena.totals(parent).0.pending,1);
@@ -4601,7 +4704,7 @@ mod tests {
         assert_eq!(a.find_listed(root, b"x"), Some((new, None)));
         assert_eq!(a.totals(root).0.allocated, 1028);
         // A delayed child invalidation after a directory became a file.
-        e.invalidate(Path::new("/x/stale"), false);
+        e.invalidate(Path::new("/x/stale"), false).unwrap();
         assert_eq!(e.arena.lookup(Path::new("/x")), Some(new));
     }
 
@@ -4733,9 +4836,9 @@ mod tests {
                 assert!(e.demand(mount));
             }
         }
-        e.seed(root, false);
+        e.seed(root, false).unwrap();
         assert!(!e.arena.directory(mount).queued);
-        e.seed(root, true);
+        e.seed(root, true).unwrap();
         assert!(e.arena.directory(mount).queued);
         let mut out = Vec::new();
         e.publish(&mut out).unwrap();
@@ -4782,8 +4885,8 @@ mod tests {
                 force_pending:false,mode:Mode::Active,revision:0,status:"scanning",reset:true,
             });
         }
-        e.force_summary(2,root,true);
-        e.seed(root,true);
+        e.force_summary(2,root,true).unwrap();
+        e.seed(root,true).unwrap();
         for id in [root,local] {
             assert_eq!(e.arena.directory(id).state,Listing::Done);
             assert!(!e.arena.directory(id).queued);
@@ -4889,7 +4992,7 @@ mod tests {
             let d = e.arena.directory(id);
             (d.generation, d.rev, d.pair())
         });
-        e.force(root, false, false);
+        e.force(root, false, false).unwrap();
         for id in [local, root] {
             assert_eq!(e.arena.directory(id).state, Listing::Unknown);
             assert!(e.arena.directory(id).queued);
@@ -4901,7 +5004,7 @@ mod tests {
             assert!(!d.queued);
         }
         // Include mounted folders is explicitly a different refresh scope.
-        e.force(root, true, false);
+        e.force(root, true, false).unwrap();
         for id in [mount, nested] {
             assert_eq!(e.arena.directory(id).state, Listing::Unknown);
             assert!(e.arena.directory(id).queued);
