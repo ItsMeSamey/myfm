@@ -2,7 +2,7 @@
 pkgname=itsmesamey.myfm
 conflicts=('myfm')
 pkgver=0.1.0
-pkgrel=83
+pkgrel=84
 pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
@@ -59,6 +59,8 @@ check(){
  "$sandbox/trash-transfer-receipt" || return 1
  python3 -B tests/trash_checked_describe.py || return 1
  python3 -B tests/trash_restore_checked.py || return 1
+ python3 -B tests/trash_info_spec.py || return 1
+ MYFM_TEST_LOCAL_ARCHIVE_UI=1 python3 -B tests/local_archive_receipt.py || return 1
  c++ -std=c++20 -fPIC tests/trash_details.cpp -o "$sandbox/trash_details" $(pkg-config --cflags --libs Qt6Widgets Qt6Test) || return 1
  "$sandbox/trash_details" || return 1
  for t in ui_icon_theme ui_surface_palette ui_system_palette ui_vow_chrome ui_menu_geometry ui_chrome_scale ui_sidebar_narrow ui_sidebar_resize core deletion_access properties properties_contents default_open context_launch local_launch ui_keyboard_actions icons devices device_actions archive archive_clipboard archive_extract_here archive_export_identity archive_export_group search search_session open_with usage usage_session usage_delete rename ui_bulk_preview ui_read_worker rename_record fileops_regression ui_cut_clipboard batch self_copy batch_undo progress progress_dirs undo undo_copy trash trash_browse trash_clipboard trash_state undo_trash mtp_uri mtp_protocol mtp_session mtp_rw mtp_listing_stream mtp_tree mtp_properties ui_layout ui_archive ui_archive_clipboard ui_archive_extract ui_mtp_mock ui_mtp_rw_mock ui_mtp_tree_mock ui_mtp_properties ui_mtp_cooperative_owner ui_mtp_navigation ui_mtp_failed_navigation ui_mtp_clipboard_routing ui_interactions ui_inline_rename ui_tab_identity ui_history_selection ui_usage_toolbar ui_dialog_size ui_usage_tabs ui_usage_navigation ui_clipboard ui_model ui_model_mixed model_navigation ui_session_writes ui_hidden ui_trash ui_trash_activation ui_trash_clipboard ui_places ui_trash_band ui_grid_gesture ui_secondary_dialogs trash_checked ui_trash_delete_identity; do python "tests/$t.py"; done

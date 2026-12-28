@@ -232,7 +232,9 @@ fn decode(s: &str) -> Option<PathBuf> {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' {
-            let h = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            let hex = b.get(i + 1..i + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {return None;}
+            let h = std::str::from_utf8(hex).ok()?;
             out.push(u8::from_str_radix(h, 16).ok()?);
             i += 3;
         } else {
@@ -278,9 +280,32 @@ fn roots() -> Vec<(PathBuf, Option<PathBuf>)> {
     }
     out
 }
+// FreeDesktop Trash specification §6: a relative Path is based on the
+// Trash parent for home Trash, or the top directory for a mounted volume.
+// Ignore repeated keys after the first, even if the first is malformed.
+fn parse_trash_info<'a>(info:&'a str,base:&Path)->Option<(PathBuf,&'a str)>{
+    let mut lines=info.lines();
+    if lines.next()? != "[Trash Info]" {return None;}
+    let(mut encoded,mut date)=(None,None);
+    for line in lines {
+        if encoded.is_none(){encoded=line.strip_prefix("Path=");}
+        if date.is_none(){date=line.strip_prefix("DeletionDate=");}
+        if encoded.is_some()&&date.is_some(){break;}
+    }
+    let mut original=decode(encoded?)?;
+    if original.as_os_str().is_empty()||original.file_name().is_none()||
+        original.components().any(|c|matches!(c,std::path::Component::ParentDir)){return None;}
+    if !original.is_absolute(){
+        if !base.is_absolute()||base.components().any(|c|matches!(c,std::path::Component::ParentDir)){return None;}
+        original=base.join(original);
+    }
+    // Some damaged older records lack the non-authoritative date; retain
+    // their safely resolved path and show an unknown date for recovery.
+    Some((original,date.unwrap_or_default()))
+}
 // Full listing and exact single-item lookup use the same metadata parser and
 // bounded read/identity checks. The latter does not enumerate Trash names.
-fn read_trash_row(file:&Path,info_path:&Path,mount:Option<&Path>,meta:&fs::Metadata,
+fn read_trash_row(root:&Path,file:&Path,info_path:&Path,mount:Option<&Path>,meta:&fs::Metadata,
                   info_meta:&fs::Metadata,mut handle:fs::File)->Option<Value>{
     use std::io::Read;
     if !info_meta.is_file()||info_meta.len()>65536{return None;}
@@ -290,18 +315,7 @@ fn read_trash_row(file:&Path,info_path:&Path,mount:Option<&Path>,meta:&fs::Metad
     if (&mut handle).take(65537).read_to_string(&mut info).is_err()||info.len()>65536{return None;}
     if !handle.metadata().is_ok_and(|m|browse_identity(&m)==info_id)
         || !fs::symlink_metadata(info_path).is_ok_and(|m|browse_identity(&m)==info_id){return None;}
-    let mut original=None;
-    let mut date="";
-    for line in info.lines(){
-        if let Some(p)=line.strip_prefix("Path="){original=decode(p);}
-        if let Some(d)=line.strip_prefix("DeletionDate="){date=d;}
-    }
-    let mut original=original?;
-    if !original.is_absolute(){
-        let m=mount?;
-        if original.components().any(|c|matches!(c,std::path::Component::ParentDir)){return None;}
-        original=m.join(original);
-    }
+    let (original,date)=parse_trash_info(&info,mount.or_else(||root.parent())?)?;
     if original.to_str().is_none()||file.to_str().is_none(){return None;}
     Some(json!({"name":original.file_name().unwrap_or_default().to_string_lossy(),"original":original,"date":date,
         "volume":mount,"file":file,"info":info_path,"size":meta.size(),"dir":meta.is_dir(),"symlink":meta.file_type().is_symlink(),
@@ -326,7 +340,7 @@ fn items_from(locations:Vec<(PathBuf,Option<PathBuf>)>) -> Vec<Value> {
             if !info_meta.is_file()||info_meta.len()>65536{continue;}
             let Ok(handle)=fs::OpenOptions::new().read(true)
                 .custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK|libc::O_CLOEXEC).open(&info_path) else {continue;};
-            if let Some(row)=read_trash_row(&file,&info_path,mount.as_deref(),&meta,&info_meta,handle){out.push(row);}
+            if let Some(row)=read_trash_row(&root,&file,&info_path,mount.as_deref(),&meta,&info_meta,handle){out.push(row);}
         }
     }
     out
@@ -362,7 +376,7 @@ fn exact_trash_row(root:&Path,mount:Option<&Path>,stored:&str,expected:&str)->Op
     let handle=fs::OpenOptions::new().read(true)
         .custom_flags(libc::O_NONBLOCK|libc::O_CLOEXEC)
         .open(format!("/proc/self/fd/{}",pin.as_raw_fd())).ok()?;
-    let row=read_trash_row(Path::new(stored),&info_path,mount,&meta,&info_meta,handle)?;
+    let row=read_trash_row(root,Path::new(stored),&info_path,mount,&meta,&info_meta,handle)?;
     // The pinned object must still be the exact listed path after reading
     // its metadata; no unrelated entries or mutable directory walk.
     if !object.metadata().is_ok_and(|m|browse_identity(&m)==expected)
@@ -1733,5 +1747,29 @@ mod checked_trash_restore_tests {
         let destination=prepare_restore_destination(&original).unwrap();let target=held_path(&destination.parent).join("target");
         let err=checked_trash_entry_after_detach(&entry,Some((&target,&original)),||fs::write(&original,b"independent file").unwrap()).unwrap_err();
         drop(destination);assert_eq!(fs::read(&original).unwrap(),b"independent file");let stages=recovery(&trash);assert_eq!(stages.len(),1);assert_eq!(fs::read(stages[0].join("payload")).unwrap(),b"reviewed payload");assert_eq!(fs::read(stages[0].join("info")).unwrap(),b"reviewed origin");assert!(err.contains("Could not restore"));
+    }
+}
+
+
+#[cfg(test)]
+mod trash_info_spec_tests {
+    use super::*;
+    #[test]
+    fn first_header_and_keys_relative_base_and_strict_escape(){
+        let home=Path::new("/owned/data");
+        let volume=Path::new("/owned/mount");
+        let record="[Trash Info]\r\nIgnored=1\r\nDeletionDate=2026-12-28T01:02:03\r\nPath=folder/a%20b\r\nPath=/wrong\r\nDeletionDate=wrong\r\n";
+        assert_eq!(parse_trash_info(record,home),Some((home.join("folder/a b"),"2026-12-28T01:02:03")));
+        assert_eq!(parse_trash_info(record,volume),Some((volume.join("folder/a b"),"2026-12-28T01:02:03")));
+        let absolute="[Trash Info]\nPath=/original/a%25b\n";
+        assert_eq!(parse_trash_info(absolute,home),Some((PathBuf::from("/original/a%b"),"")));
+        for bad in ["Path=foo\n[Trash Info]\n","[Wrong]\nPath=foo",
+            "[Trash Info]\nPath=\nPath=/later","[Trash Info]\nPath=%ZZ\nPath=/later",
+            "[Trash Info]\nPath=foo%+1","[Trash Info]\nPath=%00","[Trash Info]\nPath=../escape",
+            "[Trash Info]\nPath=foo/%2e%2e/bar","[Trash Info]\nPath=/foo/../bar",
+            "[Trash Info]\nPath=.","[Trash Info]\nPath=/","[Trash Info]\nPath=%"] {
+            assert_eq!(parse_trash_info(bad,home),None,"{bad}");
+        }
+        assert_eq!(parse_trash_info(record,Path::new("relative")),None);
     }
 }
