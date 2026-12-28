@@ -516,7 +516,20 @@ impl Arena {
         if !self.budget.admit(current, cost(plan), slack) {
             plan = small_plan;
             if !self.budget.admit(current, cost(plan), slack) {
-                return Err(io::Error::other("usage scan could not safely grow its cache with available memory"));
+                // Block/geometric reserves are throughput optimizations, not
+                // a minimum cache budget. Under genuine pressure, admit the
+                // exact shortfall of each actual vector if that alone fits.
+                // Existing spare spans and notification slots remain usable.
+                plan = [
+                    usize::from(grow_n), usize::from(grow_d),
+                    usize::from(grow_k), usize::from(grow_w),
+                    if new_name { name.len().saturating_sub(self.names.capacity()-self.names.len()) } else { 0 },
+                    usize::from(grow_c),
+                    (MAX_DEPTH+1).saturating_sub(self.changed.capacity()-self.changed.len()),
+                ];
+                if !self.budget.admit(current, cost(plan), slack) {
+                    return Err(io::Error::other("usage scan could not safely grow its cache with available memory"));
+                }
             }
         }
         // Fallible reserve each actual vector, including the parent's child
@@ -4086,6 +4099,42 @@ mod tests {
         assert!(run_engine_from(poisoned(),rx,jobs,&mut native,None).is_err());
         drop(native);
         assert!(matches!(event_rx.try_recv(),Err(mpsc::TryRecvError::Disconnected)));
+    }
+    #[test]
+    fn pressure_growth_admits_exact_slots_when_block_reserves_do_not_fit() {
+        for enough in [false,true] {
+            let mut a=Arena::new(Budget::fixed(MAX_CACHE));
+            let root=a.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();a.root=Some(root);
+            let first=a.allocate(root,b"first",fake_meta(1,2,false,false,2)).unwrap();a.add_child(root,first,false);
+            // Deterministic capacity boundary, not a fabricated allocator or
+            // massive RAM simulation. Both existing rows and name spans must
+            // remain exact while the final append uses only its physical cost.
+            a.nodes.shrink_to_fit();a.names.shrink_to_fit();
+            a.edit_directory(root,|d|d.children.shrink_to_fit());
+            assert_eq!(a.nodes.capacity(),a.nodes.len());
+            assert_eq!(a.names.capacity(),a.names.len());
+            assert_eq!(a.directory(root).children.capacity(),a.directory(root).children.len());
+            let name=b"last";
+            let needed=std::mem::size_of::<Node>()+name.len()+std::mem::size_of::<Id>()
+                +(MAX_DEPTH+1).saturating_sub(a.changed.capacity()-a.changed.len())*std::mem::size_of::<u64>();
+            assert!(needed < 64*std::mem::size_of::<Node>()+4096+4*std::mem::size_of::<Id>());
+            let current=a.estimate();let exact_limit=current+needed-usize::from(!enough);
+            a.budget=Budget::fixed(exact_limit);
+            let token=a.token(first);let before=a.totals(root);
+            let result=a.allocate(root,name,fake_meta(1,3,false,false,3));
+            if enough{
+                let last=result.unwrap();a.add_child(root,last,false);
+                assert_eq!(a.find(root,name),Some(last));
+                assert_eq!(a.totals(root).0.allocated,before.0.allocated+3);
+                assert!(a.estimate()<=exact_limit);
+            }else{
+                assert!(result.is_err());
+                assert_eq!(a.totals(root),before);
+                assert!(a.find(root,name).is_none());
+            }
+            assert_eq!(a.live(token),Some(first));
+            assert_eq!(a.name(first),b"first");
+        }
     }
     #[test]
     fn pressure_cached_ensure_reclaims_cold_sibling_and_replaces_exact_directory() {
