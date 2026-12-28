@@ -8,79 +8,140 @@ use std::{
     },
     path::{Path, PathBuf},
 };
-pub fn move_record(path: &str) -> Result<Option<(String,String,String)>,String> {
-    // GIO can succeed even when a different object has concurrently appeared
-    // at the same original name. Only issue an undo receipt for the exact
-    // pre-operation inode and unchanged rename-stable metadata.
-    let original=browse_open(libc::AT_FDCWD,Path::new(path),false,false).ok();
-    let original_stamp=original.as_ref().and_then(|f|f.metadata().ok()).map(|m|detached_stamp(&m));
-    let previous:HashSet<String>=items().into_iter()
-        .filter(|item|item["original"].as_str()==Some(path))
-        .filter_map(|item|item["file"].as_str().map(str::to_owned)).collect();
-    let output=std::process::Command::new("gio").args(["trash","--"]).arg(path)
-        .output().map_err(|e|e.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+fn mount_id(file:&fs::File)->Result<u64,String>{
+    use std::os::fd::AsRawFd;
+    let text=fs::read_to_string(format!("/proc/self/fdinfo/{}",file.as_raw_fd())).map_err(|e|e.to_string())?;
+    text.lines().find_map(|l|l.strip_prefix("mnt_id:")).and_then(|v|v.trim().parse().ok()).ok_or_else(||"Cannot identify Trash mount".into())
+}
+fn mounts()->Result<HashMap<u64,PathBuf>,String>{
+    let data=fs::read("/proc/self/mountinfo").map_err(|e|e.to_string())?;
+    Ok(data.split(|&b|b==b'\n').filter_map(|line|{
+        let mut fields=line.split(|&b|b==b' ');
+        let id=std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+        Some((id,crate::delete::mount_path(fields.nth(3)?)))
+    }).collect())
+}
+fn private_dir(file:&fs::File)->bool{
+    file.metadata().is_ok_and(|m|m.is_dir()&&m.uid()==unsafe{libc::geteuid()}&&m.mode()&0o077==0)
+}
+fn owner_controlled(file:&fs::File)->bool{
+    file.metadata().is_ok_and(|m|m.is_dir()&&m.uid()==unsafe{libc::geteuid()}&&m.mode()&0o022==0)
+}
+// Desktop tools may create 0755 Trash below a 0700 ~/.local. Walk pinned
+// ancestors up to the first private directory. A volume root must itself be private.
+fn safe_root(root:&fs::File,home:bool)->bool{
+    use std::os::fd::AsRawFd;
+    if private_dir(root){return true;}
+    if !home||!owner_controlled(root){return false;}
+    let Ok(id)=mount_id(root) else{return false;};
+    let Ok(mut current)=root.try_clone() else{return false;};
+    for _ in 0..128{
+        let Ok(parent)=browse_open(current.as_raw_fd(),Path::new(".."),true,false) else{return false;};
+        if mount_id(&parent).ok()!=Some(id)||!owner_controlled(&parent){return false;}
+        if private_dir(&parent){return true;}
+        current=parent;
     }
-    let mut found=items().into_iter()
-        .filter(|item|item["original"].as_str()==Some(path))
-        .filter(|item|item["file"].as_str().is_some_and(|file|!previous.contains(file)));
-    let Some(row)=found.next() else{return Ok(None);};
-    if found.next().is_some(){return Ok(None);}
-    let file=row["file"].as_str().ok_or("Missing Trash path")?;
-    let identity=row["identity"].as_str().ok_or("Missing Trash identity")?;
-    let info=row["info_identity"].as_str().ok_or("Missing Trash metadata identity")?;
-    if !original_stamp.is_some_and(|stamp|
-        original.as_ref().and_then(|f|f.metadata().ok()).is_some_and(|m|detached_stamp(&m)==stamp)
-        && fs::symlink_metadata(file).is_ok_and(|m|detached_stamp(&m)==stamp&&browse_identity(&m)==identity)){
-        return Ok(None); // Successful Trash, but no trustworthy undo receipt.
+    false
+}
+// Create only below a pinned directory. Cross-mount and symlink children are refused.
+fn ensure_dir(parent:&fs::File,name:&std::ffi::OsStr)->Result<fs::File,String>{
+    use std::os::fd::AsRawFd;
+    let n=std::ffi::CString::new(name.as_bytes()).map_err(|e|e.to_string())?;
+    if unsafe{libc::mkdirat(parent.as_raw_fd(),n.as_ptr(),0o700)}!=0 {
+        let err=io::Error::last_os_error();
+        if err.kind()!=io::ErrorKind::AlreadyExists{return Err(err.to_string());}
     }
-    Ok(Some((file.to_owned(),identity.to_owned(),info.to_owned())))
+    let child=crate::delete::open_child(parent,name)?;
+    if !owner_controlled(&child){return Err("Trash directories must be owned by this user and writable only by them".into());}
+    Ok(child)
 }
-pub fn move_record_checked(path: &str, expected: Option<&str>) -> Result<Option<(String,String)>,String> {
-    if let Some(id) = expected { return checked_archive_trash(Path::new(path), id).map(Some); }
-    move_record(path).map(|row|row.map(|(file,id,_)|(file,id)))
+fn volume_root(top:&Path)->PathBuf{
+    let shared=top.join(".Trash");
+    let uid=unsafe{libc::geteuid()};
+    if fs::symlink_metadata(&shared).is_ok_and(|m|m.is_dir()&&m.mode()&0o1000!=0){
+        shared.join(uid.to_string())
+    }else{top.join(format!(".Trash-{uid}"))}
 }
-// Only the checked Extract-and-Trash path uses this transaction. The
-// ordinary Trash action keeps GIO's broader filesystem handling.
-fn checked_archive_trash(path: &Path, expected: &str) -> Result<(String,String),String> {
-    checked_archive_trash_in(path,expected,roots())
+fn destination(path:&Path)->Result<(PathBuf,Option<PathBuf>),String>{
+    let parent=browse_open(libc::AT_FDCWD,path.parent().ok_or("Missing parent")?,true,false)?;
+    let id=mount_id(&parent)?;
+    let home=home();
+    if !home.is_absolute()||home.components().any(|c|matches!(c,std::path::Component::ParentDir)){
+        return Err("Invalid home Trash location".into());
+    }
+    let base=home.parent().ok_or("Missing Trash parent")?;
+    let existing=base.ancestors().find(|p|fs::symlink_metadata(p).is_ok()).ok_or("Cannot locate home Trash")?;
+    let mut handle=browse_open(libc::AT_FDCWD,existing,true,false)?;
+    let (root,volume)=if mount_id(&handle)?==id {
+        if home.starts_with(path)||path.starts_with(&home){return Err("Cannot trash the Trash itself or its contents".into());}
+        for name in base.strip_prefix(existing).unwrap().iter(){handle=ensure_dir(&handle,name)?;}
+        (home,None)
+    }else{
+        if env::var_os("MYFM_TEST_TRASH_HOME_ONLY").is_some(){return Err("No Trash on this mount".into());}
+        let top=mounts()?.remove(&id).ok_or("Cannot identify source mount")?;
+        let root=volume_root(&top);
+        if !path.starts_with(&top)||root.starts_with(path)||path.starts_with(&root){
+            return Err("Invalid volume Trash source".into());
+        }
+        handle=browse_open(libc::AT_FDCWD,root.parent().unwrap(),true,false)?;
+        if mount_id(&handle)?!=id{return Err("Trash is on a different mount".into());}
+        (root,Some(top))
+    };
+    let dir=ensure_dir(&handle,root.file_name().unwrap())?;
+    if !safe_root(&dir,volume.is_none()){return Err("Trash needs a private location".into());}
+    for sub in ["files","info"]{ensure_dir(&dir,sub.as_ref())?;}
+    Ok((root,volume))
 }
-fn checked_archive_trash_in(path: &Path, expected: &str, candidates:Vec<(PathBuf,Option<PathBuf>)>) -> Result<(String,String),String> {
+
+pub fn move_record(path:&str)->Result<(String,String,String),String>{
+    let path=std::path::absolute(path).map_err(|e|e.to_string())?;
+    move_checked(&path,&crate::undo::identity(&path)?)
+}
+pub fn move_checked(path:&Path,expected:&str)->Result<(String,String,String),String>{
+    if !path.is_absolute()||path.components().any(|c|matches!(c,std::path::Component::ParentDir)){
+        return Err("Invalid Trash source".into());
+    }
+    let meta=fs::symlink_metadata(path).map_err(|e|e.to_string())?;
+    if browse_identity(&meta)!=expected{return Err("Source changed before Trash".into());}
+    if meta.is_dir(){crate::delete::guard_mounts(path)?;}
+    let target=destination(path).map_err(|e|format!("No safe Trash on this volume. Source retained. {e}"))?;
+    move_in(path,expected,vec![target])
+}
+pub fn move_record_checked(path:&str,expected:Option<&str>)->Result<Option<(String,String)>,String>{
+    let result=if let Some(id)=expected{
+        let source=Path::new(path);
+        if !fs::symlink_metadata(source).is_ok_and(|m|m.is_file()){return Err("Archive changed before Trash".into());}
+        move_checked(source,id)?
+    }else{move_record(path)?};
+    Ok(Some((result.0,result.1)))
+}
+fn move_in(path: &Path, expected: &str, candidates:Vec<(PathBuf,Option<PathBuf>)>) -> Result<(String,String,String),String> {
     use std::{io::Write, os::{fd::AsRawFd, unix::fs::OpenOptionsExt}};
     if !path.is_absolute() || path.components().any(|c|matches!(c,std::path::Component::ParentDir)) {
         return Err("Invalid checked Trash source".into());
     }
-    let name=path.file_name().ok_or("Missing archive filename")?;
-    let parent_path=path.parent().ok_or("Missing archive parent")?;
+    let name=path.file_name().ok_or("Missing source filename")?;
+    let parent_path=path.parent().ok_or("Missing source parent")?;
     let parent=browse_open(libc::AT_FDCWD,parent_path,true,false)?;
     let original=crate::delete::open_child(&parent,name)?;
     let meta=original.metadata().map_err(|e|e.to_string())?;
-    if !meta.is_file() || browse_identity(&meta)!=expected {return Err("Archive changed before Trash".into());}
+    if browse_identity(&meta)!=expected {return Err("Source changed before Trash".into());}
     let stamp=detached_stamp(&meta);
-    fn mount_id(file:&fs::File)->Result<u64,String>{
-        use std::os::fd::AsRawFd;
-        let text=fs::read_to_string(format!("/proc/self/fdinfo/{}",file.as_raw_fd())).map_err(|e|e.to_string())?;
-        text.lines().find_map(|l|l.strip_prefix("mnt_id:")).and_then(|v|v.trim().parse().ok()).ok_or_else(||"Cannot identify Trash mount".into())
-    }
-    fn private_dir(file:&fs::File)->bool{
-        file.metadata().is_ok_and(|m|m.is_dir()&&m.uid()==unsafe{libc::geteuid()}&&m.mode()&0o077==0)
-    }
     let mount=mount_id(&parent)?;
     let mut destination=None;
     for (root,volume) in candidates{
         let Ok(handle)=browse_open(libc::AT_FDCWD,&root,true,false) else{continue;};
-        if !private_dir(&handle)||mount_id(&handle).ok()!=Some(mount){continue;}
+        if !safe_root(&handle,volume.is_none())||mount_id(&handle).ok()!=Some(mount){continue;}
         let Ok(files)=crate::delete::open_child(&handle,std::ffi::OsStr::new("files")) else{continue;};
         let Ok(info)=crate::delete::open_child(&handle,std::ffi::OsStr::new("info")) else{continue;};
-        if !private_dir(&files)||!private_dir(&info)||mount_id(&files).ok()!=Some(mount)||mount_id(&info).ok()!=Some(mount){continue;}
+        if !owner_controlled(&files)||!owner_controlled(&info)||mount_id(&files).ok()!=Some(mount)||mount_id(&info).ok()!=Some(mount){continue;}
         let original_path=if let Some(volume)=volume{
             let Ok(relative)=path.strip_prefix(&volume) else{continue;};
             if relative.as_os_str().is_empty(){continue;} relative.to_path_buf()
         }else{path.to_path_buf()};
         destination=Some((root,files,info,original_path));break;
     }
-    let (root,files,info,original_path)=destination.ok_or("No existing private Trash directory on this mount; archive retained")?;
+    let (root,files,info,original_path)=destination.ok_or("No existing private Trash directory on this mount; source retained")?;
     let mut escaped=String::new();
     for &b in original_path.as_os_str().as_bytes(){
         if b.is_ascii_alphanumeric()||matches!(b,b'/'|b'-'|b'_'|b'.'|b'~'){escaped.push(char::from(b));}
@@ -95,14 +156,14 @@ fn checked_archive_trash_in(path: &Path, expected: &str, candidates:Vec<(PathBuf
         std::str::from_utf8(&out[..n]).map_err(|e|e.to_string())?.to_owned()
     };
     // Stage via held source parent. Never recursively remove this stage: at
-    // most known metadata and the detached regular file may be present.
+    // most known metadata and the detached item may be present.
     let mut pattern=std::ffi::CString::new(held_path(&parent).join(".myfm-checked-trash-XXXXXX").as_os_str().as_bytes()).map_err(|e|e.to_string())?.into_bytes_with_nul();
     if unsafe{libc::mkdtemp(pattern.as_mut_ptr().cast())}.is_null(){return Err(io::Error::last_os_error().to_string());}
     pattern.pop();
     let stage_path=PathBuf::from(std::ffi::OsString::from_vec(pattern));
     let stage_name=stage_path.file_name().ok_or("Missing Trash staging name")?.to_owned();
     let stage=crate::delete::open_child(&parent,&stage_name)?;
-    if !private_dir(&stage)||mount_id(&stage)?!=mount{return Err("Trash staging directory changed; archive retained".into());}
+    if !private_dir(&stage)||mount_id(&stage)?!=mount{return Err("Trash staging directory changed; source retained".into());}
     let stage_base=held_path(&stage);
     let payload=stage_base.join("payload");let metadata_path=stage_base.join("info");
     let real_recovery=parent_path.join(&stage_name).join("payload");
@@ -126,14 +187,14 @@ fn checked_archive_trash_in(path: &Path, expected: &str, candidates:Vec<(PathBuf
             }
         }
     };
-    if !fs::symlink_metadata(&source).is_ok_and(|m|browse_identity(&m)==expected){clean_stage();return Err("Archive changed before Trash; nothing moved".into());}
-    if let Err(e)=rename_noreplace(&source,&payload){clean_stage();return Err(format!("Archive retained: {e}"));}
+    if !fs::symlink_metadata(&source).is_ok_and(|m|browse_identity(&m)==expected){clean_stage();return Err("Source changed before Trash; nothing moved".into());}
+    if let Err(e)=rename_noreplace(&source,&payload){clean_stage();return Err(format!("Source retained: {e}"));}
     let rollback=|message:&str|->String{
-        if rename_noreplace(&payload,&source).is_ok(){clean_stage();format!("{message}; archive restored")}
+        if rename_noreplace(&payload,&source).is_ok(){clean_stage();format!("{message}; source restored")}
         else{format!("{message}; source retained for recovery at {}",real_recovery.display())}
     };
     if !fs::symlink_metadata(&payload).is_ok_and(|m|detached_stamp(&m)==stamp)||!original.metadata().is_ok_and(|m|detached_stamp(&m)==stamp){
-        return Err(rollback("Archive changed during detach"));
+        return Err(rollback("Source changed during detach"));
     }
     if let Err(e)=rename_noreplace(&metadata_path,&target_info){return Err(rollback(&format!("Cannot publish Trash metadata: {e}")));}
     // Metadata is visible first; Trash listings ignore it until the matching
@@ -141,7 +202,7 @@ fn checked_archive_trash_in(path: &Path, expected: &str, candidates:Vec<(PathBuf
     let clear_info=||{
         if fs::symlink_metadata(&target_info).is_ok_and(|m|detached_stamp(&m)==info_stamp){let _=fs::remove_file(&target_info);}
     };
-    if !fs::symlink_metadata(&payload).is_ok_and(|m|detached_stamp(&m)==stamp){clear_info();return Err(rollback("Archive changed before Trash publication"));}
+    if !fs::symlink_metadata(&payload).is_ok_and(|m|detached_stamp(&m)==stamp){clear_info();return Err(rollback("Source changed before Trash publication"));}
     if let Err(e)=rename_noreplace(&payload,&target){clear_info();return Err(rollback(&format!("Cannot publish Trash file: {e}")));}
     // Never remove a substituted object in Trash. The private stage and
     // private Trash directories prevent other accounts swapping entries;
@@ -151,9 +212,10 @@ fn checked_archive_trash_in(path: &Path, expected: &str, candidates:Vec<(PathBuf
         clean_stage();return Err(format!("Trash publication changed; inspect {} for recovery",real.display()));
     }
     let id=super::undo::identity(&target)?;
+    let info_id=super::undo::identity(&target_info)?;
     let real=root.join("files").join(&unique);
     clean_stage();
-    Ok((real.to_str().ok_or("Invalid Trash path")?.to_owned(),id))
+    Ok((real.to_str().ok_or("Invalid Trash path")?.to_owned(),id,info_id))
 }
 
 fn home() -> PathBuf {
@@ -189,16 +251,8 @@ fn roots() -> Vec<(PathBuf, Option<PathBuf>)> {
     // Test-only isolation of disposable XDG trash, without inspecting any
     // actual mounted-volume trash or deleting user items.
     if env::var_os("MYFM_TEST_TRASH_HOME_ONLY").is_some(){return out;}
-    if let Ok(s) = fs::read_to_string("/proc/self/mountinfo") {
-        for line in s.lines() {
-            let Some(raw) = line.split_whitespace().nth(4) else {
-                continue;
-            };
-            let mount = PathBuf::from(
-                raw.replace("\\040", " ")
-                    .replace("\\011", "\t")
-                    .replace("\\134", "\\"),
-            );
+    if let Ok(table)=mounts(){
+        for mount in table.into_values(){
             for root in [
                 mount.join(format!(".Trash/{uid}")),
                 mount.join(format!(".Trash-{uid}")),
@@ -250,13 +304,14 @@ fn read_trash_row(file:&Path,info_path:&Path,mount:Option<&Path>,meta:&fs::Metad
     }
     if original.to_str().is_none()||file.to_str().is_none(){return None;}
     Some(json!({"name":original.file_name().unwrap_or_default().to_string_lossy(),"original":original,"date":date,
-        "file":file,"info":info_path,"size":meta.size(),"dir":meta.is_dir(),"symlink":meta.file_type().is_symlink(),
+        "volume":mount,"file":file,"info":info_path,"size":meta.size(),"dir":meta.is_dir(),"symlink":meta.file_type().is_symlink(),
         "identity":browse_identity(meta),"info_identity":info_id}))
 }
-fn items() -> Vec<Value> {
+fn items() -> Vec<Value> {items_from(roots())}
+fn items_from(locations:Vec<(PathBuf,Option<PathBuf>)>) -> Vec<Value> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut out=Vec::new();
-    for (root,mount) in roots(){
+    for (root,mount) in locations{
         if !["files","info"].iter().all(|n|fs::symlink_metadata(root.join(n))
             .is_ok_and(|m|m.is_dir()&&m.uid()==unsafe{libc::geteuid()})){continue;}
         let Ok(dir)=fs::read_dir(root.join("info")) else {continue;};
@@ -314,8 +369,26 @@ fn exact_trash_row(root:&Path,mount:Option<&Path>,stored:&str,expected:&str)->Op
         || !fs::symlink_metadata(stored).is_ok_and(|m|browse_identity(&m)==expected){return None;}
     Some(row)
 }
-pub fn list() {
-    println!("{}", json!(items()));
+pub fn list(sizes:bool) {
+    let mut rows=items();
+    let table=mounts().unwrap_or_default();
+    let home_mount=browse_open(libc::AT_FDCWD,&home(),true,false).ok()
+        .and_then(|f|mount_id(&f).ok()).and_then(|id|table.get(&id));
+    for row in &mut rows {
+        if row["volume"].is_null(){row["volume"]=json!(home_mount);}
+        if sizes&&row["dir"]==true {
+            let id=row["identity"].as_str().unwrap();
+            let mut summary=TrashSummary::default();
+            let result=open_browse_entry(row,id,"",true).and_then(|folder|{
+                let meta=folder.metadata().map_err(|e|e.to_string())?;
+                summary.add(&meta)?;
+                summary.walk(&folder,meta.dev(),0,&mut crate::summary_progress::SummaryProgress::new(false))
+            });
+            row["incomplete"]=json!(result.is_err()||summary.errors>0||summary.limited);
+            row["size"]=json!(summary.apparent);
+        }
+    }
+    println!("{}",json!(rows));
 }
 pub fn change(op: &str, file: &str) -> Result<(), String> {
     let entry = items()
@@ -1314,6 +1387,52 @@ mod trash_summary_tests {
 mod checked_archive_trash_tests {
     use super::*;
     #[test]
+    fn trash_isolated_mounts_and_shared_roots(){
+        let here=TransferStage::new(&std::env::current_dir().unwrap()).unwrap();
+        let Ok(other)=TransferStage::new(Path::new("/dev/shm")) else{return;};
+        let mut roots=Vec::new();
+        for area in [&here,&other]{
+            let top=&area.path;
+            if top==&other.path{
+                let shared=top.join(".Trash");
+                fs::create_dir(&shared).unwrap();
+                assert_ne!(volume_root(top).parent(),Some(shared.as_path()));
+                fs::set_permissions(&shared,fs::Permissions::from_mode(0o1777)).unwrap();
+                assert_eq!(volume_root(top).parent(),Some(shared.as_path()));
+            }
+            let root=volume_root(top);
+            let parent=fs::File::open(root.parent().unwrap()).unwrap();
+            let dir=ensure_dir(&parent,root.file_name().unwrap()).unwrap();
+            for sub in ["files","info"]{
+                ensure_dir(&dir,sub.as_ref()).unwrap();
+                fs::set_permissions(root.join(sub),fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            fs::set_permissions(&root,fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!safe_root(&dir,false));
+            fs::set_permissions(&root,fs::Permissions::from_mode(0o700)).unwrap();
+            let source=top.join("same name");
+            fs::write(&source,b"test").unwrap();
+            let meta=fs::metadata(&source).unwrap();
+            let id=browse_identity(&meta);
+            assert!(move_in(&source,&id,roots.clone()).is_err());
+            assert_eq!(fs::read(&source).unwrap(),b"test");
+            let target=(root,Some(top.clone()));
+            let (file,_,_)=move_in(&source,&id,vec![target.clone()]).unwrap();
+            roots.push(target);
+            let moved=fs::metadata(file).unwrap();
+            assert_eq!((meta.dev(),meta.ino()),(moved.dev(),moved.ino()));
+        }
+        let rows=items_from(roots);
+        assert_eq!(rows.len(),2);
+        assert_ne!(rows[0]["volume"],rows[1]["volume"]);
+        for row in rows{
+            let path=Path::new(row["volume"].as_str().unwrap()).join("same name");
+            assert_eq!(row["original"],json!(path));
+            change_entry("restore",&row).unwrap();
+            assert_eq!(fs::read(path).unwrap(),b"test");
+        }
+    }
+    #[test]
     fn checked_archive_trash_preserves_identity_and_original_path(){
         let root=std::env::current_dir().unwrap().join(".tmp");fs::create_dir_all(&root).unwrap();
         let fixture=TransferStage::new(&root).unwrap();
@@ -1324,9 +1443,9 @@ mod checked_archive_trash_tests {
         let a=fixture.path.join("original % name.zip");fs::write(&a,b"archive").unwrap();
         let expected=super::super::undo::identity(&a).unwrap();
         let prior=fs::metadata(&a).unwrap();
-        assert!(checked_archive_trash_in(&a,&expected,vec![]).is_err());assert!(a.exists());
+        assert!(move_in(&a,&expected,vec![]).is_err());assert!(a.exists());
         let candidates=vec![(trash.clone(),None)];
-        let (file,id)=checked_archive_trash_in(&a,&expected,candidates.clone()).unwrap();
+        let (file,id,_)=move_in(&a,&expected,candidates.clone()).unwrap();
         assert!(!a.exists());assert_eq!(fs::read(&file).unwrap(),b"archive");
         let after=fs::metadata(&file).unwrap();assert_eq!((prior.dev(),prior.ino()),(after.dev(),after.ino()));
         assert_eq!(super::super::undo::identity(Path::new(&file)).unwrap(),id);
@@ -1334,8 +1453,8 @@ mod checked_archive_trash_tests {
         let encoded=info.lines().find_map(|l|l.strip_prefix("Path=")).unwrap();assert_eq!(decode(encoded).unwrap(),a);
         // Collision never overwrites the first file or its original metadata.
         fs::write(&a,b"second").unwrap();let current=super::super::undo::identity(&a).unwrap();
-        assert!(checked_archive_trash_in(&a,&expected,candidates.clone()).is_err());assert_eq!(fs::read(&a).unwrap(),b"second");
-        let (second,_)=checked_archive_trash_in(&a,&current,candidates).unwrap();assert_ne!(second,file);
+        assert!(move_in(&a,&expected,candidates.clone()).is_err());assert_eq!(fs::read(&a).unwrap(),b"second");
+        let (second,_,_)=move_in(&a,&current,candidates).unwrap();assert_ne!(second,file);
         assert_eq!(fs::read(second).unwrap(),b"second");assert_eq!(fs::read(file).unwrap(),b"archive");
     }
 }

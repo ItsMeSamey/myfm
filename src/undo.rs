@@ -28,11 +28,7 @@ pub fn uncopy(file: &Path, expected: &str) -> Result<(), String> {
     if identity(file)? != expected {
         return Err("File changed since copy; undo refused".into());
     }
-    let output = std::process::Command::new("gio").args(["trash", "--"]).arg(file)
-        .output().map_err(|e| e.to_string())?;
-    if !output.status.success() || fs::symlink_metadata(file).is_ok() {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
-    }
+    super::trash::move_checked(file,expected)?;
     Ok(())
 }
 pub fn rename_record(from: &Path, to: &Path) -> Result<(), String> {

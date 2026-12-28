@@ -78,6 +78,12 @@ The PC’s **Trash** lets linked devices restore or permanently delete items. Th
 
 Volume browsing includes ordinary dotfiles. Links, private configuration directories and common credential files are excluded. Other files can contain personal information. Android exposes mounted shared storage once Centeral has All files access and MyFM has connected. Both devices require Centeral.
 
+## Desktop Trash
+
+Right-click **Trash → Trash Details** for the total size, usage per mounted volume and each item's original path. **Refresh** measures again. On an item, **Open Original Folder** and **Copy Original Location** work without restoring it. MyFM imposes no desktop size or age limit. Available space still limits each partition.
+
+Each item stays on its source mount. MyFM uses the home Trash on that filesystem and a private freedesktop Trash on other volumes. All mounted Trash locations appear together. If a safe local Trash is unavailable, the operation stops and the original stays in place.
+
 ## Standalone disk usage (`ldu`)
 
 The same incremental, RAM-only Rust scanner powers MyFM's disk-usage tabs and the standalone terminal tool. Build it without Qt using `cargo build --locked --release -p ldu-tui --bin ldu`, or use the independent [Arch package recipe](packaging/aur/ldu/README.md). The current TUI package targets Linux.

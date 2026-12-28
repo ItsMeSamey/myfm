@@ -17,11 +17,17 @@ def after(anchor, extra):
 after('#include "directory_self_watch.hpp"', '''
 #include "desktop_cli.hpp"
 #include "admin_review.hpp"
+#include "trash_details.hpp"
 #include "linked_devices.hpp"''')
 after('int main(int argc,char**argv){', '''
  if (auto status = DesktopCli::dispatch(argc, argv)) return *status;''')
 after('class Window:public QMainWindow{', '''
 #include "devices_ui.inc"
+ QPointer<TrashDetails> trashReport;
+ void showTrashDetails(){
+  if (!trashReport) trashReport=new TrashDetails(this,core);
+  trashReport->showNormal();trashReport->raise();trashReport->activateWindow();
+ }
 public:
  void receiveCli(const QString &operation, const QString &location) {
   if (shuttingDown) return;
@@ -128,7 +134,31 @@ replace('}if(compatiblePaste(path,QApplication::clipboard()->mimeData()))add(&me
         '}if((local&&ownsDeviceClipboard())||compatiblePaste(path,QApplication::clipboard()->mimeData()))add(&menu,"Paste"')
 replace('QProcess::startDetached(QCoreApplication::applicationFilePath(),{target});',
         'QProcess::startDetached(QCoreApplication::applicationFilePath(),{target,"--new-window"});')
+replace('menu.addSeparator();auto*a=add("Empty Trash",trashIconName(trashFull)', '''
+    menu.addSeparator();
+    add("Trash Details","document-properties",[this]{showTrashDetails();});
+    add("Refresh","view-refresh",[this]{if(path==trashPath)refresh(true);else updateTrashIcon();});
+    menu.addSeparator();auto*a=add("Empty Trash",trashIconName(trashFull)''')
+replace('add(&menu,"Restore","edit-undo","",[this]{operation("restore");});', '''
+ add(&menu,"Restore","edit-undo","",[this]{operation("restore");});
+ const auto original=trashModel.index(index.row(),0).data(TrashOriginalRole).toString();
+ if(original.startsWith('/')){
+  add(&menu,"Open Original Folder","document-open-folder","",[this,original]{addTab(QFileInfo(original).absolutePath());});
+  add(&menu,"Copy Original Location","edit-copy","",[original]{QApplication::clipboard()->setText(original);});
+ }''')
+replace('add(&menu,"Empty Trash",trashIconName(trashFull)', '''
+ add(&menu,"Trash Details","document-properties","",[this]{showTrashDetails();});
+ add(&menu,"Refresh","view-refresh","F5",[this]{refresh(true);});
+ menu.addSeparator();add(&menu,"Empty Trash",trashIconName(trashFull)''')
 # The extra top-level section precedes Trash and the local disk group.
+replace('devicesGroup->text(0)!="Devices"', 'devicesGroup->text(0)!="Local storage"')
+replace('// The native toolbar action is only exposed at the Trash root and is', '''
+ side->scrollToItem(trashItem);
+ if(!inspect("placesContextMenu","myfm-trash-native-menu.png",[&](QMenu*m){
+  const auto n=names(m);
+  return n.contains("Trash Details")&&n.contains("Refresh")&&n.contains("Empty Trash");
+ },[&]{QMetaObject::invokeMethod(side,"customContextMenuRequested",Qt::DirectConnection,Q_ARG(QPoint,side->visualItemRect(trashItem).center()));})){app.exit(115);return;}
+ // The native toolbar action is only exposed at the Trash root and is''')
 text = text.replace('side->topLevelItem(3)', 'side->topLevelItem(4)').replace('side->topLevelItem(2)', 'side->topLevelItem(3)')
 if not output.exists() or output.read_text() != text:
     output.write_text(text)

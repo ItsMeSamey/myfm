@@ -806,16 +806,9 @@ fn batch_impl_admitted(op:&str,dest:&str,paths:&[String],bytes:bool,control:Opti
                 None=>Err("Link requires an admitted local drop".into()),
             },
             "trash" => {
-                if bytes {
-                    match trash::move_record(p) {
-                        Ok(Some((file,identity,info))) => {
-                            println!("undo-trash {}",json!({"from":file,"to":p,"identity":identity,"info":info}));
-                            Ok(())
-                        }
-                        Ok(None) => Ok(()),
-                        Err(e) => Err(e),
-                    }
-                } else { run("gio", &["trash", "--", p]).map(|_| ()) }
+                trash::move_record(p).map(|(file,identity,info)|{
+                    if bytes {println!("undo-trash {}",json!({"from":file,"to":p,"identity":identity,"info":info}));}
+                })
             }
             "restore" | "trash-delete" => trash::change(op, p),
             "delete" => delete::remove_checked(Path::new(p),delete_ids.as_ref().map(|ids|ids[i].as_str())),
@@ -952,7 +945,7 @@ fn main() -> ExitCode {
             "privileged-unlink" => access::privileged_unlink(Path::new(arg(2)?),[arg(3)?,arg(4)?,arg(5)?,arg(6)?]),
             "trash-state"=>{trash::state();Ok(())},
             "trash-list" => {
-                trash::list();
+                trash::list(a.get(2).is_some_and(|flag|flag=="--sizes"));
                 Ok(())
             }
             "trash-transfer-describe" => trash::transfer_describe(&a[2..]),
@@ -1134,7 +1127,7 @@ fn main() -> ExitCode {
             }
             "copy" => transfer(Path::new(arg(2)?), Path::new(arg(3)?), false),
             "trash" => {
-                run("gio", &["trash", "--", arg(2)?])?;
+                trash::move_record(arg(2)?)?;
                 Ok(())
             }
             "text" => {

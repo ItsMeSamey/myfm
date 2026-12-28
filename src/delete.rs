@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     time::Instant,
 };
-fn mount_path(field: &[u8]) -> PathBuf {
+pub(crate) fn mount_path(field: &[u8]) -> PathBuf {
     let mut bytes = Vec::with_capacity(field.len());
     let mut i = 0;
     while i < field.len() {
