@@ -82,7 +82,7 @@ after('const auto target=item->data(0,Qt::UserRole).toString();', '''
    add("Open in New Tab", "tab-new", [this,target] { addTab(target); });
    menu.addSeparator();
    add("Device access…","preferences-system",[this] { deviceAccess(); });
-   menu.exec(side->viewport()->mapToGlobal(point));
+   execPlacesMenu();
    return;
   }''')
 after('void openLocation(const QString&text){','if(LinkedDevices::inside(text)){navigate(text);return;}')
@@ -145,7 +145,7 @@ replace('if(trashBrowsePath(path)){if(item&&model.safe(index.row())){','''
   }
   if(path==LinkedDevices::root) add(&menu,"Device access…","preferences-system","",[this]{deviceAccess();});
   add(&menu,"Refresh","view-refresh","F5",[this]{refresh(true);});
-  menu.exec(v->viewport()->mapToGlobal(point));return;
+  execFileMenu();return;
  }
  if(trashBrowsePath(path)){if(item&&model.safe(index.row())){''')
 replace('}if(contextPasteAvailable(path,QApplication::clipboard()->mimeData()))add(&menu,"Paste"',

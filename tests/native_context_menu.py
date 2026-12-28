@@ -24,7 +24,7 @@ if os.environ.get('MYFM_MENU_MTP')=='1' and args and args[0].startswith('mtp-'):
     runpy.run_path(os.environ['MYFM_MENU_WORKER'],run_name='__main__');sys.exit(0)
 if args==['mtp-detect']:print('[]');sys.exit(0)
 if not args or args[0].startswith('mtp-') or args[0] in ('open','open-with','batch','privileged-unlink','new-file','mkdir','rename-record'):sys.exit(92)
-with open(os.environ['MYFM_MENU_LOCAL_AUDIT'],'a') as f:f.write(json.dumps(args[:1])+'\\n')
+with open(os.environ['MYFM_MENU_LOCAL_AUDIT'],'a') as f:f.write(json.dumps(args)+'\\n')
 os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'],*args])
 ''');worker.chmod(0o700)
  d=Desktop(root,a.wm,str(a.weston),a.parent_pid,a.parent_mnt,use_portal=False)
@@ -34,7 +34,7 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
    path=base/name;path.mkdir(mode=0o700);env[key]=str(path)
   if trash:
    folder=base/'data/Trash/files/empty';folder.mkdir(parents=True);info=base/'data/Trash/info';info.mkdir();origin=base/'original/empty';(info/'empty.trashinfo').write_text('[Trash Info]\nPath='+urllib.parse.quote(str(origin))+'\nDeletionDate=2026-12-24T00:00:00\n')
-  return d.client(exe,str(route),env,dict(ready=str(base/'points.json'),kind='blank',tag=tag,names=list(names)))
+  return d.client(exe,str(route),env,dict(ready=str(base/'points.json'),kind='folder' if tag in ('reentry-second-folder','reentry-inside-menu') else 'blank',label='other' if tag=='reentry-inside-menu' else 'folder',tag=tag,names=list(names)))
  def log(tag):return (root/(tag+'.log')).read_text(errors='replace')
  def button(code,pressed):d.ipc('button',code=code,pressed=pressed)
  def click(code=273):button(code,True);time.sleep(.045);button(code,False);time.sleep(.07)
@@ -71,9 +71,47 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
     role=open_at(tag,point,'first item');start=len(log(tag));move(blank);click(272);wait(lambda:destroyed(tag,start,role),'outside left closes popup',3)
     escape(tag,open_at(tag,point,'second item'));escape(tag,open_at(tag,point,'third stationary',True));repeat_blank(tag,blank)
     role=open_at(tag,point,'before outside right');start=len(log(tag));move(blank);click();wait(lambda:destroyed(tag,start,role),'outside right closes popup',3)
-    # An outside right to the same root may solely dismiss the old menu.
-    # The next ordinary right at the unchanged point must open a fresh one.
-    escape(tag,open_at(tag,blank,'blank after outside right',True));assert item.exists();d.stop(c)
+    # A real outside right must map its new context without requiring
+    # an extra click. The prior popup must be gone first.
+    new=popup(tag,start,'blank on outside right itself');escape(tag,new)
+    escape(tag,open_at(tag,blank,'blank after dismissal',True));assert item.exists();d.stop(c)
+  if 'reentry' in a.cases:
+   # Keep a real preexisting menu open between presses, not an Escape or
+   # left-click workaround. Test stationary original anchor and true
+   # outside root hits separately from the menu's actual interactive area.
+   for where in ('same','blank','second-folder','inside-menu'):
+    tag='reentry-'+where;route=root/(tag+'-route');route.mkdir();(route/'folder').mkdir();(route/'other').mkdir()
+    original_name='other' if where=='second-folder' else 'folder'
+    c=client(tag,route,[original_name]);d.ipc('focus',id=c[1]);point=d.geometry(c,'source');second=point if where=='same' else d.geometry(c,'target')
+    original=open_at(tag,point,'original folder');start=len(log(tag))
+    if second!=point:move(second)
+    click();time.sleep(.15)
+    wire=log(tag)[start:]
+    assert destroyed(tag,start,original),('old popup not retired',tag,wire)
+    if where=='inside-menu':
+     # This second point is on the old popup's actual top edge, NOT the
+     # underlying other folder. Do not manufacture a context under it.
+     assert re.search(r'wl_pointer[#@]\d+\.enter\([^,]+, wl_surface[#@]\d+,',wire),wire
+     assert not re.search(r'get_popup\(new id xdg_popup[#@]\d+',wire),wire
+    else:
+     def fresh(start,label):
+      role=popup(tag,start,label);segment=log(tag)[start:]
+      press=re.search(r'wl_pointer[#@]\d+\.button\((\d+), [^,]+, 273, 1\)',segment)
+      assert press and re.search(r'xdg_popup[#@]'+role+r'\.grab\([^,]+, '+press.group(1)+r'\)',segment),(tag,segment)
+      return role
+     current=fresh(start,'second real right')
+     # At an unconstrained item anchor, a third stationary click must
+     # map with its own real serial. The blank fixture is bottom-right
+     # (the compositor may place the popup over that screen-edge point,
+     # making it a real menu action rather than a non-action anchor).
+     if where=='blank':escape(tag,current)
+     else:
+      start=len(log(tag));click();assert destroyed(tag,start,current),'second popup not retired'
+      escape(tag,fresh(start,'third real stationary right'))
+    escape(tag,open_at(tag,point,'post-dismiss control'))
+    move(point);click(272);click(272)
+    audit=root/tag/'local-audit.jsonl';wait(lambda:any(json.loads(l)[:2]==['scan',str(route/original_name)] for l in audit.read_text().splitlines()),'normal primary double-click exact navigation',5)
+    assert (route/'folder').is_dir() and (route/'other').is_dir();d.stop(c)
   if 'empty' in a.cases:
    route=root/'empty-local';route.mkdir();c=client('empty',route);d.ipc('focus',id=c[1]);repeat_blank('empty',d.geometry(c,'target'));assert not any(route.iterdir());d.stop(c)
   if 'trash' in a.cases:
@@ -85,7 +123,7 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
    c=client('mtp','mtp:/99/1/5',mtp=True);d.ipc('focus',id=c[1]);repeat_blank('mtp',d.geometry(c,'target'))
    events=[json.loads(line) for line in (root/'mtp/mtp-audit.jsonl').read_text().splitlines()];assert not any(e['op'] in ('put','mkdir','rename','delete','put-tree','delete-tree','get','unexpected-stateless','unexpected-external-open') for e in events),events;d.stop(c)
   if 'usage' in a.cases:
-   route=root/'empty-usage';route.mkdir();c=client('usage',route);d.ipc('focus',id=c[1]);d.ipc('key',code=29,pressed=True);d.ipc('key',code=42,pressed=True)
+   route=root/'empty-usage';route.mkdir();c=client('usage',route);d.ipc('focus',id=c[1]);wait(lambda:re.search(r'wl_keyboard[#@]\d+\.enter\([^,]+, wl_surface[#@]\d+,',log('usage')),'actual usage client keyboard focus',3);d.ipc('key',code=29,pressed=True);d.ipc('key',code=42,pressed=True)
    try:key(22)
    finally:d.ipc('key',code=42,pressed=False);d.ipc('key',code=29,pressed=False)
    audit=root/'usage/local-audit.jsonl';wait(lambda:audit.exists() and any('usage-session' in line for line in audit.read_text().splitlines()),'actual analysis session',5)
@@ -104,4 +142,4 @@ if __name__=='__main__':
  p=argparse.ArgumentParser()
  for name in ('root','gui','core','wm','weston'):p.add_argument('--'+name,type=pathlib.Path,required=True)
  for name in ('pid','mnt','net'):p.add_argument('--parent-'+name,required=True)
- p.add_argument('--cases',nargs='+',choices=('local','empty','trash','mtp','usage','cross'),default=['local','empty','trash','mtp','usage','cross']);run(p.parse_args())
+ p.add_argument('--cases',nargs='+',choices=('local','empty','trash','mtp','usage','cross','reentry'),default=['local','empty','trash','mtp','usage','cross','reentry']);run(p.parse_args())
