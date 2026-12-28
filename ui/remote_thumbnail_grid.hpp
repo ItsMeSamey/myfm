@@ -8,7 +8,7 @@
 #include <QImage>
 #include <QThreadPool>
 #include <QFutureWatcher>
-#include <QSettings>
+#include "remote_thumbnail_preference.hpp"
 #include <QCache>
 #include <QtConcurrentRun>
 #include <atomic>
@@ -39,7 +39,7 @@ class RemoteThumbnailGrid : public QObject {
 public:
     explicit RemoteThumbnailGrid(QListView*v,QObject*owner):QObject(owner),view(v){
         workers.setMaxThreadCount(2);
-        enabled=QSettings("ItsMeSamey","myfm").value("remoteThumbnails",true).toBool();
+        RemoteThumbnailPreference::instance().observe(this,[this](bool yes){setEnabled(yes);});
         auto prune=[this]{for(auto it=pending.begin();it!=pending.end();){
             if(!visible(it->index)){it->canceled->store(true);it=pending.erase(it);}else ++it;
         }repaint();};
@@ -63,7 +63,7 @@ public:
         }
         items=std::move(next);listingReady=true;repaint();
     }
-    void setEnabled(bool yes){enabled=yes;cancel();cache.clear();repaint();}
+    void setEnabled(bool yes){if(enabled==yes)return;enabled=yes;cancel();cache.clear();repaint();}
     bool isEnabled()const{return enabled;}
     void setExposed(bool yes){exposed=yes;if(!yes){cancel();cache.clear();}else repaint();}
     void retire(){retired=true;cancel();workers.clear();}

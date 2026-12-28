@@ -32,12 +32,11 @@ after(' explicit GridDelegate(QObject*p):QStyledItemDelegate(p){','if(auto*v=qob
 replace('if(thumb&&!thumb->isNull()){auto scaled=thumb->size();', 'if(remoteThumbnails&&remoteThumbnails->paint(p,ir,name,i)){}else if(thumb&&!thumb->isNull()){auto scaled=thumb->size();')
 # Public API in the GridDelegate before existing setDirectory.
 replace(' void setDirectory(QString p){', """ void setRemoteListing(const QString&p,const QHash<QString,QString>&ids,const QHash<QString,QString>&versions){if(remoteThumbnails)remoteThumbnails->setListing(p,ids,versions);}
- void enableRemoteThumbnails(bool yes){if(remoteThumbnails)remoteThumbnails->setEnabled(yes);}
  void setDirectory(QString p){""")
 after('menu->setObjectName("mainMenu");',"""
  auto*remotePreview=menu->addAction("Remote Thumbnails");liveActionIcon(remotePreview,"view-preview",QStyle::SP_FileIcon);remotePreview->setCheckable(true);
- remotePreview->setChecked(QSettings("ItsMeSamey","myfm").value("remoteThumbnails",true).toBool());
- connect(remotePreview,&QAction::toggled,this,[this](bool yes){QSettings("ItsMeSamey","myfm").setValue("remoteThumbnails",yes);if(gridDelegate)gridDelegate->enableRemoteThumbnails(yes);});
+ RemoteThumbnailPreference::instance().observe(remotePreview,[remotePreview](bool yes){const QSignalBlocker blocked(remotePreview);remotePreview->setChecked(yes);});
+ connect(remotePreview,&QAction::toggled,this,[remotePreview](bool yes){auto&preference=RemoteThumbnailPreference::instance();preference.setEnabled(yes);const QSignalBlocker blocked(remotePreview);remotePreview->setChecked(preference.isEnabled());});
  """)
 after('class Window:public QMainWindow{', '''
 #include "devices_ui.inc"
