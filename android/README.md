@@ -48,6 +48,12 @@ Before distribution, test storage grants, root and Shizuku, archive codecs, pack
 
 Run `./gradlew :app:connectedDebugAndroidTest` on an unlocked ARM64 test phone. Leave MyFM in the foreground. The gesture test uses Android input injection, saves and restores the browser preferences and reports frame times. App size verification requires Usage access. Other storage tests use disposable fixtures inside the app cache.
 
+## Android/data and Android/obb
+
+Open either folder through Internal storage. MyFM prefers a connected Root session, then Shizuku, then a saved Android folder grant, then the files visible to the app. The elevated readers and folder grants are read-only in MyFM. An empty or inaccessible folder shows an access icon. **⋮ → Folder access** is also available when Android shows only a partial listing.
+
+**Open in Files** opens the system file manager. **Grant folder access** works only if Android allows that selection. On recent Android releases, All files access does not grant access to other apps’ folders. For non-root in-app access, start Shizuku and approve MyFM.
+
 ## Linked devices
 
 1. Link both devices in Centeral. Use **Home → Linked devices → Connect Centeral** to approve MyFM. Centeral needs Android All files access to offer mounted storage to your account. All linked devices have read and write access by default within Android storage permissions. The Devices page lists the peers in that account. Each device has its own root.

@@ -15,7 +15,8 @@ import kotlin.concurrent.thread
 import kotlin.system.exitProcess
 
 enum class Mode { Local, Shizuku, Root }
-data class Entry(val file: File, val directory: Boolean, val size: Long, val modified: Long)
+data class Entry(val file: File, val directory: Boolean, val size: Long, val modified: Long,
+                 val reader: Mode = Mode.Local, val document: android.net.Uri? = null)
 
 private const val LIST = 1
 private const val READ = 2
@@ -246,7 +247,7 @@ class Access(private val activity: Activity, private val lostShizuku: () -> Unit
                 while (true) {
                     val name = input.readUTF()
                     if (name.isEmpty()) break
-                    add(Entry(File(dir, name), input.readBoolean(), input.readLong(), input.readLong()))
+                    add(Entry(File(dir, name), input.readBoolean(), input.readLong(), input.readLong(), mode))
                 }
             }
         }

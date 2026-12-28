@@ -227,6 +227,7 @@ class MainActivity : ComponentActivity() {
     private fun LinearLayout.fill(v: View) = addView(v, LinearLayout.LayoutParams(
         if (orientation == LinearLayout.HORIZONTAL) 0 else -1,
         if (orientation == LinearLayout.HORIZONTAL) -1 else 0, 1f))
+    private fun Pane.androidFolder() = if (mode == Mode.Local && device == null && archive == null && !apps && !trash && Build.VERSION.SDK_INT >= 30) AndroidFolder.find(home,dir) else null
     private fun Pane.name() = archive?.name ?: device?.current?.name ?: if (trash) "Trash" else if (apps) "Apps" else if (analysis && dir == home) "Disk usage" else if (dir == home) "Internal storage" else dir.name.ifEmpty { "/" }
     private fun Pane.path() = when {
         archive != null -> if (archive.folder.isEmpty() && archive.source.outer == null) dir.path
@@ -605,6 +606,8 @@ class MainActivity : ComponentActivity() {
             return permission("Connect to ${p.mode}",::showPreferences)
         if (p.device == null && !p.apps && p.mode == Mode.Local && !filesAllowed())
             return permission("Allow file access",::requestFiles)
+        val scoped = p.androidFolder()
+        val readers = if (scoped == null) emptySet() else connected.toSet()
         val device = p.device
         val key = device?.let { ViewKey(it.current.uri,p.sort,hidden) }
         val cached = key?.let(recent::peek)
@@ -618,7 +621,7 @@ class MainActivity : ComponentActivity() {
         load = lifecycleScope.launch {
             try {
                 val entries = withContext(if (key == null) reads else Dispatchers.IO) {
-                    if (key == null) readRows(p,scan || p.analysis,token)
+                    if (key == null) readRows(p,(scan || p.analysis) && scoped == null,token,scoped,readers)
                     else recent.get(key) { deviceRows(key) }
                 }
                 if (cached != entries) {
@@ -629,7 +632,7 @@ class MainActivity : ComponentActivity() {
                     (device.current.flags ?: withContext(Dispatchers.IO) { remote.stat(device.current.uri).flags }) and Doc.FLAG_DIR_SUPPORTS_CREATE != 0)
                 if (p === current && !deck.expanded) entryMotion.transitionTo(p.archive ?: p.device?.current?.uri ?: (p.dir to p.apps))
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { rows = emptyList(); adapter.submit(rows); list.isEnabled = false; permission(e.message ?: "Retry") { p.archive?.source?.refresh(); reload() } }
+            catch (e: Exception) { rows = emptyList(); adapter.submit(rows); list.isEnabled = false; if (scoped != null) permission("Allow folder access") { folderOptions(scoped,empty) } else permission(e.message ?: "Retry") { p.archive?.source?.refresh(); reload() } }
             finally { if (cancel === token) progress.visibility = View.INVISIBLE }
         }
     }
@@ -645,7 +648,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private suspend fun readRows(p: Pane, scan: Boolean, token: AtomicBoolean): List<Row> {
+    private suspend fun readRows(p: Pane, scan: Boolean, token: AtomicBoolean, scoped: AndroidFolder?, readers: Set<Mode>): List<Row> {
         if (p.trash) {
             val dates = java.text.DateFormat.getDateTimeInstance(2,3)
             return SharedTrash.list(this).map {
@@ -658,7 +661,7 @@ class MainActivity : ComponentActivity() {
             Row(it.name,"${size(it.bytes-it.data-it.cache)} app · ${size(it.data)} data · ${size(it.cache)} cache",it.bytes,Icon.Devices,app=it)
         } else {
             val dates = java.text.DateFormat.getDateTimeInstance(2,3)
-            val files = p.archive?.let { it.source.tree(archiveCache).list(it.folder) } ?: access.list(p.dir,p.mode)
+            val files = if (scoped != null) androidEntries(readers,{ scoped.granted(contentResolver,p.dir) }) { access.list(p.dir,it) } else p.archive?.let { it.source.tree(archiveCache).list(it.folder) } ?: access.list(p.dir,p.mode)
             val sizes = HashMap<String,Long>()
             var errors = 0
             if (scan) {
@@ -695,7 +698,7 @@ class MainActivity : ComponentActivity() {
     private fun filter(b: Browser, p: Pane) = with(b) {
         val q = p.query
         val data = matching(rows,q)
-        val chart = p.analysis || p.apps
+        val chart = p.analysis && p.androidFolder() == null || p.apps
         adapter.direct = p.mode == Mode.Local && p.archive == null
         adapter.submit(data,chart)
         if (chart) {
@@ -705,7 +708,9 @@ class MainActivity : ComponentActivity() {
         layout.scrollToPositionWithOffset(p.scroll.coerceIn(0,maxOf(0,data.lastIndex)),p.offset)
         empty.setOnClickListener(null)
         empty.isClickable = false
-        if (data.isEmpty()) indicate(if (q.isBlank()) Icon.Folder else Icon.VisibilityOff,
+        val scoped = p.androidFolder()
+        if (scoped != null && data.isEmpty() && q.isBlank()) permission("Allow folder access") { folderOptions(scoped,empty) }
+        else if (data.isEmpty()) indicate(if (q.isBlank()) Icon.Folder else Icon.VisibilityOff,
             if (q.isBlank()) "Empty" else "No matches",muted)
         else empty.isVisible = false
     }
@@ -764,7 +769,7 @@ class MainActivity : ComponentActivity() {
             info.text = r.info
             bytes.text = if (r.bytes < 0) "" else size(r.bytes)
             image.setImageDrawable(r.drawable())
-            if (showThumbnails) thumbnails.bind(image,r.entry.takeIf { direct },r.app,r.remote)
+            if (showThumbnails) thumbnails.bind(image,r.entry?.takeIf { direct && it.reader == Mode.Local && it.document == null },r.app,r.remote)
             else thumbnails.clear(image)
             group.tap {
                 if (!list.isEnabled) return@tap
@@ -779,8 +784,9 @@ class MainActivity : ComponentActivity() {
                     e == null -> Unit
                     current.archive != null -> openMember(e)
                     e.directory -> navigate(e.file)
-                    Archives.supports(e.file) && current.mode == Mode.Local -> enterArchive(ArchiveLocation(ArchiveSource(e.file.path)))
-                    else -> open(e.file)
+                    e.document != null -> openGranted(e)
+                    Archives.supports(e.file) && e.reader == Mode.Local && current.mode == Mode.Local -> enterArchive(ArchiveLocation(ArchiveSource(e.file.path)))
+                    else -> open(e.file,mode=e.reader)
                 }
             }
             group.setOnLongClickListener {
@@ -847,7 +853,7 @@ class MainActivity : ComponentActivity() {
             if (mode == Mode.Root) dev.myfm.centeral.RootVolume.enabled = active
             preferences?.refresh()
             refreshLocations()
-            for (i in panes.indices) if (panes[i].mode == mode) browsers[i].loadPane(panes[i],false)
+            for (i in panes.indices) if (panes[i].mode == mode || panes[i].androidFolder() != null) browsers[i].loadPane(panes[i],false)
         }
         if (!enabled) {
             access.disconnect(mode)
@@ -970,9 +976,42 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val grantAndroid = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val tree = result.data?.data ?: return@registerForActivityResult
+        val folder = current.androidFolder() ?: return@registerForActivityResult
+        if (result.resultCode != RESULT_OK) return@registerForActivityResult
+        lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) { folder.retain(contentResolver,tree) }
+                reloadAll()
+            } catch (e: Exception) { if (e !is CancellationException) toast("Folder unavailable. Try Shizuku or Files.") }
+        }
+    }
+
+    private fun openGranted(entry: Entry) {
+        val intent = Intent(Intent.ACTION_VIEW).setDataAndType(entry.document,Preview.mime(entry.file))
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        runCatching { startActivity(intent) }.onFailure { toast("No viewer available") }
+    }
+
+    private fun folderOptions(folder: AndroidFolder, anchor: View) {
+        choose(listOf(
+            Action(Icon.Folder,"Open in Files") {
+                runCatching { startActivity(folder.filesIntent()) }.onFailure { toast("Files unavailable") }
+            },
+            Action(Icon.GppMaybe,"Grant folder access") {
+                runCatching { grantAndroid.launch(folder.picker()) }.onFailure { toast("Picker unavailable") }
+            },
+            Action(Icon.Devices,"Shizuku") { if (Mode.Shizuku in connected) reload() else setAccess(Mode.Shizuku,true) },
+            Action(Icon.GppMaybe,"Root") { if (Mode.Root in connected) reload() else setAccess(Mode.Root,true) }
+        ),anchor)
+    }
+
     private fun tools() {
         val items = mutableListOf<Action>()
-        if (!current.trash && !current.apps && current.mode == Mode.Local && current.archive == null) {
+        val folder = current.androidFolder()
+        if (folder != null) items += Action(Icon.GppMaybe,"Folder access") { folderOptions(folder,title) }
+        if (folder == null && !current.trash && !current.apps && current.mode == Mode.Local && current.archive == null) {
             val device = current.device
             if (device == null || browser.canCreate) clipboard?.let { clip ->
                 items += Action(if (clip.move) Icon.ContentCut else Icon.ContentCopy,"Paste ${clip.name}") {
@@ -1523,8 +1562,7 @@ class MainActivity : ComponentActivity() {
         choose(options,anchor)
     }
 
-    private fun open(file: File, external: Boolean = false) {
-        val mode = current.mode
+    private fun open(file: File, external: Boolean = false, mode: Mode = current.mode) {
         lifecycleScope.launch {
             try {
                 val source = withContext(Dispatchers.IO) { access.readable(file,mode) }
@@ -1546,7 +1584,7 @@ class MainActivity : ComponentActivity() {
     private fun actions(entry: Entry, anchor: View) {
         val f = entry.file
         val options = mutableListOf<Action>()
-        if (current.mode == Mode.Local) {
+        if (current.mode == Mode.Local && entry.reader == Mode.Local && entry.document == null) {
             if (!entry.directory && f.extension.lowercase() in setOf("apk","apks","apkm","xapk"))
                 options += Action(Icon.Add,"Install") { write { Archives.install(this,f) } }
             if (!entry.directory && Archives.supports(f)) {
@@ -1570,7 +1608,7 @@ class MainActivity : ComponentActivity() {
             options += permanent(f.name) { FileOps.delete(f) }
         }
         if (entry.directory) options += Action(Icon.Add,"Open in new pane") { addPane(Pane(f,current.mode)) }
-        else options += Action(Icon.Share,"Open with") { open(f,true) }
+        else options += Action(Icon.Share,"Open with") { if (entry.document != null) openGranted(entry) else open(f,true,entry.reader) }
         choose(options,anchor)
     }
 }
