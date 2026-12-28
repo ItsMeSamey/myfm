@@ -101,7 +101,7 @@ after('if(activeUsage()&&path.isEmpty())return;if(path==trashPath)navigate(QDir:
       'else if(LinkedDevices::inside(path))navigate(LinkedDevices::up(path));')
 after('void activate(QModelIndex i){if(!stableRows()||!i.isValid())return;',
       'if(LinkedDevices::inside(path)){activateDevice(i);return;}')
-after('void operation(QString op){if(mtpBusy||!stableRows())return;', '''
+after('void operation(QString op){if(!stableRows())return;if(!operationAvailableDuringMtp(op)){showOperationError("Finish the device transfer before changing files");return;}', '''
  if(LinkedDevices::inside(path)||(op=="paste"&&path.startsWith('/')&&!activeUsage()&&ownsDeviceClipboard())){
   deviceOperation(op);return;
  }''')
@@ -121,26 +121,26 @@ replace('if(trashBrowsePath(path)){if(item&&model.safe(index.row())){','''
   if(item&&model.safe(index.row())){
    const auto child=LinkedDevices::child(path,model.file(index.row()));
    if(devicePage.trash) {
-    add(&menu,"Restore","edit-undo","",[this]{deviceOperation("restore");});
+    add(&menu,"Restore","edit-undo","",[this]{deviceOperation("restore");},MenuTransferAccess::Idle);
    } else {
     if(model.dir(index.row()))add(&menu,"Open in New Tab","tab-new","",[this,child]{addTab(child);});
-    else add(&menu,"Open Local Copy","document-open","",[this,index]{activateDevice(index);});
+    else add(&menu,"Open Local Copy","document-open","",[this,index]{activateDevice(index);},MenuTransferAccess::Idle);
     if(path!=LinkedDevices::root && !devicePage.ids.value(child).endsWith(".trash")){
      add(&menu,"Copy","edit-copy","Ctrl+C",[this]{deviceOperation("copy");});
      if(devicePage.writable){
       add(&menu,"Cut","edit-cut","Ctrl+X",[this]{deviceOperation("cut");});
-      add(&menu,"Rename","edit-rename","F2",[this]{deviceOperation("rename");});
+      add(&menu,"Rename","edit-rename","F2",[this]{deviceOperation("rename");},MenuTransferAccess::Idle);
       if(devicePage.trashable.contains(child))
-       add(&menu,"Move to Trash","user-trash","Delete",[this]{deviceOperation("trash");});
+       add(&menu,"Move to Trash","user-trash","Delete",[this]{deviceOperation("trash");},MenuTransferAccess::Idle);
      }
     }
    }
    if(devicePage.removable.contains(child))
-    add(&menu,"Delete permanently…","edit-delete",devicePage.trash?"Delete":"Shift+Delete",[this]{deviceOperation("delete");});
+    add(&menu,"Delete permanently…","edit-delete",devicePage.trash?"Delete":"Shift+Delete",[this]{deviceOperation("delete");},MenuTransferAccess::Idle);
   }
   if(devicePage.writable){
-   add(&menu,"New Folder","folder-new","Ctrl+Shift+N",[this]{deviceOperation("mkdir");});
-   add(&menu,"Paste","edit-paste","Ctrl+V",[this]{deviceOperation("paste");});
+   add(&menu,"New Folder","folder-new","Ctrl+Shift+N",[this]{deviceOperation("mkdir");},MenuTransferAccess::Idle);
+   add(&menu,"Paste","edit-paste","Ctrl+V",[this]{deviceOperation("paste");},MenuTransferAccess::Idle);
   }
   if(path==LinkedDevices::root) add(&menu,"Device access…","preferences-system","",[this]{deviceAccess();});
   add(&menu,"Refresh","view-refresh","F5",[this]{refresh(true);});
@@ -156,8 +156,8 @@ replace('menu.addSeparator();auto*a=add("Empty Trash",trashIconName(trashFull)',
     add("Trash Details","document-properties",[this]{showTrashDetails();});
     add("Refresh","view-refresh",[this]{if(path==trashPath)refresh(true);else updateTrashIcon();});
     menu.addSeparator();auto*a=add("Empty Trash",trashIconName(trashFull)''')
-replace('add(&menu,"Restore","edit-undo","",[this]{operation("restore");});', '''
- add(&menu,"Restore","edit-undo","",[this]{operation("restore");});
+replace('add(&menu,"Restore","edit-undo","",[this]{operation("restore");},MenuTransferAccess::Idle);', '''
+ add(&menu,"Restore","edit-undo","",[this]{operation("restore");},MenuTransferAccess::Idle);
  const auto original=trashModel.index(index.row(),0).data(TrashOriginalRole).toString();
  if(original.startsWith('/')){
   add(&menu,"Open Original Folder","document-open-folder","",[this,original]{addTab(QFileInfo(original).absolutePath());});
