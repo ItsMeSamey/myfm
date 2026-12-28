@@ -13,6 +13,7 @@ static constexpr int MaxRequest = 128 * 1024;
 static constexpr char usage[] =
     "myfm [open] [PATH] | --usage PATH\n"
     "myfm list DIR | copy SOURCE... DIR | move SOURCE... DIR\n"
+    "myfm trash PATH... | restore PATH... | delete [--permanent] PATH... (linked devices only)\n"
     "Use devices:/Device/Folder/path for linked devices. List returns a JSON array.\n";
 
 static QString endpoint() {
@@ -63,7 +64,8 @@ static Result list(const QString &path) {
 
 static Result execute(QString op, QStringList paths) {
     const bool transfer = op == "copy" || op == "move";
-    if (!(transfer ? paths.size() >= 2 : (op == "list" ? paths.size() == 1 :
+    const bool modify = op=="trash" || op=="restore" || op=="delete";
+    if (!(modify ? !paths.isEmpty() : transfer ? paths.size() >= 2 : (op == "list" ? paths.size() == 1 :
           (op == "open" || op == "usage") && paths.size() <= 1)))
         return QString::fromLatin1(usage);
     bool remote = false;
@@ -76,6 +78,7 @@ static Result execute(QString op, QStringList paths) {
         if (!path.startsWith('/') || path.contains(QChar::Null) || path != QDir::cleanPath(path))
             return QStringLiteral("Invalid path.");
     }
+    if (modify) return LinkedDevices::changeItems(paths,op);
     if (remote && op=="usage") return QStringLiteral("Disk usage requires a local directory.");
     if (remote && op=="list") {
         auto result=LinkedDevices::list(paths.first());
@@ -114,7 +117,12 @@ std::optional<int> dispatch(int &argc, char **argv) {
     if (!args.isEmpty()) {
         const auto first = args.first();
         if (first == "--usage") { op = "usage"; args.removeFirst(); }
-        else if (QStringList{"list","copy","move","open"}.contains(first))
+        else if (first=="delete") {
+            args.removeFirst();
+            if (args.value(0)=="--permanent") { args.removeFirst(); op="delete"; }
+            else op="trash";
+        }
+        else if (QStringList{"list","copy","move","open","trash","restore"}.contains(first))
             op = args.takeFirst();
         else if (first.startsWith('-')) return {};
     }

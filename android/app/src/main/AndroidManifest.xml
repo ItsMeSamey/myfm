@@ -1,6 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions" />
@@ -17,6 +18,7 @@
         android:icon="@mipmap/launcher"
         android:theme="@style/MyFm"
         android:requestLegacyExternalStorage="true">
+        <service android:name="app.smallthingz.trash.TrashExpiry" android:exported="true" android:permission="android.permission.BIND_JOB_SERVICE" />
         <provider android:name=".centeral.RootVolume" android:authorities="${applicationId}.rootvolume"
             android:permission="com.smallthingz.centeral.permission.SYNC" android:exported="true" />
         <provider android:name=".centeral.RemoteDocuments"

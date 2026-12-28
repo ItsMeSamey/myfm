@@ -22,7 +22,7 @@ class PreferencesTest {
 
     @Test fun restoresPageAndKeepsBrowser() {
         val prefs = RuntimeEnvironment.getApplication().getSharedPreferences("browser",0)
-        prefs.edit().putInt("intro",3).commit()
+        prefs.edit().putInt("intro",3).putBoolean("hidden",false).remove("showHidden").commit()
         val controller = Robolectric.buildActivity(MainActivity::class.java)
             .setup(Bundle().apply { putBoolean("settings",true) })
         try {
@@ -42,7 +42,7 @@ class PreferencesTest {
             assertTrue(rows[0].performClick())
             assertTrue(rows[1].performClick())
             settle()
-            assertTrue(prefs.getBoolean("hidden",false))
+            assertFalse(prefs.getBoolean("showHidden",true))
             assertFalse(prefs.getBoolean("thumbnails",true))
             activity.onBackPressedDispatcher.onBackPressed()
             settle()

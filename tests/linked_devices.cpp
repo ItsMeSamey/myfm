@@ -73,5 +73,50 @@ int main() {
     assert(!transfer({source},docs,true).isEmpty());
     assert(input.exists() && !dirs.contains("Phone/Docs/nested"));
     assert(!transfer({source},docs,false,{{docs,"other"}}).isEmpty());
-    puts("Devices discovery, nested transfer, move verification, rollback and stale identity passed");
+    QString peer="account_device",folder=peer+".docs",last;
+    const auto bin=root+"Phone/Trash",item=docs+"/Notes",discarded=bin+"/Notes";
+    bool trashed=false,removed=false;
+    int calls=0;
+    request=[&](QJsonObject q)->QByteArray {
+        ++calls;
+        const auto op=q["op"].toString(),id=q["id"].toString();
+        QJsonArray rows;
+        auto add=[&](QString label,QString key,bool write,bool inTrash=false) {
+            rows.append(QJsonObject{{"name",label},{"id",key},{"mime",directory},
+                {"writable",write},{"trashed",inTrash},{"trash",write&&!inTrash}});
+        };
+        if (op=="roots") add("Phone",peer,false);
+        else if (op=="list") {
+            if (id==peer) { add("Docs",folder,true);add("Trash",peer+".trash",false); }
+            else if (id==folder) { if (!trashed&&!removed) add("Notes",peer+".notes",true); }
+            else if (id==peer+".trash") { if (trashed&&!removed) add("Notes",peer+".discarded",true,true); }
+            else throw QStringLiteral("Stale handle");
+        } else {
+            if (op=="trash") {assert(id==peer+".notes");trashed=true;}
+            else if (op=="restore") {assert(id==peer+".discarded");trashed=false;}
+            else {assert(op=="delete"&&id==peer+".discarded");removed=true;}
+            last=op;
+            return QJsonDocument(QJsonObject{{"ok",true}}).toJson();
+        }
+        return QJsonDocument(rows).toJson();
+    };
+    auto listing=list(docs);
+    assert(calls==3 && listing.trashable.contains(item));
+    calls=0;
+    assert(list(docs,listing.folders.value(docs)).names==listing.names && calls==1);
+    folder=peer+".new";
+    const auto refreshed=list(docs,listing.folders.value(docs));
+    assert(refreshed.folder==folder);
+    assert(!changeItems({item},"trash",{{item,"wrong"}}).isEmpty() && last.isEmpty());
+    assert(changeItems({item},"trash",listing.ids).isEmpty() && last=="trash");
+    const auto trash=list(bin);
+    assert(trash.trash && !trash.writable && trash.removable.contains(discarded));
+    assert(!changeItems({discarded},"trash").isEmpty() && last=="trash");
+    assert(changeItems({discarded},"restore",trash.ids).isEmpty() && last=="restore");
+    assert(!changeItems({item},"restore").isEmpty() && last=="restore");
+    assert(changeItems({item},"trash").isEmpty());
+    assert(changeItems({discarded},"delete").isEmpty() && removed && list(bin).names.isEmpty());
+    peer="another_device"; folder=peer+".docs";
+    assert(!list(docs,refreshed.folders.value(docs)).error.isEmpty());
+    puts("Device transfers, rollback, cached handles, account switch and Trash passed");
 }

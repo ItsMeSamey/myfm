@@ -1,6 +1,8 @@
 package dev.myfm
 
 import android.Manifest
+import app.smallthingz.trash.SharedTrash
+import app.smallthingz.trash.TrashItem
 import smallthingz.ui.dsl.SettingsSection
 import smallthingz.ui.components.NativeToggleRow
 import smallthingz.ui.components.NativeScreenTransition
@@ -59,9 +61,9 @@ object Scanner {
 
 private data class Pane(var dir: File, var mode: Mode = Mode.Local, var apps: Boolean = false,
                         var query: String = "", var scroll: Int = 0, var sort: Int = 0, var offset: Int = 0, var analysis: Boolean = false, val device: DevicePath? = null,
-                        val archive: ArchiveLocation? = null, val previous: Pane? = null)
+                        val archive: ArchiveLocation? = null, val previous: Pane? = null, val trash: Boolean = false)
 private data class Row(val name: String, val info: String, val bytes: Long, val icon: Icon,
-                       val entry: Entry? = null, val app: AppUsage? = null, val remote: RemoteEntry? = null)
+                       val entry: Entry? = null, val app: AppUsage? = null, val remote: RemoteEntry? = null, val discarded: TrashItem? = null, val folder: Boolean = false)
 private typealias Action = Triple<Icon,String,()->Unit>
 
 class MainActivity : ComponentActivity() {
@@ -94,6 +96,8 @@ class MainActivity : ComponentActivity() {
     private val search get() = browser.search
     private val searchHeader get() = browser.searchHeader
     private val progress get() = browser.progress
+    private data class ViewKey(val uri: Uri, val sort: Int, val hidden: Boolean)
+    private val recent = ListingCache<ViewKey,Row>(SystemClock::elapsedRealtime)
     private val reads = Dispatchers.IO.limitedParallelism(2)
 
     private inner class Browser(attach: Boolean = true) {
@@ -191,7 +195,7 @@ class MainActivity : ComponentActivity() {
     private val remote by lazy { RemoteFiles(contentResolver) }
     private val catalog by lazy { DeviceCatalog(this) }
     private val thumbnails by lazy { Thumbnails(this,lifecycleScope) }
-    private var hidden = false
+    private var hidden = true
     private var showThumbnails = true
     private var waiting = false
     private var writing = false
@@ -223,11 +227,12 @@ class MainActivity : ComponentActivity() {
     private fun LinearLayout.fill(v: View) = addView(v, LinearLayout.LayoutParams(
         if (orientation == LinearLayout.HORIZONTAL) 0 else -1,
         if (orientation == LinearLayout.HORIZONTAL) -1 else 0, 1f))
-    private fun Pane.name() = archive?.name ?: device?.current?.name ?: if (apps) "Apps" else if (analysis && dir == home) "Disk usage" else if (dir == home) "Internal storage" else dir.name.ifEmpty { "/" }
+    private fun Pane.name() = archive?.name ?: device?.current?.name ?: if (trash) "Trash" else if (apps) "Apps" else if (analysis && dir == home) "Disk usage" else if (dir == home) "Internal storage" else dir.name.ifEmpty { "/" }
     private fun Pane.path() = when {
         archive != null -> if (archive.folder.isEmpty() && archive.source.outer == null) dir.path
             else (archive.source.label() + "/" + archive.folder).trimEnd('/').substringBeforeLast('/')
         device != null -> device.path.dropLast(1).joinToString(" / ") { it.name }.ifEmpty { "Devices" }
+        trash -> "30 days"
         apps -> ""
         mode != Mode.Local -> "$mode  ·  $dir"
         dir == home -> home.path
@@ -243,12 +248,13 @@ class MainActivity : ComponentActivity() {
         }
         if (!prefs.contains("panes") && !prefs.contains("intro")) prefs.edit().putInt("intro",0).apply()
         showThumbnails = prefs.getBoolean("thumbnails",true)
-        hidden = prefs.getBoolean("hidden",false)
+        // Older versions wrote "hidden" even when the user had never chosen a setting.
+        hidden = prefs.getBoolean("showHidden",true)
         val saved = JSONArray(prefs.getString("panes","[]"))
         repeat(saved.length()) {
             val p = saved.getJSONObject(it)
             panes += Pane(File(p.getString("dir")),Mode.valueOf(p.getString("mode")),
-                p.getBoolean("apps"),p.getString("q"),p.getInt("scroll"),p.optInt("sort"),p.optInt("offset"),p.optBoolean("analysis"),DevicePath.decode(p.optJSONArray("device") ?: p.optJSONArray("mount")),ArchiveLocation.decode(p.optJSONArray("archive")))
+                p.getBoolean("apps"),p.getString("q"),p.getInt("scroll"),p.optInt("sort"),p.optInt("offset"),p.optBoolean("analysis"),DevicePath.decode(p.optJSONArray("device") ?: p.optJSONArray("mount")),ArchiveLocation.decode(p.optJSONArray("archive")),trash=p.optBoolean("trash"))
         }
         if (panes.isEmpty()) panes.addAll(listOf(Pane(home),Pane(File(home,"Download"))))
         index = prefs.getInt("index",0).coerceIn(panes.indices)
@@ -351,7 +357,7 @@ class MainActivity : ComponentActivity() {
         val pane = current
         pane.archive?.let { return pane.previous ?: Pane(pane.dir,archive=it.parent()) }
         if (pane.device != null) return pane.device.parent()?.let { Pane(home,device=it) }
-        if (pane.apps || pane.dir == home && pane.mode == Mode.Local) return null
+        if (pane.trash || pane.apps || pane.dir == home && pane.mode == Mode.Local) return null
         return pane.dir.parentFile?.let { Pane(it,pane.mode,analysis=pane.analysis && it.startsWith(home)) }
     }
 
@@ -474,9 +480,10 @@ class MainActivity : ComponentActivity() {
     private fun save() {
         val state = JSONArray()
         for (p in panes) state.put(JSONObject().put("dir",p.dir.path).put("mode",p.mode.name)
-            .put("apps",p.apps).put("q",p.query).put("scroll",p.scroll).put("sort",p.sort).put("offset",p.offset).put("analysis",p.analysis).put("device",p.device?.encode()).put("archive",p.archive?.encode()))
-        prefs.edit().putString("panes",state.toString()).putInt("index",index).putBoolean("hidden",hidden).apply()
+            .put("trash",p.trash).put("apps",p.apps).put("q",p.query).put("scroll",p.scroll).put("sort",p.sort).put("offset",p.offset).put("analysis",p.analysis).put("device",p.device?.encode()).put("archive",p.archive?.encode()))
+        prefs.edit().putString("panes",state.toString()).putInt("index",index).apply()
     }
+    override fun onStop() { recent.clear(); super.onStop() }
     override fun onPause() { remember(); save(); super.onPause() }
     override fun onResume() {
         super.onResume()
@@ -598,33 +605,53 @@ class MainActivity : ComponentActivity() {
             return permission("Connect to ${p.mode}",::showPreferences)
         if (p.device == null && !p.apps && p.mode == Mode.Local && !filesAllowed())
             return permission("Allow file access",::requestFiles)
-        progress.visibility = View.VISIBLE
+        val device = p.device
+        val key = device?.let { ViewKey(it.current.uri,p.sort,hidden) }
+        val cached = key?.let(recent::peek)
+        fun display(data: List<Row>) {
+            rows = data
+            list.isEnabled = true
+            search.isEnabled = true
+            filter(this,p)
+        }
+        if (cached != null) display(cached) else progress.visibility = View.VISIBLE
         load = lifecycleScope.launch {
             try {
-                val (entries, writable) = withContext(reads) {
-                    val allow = p.archive == null && (p.device == null ||
-                        remote.stat(p.device.current.uri).flags and Doc.FLAG_DIR_SUPPORTS_CREATE != 0)
-                    readRows(p,scan || p.analysis,token) to allow
+                val entries = withContext(if (key == null) reads else Dispatchers.IO) {
+                    if (key == null) readRows(p,scan || p.analysis,token)
+                    else recent.get(key) { deviceRows(key) }
                 }
-                rows = entries
-                canCreate = writable
-                list.isEnabled = true
-                search.isEnabled = true
-                filter(this@bindFolder,p)
+                if (cached != entries) {
+                    if (cached != null && p === current) remember()
+                    display(entries)
+                }
+                canCreate = p.archive == null && (device == null || device.path.size > 1 &&
+                    (device.current.flags ?: withContext(Dispatchers.IO) { remote.stat(device.current.uri).flags }) and Doc.FLAG_DIR_SUPPORTS_CREATE != 0)
                 if (p === current && !deck.expanded) entryMotion.transitionTo(p.archive ?: p.device?.current?.uri ?: (p.dir to p.apps))
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { permission(e.message ?: "Retry") { p.archive?.source?.refresh(); reload() } }
+            catch (e: Exception) { rows = emptyList(); adapter.submit(rows); list.isEnabled = false; permission(e.message ?: "Retry") { p.archive?.source?.refresh(); reload() } }
             finally { if (cancel === token) progress.visibility = View.INVISIBLE }
         }
     }
 
+    private fun deviceRows(key: ViewKey): List<Row> {
+        val entries = remote.list(key.uri).filter { it.partition != null || key.hidden || !it.name.startsWith('.') }
+        val ordered = if (key.sort == 1) entries.sortedByDescending { it.partition?.bytes ?: it.size } else
+            entries.sortedWith(compareBy<RemoteEntry> { !it.directory }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+        return ordered.map {
+            val disk = it.partition
+            val info = disk?.let { part -> "${part.device} · ${part.filesystem}" } ?: ""
+            Row(it.name,info,disk?.bytes ?: it.size,if (it.directory) Icon.Folder else Icon.FormatListBulleted,remote=it)
+        }
+    }
+
     private suspend fun readRows(p: Pane, scan: Boolean, token: AtomicBoolean): List<Row> {
-        p.device?.let { device ->
-            val entries = remote.list(device.current.uri).filter { hidden || !it.name.startsWith('.') }
-            val ordered = if (p.sort == 1) entries.sortedByDescending { it.size } else
-                entries.sortedWith(compareBy<RemoteEntry> { !it.directory }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name })
-            return ordered.map {
-                Row(it.name,"",it.size,if (it.directory) Icon.Folder else Icon.FormatListBulleted,remote=it)
+        if (p.trash) {
+            val dates = java.text.DateFormat.getDateTimeInstance(2,3)
+            return SharedTrash.list(this).map {
+                val dir = it.file.isDirectory
+                Row(it.originalName,dates.format(java.util.Date(it.trashedAt)),if (dir) -1 else it.file.length(),
+                    Icon.Delete,discarded=it,folder=dir)
             }
         }
         return if (p.apps) AppSizes.scan(this@MainActivity,scan).map {
@@ -640,7 +667,7 @@ class MainActivity : ComponentActivity() {
                 errors = result.getInt("errors")
                 repeat(items.length()) { val r = items.getJSONArray(it); sizes[r.getString(0)] = r.getLong(1) }
             }
-            val data = files.filter { hidden || !it.file.name.startsWith('.') }.map {
+            val data = files.filter { !it.file.name.equals(".MyFM-Trash",true) && (hidden || !it.file.name.startsWith('.')) }.map {
                 val icon = when {
                     it.directory -> Icon.Folder
                     Archives.supports(it.file) -> Icon.Save
@@ -683,8 +710,14 @@ class MainActivity : ComponentActivity() {
         else empty.isVisible = false
     }
 
-    private fun Row.drawable() = entry?.let { fileGlyph(this@MainActivity,colors,it.file,it.directory) }
-        ?: remote?.let { fileGlyph(this@MainActivity,colors,File(it.name),it.directory) }
+    private val RemoteEntry.bin get() = android.provider.DocumentsContract.getDocumentId(uri).endsWith(".trash")
+    private fun Row.drawable() = discarded?.let { fileGlyph(this@MainActivity,colors,it.file,folder) }
+        ?: entry?.let { fileGlyph(this@MainActivity,colors,it.file,it.directory) }
+        ?: remote?.let {
+            if (it.bin) glyph(Icon.Delete,colors.primary)
+            else if (it.partition != null) getDrawable(R.drawable.mdi_harddisk)!!.mutate().apply { setTint(colors.primary) }
+            else fileGlyph(this@MainActivity,colors,File(it.name),it.directory)
+        }
         ?: glyph(icon,colors.primary)
 
     private inner class Cell(val group: LinearLayout) : RecyclerView.ViewHolder(group) {
@@ -727,7 +760,7 @@ class MainActivity : ComponentActivity() {
             name.text = r.name
             bar.isVisible = maximum > 0
             if (maximum > 0) bar.share = r.bytes.coerceAtLeast(0).toFloat()/maximum
-            info.isVisible = r.info.isNotEmpty() && r.remote == null && (maximum == 0L || r.app != null)
+            info.isVisible = r.info.isNotEmpty() && (maximum == 0L || r.app != null)
             info.text = r.info
             bytes.text = if (r.bytes < 0) "" else size(r.bytes)
             image.setImageDrawable(r.drawable())
@@ -737,6 +770,9 @@ class MainActivity : ComponentActivity() {
                 if (!list.isEnabled) return@tap
                 val e = r.entry
                 when {
+                    r.discarded != null -> trashActions(r.discarded,group)
+                    r.remote?.trashed == true -> documentActions(r.remote,group)
+                    r.remote?.partition?.mounted == false -> documentActions(r.remote,group)
                     r.remote != null -> if (r.remote.directory) browse(requireNotNull(current.device).enter(r.remote))
                         else openDocument(r.remote)
                     r.app != null -> settings(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,r.app.id)
@@ -749,6 +785,7 @@ class MainActivity : ComponentActivity() {
             }
             group.setOnLongClickListener {
                 if (list.isEnabled) {
+                    r.discarded?.let { trashActions(it,group) }
                     r.entry?.let { if (current.archive != null) memberActions(it,group) else actions(it,group) }
                     r.remote?.let { documentActions(it,group) }
                 }
@@ -891,6 +928,7 @@ class MainActivity : ComponentActivity() {
             lateinit var files: NativeToggleRow
             files = browsing.append(widgets.toggle("Hidden files") { value ->
                 hidden = value
+                prefs.edit().putBoolean("showHidden",value).apply()
                 widgets.bindToggle(files,value)
                 reloadAll()
             })
@@ -926,7 +964,7 @@ class MainActivity : ComponentActivity() {
 
     private fun tools() {
         val items = mutableListOf<Action>()
-        if (!current.apps && current.mode == Mode.Local && current.archive == null) {
+        if (!current.trash && !current.apps && current.mode == Mode.Local && current.archive == null) {
             val device = current.device
             if (device == null || browser.canCreate) clipboard?.let { clip ->
                 items += Action(if (clip.move) Icon.ContentCut else Icon.ContentCopy,"Paste ${clip.name}") {
@@ -936,7 +974,7 @@ class MainActivity : ComponentActivity() {
             if (device == null || browser.canCreate) items += Action(Icon.Add,"New") { create() }
             if (device == null) items += Action(Icon.GraphicEq,if (current.analysis) "File view" else "Scan sizes") { scan() }
         }
-        if (!current.apps) {
+        if (!current.trash && !current.apps) {
             items += Action(Icon.FormatListBulleted,"Sort") {
                 choose(listOf("Name","Size","Modified").take(if (current.device == null) 3 else 2).mapIndexed { n,s ->
                     Action(if (n == current.sort) Icon.Check else Icon.RadioButtonUnchecked,s) {
@@ -948,7 +986,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         items += Action(Icon.Folder,"Locations") { locations() }
-        items += Action(Icon.RestartAlt,"Refresh") { current.archive?.source?.refresh(); thumbnails.invalidate(); remember(); reload(current.apps) }
+        items += Action(Icon.RestartAlt,"Refresh") { recent.clear(); current.archive?.source?.refresh(); thumbnails.invalidate(); remember(); reload(current.apps) }
         items += Action(Icon.Settings,"Settings",::showPreferences)
         items += Action(Icon.Info,"How to use") { guide() }
         choose(items)
@@ -964,6 +1002,7 @@ class MainActivity : ComponentActivity() {
             Action(Icon.Folder,"Internal storage") { navigate(home,Mode.Local) }
         )
         if (Mode.Root in connected) options += Action(Icon.Folder,"Root") { navigate(File("/"),Mode.Root) }
+        options += Action(Icon.Delete,"Trash") { panes[index] = Pane(home,trash=true); reload() }
         options += Action(Icon.Devices,"Devices",::showDevices)
         options += Action(Icon.Edit,"Go to path") {
             ask("Path",current.dir.path) { val file = File(it)
@@ -1042,11 +1081,15 @@ class MainActivity : ComponentActivity() {
         val locations = SettingsSection(this,colors,appearance.groupSurfaces.settingsGroup)
         fun icon(id: Int) = getDrawable(id)!!.mutate().apply { setTint(colors.primary) }
         fun open(path: File, mode: Mode = Mode.Local) {
-            val i = panes.indexOfFirst { it.dir == path && it.mode == mode && !it.apps && !it.analysis && it.device == null && it.archive == null }
+            val i = panes.indexOfFirst { it.dir == path && it.mode == mode && !it.apps && !it.trash && !it.analysis && it.device == null && it.archive == null }
             if (i < 0) addPane(Pane(path,mode)) else switch(i)
         }
         locations.row("Internal storage",icon=icon(R.drawable.mdi_cellphone)) { open(home) }
         if (root) locations.row("Root",icon=icon(R.drawable.mdi_harddisk)) { open(File("/"),Mode.Root) }
+        locations.row("Trash",icon=glyph(Icon.Delete,colors.primary)) {
+            val i = panes.indexOfFirst { it.trash }
+            if (i < 0) addPane(Pane(home,trash=true)) else { switch(i); reload() }
+        }
         locationsHost.removeAllViews()
         locationsHost.addView(locations.view,-1,-2)
     }
@@ -1343,18 +1386,61 @@ class MainActivity : ComponentActivity() {
         runCatching { startActivity(intent) }.onFailure { toast("Cannot open file") }
     }
 
+    private fun changePartition(doc: RemoteEntry) {
+        val source = current
+        val device = requireNotNull(source.device)
+        var mounted: RemoteEntry? = null
+        write({
+            mounted = remote.changePartition(Centeral(this),device,doc)
+        }) {
+            val target = mounted
+            if (target != null && current === source && !deck.expanded)
+                panes[index] = Pane(home,device=device.enter(target))
+        }
+    }
+
+    private fun permanent(name: String, remove: () -> Unit) = Action(Icon.Delete,"Delete permanently") {
+        dismissModal()
+        val sheet = ReverbConfirmationSheet(deck,environment.theme,"Delete permanently?",name,"Cancel","Delete",true,
+            ::dismissModal,{ dismissModal(); write(remove) })
+        modal = sheet
+        sheet.show()
+    }
+
+    private fun trashActions(item: TrashItem, anchor: View) = choose(listOf(
+        Action(Icon.RestartAlt,"Restore") { write { SharedTrash.restore(this,item.id) } },
+        permanent(item.originalName) { SharedTrash.delete(this,item.id) }
+    ),anchor)
+
+    private fun trashRequest(op: String, doc: RemoteEntry) {
+        val id = android.provider.DocumentsContract.getDocumentId(doc.uri)
+        check(Centeral(this).change(op,id).optBoolean("ok")) { "Trash unavailable" }
+    }
+
+    private fun changeTrash(op: String, doc: RemoteEntry) = write { trashRequest(op,doc) }
+
     private fun documentActions(doc: RemoteEntry, anchor: View) {
         val device = requireNotNull(current.device)
+        if (doc.trashed) {
+            choose(listOf(Action(Icon.RestartAlt,"Restore") { changeTrash("restore",doc) },
+                permanent(doc.name) { trashRequest("delete",doc) }),anchor)
+            return
+        }
+        if (doc.bin) {
+            choose(listOf(Action(Icon.Add,"Open in new pane") { addPane(Pane(home,device=device.enter(doc))) }),anchor)
+            return
+        }
+        val disk = doc.partition
+        if (disk != null && !disk.mounted) {
+            choose(listOf(Action(Icon.Add,"Mount") { changePartition(doc) }),anchor)
+            return
+        }
         val actions = mutableListOf(Action(Icon.ContentCopy,"Copy") { clipboard = Clip(doc.uri,doc.name,false) })
+        if (disk?.canUnmount == true) actions += Action(Icon.Close,"Unmount") { changePartition(doc) }
         if (doc.flags and Doc.FLAG_SUPPORTS_DELETE != 0) {
             actions += Action(Icon.ContentCut,"Move") { clipboard = Clip(doc.uri,doc.name,true) }
-            actions += Action(Icon.Delete,"Delete") {
-                dismissModal()
-                val sheet = ReverbConfirmationSheet(deck,environment.theme,"Delete?",doc.name,"Cancel","Delete",true,
-                    ::dismissModal,{ dismissModal(); write { remote.delete(doc.uri) } })
-                modal = sheet
-                sheet.show()
-            }
+            if (doc.trashable) actions += Action(Icon.Delete,"Move to Trash") { changeTrash("trash",doc) }
+            actions += permanent(doc.name) { remote.delete(doc.uri) }
         }
         if (doc.flags and Doc.FLAG_SUPPORTS_RENAME != 0)
             actions += Action(Icon.Edit,"Rename") {
@@ -1424,7 +1510,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             try { withContext(Dispatchers.IO) { work() }; done() }
             catch (e: Exception) { if (e !is CancellationException) toast(e.message ?: "Operation failed") }
-            finally { writing = false; if (!isDestroyed) { remember(); reloadAll() } }
+            finally { recent.clear(); writing = false; if (!isDestroyed) { remember(); reloadAll() } }
         }
     }
     private fun actions(entry: Entry, anchor: View) {
@@ -1450,13 +1536,8 @@ class MainActivity : ComponentActivity() {
                     Action(Icon.Save,format) { write { Archives.compress(f,format) } }
                 },anchor)
             }
-            options += Action(Icon.Delete,"Delete") {
-                dismissModal()
-                val sheet = ReverbConfirmationSheet(deck,environment.theme,"Delete?",f.name,"Cancel","Delete",
-                    true,::dismissModal,{ dismissModal(); write { FileOps.delete(f) } })
-                modal = sheet
-                sheet.show()
-            }
+            options += Action(Icon.Delete,"Move to Trash") { write { SharedTrash.trash(this,f) } }
+            options += permanent(f.name) { FileOps.delete(f) }
         }
         if (entry.directory) options += Action(Icon.Add,"Open in new pane") { addPane(Pane(f,current.mode)) }
         else options += Action(Icon.Share,"Open with") { open(f,true) }

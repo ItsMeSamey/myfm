@@ -4,6 +4,9 @@ import android.content.ContentResolver
 import android.net.Uri
 import android.provider.DocumentsContract as Docs
 import android.provider.DocumentsContract.Document as Doc
+import dev.myfm.centeral.PARTITION
+import dev.myfm.centeral.TRASH
+import org.json.JSONObject
 import java.io.*
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -11,8 +14,24 @@ import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 
+data class Partition(val device: String, val filesystem: String, val bytes: Long,
+                     val mounted: Boolean, val canUnmount: Boolean) {
+    companion object {
+        internal fun parse(json: String): Partition {
+            val data = JSONObject(json)
+            fun label(key: String) = (data.get(key) as String).also {
+                require(it.length in 1..128 && it.none(Char::isISOControl))
+            }
+            val mounted = data.get("mounted") as Boolean
+            return Partition(label("device"),label("filesystem"),data.getLong("bytes").also { require(it >= 0) },
+                mounted, mounted && data.opt("canUnmount") == true)
+        }
+    }
+}
+
 data class RemoteEntry(val uri: Uri, val name: String, val directory: Boolean, val size: Long,
-                       val mime: String, val flags: Int)
+                       val mime: String, val flags: Int, val partition: Partition? = null,
+                       val trashed: Boolean = false, val trashable: Boolean = false)
 
 private fun validName(name: String) {
     require(name.isNotBlank() && name != "." && name != ".." &&
@@ -58,10 +77,12 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
     private fun query(uri: Uri): List<RemoteEntry> {
         checkAccess()
         val columns = arrayOf(Doc.COLUMN_DOCUMENT_ID, Doc.COLUMN_DISPLAY_NAME, Doc.COLUMN_MIME_TYPE,
-            Doc.COLUMN_SIZE, Doc.COLUMN_FLAGS)
+            Doc.COLUMN_SIZE, Doc.COLUMN_FLAGS, PARTITION, TRASH)
         val cursor = resolver.query(uri, columns, android.os.Bundle.EMPTY, null) ?: throw IOException("Provider unavailable")
         return cursor.use {
             val rows = mutableListOf<RemoteEntry>()
+            val disk = it.getColumnIndex(PARTITION)
+            val trash = it.getColumnIndex(TRASH)
             while (it.moveToNext()) {
                 val id = requireNotNull(it.getString(0))
                 val name = requireNotNull(it.getString(1))
@@ -69,7 +90,9 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
                 val ref = if (Docs.isTreeUri(uri)) Docs.buildDocumentUriUsingTree(uri,id)
                     else Docs.buildDocumentUri(requireNotNull(uri.authority), id)
                 rows += RemoteEntry(ref, name, mime == Doc.MIME_TYPE_DIR,
-                    if (it.isNull(3)) -1 else it.getLong(3), mime, it.getInt(4))
+                    if (it.isNull(3)) -1 else it.getLong(3), mime, it.getInt(4),
+                    if (disk >= 0 && !it.isNull(disk)) Partition.parse(it.getString(disk)) else null,
+                    trash >= 0 && it.getInt(trash) == 2, trash >= 0 && it.getInt(trash) == 1)
             }
             it.extras.getString(Docs.EXTRA_ERROR)?.let { message -> throw IOException(message) }
             if (it.extras.getBoolean(Docs.EXTRA_LOADING)) throw IOException("Folder still loading. Try again.")

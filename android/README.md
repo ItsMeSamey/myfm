@@ -56,6 +56,14 @@ Run `./gradlew :app:connectedDebugAndroidTest` on an unlocked ARM64 test phone. 
 
 MyFM talks directly to Centeral. Use Centeral for Android 14+ with per-app folder permissions. **Settings → Device access** manages which local folders other devices can see. Centeral checks the calling app, account and folder permissions. While MyFM has an active Root session, the same-signer Centeral host can also offer **Android (Root)** for the current user’s Android storage folder. Switching off Root or ending the process disables it. This grant does not include a remote shell, app-private storage or system writes.
 
+### Trash and partitions
+
+Hold a file or folder and choose **Move to Trash**. The original device keeps it. Open **Locations → Trash** or **Linked devices → device → Trash**, then tap an item to restore it or delete it permanently. Restore needs the original folder and never replaces another file. Folders are restored as a unit. **Delete permanently** bypasses Trash and asks for confirmation.
+
+Android checks shared storage daily for items older than 30 days. Android can defer this job. Root-only and document-provider paths have no Trash. Linux uses its desktop Trash policy.
+
+A Linux device lists its partitions by label. Tap an unmounted data partition and select **Mount**. Linux may ask for authorization. Hold a partition mounted this way to unmount it. Ordinary dotfiles are visible by default. Recent listings stay in memory while browsing. **Refresh** bypasses the cache.
+
 ## Control MCP on Android
 
 The build script checks out the Control Android provider SDK at dfe3dec. Access to SmallThingz/control is required for a fresh checkout. Enable MyFM in Control and approve the displayed scope. Review and revoke clients in **Settings → Connected apps**.

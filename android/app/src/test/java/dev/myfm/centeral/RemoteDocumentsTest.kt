@@ -7,6 +7,8 @@ import android.provider.DocumentsContract as Docs
 import android.provider.DocumentsContract.Document as Doc
 import android.system.ErrnoException
 import dev.myfm.RemoteFiles
+import dev.myfm.DeviceCatalog
+import dev.myfm.changePartition
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -31,6 +33,9 @@ class RemoteDocumentsTest {
     private val files = RemoteFiles(app.contentResolver)
     private val root = files.root(tree)
     private val noteUri = Docs.buildDocumentUriUsingTree(tree, note)
+    private val volume = "$peer.volume"
+    private var disk: JSONObject? = null
+    private var returned = volume
     private var current = account
     private var listed = peer
     private var name: String? = null
@@ -39,7 +44,7 @@ class RemoteDocumentsTest {
         override fun account() = current
         override fun list(id: String?) = when (id) {
             null -> JSONArray().put(stat(listed))
-            peer -> JSONArray().put(stat(share))
+            peer -> JSONArray().put(stat(if (disk?.optBoolean("mounted") == true) volume else share))
             share -> JSONArray().apply { if (name != null) put(stat(note)) }
             else -> error("Not a directory")
         }
@@ -49,6 +54,7 @@ class RemoteDocumentsTest {
             put("mime", if (id == note) "text/plain" else Doc.MIME_TYPE_DIR)
             put("writable", id == note || id == share)
             put("size",bytes.size)
+            if (id == share || id == volume) put("partition",disk)
         }
         override fun read(id: String, offset: Long, length: Int, signal: CancellationSignal?) =
             bytes.copyOfRange(offset.toInt(), offset.toInt() + length)
@@ -58,6 +64,15 @@ class RemoteDocumentsTest {
                 "create", "rename" -> {
                     name = args.getString("name")
                     return stat(note)
+                }
+                "mount" -> {
+                    assertEquals(share,id)
+                    disk!!.put("mounted",true).put("canUnmount",true)
+                    return JSONObject().put("ok",true).put("id",returned)
+                }
+                "unmount" -> {
+                    assertEquals(volume,id)
+                    disk!!.put("mounted",false)
                 }
                 "delete" -> name = null
                 "truncate" -> bytes = byteArrayOf()
@@ -77,6 +92,38 @@ class RemoteDocumentsTest {
         attachInfo(app, ProviderInfo().also { it.authority = authority; it.grantUriPermissions = true })
         folders = backend
         ShadowContentResolver.registerProviderInternal(authority, this)
+    }
+
+    private fun partition() = JSONObject().put("device","nvme0n1p6").put("filesystem","xfs")
+        .put("bytes",123456789012L).put("mounted",false).put("canUnmount",false)
+
+    @Test fun devicePartitionMountAndUnmount() {
+        disk = partition()
+        val device = DeviceCatalog(app).all(tree).single()
+        val before = files.list(device.current.uri).single()
+        val part = requireNotNull(before.partition)
+        assertEquals("nvme0n1p6",part.device)
+        assertEquals("xfs",part.filesystem)
+        assertEquals(123456789012L,part.bytes)
+        assertFalse(part.mounted)
+        assertFalse(part.canUnmount)
+        assertEquals(0,before.flags and (Doc.FLAG_SUPPORTS_RENAME or Doc.FLAG_SUPPORTS_DELETE))
+        val opened = requireNotNull(files.changePartition(backend,device,before))
+        assertEquals(volume, Docs.getDocumentId(opened.uri))
+        assertTrue(requireNotNull(opened.partition).canUnmount)
+        assertNull(files.changePartition(backend,device,opened))
+        assertFalse(requireNotNull(files.list(device.current.uri).single().partition).canUnmount)
+    }
+
+    @Test fun protectedDiskAndUnexpectedMountHandle() {
+        disk = partition().put("mounted",true)
+        val device = DeviceCatalog(app).all(tree).single()
+        val protectedDisk = files.list(device.current.uri).single()
+        assertThrows(IllegalArgumentException::class.java) { files.changePartition(backend,device,protectedDisk) }
+        disk = partition()
+        returned = "different.volume"
+        val row = files.list(device.current.uri).single()
+        assertThrows(IllegalStateException::class.java) { files.changePartition(backend,device,row) }
     }
 
     @Test fun linkedFoldersThroughMyFm() {

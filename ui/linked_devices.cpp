@@ -46,20 +46,26 @@ static QByteArray request(QJsonObject query) {
 
 static QJsonObject call(QJsonObject query) {
     const auto result=QJsonDocument::fromJson(request(query)).object();
-    require(!result.isEmpty() && !result.contains("error"),"Invalid device response.");
+    const auto error=result.value("error").toString().left(512);
+    require(!result.isEmpty() && !result.contains("error"),error.isEmpty()?QStringLiteral("Invalid device response."):error);
     return result;
 }
 struct Node {
     QString path, id, name;
     qint64 size;
     bool dir, writable, removable;
+    bool trashable=false, trashed=false;
+    qint64 trashedAt=0;
+    bool trash() const { return path.count('/')==2 && id.endsWith(".trash"); }
     bool remote() const {return inside(path);}
 };
 static Node parse(const QJsonObject &obj, const QString &parent) {
     auto name=obj["name"].toString(), id=obj["id"].toString();
     const bool dir=obj["mime"].toString()==directory, write=obj["writable"].toBool();
     require(component(name) && !id.isEmpty() && !obj["mime"].toString().isEmpty(),"Invalid device entry.");
-    return {child(parent,name),id,name,dir?0:obj["size"].toInteger(-1),dir,write,write&&obj["delete"].toBool(true)};
+    return {child(parent,name),id,name,dir?0:obj["size"].toInteger(-1),dir,write,
+            write&&obj["delete"].toBool(true),obj["trash"].toBool(true),obj["trashed"].toBool(),
+            obj["trashedAt"].toInteger()/1000};
 }
 static Node local(const QString &path) {
     struct stat s{};
@@ -85,13 +91,14 @@ static QList<Node> children(const Node &parent) {
     QHash<QString,int> counts;
     for (auto row:doc.array()) {
         auto item=parse(row.toObject(),parent.path);
+        require(item.trashed==parent.trash(),"Unexpected Trash entry.");
         ++counts[item.name];
         result << item;
     }
     QSet<QString> names;
     for (auto &item : result) {
         if (counts.value(item.name)>1) {
-            require(parent.path.count('/')<=1,"Ambiguous device filename.");
+            require(parent.path.count('/')<=1 || parent.trash(),"Ambiguous device filename.");
             item.name+=" ("+QString::fromLatin1(QCryptographicHash::hash(item.id.toUtf8(),QCryptographicHash::Sha256).toHex().left(8))+")";
             item.path=child(parent.path,item.name);
         }
@@ -100,7 +107,7 @@ static QList<Node> children(const Node &parent) {
     }
     return result;
 }
-static Node lookup(const QString &path) {
+static Node lookup(const QString &path, Listing *page=nullptr, const QString &peer={}) {
     if (!inside(path)) return local(path);
     require(valid(path),"Invalid device path.");
     Node result{root,{}, {},0,true,false,false};
@@ -108,18 +115,34 @@ static Node lookup(const QString &path) {
         const auto items=children(result);
         const auto at=std::find_if(items.begin(),items.end(),[&](const Node &x){return x.name==name;});
         require(at!=items.end(),"Device path not found: "+path);
+        if (result.path==root && !peer.isEmpty())
+            require(at->id==peer,"Linked device changed. Refresh Devices and try again.");
         result=*at;
+        if (page && result.dir) page->folders.insert(result.path,Folder{result.id,result.writable});
     }
     return result;
 }
 
-Listing list(const QString &path) {
+Listing list(const QString &path, const Folder &hint) {
     Listing out;
     try {
-        const auto folder=lookup(path);
+        // Only navigation may use a hint. Centeral rechecks the account and device
+        // for each list. Mutations and transfers always resolve the path afresh.
+        const bool cached=path!=root && valid(path) && !hint.id.isEmpty();
+        auto folder=cached ? Node{path,hint.id,path.section('/',-1),0,true,hint.writable,false}
+                           : lookup(path,&out);
+        QList<Node> rows;
+        try { rows=children(folder); }
+        catch (const QString &) {
+            if (!cached) throw;
+            folder=lookup(path,&out,hint.id.section('.',0,0));
+            if (folder.id==hint.id) throw;
+            rows=children(folder);
+        }
         out.folder=folder.id;
+        out.trash=folder.trash();
         out.writable=folder.writable;
-        const auto rows=children(folder);
+        if (path!=root) out.folders.insert(path,Folder{folder.id,folder.writable});
         QByteArray names;
         // The same little-endian directory packet consumed by myfm_snapshot_parse.
         QDataStream data(&out.packet,QIODevice::WriteOnly);
@@ -129,7 +152,12 @@ Listing list(const QString &path) {
             const auto raw=entry.name.toUtf8();
             out.names<<entry.name;
             out.ids.insert(entry.path,entry.id);
-            data<<quint64(qMax<qint64>(entry.size,0))<<qint64(0)<<quint32(names.size())<<quint32(raw.size())
+            if (entry.removable) {
+                out.removable.insert(entry.path);
+                if (entry.trashable && !entry.trashed) out.trashable.insert(entry.path);
+            }
+            if (entry.dir && !entry.trashed) out.folders.insert(entry.path,Folder{entry.id,entry.writable});
+            data<<quint64(qMax<qint64>(entry.size,0))<<entry.trashedAt<<quint32(names.size())<<quint32(raw.size())
                 <<quint32(entry.dir)<<quint32(0);
             names+=raw;
         }
@@ -203,6 +231,7 @@ static QByteArray stream(const Node &source,const Node *target=nullptr) {
 }
 
 static void copyOne(const Node &source,const Node &target,bool move) {
+    require(!source.trashed && !source.trash(),"Restore this item before copying it.");
     require(component(source.name) && source.path!=root && (!source.remote()||source.path.count('/')>1),
             "Choose files or folders on a device.");
     if (target.remote()) {
@@ -266,18 +295,47 @@ QString transfer(const QStringList &sources,const QString &destination,bool move
     } catch (const QString &e) {return e;}
 }
 
+QString changeItems(const QStringList &paths,const QString &operation,const QHash<QString,QString> &expected) {
+    try {
+        require(operation=="trash" || operation=="restore" || operation=="delete","Invalid device operation.");
+        QHash<QString,QHash<QString,Node>> listings;
+        QList<Node> selection;
+        QSet<QString> seen;
+        for (const auto &path:paths) {
+            require(valid(path) && path.count('/')>2,"Choose an item inside a shared folder or Trash.");
+            const auto folder=up(path);
+            if (!listings.contains(folder)) {
+                const auto parent=lookup(folder);
+                require(parent.trash() || parent.writable,"Read-only folder.");
+                auto &items=listings[folder];
+                for (const auto &item:children(parent)) items.insert(item.path,item);
+            }
+            const auto &items=listings.constFind(folder).value();
+            const auto at=items.constFind(path);
+            require(at!=items.cend() && at->removable && !seen.contains(at->id) &&
+                    (expected.isEmpty() || expected.value(path)==at->id),"Device selection changed or unavailable.");
+            if (operation=="restore") require(at->trashed,"Choose an item in Trash.");
+            if (operation=="trash") require(!at->trashed && at->trashable,"Trash is not available for this item.");
+            seen.insert(at->id);
+            selection.append(*at);
+        }
+        for (const auto &item:selection) {
+            if (operation=="delete" && !item.trashed) erase(item);
+            else require(call({{"op",operation},{"id",item.id}})["ok"].toBool(),"Device operation failed: "+item.path);
+        }
+        return {};
+    } catch (const QString &e) {return e;}
+}
+
 QString change(const QString &folder,const QString &id,const QString &operation,const QString &name) {
     try {
         const auto parent=lookup(folder);
         require(parent.remote() && parent.writable,"Read-only folder.");
         const auto rows=children(parent);
-        if (operation!="delete") {
-            require(component(name),"Invalid name.");
-            for (const auto &item:rows) require(item.name!=name,"Name already exists.");
-        }
+        require(component(name),"Invalid name.");
+        for (const auto &item:rows) require(item.name!=name,"Name already exists.");
         if (operation=="mkdir" && id==parent.id) {create(parent,name,true);return {};}
         for (const auto &entry:rows) if (entry.id==id) {
-            if (operation=="delete") {erase(entry);return {};}
             if (operation=="rename") {
                 auto reply=call({{"op","rename"},{"id",id},{"name",name}});
                 require(reply["name"].toString()==name,"Device changed the requested name.");

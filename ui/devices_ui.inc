@@ -1,5 +1,7 @@
 // Included inside Window alongside the other virtual directory handlers.
 LinkedDevices::Listing devicePage;
+// GUI-thread only. Workers receive one copied handle, never a shared cache.
+QHash<QString,LinkedDevices::Folder> deviceFolders;
 QPointer<QMimeData> deviceClipboard;
 QHash<QString,QString> deviceSources;
 bool deviceCut = false;
@@ -16,6 +18,7 @@ void deviceWorker(Work work, Done done) {
 
 QTreeWidgetItem *linkedRoot = nullptr;
 void updatePeers(const LinkedDevices::Listing &page) {
+ deviceFolders=page.folders;
  if (!linkedRoot) return;
  qDeleteAll(linkedRoot->takeChildren());
  if(page.names.isEmpty()) {
@@ -71,13 +74,18 @@ void deviceAccess() {
 }
 
 void listDevices(QString p, quint64 id, bool record, int cursor) {
- deviceWorker([p]{return LinkedDevices::list(p);},[=,this](LinkedDevices::Listing result){
+ const auto hint=deviceFolders.value(p);
+ deviceWorker([p,hint]{return LinkedDevices::list(p,hint);},[=,this](LinkedDevices::Listing result){
   if (generation!=id) return;
   if (!result.error.isEmpty()) {navigationFailed(id,result.error);return;}
   model.load(result.packet,[=,this](bool ok){
    if (generation!=id) return;
    if (!ok) {navigationFailed(id,"Invalid device listing");return;}
    if(p==LinkedDevices::root) updatePeers(result);
+   else {
+    if (deviceFolders.size()+result.folders.size()>4096) deviceFolders.clear();
+    deviceFolders.insert(result.folders);
+   }
    devicePage = result;
    commitDirectory(p,record,cursor);
    if (!model.rowCount()) status->setText(p==LinkedDevices::root ? "No linked devices" : "No files available");
@@ -87,6 +95,7 @@ void listDevices(QString p, quint64 id, bool record, int cursor) {
 
 void activateDevice(QModelIndex i) {
  if (!model.safe(i.row())) return;
+ if (devicePage.trash) {status->setText("Restore the item to open it.");return;}
  const auto name=model.file(i.row()), source=LinkedDevices::child(path,name);
  if (model.dir(i.row())) {navigate(source);return;}
  const auto file=temporaryArchiveFile(name);
@@ -122,12 +131,38 @@ void deviceOperation(QString op) {
   deviceWorker([=]{return LinkedDevices::transfer(sources,dest,moving,expected);},[=,this](QString error){
    if (!error.isEmpty()) showOperationError(error);
    else if (moving && original && original==clipboard->mimeData()) clipboard->clear();
+   deviceFolders.clear();
    invalidate(dest);
    if (path==dest || LinkedDevices::inside(path)) refresh();
   });
   return;
  }
  const auto indexes=grid->selectionModel()->selectedIndexes();
+ if (op=="trash" || op=="restore" || op=="delete") {
+  const auto folder=path;
+  if (devicePage.trash && op=="trash") op="delete";
+  QHash<QString,QString> expected;
+  for (const auto &i:indexes) if (!i.column()) {
+   if (!model.safe(i.row())) return;
+   const auto item=LinkedDevices::child(folder,model.file(i.row()));
+   if (!devicePage.removable.contains(item) || (op=="trash" && !devicePage.trashable.contains(item))) {
+    showOperationError("This action is unavailable for the selection.");return;
+   }
+   expected.insert(item,devicePage.ids.value(item));
+  }
+  if (expected.isEmpty()) return;
+  const auto items=expected.keys();
+  const auto target=items.size()==1?items.first():QString("%1 items in %2").arg(items.size()).arg(folder);
+  if (op=="delete" && !confirmDestruction(this,"Delete permanently",
+      "Permanently delete "+target+"? This cannot be undone.","Delete Permanently")) return;
+  deviceWorker([=]{return LinkedDevices::changeItems(items,op,expected);},[this,folder](QString error){
+   if (!error.isEmpty()) showOperationError(error);
+   deviceFolders.clear();
+   if (path==folder) refresh();
+  });
+  return;
+ }
+ if (devicePage.trash) return;
  if (op=="copy" || op=="cut") {
   QHash<QString,QString> expected;
   for (const auto &i:indexes) if (!i.column() && model.safe(i.row())) {
@@ -145,21 +180,15 @@ void deviceOperation(QString op) {
  }
  if (!devicePage.writable) return;
  const bool create=op=="mkdir";
- if (!create && (indexes.size()!=1 || (op!="rename" && op!="delete" && op!="trash"))) return;
+ if (!create && (indexes.size()!=1 || op!="rename")) return;
  const auto folder=path;
  const auto old=create ? QString{} : model.file(indexes.first().row());
  const auto id=create ? devicePage.folder : devicePage.ids.value(LinkedDevices::child(folder,old));
- QString name;
- if (op=="delete" || op=="trash") {
-  if (QMessageBox::warning(this,"Delete on device","Permanently delete the selected file or empty folder?",
-      QMessageBox::Cancel|QMessageBox::Yes,QMessageBox::Cancel)!=QMessageBox::Yes) return;
-  op="delete";
- } else {
-  name=QInputDialog::getText(this,create?"New folder":"Rename","Name",QLineEdit::Normal,old);
-  if (name.isEmpty() || name==old) return;
- }
+ const auto name=QInputDialog::getText(this,create?"New folder":"Rename","Name",QLineEdit::Normal,old);
+ if (name.isEmpty() || name==old) return;
  deviceWorker([=]{return LinkedDevices::change(folder,id,op,name);},[=,this](QString error){
   if (!error.isEmpty()) showOperationError(error);
+  deviceFolders.clear();
   if (path==folder) refresh();
  });
 }

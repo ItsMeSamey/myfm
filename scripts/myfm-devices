@@ -4,12 +4,15 @@ import argparse, ctypes, fcntl, hashlib, json, mimetypes, os, re, stat, subproce
 from contextlib import contextmanager
 from pathlib import Path
 
+CORE = '/usr/lib/myfm/myfm-core'
 DIR = 'vnd.android.document/directory'
 HOME = Path.home()
 CFG = HOME / '.config/myfm/devices'
 FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 LIMIT = 262144
-DENIED = {'keyrings', 'keystore', 'credentials', 'passwords', 'mypass', 'mysync',
+DENIED = {'.trash', '.config', '.local', '.cache', '.mozilla', '.pki', '.docker', '.kube', '.git',
+          '.bash_history', '.zsh_history', '.npmrc', '.pypirc', '.authinfo', '.xauthority',
+          'cookies', 'cookies.sqlite', 'login data', 'shadow', 'gshadow', 'wallets','.ssh', '.gnupg', '.git-credentials', '.netrc', '.aws', '.password-store','keyrings', 'keystore', 'credentials', 'passwords', 'mypass', 'mysync',
           'system volume information', '$recycle.bin', 'lost+found', 'id_rsa', 'id_ed25519',
           'id_ecdsa', 'id_dsa', 'gnupg', 'keychain', 'secrets'}
 SYSTEM = ('/boot', '/dev', '/etc', '/proc', '/root', '/sys', '/usr', '/bin', '/lib',
@@ -23,11 +26,12 @@ def check(ok):
         raise PermissionError
 
 
-def component(name):
+def component(name, volume=False):
     check(isinstance(name, str) and 0 < len(name.encode()) <= 255 and
-          not name.startswith('.') and '/' not in name and '\\' not in name and
+          name not in ('.','..') and (volume or not name.startswith('.')) and '/' not in name and '\\' not in name and
           not any(ord(c) < 32 or ord(c) == 127 for c in name) and
-          name.casefold() not in DENIED and not name.lower().endswith(
+          name.casefold() not in DENIED and name.casefold() != '.env' and
+          not name.casefold().startswith(('.trash-', '.env.', 'id_rsa.', 'id_ed25519.')) and not name.lower().endswith(
               ('.mypass', '.kdbx', '.kdb', '.p12', '.pfx', '.pem', '.key', '.jks')))
     return name
 
@@ -48,7 +52,7 @@ def opened(root, parts=(), *, write=False, volume=False):
     path = Path(root)
     check(path.is_absolute() and path.anchor == '/' and str(path) == root and
           (volume or path != HOME) and (volume or root != '/') and root not in ('/tmp', '/home','/media','/mnt','/run/media') and
-          not any(root == d or root.startswith(d + '/') for d in SYSTEM)
+          ((volume and root == '/boot' and not write) or not any(root == d or root.startswith(d + '/') for d in SYSTEM))
           and not (root == '/run' or root.startswith('/run/') and not root.startswith('/run/media/'))
           and not (root.startswith('/home/') and not path.is_relative_to(HOME)))
     fd = os.open('/', os.O_PATH | os.O_DIRECTORY | FLAGS)
@@ -61,9 +65,11 @@ def opened(root, parts=(), *, write=False, volume=False):
         check(volume or info.st_uid == os.getuid())
         binding = ':'.join(map(str, (*identity(info), mount(fd))))
         if root == '/' and parts:
-            check(parts[0] not in ('proc','dev','sys','run','root','boot','tmp','home'))
+            check(parts[0] not in ('proc','dev','sys','run','root','boot','tmp','etc','var'))
+            if parts[0] == 'home' and len(parts)>1:
+                check(Path('/',*parts).is_relative_to(HOME))
         for name in parts:
-            child = os.open(component(name), os.O_PATH | FLAGS, dir_fd=fd)
+            child = os.open(component(name,volume), os.O_PATH | FLAGS, dir_fd=fd)
             os.close(fd)
             fd = child
             info = os.fstat(fd)
@@ -88,7 +94,7 @@ def describe(path):
 def volumes():
     # The kernel mount ID pins this session. The UUID and root inode survive reboot.
     raw = subprocess.check_output(['/usr/bin/findmnt','--json','--list','--real',
-                                   '--output','TARGET,UUID,ID'], timeout=5)
+                                   '--output','TARGET,UUID,ID,LABEL,OPTIONS'], timeout=5)
     mounts = json.loads(raw)['filesystems']
     result = {}
     for row in mounts:
@@ -98,10 +104,10 @@ def volumes():
         if base == Path('/'):
             with opened('/',volume=True) as (_, info, binding):
                 if binding.split(':')[-1] == str(row['id']):
-                    result['/'] = dict(path='/', name='Root', volume=[row['uuid'],info.st_ino], binding=binding)
+                    result['/'] = dict(path='/', name=label(row.get('label'),'Root'), ro='ro' in (row.get('options') or '').split(','), volume=[row['uuid'],info.st_ino], binding=binding)
         if HOME.is_relative_to(base):
             path = HOME
-        elif base.is_relative_to(HOME) or base.is_relative_to('/run/media/' + HOME.name) or base.is_relative_to('/mnt'):
+        elif base == Path('/boot') or base.is_relative_to(HOME) or base.is_relative_to('/run/media/' + HOME.name) or base.is_relative_to('/mnt'):
             path = base
         else:
             continue
@@ -109,11 +115,65 @@ def volumes():
             with opened(str(path),volume=True) as (_, info, binding):
                 if binding.split(':')[-1] != str(row['id']):
                     continue
-                result[str(path)] = dict(path=str(path), name='Home' if path == HOME else path.name,
+                result[str(path)] = dict(path=str(path), name='Home' if path == HOME else label(row.get('label'),path.name),
+                    ro=path == Path('/boot') or 'ro' in (row.get('options') or '').split(','),
                     volume=[row['uuid'],info.st_ino], binding=binding)
         except (OSError,ValueError):
             continue
+    if '/' in result and '/boot' not in result:
+        try:
+            with opened('/boot',volume=True) as (_, info, binding):
+                if binding.split(':')[-1] == result['/']['binding'].split(':')[-1]:
+                    result['/boot'] = dict(path='/boot',name='Boot',ro=True,
+                        volume=[result['/']['volume'][0],info.st_ino],binding=binding)
+        except OSError:
+            pass
     return result
+
+
+def label(value, fallback):
+    try:
+        return component(value) if isinstance(value,str) and value.strip() and value.isprintable() else fallback
+    except (OSError, ValueError):
+        return fallback
+
+
+def partitions():
+    """Join the desktop disk inventory to UUIDs, never to peer-supplied paths."""
+    raw = subprocess.check_output([CORE, 'devices'],timeout=5)
+    devices = {d['path']:d for d in json.loads(raw)}
+    rows = json.loads(subprocess.check_output(['/usr/bin/lsblk','-blJ','-o',
+        'PATH,TYPE,UUID,PARTUUID,MAJ:MIN,SIZE,RO,MOUNTPOINTS'],timeout=5))['blockdevices']
+    result = {}
+    for row in rows:
+        dev = row['path']
+        d = devices.get(dev)
+        if not d or not row.get('uuid') or not d.get('filesystem') or row['type'] not in ('part','disk','crypt','lvm'):
+            continue
+        if not re.fullmatch(r'/dev/[a-zA-Z0-9._+-]+',dev):
+            continue
+        path = d.get('mount') or ''
+        if not path and (d.get('protected') or any(row.get('mountpoints') or [])):
+            continue
+        if path and path not in (row.get('mountpoints') or []):
+            continue
+        key = hashlib.sha256(json.dumps([dev,row['maj:min'],row['uuid'],row.get('partuuid')]).encode()).hexdigest()
+        result[key] = dict(path=path,dev=dev,uuid=row['uuid'],label=label(d.get('label'),Path(dev).name),
+            ro=path=='/boot' or row['ro'] not in (False,0,'0'),
+            protected=path in ('/','/boot','/boot/efi','/home') or d.get('protected',True),
+            filesystem=d['filesystem'],size=int(row['size']))
+    return result
+
+
+def disk_info(disk, managed=False):
+    return dict(device=Path(disk['dev']).name, filesystem=disk['filesystem'],bytes=disk['size'],
+                mounted=bool(disk['path']), canUnmount=managed and not disk['protected'])
+
+
+def volume_entry(host, root, grant, alias=None):
+    with opened(root,volume='volume' in grant) as (_, info, binding):
+        check(grant['binding'] == binding)
+        return host.entry(root, (), info, grant, alias)
 
 
 def number(n):
@@ -121,18 +181,61 @@ def number(n):
     return n
 
 
+TRASH = dict(id='trash', name='Trash', mime=DIR, size=0, writable=False,
+             rename=False, move=False, delete=False)
+
+
+def check_tree(fd, volume, device, depth=0):
+    # A recursive operation must not include anything hidden by ordinary browsing.
+    check(depth < 128)
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            child = os.open(component(entry.name,volume), os.O_PATH | FLAGS, dir_fd=fd)
+            try:
+                info = os.fstat(child)
+                check(mount(child) == device)
+                if stat.S_ISDIR(info.st_mode):
+                    directory = os.open('.', os.O_RDONLY | os.O_DIRECTORY | FLAGS, dir_fd=child)
+                    try:
+                        check_tree(directory,volume,device,depth+1)
+                    finally:
+                        os.close(directory)
+                else:
+                    check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+            finally:
+                os.close(child)
+
+
+def remove_trashed(row):
+    snapshot = [dict(stored=row['file'],file=row['identity'],info=row['info_identity'])]
+    # The checked task treats EOF before completion as cancellation.
+    with subprocess.Popen([CORE,'trash-delete-task'],stdin=subprocess.PIPE,
+                          stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) as task:
+        try:
+            task.stdin.write(json.dumps(snapshot).encode()+b'\n')
+            task.stdin.flush()
+            check(task.wait(timeout=60)==0)
+        finally:
+            if task.poll() is None:
+                task.kill()
+
+
 class DeviceHost:
-    def __init__(self, account, automatic=False):
+    def __init__(self, account, automatic=False, hardware=False):
+        self.hardware = hardware
+        self.managed = {}
+        self.offline = {}
+        self.mounted = {}
         self.automatic = automatic
         check(re.fullmatch('[0-9a-f]{64}', account))
         self.config = CFG / (account + '.json')
         self.nodes = {}
 
-    def entry(self, root, parts, info, grant):
+    def entry(self, root, parts, info, grant, alias=None):
         directory = stat.S_ISDIR(info.st_mode)
         check(directory or stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
-        name = parts[-1] if parts else grant.get('name',Path(root).name)
-        record = (root, parts, identity(info), grant['binding'])
+        name = parts[-1] if parts else alias or grant.get('name',Path(root).name)
+        record = (root, parts, identity(info), grant['binding'], alias)
         key = hashlib.sha256(json.dumps(record).encode()).hexdigest()
         check(len(self.nodes) < 65536 or key in self.nodes)
         self.nodes[key] = record
@@ -140,11 +243,13 @@ class DeviceHost:
         writable = grant.get('writable') is True
         mutable = writable and bool(parts)
         return dict(name=name, id=key, mime=mime, size=info.st_size,
-                    writable=writable, rename=mutable, delete=mutable, move=mutable)
+                    writable=writable, rename=mutable, delete=mutable, move=mutable, trash=mutable)
 
     @contextmanager
     def resolve(self, key, grants, *, mutate=False, write=False):
-        root, parts, expected, binding = self.nodes[key]
+        root, parts, expected, binding, alias = self.nodes[key]
+        for depth in range(1,len(parts)+1):
+            check(os.path.join(root,*parts[:depth]) not in self.boundaries)
         grant = grants[root]
         check(binding == grant['binding'] and (not mutate or grant.get('writable') is True))
         with opened(root, parts, write=write, volume='volume' in grant) as (fd, info, actual):
@@ -166,6 +271,7 @@ class DeviceHost:
 
     def active(self):
         grants = self.grants()
+        self.boundaries = set(grants)
         selected = [g for g in grants.values() if 'volume' in g]
         if selected or self.automatic:
             # Cache the inventory until Linux reports a mount table change.
@@ -175,6 +281,7 @@ class DeviceHost:
                 self.inventory = volumes()
             if select.select([],[],[self.watch],0)[2]:
                 self.inventory = volumes()
+            self.boundaries.update(self.inventory)
             if self.automatic:
                 for path,volume in self.inventory.items():
                     if path not in grants:
@@ -186,6 +293,9 @@ class DeviceHost:
                     grant.update(current)
                 else:
                     del grants[path]
+        for path,grant in grants.items():
+            if path=='/boot' or grant.get('ro'):
+                grant['writable'] = False
         return {path:grant for path,grant in grants.items() if not grant.get('off')}
 
     def update(self, action, path, volume=None):
@@ -204,6 +314,7 @@ class DeviceHost:
                 else:
                     grants.pop(path, None)
             else:
+                check(not (action=='grant-write' and volume and volume.get('ro')))
                 grants[path] = dict(volume or describe(path), writable=action == 'grant-write')
             raw = json.dumps(list(grants.values())).encode()
             check(len(grants) <= 1024 and len(raw) <= 1048576)
@@ -220,35 +331,189 @@ class DeviceHost:
         finally:
             os.close(lock)
 
+    def roots(self, grants, disks):
+        self.offline = {}
+        self.mounted = {}
+        result = []
+        by_path = {d['path']:(key,d) for key,d in disks.items() if d['path']}
+        for root, grant in grants.items():
+            try:
+                row = volume_entry(self,root,grant)
+            except (OSError, ValueError):
+                continue
+            if root in by_path:
+                key,disk = by_path[root]
+                if disk['uuid'] != grant.get('volume',[None])[0]:
+                    continue
+                row['name'] = disk['label']
+                self.inventory[root].update(name=disk['label'],ro=grant.get('ro',False) or disk['ro'])
+                row['partition'] = disk_info(disk,self.managed.get(key)==grant['binding'])
+                row['writable'] &= not disk['ro']
+                self.mounted[row['id']] = key
+            result.append(row)
+        for key,disk in disks.items():
+            if disk['path'] or disk['protected']:
+                continue
+            handle = 'disk_' + key
+            row = dict(name=disk['label'], id=handle, mime=DIR, size=0, writable=False,
+                       rename=False,delete=False,move=False,partition=disk_info(disk))
+            self.offline[handle] = row
+            result.append(row)
+        if grants:
+            result.append(TRASH)
+        return result
+
+    def disk_action(self, op, handle, grants):
+        check(self.automatic and self.hardware)
+        if op == 'mount':
+            check(handle in self.offline)
+            key = handle.removeprefix('disk_')
+        else:
+            key = self.mounted[handle]
+        disk = partitions()[key]
+        check(not disk['protected'] and bool(disk['path']) == (op=='unmount'))
+        if op == 'unmount':
+            with self.resolve(handle,grants) as (_,_,root,parts,grant):
+                check(not parts and root == disk['path'] and self.managed.get(key)==grant['binding'])
+        # Reuse the desktop worker, including its UDisks and protected-volume checks.
+        result = subprocess.run([CORE,op,disk['dev']],stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=11)
+        if result.returncode:
+            return dict(ok=False,error='Check disk authorization on the PC')
+        current = partitions()
+        updated = current[key]
+        check(bool(updated['path']) == (op=='mount'))
+        self.inventory = volumes()
+        grants = self.active()
+        if op == 'mount':
+            self.managed[key] = grants[updated['path']]['binding']
+        else:
+            self.managed.pop(key,None)
+        rows = self.roots(grants,current)
+        row = next(e for e in rows if e.get('partition',{}).get('device')==Path(disk['dev']).name)
+        return dict(ok=True,id=row['id'])
+
+    def trash_parent(self, path, grants):
+        check(path.is_absolute() and path.anchor=='/' and '..' not in path.parts)
+        check(not any(Path(p).is_relative_to(path) for p in self.boundaries))
+        root = next(str(p) for p in path.parents if str(p) in self.boundaries)
+        grant = grants[root]
+        check(grant['writable'] is True)
+        if root=='/':
+            check(len(path.parts)>2 and path.parts[1] not in ('tmp','run') and
+                  not any(path.is_relative_to(d) for d in SYSTEM) and
+                  (path.parts[1]!='home' or path.is_relative_to(HOME)))
+        volume = 'volume' in grant
+        component(path.name,volume)
+        with opened(root,path.parent.relative_to(root).parts,volume=volume) as (parent, info, binding):
+            check(stat.S_ISDIR(info.st_mode) and binding==grant['binding'])
+            check(os.access('.',os.W_OK | os.X_OK,dir_fd=parent))
+        return binding, volume
+
+    def trash_entry(self, row, grants, wanted):
+        from datetime import datetime
+        path = Path(row['original'])
+        binding, volume = self.trash_parent(path,grants)
+        check(str(path)==row['original'] and not row['symlink'])
+        key = 'trash_' + hashlib.sha256(json.dumps([binding,row],sort_keys=True).encode()).hexdigest()
+        if wanted!='trash' and key!=wanted:
+            return None
+        stored = Path(row['file'])
+        component(stored.name,volume)
+        fd = os.open(stored,os.O_PATH | FLAGS)
+        try:
+            info = os.fstat(fd)
+            sec, ns = divmod(info.st_ctime_ns,10**9)
+            check(row['identity']==':'.join(map(str,(*identity(info),sec,ns,info.st_size,info.st_mode))))
+            if stat.S_ISDIR(info.st_mode):
+                directory = os.open('.',os.O_RDONLY | os.O_DIRECTORY | FLAGS,dir_fd=fd)
+                try:
+                    check_tree(directory,volume,mount(fd))
+                finally:
+                    os.close(directory)
+            else:
+                check(stat.S_ISREG(info.st_mode) and info.st_nlink==1)
+        finally:
+            os.close(fd)
+        mime = DIR if row['dir'] else mimetypes.guess_type(path.name)[0] or 'application/octet-stream'
+        return dict(id=key,name=stored.name,originalName=path.name,trashed=True,
+                    trashedAt=int(datetime.fromisoformat(row['date']).timestamp()*1000),
+                    size=row['size'],mime=mime,writable=True,delete=True,rename=False,move=False)
+
+    def trash_query(self, op, key, grants):
+        if key=='trash' and op=='stat':
+            return TRASH
+        check(key=='trash' and op=='list' or key!='trash' and op in ('restore','delete','stat'))
+        result = []
+        for row in json.loads(subprocess.check_output([CORE,'trash-list'],timeout=15)):
+            try:
+                item = self.trash_entry(row,grants,key)
+            except (OSError, ValueError, KeyError, OverflowError, StopIteration):
+                continue
+            if op=='list':
+                result.append(item)
+                check(len(result)<=1024)
+            elif item:
+                if op=='stat':
+                    return item
+                if op=='restore':
+                    subprocess.run([CORE,'undo-trash',row['file'],row['identity'],row['info_identity'],
+                                    row['original']],capture_output=True,timeout=30,check=True)
+                else:
+                    remove_trashed(row)
+                return dict(ok=True)
+        check(op=='list')
+        return result
+
     def query(self, q):
         grants = self.active()
         check(isinstance(q, dict))
         op = q['op']
         if op == 'roots':
-            result = []
-            for root, grant in grants.items():
-                try:
-                    with opened(root,volume='volume' in grant) as (_, info, binding):
-                        if grant['binding'] == binding:
-                            result.append(self.entry(root, (), info, grant))
-                except (OSError, ValueError):
-                    continue
-            return result
+            return self.roots(grants,partitions() if self.hardware else {})
+        if op in ('mount','unmount'):
+            try:
+                return self.disk_action(op,q['id'],grants)
+            except (OSError,KeyError,ValueError,StopIteration,subprocess.SubprocessError):
+                return dict(ok=False,error='Disk unavailable. Refresh devices.')
+        if op=='trash' or str(q['id']).startswith('trash'):
+            try:
+                if op!='trash':
+                    return self.trash_query(op,q['id'],grants)
+                with self.resolve(q['id'],grants,mutate=True) as (fd,info,root,parts,grant):
+                    path = Path(root,*parts)
+                    binding,volume = self.trash_parent(path,grants)
+                    check(binding==grant['binding'])
+                    if stat.S_ISDIR(info.st_mode):
+                        check_tree(fd,volume,mount(fd))
+                    check(identity(path.lstat())==identity(info))
+                    subprocess.run([CORE,'trash',str(path)],capture_output=True,timeout=30,check=True)
+                    return dict(ok=True)
+            except (OSError,KeyError,ValueError,StopIteration,subprocess.SubprocessError):
+                return dict(ok=False,error='Trash operation denied or item changed. Refresh and retry.')
+        if op == 'stat' and q['id'] in self.offline:
+            return self.offline[q['id']]
         modify = op in ('create', 'rename', 'delete', 'write', 'truncate')
         with self.resolve(q['id'], grants, mutate=modify, write=op in ('write','truncate')) as state:
             fd, info, root, parts, grant = state
             directory = stat.S_ISDIR(info.st_mode)
             if op == 'stat':
-                return self.entry(root, parts, info, grant)
+                return self.entry(root, parts, info, grant, self.nodes[q['id']][4])
             if op == 'list' and directory:
                 result = []
                 with os.scandir(fd) as entries:
                     for e in entries:
                         try:
-                            name = component(e.name)
-                            with opened(root, parts+(name,),volume='volume' in grant) as (_, child, binding):
-                                check(grant['binding'] == binding)
-                                result.append(self.entry(root, parts+(name,), child, grant))
+                            name = component(e.name,'volume' in grant)
+                            target = os.path.join(root,*parts,name)
+                            # Traverse a nested volume through its own binding and access mode.
+                            if target in self.boundaries:
+                                if target in grants:
+                                    result.append(volume_entry(self,target,grants[target],name))
+                            else:
+                                with opened(root, parts+(name,),volume='volume' in grant) as (_, child, binding):
+                                    check(grant['binding'] == binding)
+                                    result.append(self.entry(root, parts+(name,), child, grant))
                         except (ValueError, OSError):
                             continue
                         check(len(result) <= 1024)
@@ -268,7 +533,8 @@ class DeviceHost:
                 os.fsync(fd)
                 return dict(ok=True)
             if op == 'create' and directory:
-                name = component(q['name'])
+                name = component(q['name'],'volume' in grant)
+                check(os.path.join(root,*parts,name) not in self.boundaries)
                 if q['mime'] == DIR:
                     os.mkdir(name, 0o700, dir_fd=fd)
                 else:
@@ -283,8 +549,9 @@ class DeviceHost:
                     if op == 'delete':
                         (os.rmdir if directory else os.unlink)(old, dir_fd=parent)
                         return dict(ok=True)
-                    name = component(q['name'])
+                    name = component(q['name'],'volume' in grant)
                     def move(dest, prefix):
+                        check(os.path.join(root,*prefix,name) not in self.boundaries)
                         # No overwrite of unseen or concurrently created files.
                         if renameat2(parent, old.encode(), dest, name.encode(), 1):
                             raise OSError(ctypes.get_errno(), 'rename')
@@ -314,7 +581,7 @@ def main():
         commands.add_parser(action, help=help_text).add_argument('path', type=Path)
     args = parser.parse_args()
     account = subprocess.check_output(['/usr/bin/centeral-passwords','--identity'],timeout=8).decode().strip()
-    host = DeviceHost(account,automatic=True)
+    host = DeviceHost(account,automatic=True,hardware=True)
     if args.action == 'start':
         if not subprocess.run(['/usr/bin/systemctl','--user','is-active','--quiet','myfm-devices.service']).returncode:
             return
@@ -347,7 +614,7 @@ def main():
         for line in proc.stdout:
             try:
                 data = json.dumps(host.query(json.loads(line)),separators=(',',':'))
-            except (ValueError, KeyError, TypeError, OSError, OverflowError):
+            except (ValueError, KeyError, TypeError, OSError, OverflowError, subprocess.SubprocessError):
                 data = '{"error":"denied"}'
             print(data if len(data) < 600000 else '{"error":"denied"}', file=proc.stdin,flush=True)
         if proc.wait():

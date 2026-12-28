@@ -46,8 +46,12 @@ myfm list devices:/
 myfm list "devices:/Phone/Photos"
 myfm copy "devices:/Phone/Photos/example.jpg" ~/Pictures
 myfm move ./report.pdf "devices:/Laptop/Documents"
+myfm delete "devices:/Phone/Internal shared storage/notes.txt"
+myfm restore "devices:/Phone/Trash/notes.txt"
 myfm open ~/Downloads
 ```
+
+On linked devices, `delete` and `trash` move the selection to that device’s Trash. Only `delete --permanent` bypasses Trash. Restore a trashed folder before opening it.
 
 Use names returned by `list` (a JSON array). Copy and move take one or more sources and an existing destination directory. MyFM checks copied contents before deleting originals. A disconnected device can leave a partial transfer. Check both locations before retrying.
 
@@ -64,7 +68,11 @@ myfm-devices access write "$HOME/Downloads"   # when Downloads is a separate vol
 myfm-devices access off "$HOME"
 ```
 
-Hidden entries, links, protected files and nested mounts are excluded. Each mounted volume has its own access setting. Android exposes mounted shared storage once Centeral has All files access and MyFM has connected. Both devices require Centeral.
+Volume roots use disk labels. A separate Downloads volume still appears under Home as Downloads. Each nested volume honors its own access setting. Readable `/boot` is read-only. Linked devices can mount eligible data partitions and unmount only those mounted through this service. Linux handles disk authorization.
+
+The PC’s **Trash** lets linked devices restore or permanently delete items. The original folder must still exist and allow writes. Folders with protected contents stay hidden. Restore never replaces an existing file.
+
+Volume browsing includes ordinary dotfiles. Links, private configuration directories and common credential files are excluded. Other files can contain personal information. Android exposes mounted shared storage once Centeral has All files access and MyFM has connected. Both devices require Centeral.
 
 ## Standalone disk usage (`ldu`)
 

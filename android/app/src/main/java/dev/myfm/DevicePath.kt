@@ -4,11 +4,12 @@ import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract as Docs
 import org.json.JSONArray
+import dev.myfm.centeral.Folders
 
-internal data class Location(val uri: Uri, val name: String)
+internal data class Location(val uri: Uri, val name: String, val flags: Int? = null)
 internal data class DevicePath(val tree: Uri, val path: List<Location>) {
     val current get() = path.last()
-    fun enter(entry: RemoteEntry) = copy(path=path + Location(entry.uri,entry.name))
+    fun enter(entry: RemoteEntry) = copy(path=path + Location(entry.uri,entry.name,entry.flags))
     fun parent() = if (path.size == 1) null else copy(path=path.dropLast(1))
     fun encode() = JSONArray().put(tree.toString()).also { array ->
         for (item in path) array.put(JSONArray().put(item.uri.toString()).put(item.name))
@@ -39,8 +40,31 @@ internal class DeviceCatalog(private val context: Context) {
         return remote.list(remote.root(tree)).mapNotNull { entry ->
             val key = Docs.getDocumentId(entry.uri)
             if (entry.directory && peer.matches(key) && key.startsWith(account + "_"))
-                DevicePath(tree,listOf(Location(entry.uri,entry.name)))
+                DevicePath(tree,listOf(Location(entry.uri,entry.name,entry.flags)))
             else null
         }.distinctBy { it.current.uri }.sortedBy { it.current.name.lowercase() }
     }
+}
+
+
+// The mount can replace the opaque handle. Only follow a fresh listing from this peer.
+internal fun RemoteFiles.changePartition(bridge: Folders, root: DevicePath, entry: RemoteEntry): RemoteEntry? {
+    val disk = requireNotNull(entry.partition)
+    val deviceId = Docs.getDocumentId(root.current.uri)
+    val id = Docs.getDocumentId(entry.uri)
+    require(root.path.size == 1 && peer.matches(deviceId) && id.substringBefore('.') == deviceId &&
+        entry.uri == Docs.buildDocumentUriUsingTree(root.tree,id))
+    require(!disk.mounted || disk.canUnmount)
+    val op = if (disk.mounted) "unmount" else "mount"
+    val result = try {
+        bridge.change(op,id).also { check(it.opt("ok") == true) }
+    } catch (e: Exception) {
+        throw java.io.IOException("Cannot $op. Check disk authorization on ${root.current.name}.",e)
+    }
+    if (disk.mounted) return null
+    val mountedId = result.optString("id")
+    return list(root.current.uri).singleOrNull {
+        Docs.getDocumentId(it.uri) == mountedId && it.partition?.mounted == true &&
+            it.partition.device == disk.device
+    } ?: error("Mounted. Refresh ${root.current.name} to open it.")
 }

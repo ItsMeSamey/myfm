@@ -13,6 +13,8 @@ import android.provider.DocumentsContract.Document as Doc
 import org.json.JSONObject
 import java.io.FileNotFoundException
 
+internal const val PARTITION = "myfm_partition"
+internal const val TRASH = "myfm_trash"
 private val columns = arrayOf(Doc.COLUMN_DOCUMENT_ID, Doc.COLUMN_DISPLAY_NAME, Doc.COLUMN_MIME_TYPE,
     Doc.COLUMN_FLAGS, Doc.COLUMN_SIZE)
 private val device = Regex("[a-f0-9]{64}_[a-f0-9]{64}")
@@ -64,7 +66,7 @@ class RemoteDocuments : ContentProvider() {
                 val key = row.getString("id")
                 if (root) require(device.matches(key) && key.startsWith(doc.substringAfter('_') + "_"))
                 else require(item.matches(key) && key.substringBefore('.') == doc.substringBefore('.'))
-                cursor.entry(row)
+                cursor.entry(row, device.matches(doc))
             }
         } else if (root) {
             cursor.newRow().add(Doc.COLUMN_DOCUMENT_ID, doc).add(Doc.COLUMN_DISPLAY_NAME, "Devices")
@@ -73,21 +75,24 @@ class RemoteDocuments : ContentProvider() {
         return cursor
     }
 
-    private fun MatrixCursor.entry(row: JSONObject) {
+    private fun MatrixCursor.entry(row: JSONObject, deviceRoot: Boolean = false) {
         val key = row.getString("id")
         val name = row.getString("name")
         require(validName(name))
         val mime = row.getString("mime")
         val dir = mime == Doc.MIME_TYPE_DIR
+        val disk = if (deviceRoot && dir) row.optJSONObject("partition") else null
         var flags = 0
         if (item.matches(key) && row.optBoolean("writable") && Binder.getCallingUid() == Process.myUid()) {
             flags = if (dir) Doc.FLAG_DIR_SUPPORTS_CREATE else Doc.FLAG_SUPPORTS_WRITE
-            if (row.optBoolean("rename", true)) flags = flags or Doc.FLAG_SUPPORTS_RENAME
-            if (row.optBoolean("delete", true)) flags = flags or Doc.FLAG_SUPPORTS_DELETE
+            if (disk == null && row.optBoolean("rename", true)) flags = flags or Doc.FLAG_SUPPORTS_RENAME
+            if (disk == null && row.optBoolean("delete", true)) flags = flags or Doc.FLAG_SUPPORTS_DELETE
         }
         newRow().add(Doc.COLUMN_DOCUMENT_ID, key).add(Doc.COLUMN_DISPLAY_NAME, name)
             .add(Doc.COLUMN_MIME_TYPE, mime).add(Doc.COLUMN_FLAGS, flags)
             .add(Doc.COLUMN_SIZE, row.optLong("size", -1).takeIf { it >= 0 && !dir })
+            .add(PARTITION, disk?.toString())
+            .add(TRASH, when { row.optBoolean("trashed") -> 2; row.optBoolean("trash",true) -> 1; else -> 0 })
     }
 
     // ContentProvider.call does not enforce URI permissions. Never act for another UID.

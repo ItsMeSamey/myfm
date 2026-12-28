@@ -25,7 +25,8 @@ class Shares(unittest.TestCase):
         self.share.config.chmod(0o600)
 
     def query(self, op, node=None, **args):
-        return self.share.query(dict(op=op, id=node['id'] if node else None, **args))
+        result = self.share.query(dict(op=op, id=node['id'] if node else None, **args))
+        return [r for r in result if r['id']!='trash'] if op=='roots' else result
 
     def test_operations(self):
         self.assertFalse(self.root['delete'])
@@ -147,6 +148,71 @@ class Shares(unittest.TestCase):
             finally:
                 self.share.watch.close()
 
+    def test_partition_mount_and_nested_downloads(self):
+        from unittest.mock import patch
+        self.grants.clear()
+        self.save()
+        self.share.automatic = self.share.hardware = True
+        downloads = self.path/'Downloads'
+        downloads.mkdir()
+        (self.path/'.notes').touch()
+        for name in ['.env','.ssh','.config','private.key','.Trash','.Trash-1000']:
+            (self.path/name).touch()
+        mounted = False
+        binding = int(host['describe'](str(downloads))['binding'].split(':')[-1])
+        def output(cmd, **kwargs):
+            target = str(downloads) if mounted else ''
+            if cmd[0].endswith('findmnt'):
+                rows = [dict(target=str(self.path),uuid='home',id=binding)]
+                if mounted:
+                    rows.append(dict(target=target,uuid='test',id=binding,label='My Disk'))
+                data = dict(filesystems=rows)
+            elif cmd[0].endswith('lsblk'):
+                data = dict(blockdevices=[dict(path='/dev/test',type='part',uuid='test',
+                    ro=False,size=4000,mountpoints=[target or None],**{'maj:min':'9:2'})])
+            else:
+                self.assertEqual(cmd,['/usr/lib/myfm/myfm-core','devices'])
+                data = [dict(path='/dev/test',label='My Disk',filesystem='ext4',mount=target,protected=False)]
+            return json.dumps(data).encode()
+        def action(cmd, **kwargs):
+            nonlocal mounted
+            self.assertEqual(cmd,['/usr/lib/myfm/myfm-core','unmount' if mounted else 'mount','/dev/test'])
+            mounted = not mounted
+            return subprocess.CompletedProcess(cmd,0)
+        with patch.object(subprocess,'check_output',output), patch.object(subprocess,'run',action), \
+                patch.dict(host['volumes'].__globals__,HOME=self.path):
+            home, disk = self.query('roots')
+            self.addCleanup(self.share.watch.close)
+            self.assertFalse(disk['partition']['mounted'])
+            self.assertFalse(self.query('mount',dict(id='untrusted'))['ok'])
+            self.assertTrue(self.query('mount',disk)['ok'])
+            home, disk = self.query('roots')
+            self.assertTrue(disk['partition']['canUnmount'])
+            self.assertEqual(self.query('stat',disk)['name'],'My Disk')
+            items = {r['name']:r for r in self.query('list',home)}
+            self.assertEqual(set(items),{'Downloads','.notes'})
+            self.assertEqual(self.query('stat',items['Downloads'])['name'],'Downloads')
+            self.assertNotEqual(items['Downloads']['id'],disk['id'])
+            self.assertTrue(self.query('unmount',disk)['ok'])
+            self.assertFalse(mounted)
+            self.share.update('revoke',str(downloads))
+            self.assertEqual([e['name'] for e in self.query('list',home)],['.notes'])
+
+    def test_boot_read_only(self):
+        from unittest.mock import patch
+        from contextlib import contextmanager
+        @contextmanager
+        def opening(root, **kwargs):
+            self.assertEqual(root,'/boot')
+            yield 0,self.path.stat(),'1:1:8'
+        data=json.dumps(dict(filesystems=[dict(target='/boot',uuid='boot',id=8,label='EFI')])).encode()
+        with patch.dict(host['volumes'].__globals__,opened=opening),patch.object(subprocess,'check_output',return_value=data):
+            boot = host['volumes']()['/boot']
+            self.assertTrue(boot['ro'])
+            self.assertEqual(boot['name'],'EFI')
+            with self.assertRaises(PermissionError):
+                self.share.update('grant-write','/boot',boot)
+
     def test_permissions_and_replacement(self):
         self.share.config.chmod(0o644)
         with self.assertRaises(PermissionError):
@@ -156,6 +222,63 @@ class Shares(unittest.TestCase):
         self.path.mkdir()
         self.assertEqual(self.query('roots'),[self.external])
 
+
+    def test_trash(self):
+        from unittest.mock import patch
+        core = Path(os.getenv('MYFM_CORE',Path(__file__).resolve().parents[1]/'target/release/myfm-core'))
+        if not core.is_file():
+            self.skipTest('Build myfm-core or set MYFM_CORE for the Trash integration test')
+        env = dict(HOME=str(self.base),XDG_DATA_HOME=str(self.base/'data'),MYFM_TEST_TRASH_HOME_ONLY='1')
+        trash = self.share.query(dict(op='roots'))[-1]
+        self.assertEqual(trash['id'],'trash')
+        self.assertFalse(trash['writable'])
+        with patch.dict(os.environ,env), patch.dict(host['volumes'].__globals__, CORE=str(core)):
+            folder = self.query('create',self.root,name='folder',mime=DIR)
+            self.assertTrue(folder['trash'])
+            path = self.path/'folder'
+            secret = path/'.ssh'
+            secret.mkdir()
+            self.assertFalse(self.query('trash',folder)['ok'])
+            secret.rmdir()
+            (path/'file').write_text('safe')
+            self.assertTrue(self.query('trash',folder)['ok'])
+            self.assertFalse(path.exists())
+            item, = self.query('list',trash)
+            self.assertTrue(item['trashed'] and item['trashedAt'] and item['delete'])
+            self.assertEqual(item['originalName'],'folder')
+            self.assertEqual(self.query('stat',item),item)
+            self.assertFalse(self.query('list',item)['ok'])
+            self.grants.append(dict(path=str(path/'nested'),off=True))
+            self.save()
+            self.assertEqual(self.query('list',trash),[])
+            self.grants.pop()
+            self.grants[0]['writable'] = False
+            self.save()
+            self.assertFalse(self.query('delete',item)['ok'])
+            self.assertEqual(self.query('list',trash),[])
+            self.grants[0]['writable'] = True
+            self.save()
+            path.mkdir()
+            self.assertFalse(self.query('restore',item)['ok'])
+            path.rmdir()
+            self.assertTrue(self.query('restore',item)['ok'])
+            self.assertEqual((path/'file').read_text(),'safe')
+            fresh, = self.query('list',self.root)
+            self.assertTrue(self.query('trash',fresh)['ok'])
+            again, = self.query('list',trash)
+            self.assertFalse(self.query('delete',item)['ok'])
+            self.assertTrue(self.query('delete',again)['ok'])
+            self.assertEqual(self.query('list',trash),[])
+            self.assertFalse(path.exists())
+            for file in [self.base/'outside',self.path/'.env',self.path/'public']:
+                file.write_text('data')
+                subprocess.run([core,'trash',file],check=True)
+            item, = self.query('list',trash)
+            self.assertEqual(item['originalName'],'public')
+            stored = self.base/'data/Trash/files/public'
+            stored.write_text('replacement')
+            self.assertFalse(self.query('delete',item)['ok'])
+            self.assertTrue(stored.exists())
 
     def test_cli_and_service_protocol(self):
         # Replace only absolute helper paths in a private copy. No live identity or service.
@@ -170,7 +293,8 @@ def ask(**request):
     return json.loads(input())
 roots = ask(op='roots')
 if roots:
-    root, = roots
+    root, trash = roots
+    assert trash['id']=='trash'
     assert root['name']=='Data' and root['writable']
     item = ask(op='create', id=root['id'], name='test.txt', mime='text/plain')
     assert ask(op='write', id=item['id'], offset=0, hex='6162') == {'written':2}
@@ -183,7 +307,7 @@ if roots:
         disks.write_text("#!/bin/sh\necho '{\"filesystems\":[]}'\n")
         disks.chmod(0o700)
         cli = self.base/'myfm-devices'
-        cli.write_text(source.read_text().replace('/usr/bin/findmnt',str(disks))
+        cli.write_text(source.read_text().replace('/usr/bin/findmnt',str(disks)).replace('hardware=True','hardware=False')
                        .replace('/usr/bin/centeral-passwords',str(identity))
                        .replace('/usr/bin/centeral-folders',str(peer)))
         cli.chmod(0o700)

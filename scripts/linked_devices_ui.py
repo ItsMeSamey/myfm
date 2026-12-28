@@ -83,20 +83,29 @@ after('void operation(QString op){if(mtpBusy||!stableRows())return;', '''
  }''')
 replace('if(path.startsWith(\'/\')||path.startsWith("mtp:/"))operation("mkdir");',
         'if(path.startsWith(\'/\')||path.startsWith("mtp:/")||LinkedDevices::inside(path))operation("mkdir");')
+replace('path.startsWith("mtp:/")))operation("delete");',
+        'path.startsWith("mtp:/")||LinkedDevices::inside(path)))operation("delete");')
 replace('if(trashBrowsePath(path)){if(item&&model.safe(index.row())){','''
  if(LinkedDevices::inside(path)){
   if(item&&model.safe(index.row())){
    const auto child=LinkedDevices::child(path,model.file(index.row()));
-   if(model.dir(index.row()))add(&menu,"Open in New Tab","tab-new","",[this,child]{addTab(child);});
-   else add(&menu,"Open Local Copy","document-open","",[this,index]{activateDevice(index);});
-   if(path!=LinkedDevices::root){
-    add(&menu,"Copy","edit-copy","Ctrl+C",[this]{deviceOperation("copy");});
-    if(devicePage.writable){
-     add(&menu,"Cut","edit-cut","Ctrl+X",[this]{deviceOperation("cut");});
-     add(&menu,"Rename","edit-rename","F2",[this]{deviceOperation("rename");});
-     add(&menu,"Delete permanently","edit-delete","Delete",[this]{deviceOperation("delete");});
+   if(devicePage.trash) {
+    add(&menu,"Restore","edit-undo","",[this]{deviceOperation("restore");});
+   } else {
+    if(model.dir(index.row()))add(&menu,"Open in New Tab","tab-new","",[this,child]{addTab(child);});
+    else add(&menu,"Open Local Copy","document-open","",[this,index]{activateDevice(index);});
+    if(path!=LinkedDevices::root && !devicePage.ids.value(child).endsWith(".trash")){
+     add(&menu,"Copy","edit-copy","Ctrl+C",[this]{deviceOperation("copy");});
+     if(devicePage.writable){
+      add(&menu,"Cut","edit-cut","Ctrl+X",[this]{deviceOperation("cut");});
+      add(&menu,"Rename","edit-rename","F2",[this]{deviceOperation("rename");});
+      if(devicePage.trashable.contains(child))
+       add(&menu,"Move to Trash","user-trash","Delete",[this]{deviceOperation("trash");});
+     }
     }
    }
+   if(devicePage.removable.contains(child))
+    add(&menu,"Delete permanently…","edit-delete",devicePage.trash?"Delete":"Shift+Delete",[this]{deviceOperation("delete");});
   }
   if(devicePage.writable){
    add(&menu,"New Folder","folder-new","Ctrl+Shift+N",[this]{deviceOperation("mkdir");});
