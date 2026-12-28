@@ -679,7 +679,7 @@ fn open_browse_entry(entry:&Value,expected:&str,relative:&str,directory:bool)->R
 }
 pub fn browse(stored:&str, expected:&str, relative:&str)->Result<(),String>{
     let (entry,folder)=open_browse(stored,expected,relative,true)?;
-    let (entries,names,_)=browse_rows(&folder,false)?;
+    let (entries,names,_)=browse_rows(&folder,BrowseReceipts::None)?;
     still_listed(&entry,expected)?;
     super::write_entries(entries,names).map_err(|e|e.to_string())
 }
@@ -688,7 +688,28 @@ pub fn browse(stored:&str, expected:&str, relative:&str)->Result<(),String>{
 // field is an offset+1 into a bounded receipt table. Zero means unavailable;
 // no fresh path lookup is allowed later to manufacture a selected receipt.
 const BROWSE_RECEIPT_BYTES:usize=8*1024*1024;
-fn browse_rows(folder:&fs::File,receipts:bool)->Result<(Vec<super::Entry>,Vec<u8>,Vec<u8>),String>{
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum BrowseReceipts {None,DirectoryText,AllPacked}
+// Compact all-item receipt: size already belongs to Entry, so do not
+// duplicate it. Fixed 32-byte little-endian record per eligible entry.
+const PACKED_BROWSE_RECEIPT_BYTES:usize=32;
+fn append_packed_browse_receipt(sidecar:&mut Vec<u8>,meta:&fs::Metadata)->Result<u32,String>{
+    // The precise wire format, not a fixed 8 MiB policy, is the bound for
+    // MTR2: every eligible listing row contributes exactly 32 bytes. Never
+    // silently omit receipts for a large legitimate folder.
+    if sidecar.len()>u32::MAX as usize-PACKED_BROWSE_RECEIPT_BYTES{return Err("Trash receipt listing exceeds wire capacity".into());}
+    let nsec=u32::try_from(meta.ctime_nsec()).map_err(|_|"Invalid Trash identity timestamp")?;
+    if nsec>=1_000_000_000{return Err("Invalid Trash identity timestamp".into());}
+    sidecar.try_reserve(PACKED_BROWSE_RECEIPT_BYTES).map_err(|_|"Trash receipt allocation failed")?;
+    let reserved=sidecar.len() as u32+1;
+    sidecar.extend_from_slice(&meta.dev().to_le_bytes());
+    sidecar.extend_from_slice(&meta.ino().to_le_bytes());
+    sidecar.extend_from_slice(&meta.ctime().to_le_bytes());
+    sidecar.extend_from_slice(&nsec.to_le_bytes());
+    sidecar.extend_from_slice(&meta.mode().to_le_bytes());
+    Ok(reserved)
+}
+fn browse_rows(folder:&fs::File,receipts:BrowseReceipts)->Result<(Vec<super::Entry>,Vec<u8>,Vec<u8>),String>{
     use std::os::fd::AsRawFd;
     // Enumerate the already opened directory, not the original user-controlled
     // string. Metadata is lstat/no-follow; symlink-to-directory is never a dir.
@@ -704,7 +725,7 @@ fn browse_rows(folder:&fs::File,receipts:bool)->Result<(Vec<super::Entry>,Vec<u8
         entries.try_reserve(1).map_err(|_|"Trash listing allocation failed")?;
         names.extend_from_slice(bytes);
         let mut reserved=0;
-        if receipts&&meta.is_dir()&&sidecar.len()<BROWSE_RECEIPT_BYTES {
+        if receipts==BrowseReceipts::DirectoryText&&meta.is_dir()&&sidecar.len()<BROWSE_RECEIPT_BYTES {
             let identity=browse_identity(&meta);
             let n=identity.len();
             if n<=u16::MAX as usize&&n+2<=BROWSE_RECEIPT_BYTES-sidecar.len(){
@@ -713,22 +734,26 @@ fn browse_rows(folder:&fs::File,receipts:bool)->Result<(Vec<super::Entry>,Vec<u8
                 sidecar.extend_from_slice(&(n as u16).to_le_bytes());
                 sidecar.extend_from_slice(identity.as_bytes());
             }
+        } else if receipts==BrowseReceipts::AllPacked&&(meta.is_dir()||meta.is_file()||meta.file_type().is_symlink()) {
+            reserved=append_packed_browse_receipt(&mut sidecar,&meta)?;
         }
         entries.push(super::Entry{size:meta.size(),mtime:meta.mtime(),offset,len,flags:u32::from(meta.is_dir())|(u32::from(meta.file_type().is_symlink())<<1),reserved});
     }
     Ok((entries,names,sidecar))
 }
-pub fn browse_receipts(stored:&str,root:&str,relative:&str,info:&str)->Result<(),String>{
+pub fn browse_receipts(stored:&str,root:&str,relative:&str,info:&str)->Result<(),String>{browse_receipts_mode(stored,root,relative,info,BrowseReceipts::DirectoryText)}
+pub fn browse_transfer_receipts(stored:&str,root:&str,relative:&str,info:&str)->Result<(),String>{browse_receipts_mode(stored,root,relative,info,BrowseReceipts::AllPacked)}
+fn browse_receipts_mode(stored:&str,root:&str,relative:&str,info:&str,mode:BrowseReceipts)->Result<(),String>{
     use std::io::Write;
     let (entry,folder)=open_browse(stored,root,relative,true)?;
     let leaf=browse_identity(&folder.metadata().map_err(|e|e.to_string())?);
     verify_summary_receipt(&entry,root,&leaf,info,&folder)?;
-    let (entries,names,sidecar)=browse_rows(&folder,true)?;
+    let (entries,names,sidecar)=browse_rows(&folder,mode)?;
     let current=open_browse_entry(&entry,root,relative,true)?;
     verify_summary_receipt(&entry,root,&leaf,info,&folder)?;
     verify_summary_receipt(&entry,root,&leaf,info,&current)?;
     let mut out=io::BufWriter::new(io::stdout().lock());
-    out.write_all(b"MTR1").map_err(|e|e.to_string())?;
+    out.write_all(if mode==BrowseReceipts::AllPacked{b"MTR2"}else{b"MTR1"}).map_err(|e|e.to_string())?;
     out.write_all(&(sidecar.len() as u32).to_le_bytes()).map_err(|e|e.to_string())?;
     out.write_all(&sidecar).map_err(|e|e.to_string())?;
     super::write_entries_to(&mut out,entries,names).map_err(|e|e.to_string())
@@ -841,13 +866,22 @@ pub fn summarize_folder(stored:&str,root:&str,relative:&str,leaf:&str,info:&str,
     }
     progress.finish(result)
 }
-pub fn browse_preview(stored:&str,expected:&str,relative:&str,full:bool)->Result<(),String>{
+pub fn browse_preview(stored:&str,expected:&str,relative:&str,full:bool)->Result<(),String>{browse_preview_mode(stored,expected,relative,full,None)}
+pub fn browse_preview_checked(stored:&str,expected:&str,relative:&str,full:bool,leaf:&str,info:&str)->Result<(),String>{
+    if leaf.is_empty()||info.is_empty(){return Err("Missing Trash preview receipt; refresh the folder".into());}
+    browse_preview_mode(stored,expected,relative,full,Some((leaf,info)))
+}
+fn browse_preview_mode(stored:&str,expected:&str,relative:&str,full:bool,receipt:Option<(&str,&str)>)->Result<(),String>{
     use std::{io::{Read,Write},os::{fd::AsRawFd,unix::fs::OpenOptionsExt}};
     let (entry,handle)=open_browse(stored,expected,relative,false)?;
     // The no-follow O_PATH lookup checked regular-file identity before any
     // read open. Open only our held descriptor, never a FIFO/device/replaced
     // pathname; the handle remains alive for the entire bounded read.
     let metadata=handle.metadata().map_err(|e|e.to_string())?;
+    if let Some((leaf,info))=receipt{
+        if browse_identity(&metadata)!=leaf{return Err("Trash item changed; refresh and select it again".into());}
+        transfer_info_identity(&entry,Some(info))?;
+    }
     let file=fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK|libc::O_CLOEXEC)
         .open(format!("/proc/self/fd/{}",handle.as_raw_fd())).map_err(|e|e.to_string())?;
     let opened=file.metadata().map_err(|e|e.to_string())?;
@@ -857,8 +891,13 @@ pub fn browse_preview(stored:&str,expected:&str,relative:&str,full:bool)->Result
     if full&&size>cap{return Err("Trash preview is too large".into());}
     let mut bytes=Vec::new();
     bytes.try_reserve_exact(size.min(cap) as usize).map_err(|_|"Trash preview allocation failed")?;
-    file.take(cap).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+    (&file).take(cap).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
     still_listed(&entry,expected)?;
+    if let Some((leaf,info))=receipt{
+        let current=open_browse_entry(&entry,expected,relative,false)?;
+        if !file.metadata().is_ok_and(|m|browse_identity(&m)==leaf)||!current.metadata().is_ok_and(|m|browse_identity(&m)==leaf){return Err("Trash item changed; refresh and select it again".into());}
+        transfer_info_identity(&entry,Some(info))?;
+    }
     let mut out=io::stdout().lock();
     out.write_all(&size.to_le_bytes()).and_then(|_|out.write_all(&bytes)).map_err(|e|e.to_string())
 }
@@ -926,19 +965,26 @@ fn transfer_source(listed: &HashMap<String,Value>, stored: &str, expected: &str,
     }
     Ok(TransferSource { entry, parent, leaf, relative: relative.to_owned(), metadata, name })
 }
-pub fn transfer_describe(paths: &[String]) -> Result<(), String> {
-    if paths.is_empty() || paths.len() % 3 != 0 { return Err("Invalid Trash clipboard selection".into()); }
-    let listed = transfer_listing();
-    let mut rows = Vec::new();
-    for triplet in paths.chunks_exact(3) {
-        let src = transfer_source(&listed, &triplet[0], &triplet[1], &triplet[2], true)?;
-        let info = fs::symlink_metadata(src.entry["info"].as_str().ok_or("Invalid Trash metadata")?).map_err(|e|e.to_string())?;
-        if !info.is_file()||src.entry["info_identity"].as_str()!=Some(browse_identity(&info).as_str()){return Err("Trash metadata changed".into());}
-        rows.push(json!({"stored":triplet[0],"root":triplet[1],"relative":triplet[2],
-            "leaf":browse_identity(&src.metadata),"name":src.name,"info":browse_identity(&info)}));
+pub fn transfer_describe(paths:&[String])->Result<(),String>{transfer_describe_mode(paths,false)}
+pub fn transfer_describe_checked(paths:&[String])->Result<(),String>{transfer_describe_mode(paths,true)}
+fn transfer_info_identity(entry:&Value,expected:Option<&str>)->Result<String,String>{
+    let info=fs::symlink_metadata(entry["info"].as_str().ok_or("Invalid Trash metadata")?).map_err(|e|e.to_string())?;
+    let actual=browse_identity(&info);
+    if !info.is_file()||entry["info_identity"].as_str()!=Some(actual.as_str())||expected.is_some_and(|v|v!=actual.as_str()){return Err("Trash item or metadata changed; refresh and select it again".into());}
+    Ok(actual)
+}
+fn transfer_describe_mode(paths:&[String],checked:bool)->Result<(),String>{
+    let width=if checked{5}else{3};
+    if paths.is_empty()||paths.len()%width!=0{return Err("Invalid Trash clipboard selection".into());}
+    let listed=transfer_listing();let mut rows=Vec::new();
+    for fields in paths.chunks_exact(width){
+        let src=transfer_source(&listed,&fields[0],&fields[1],&fields[2],true)?;
+        let leaf=browse_identity(&src.metadata);
+        if checked&&(fields[3].is_empty()||fields[4].is_empty()||fields[3]!=leaf){return Err("Trash item changed; refresh and select it again".into());}
+        let info=transfer_info_identity(&src.entry,checked.then(||fields[4].as_str()))?;
+        rows.push(json!({"stored":fields[0],"root":fields[1],"relative":fields[2],"leaf":leaf,"name":src.name,"info":info}));
     }
-    println!("{}", json!(rows));
-    Ok(())
+    println!("{}",json!(rows));Ok(())
 }
 fn descriptor<'a>(row: &'a Value, key: &str) -> Result<&'a str, String> {
     row[key].as_str().ok_or_else(|| "Invalid Trash clipboard selection".into())
@@ -1285,8 +1331,8 @@ mod trash_summary_tests {
         fs::write(folder.join("file"),b"bytes").unwrap();
         std::os::unix::fs::symlink(&first,folder.join("link")).unwrap();
         let opened=fs::File::open(&folder).unwrap();
-        let (rows,names,side)=browse_rows(&opened,true).unwrap();
-        let (legacy,old_names,empty)=browse_rows(&opened,false).unwrap();
+        let (rows,names,side)=browse_rows(&opened,BrowseReceipts::DirectoryText).unwrap();
+        let (legacy,old_names,empty)=browse_rows(&opened,BrowseReceipts::None).unwrap();
         assert_eq!(rows.len(),4);assert_eq!(legacy.len(),4);assert!(empty.is_empty());
         let mut found=std::collections::HashSet::new();
         for row in &rows{
@@ -1302,6 +1348,23 @@ mod trash_summary_tests {
             found.insert(receipt);
         }
         assert_eq!(found.len(),2);
+        let (packed,packed_names,packed_side)=browse_rows(&opened,BrowseReceipts::AllPacked).unwrap();
+        assert_eq!(packed_side.len(),4*PACKED_BROWSE_RECEIPT_BYTES);
+        for row in &packed{
+            let name=&packed_names[row.offset as usize..(row.offset+row.len) as usize];
+            let meta=folder.join(std::ffi::OsStr::from_bytes(name)).symlink_metadata().unwrap();
+            let offset=row.reserved.checked_sub(1).unwrap() as usize;assert_eq!(offset%PACKED_BROWSE_RECEIPT_BYTES,0);
+            let p=&packed_side[offset..offset+PACKED_BROWSE_RECEIPT_BYTES];
+            assert_eq!(u64::from_le_bytes(p[..8].try_into().unwrap()),meta.dev());
+            assert_eq!(u64::from_le_bytes(p[8..16].try_into().unwrap()),meta.ino());
+            assert_eq!(i64::from_le_bytes(p[16..24].try_into().unwrap()),meta.ctime());
+            assert_eq!(u32::from_le_bytes(p[24..28].try_into().unwrap()) as i64,meta.ctime_nsec());
+            assert_eq!(u32::from_le_bytes(p[28..32].try_into().unwrap()),meta.mode());assert_eq!(row.size,meta.size());
+        }
+        let mut large=Vec::new();let meta=first.symlink_metadata().unwrap();
+        let count=BROWSE_RECEIPT_BYTES/PACKED_BROWSE_RECEIPT_BYTES+1;
+        for index in 0..count{assert_eq!(append_packed_browse_receipt(&mut large,&meta).unwrap() as usize,index*PACKED_BROWSE_RECEIPT_BYTES+1);}
+        assert_eq!(large.len(),count*PACKED_BROWSE_RECEIPT_BYTES);assert!(large.len()>BROWSE_RECEIPT_BYTES);
         assert!(checked_relative("child/../escape").is_err());
         assert!(checked_relative("/absolute").is_err());
     }

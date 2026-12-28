@@ -949,12 +949,15 @@ fn main() -> ExitCode {
                 Ok(())
             }
             "trash-transfer-describe" => trash::transfer_describe(&a[2..]),
+            "trash-transfer-describe-checked" => trash::transfer_describe_checked(&a[2..]),
             "trash-transfer-paste" => trash::transfer_paste(arg(2)?, arg(3)?, &a[4..]),
             "trash-transfer-paste-task" => trash::transfer_paste_controlled(arg(2)?,arg(3)?,&a[4..],Some(&task_control::Control::start())),
             "trash-folder-summary" | "trash-folder-summary-progress" => trash::summarize_folder(arg(2)?,arg(3)?,arg(4)?,arg(5)?,arg(6)?,arg(1)?.ends_with("-progress")),
             "trash-browse" => trash::browse(arg(2)?, arg(3)?, arg(4)?),
             "trash-browse-receipts" => trash::browse_receipts(arg(2)?, arg(3)?, arg(4)?, arg(5)?),
+            "trash-browse-transfer-receipts" => trash::browse_transfer_receipts(arg(2)?, arg(3)?, arg(4)?, arg(5)?),
             "trash-browse-preview" => {let mode=arg(5)?;if mode!="prefix"&&mode!="full"{return Err("Invalid Trash preview mode".into());}trash::browse_preview(arg(2)?,arg(3)?,arg(4)?,mode=="full")},
+            "trash-browse-preview-checked" => {let mode=arg(5)?;if mode!="prefix"&&mode!="full"{return Err("Invalid Trash preview mode".into());}trash::browse_preview_checked(arg(2)?,arg(3)?,arg(4)?,mode=="full",arg(6)?,arg(7)?)},
             "restore" | "trash-delete" => trash::change(arg(1)?, arg(2)?),
             "trash-empty" => trash::empty(),
             "trash-delete-task" => trash::delete_snapshot_task(),
