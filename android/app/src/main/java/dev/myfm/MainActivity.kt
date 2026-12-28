@@ -906,13 +906,24 @@ class MainActivity : ComponentActivity() {
                 position != RecyclerView.NO_POSITION && data.getOrNull(position) === row
         }
 
+        private fun contextAction(holder: Cell, row: Row): Boolean {
+            if (activeRow(holder,row)) {
+                val anchor = holder.group
+                row.discarded?.let { trashActions(it,anchor) }
+                row.entry?.let { if (current.archive != null) memberActions(it,anchor) else actions(it,anchor) }
+                row.remote?.let { documentActions(it,anchor) }
+            }
+            return true
+        }
+
         private fun bindSelected(holder: Cell, row: Row) {
             val pane = owner.boundPane
             val key = row.selectionKey()
             val checked = pane != null && key != null && owner.selection.contains(pane,key)
             bindSelectionIcon(holder.iconTarget,holder.check,holder.group,
                 if (key != null) row.name else null,checked,
-                appearance.groupSurfaces.recordingRow.target(colors,true).background) {
+                appearance.groupSurfaces.recordingRow.target(colors,true).background,
+                longPress={ contextAction(holder,row) }) {
                 if (!activeRow(holder,row) || pane == null || key == null) return@bindSelectionIcon
                 if (owner.selection.toggle(pane,key,row) != null) {
                     bindSelected(holder,row)
@@ -986,14 +997,7 @@ class MainActivity : ComponentActivity() {
                     else -> open(e.file,mode=e.reader)
                 }
             }
-            group.setOnLongClickListener {
-                if (activeRow(holder,r)) {
-                    r.discarded?.let { trashActions(it,group) }
-                    r.entry?.let { if (current.archive != null) memberActions(it,group) else actions(it,group) }
-                    r.remote?.let { documentActions(it,group) }
-                }
-                true
-            }
+            group.setOnLongClickListener { contextAction(holder,r) }
         }
     }
 
