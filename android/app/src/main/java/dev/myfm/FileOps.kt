@@ -8,10 +8,14 @@ import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.attribute.BasicFileAttributes
 
 object FileOps {
-    private fun child(parent: File, name: String): Path {
+    internal fun requireLocalName(name: String) {
         require(name.isNotBlank() && name != "." && name != ".." && '/' !in name && '\u0000' !in name) {
             "Enter a single file name"
         }
+    }
+
+    private fun child(parent: File, name: String): Path {
+        requireLocalName(name)
         require(Files.isDirectory(parent.toPath(), NOFOLLOW_LINKS)) { "Choose a real folder" }
         val path = parent.absoluteFile.toPath()
         require(path == parent.canonicalFile.toPath()) { "Choose a folder without symbolic links" }
@@ -42,9 +46,17 @@ object FileOps {
         return Files.move(from, to).toFile()
     }
 
-    fun paste(file: File, parent: File, move: Boolean): File {
+    fun paste(file: File, parent: File, move: Boolean): File =
+        paste(file, parent, move, { from, to -> Files.move(from, to) })
+
+    internal fun paste(file: File, parent: File, move: Boolean,
+                       movePath: (Path, Path) -> Path, checkAccess: () -> Unit = {}): File {
         val from = source(file)
         val to = child(parent, file.name)
+        // Same-parent Copy is a new, uniquely named entry. Keep moves and descendant
+        // pastes on their existing paths (including the same-source rejection).
+        if (!move && from == to) return transfer(LocalStore, from.toFile(), LocalStore, parent, false,
+            checkAccess = checkAccess)
         require(!to.startsWith(from)) { "Cannot paste into itself" }
         if (move) {
             Files.walkFileTree(from, object : SimpleFileVisitor<Path>() {
@@ -54,10 +66,12 @@ object FileOps {
                 }
             })
             try {
-                return Files.move(from, to).toFile()
+                return movePath(from, to).toFile()
             } catch (error: IOException) {
                 // Moving a nonempty directory across filesystems can require a copy.
                 if (!Files.isDirectory(from, NOFOLLOW_LINKS) || Files.exists(to, NOFOLLOW_LINKS)) throw error
+                // A copy-backed move must verify the complete destination before deleting any source.
+                return transfer(LocalStore, from.toFile(), LocalStore, parent, true, checkAccess = checkAccess)
             }
         }
         val created = ArrayList<Path>()
@@ -91,8 +105,6 @@ object FileOps {
             created.asReversed().forEach { runCatching { Files.deleteIfExists(it) } }
             throw error
         }
-        // Only remove copied entries. Files added during a move must survive.
-        if (move) created.asReversed().forEach { Files.delete(from.resolve(to.relativize(it))) }
         return to.toFile()
     }
 

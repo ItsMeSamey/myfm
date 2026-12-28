@@ -40,7 +40,7 @@ private fun validName(name: String) {
 
 internal data class Item<T>(val ref: T, val id: Any, val name: String, val dir: Boolean,
                             val size: Long, val mime: String = "application/octet-stream",
-                            val deletable: Boolean = true)
+                            val deletable: Boolean = true, val modifiedMillis: Long? = null)
 
 internal interface Store<T> {
     fun info(ref: T): Item<T>
@@ -48,6 +48,7 @@ internal interface Store<T> {
     fun create(dir: T, source: Item<*>): Item<T>
     fun read(ref: T): InputStream
     fun write(ref: T): OutputStream
+    fun preserveFileTime(ref: T, source: Item<*>) {}
     fun remove(ref: T)
 }
 
@@ -61,12 +62,17 @@ internal object LocalStore : Store<File> {
         val mutable = parent != null && file.path !in setOf("/storage", "/sdcard", "/storage/emulated") &&
             parent !in setOf("/storage", "/storage/emulated")
         return Item(file, attrs.fileKey() ?: file, file.name, attrs.isDirectory,
-            if (attrs.isDirectory) -1 else attrs.size(), deletable = mutable)
+            if (attrs.isDirectory) -1 else attrs.size(), deletable = mutable,
+            modifiedMillis = if (attrs.isRegularFile) attrs.lastModifiedTime().toMillis() else null)
     }
     override fun children(dir: File) = (dir.listFiles() ?: throw IOException("Cannot list $dir")).map(::info)
     override fun create(dir: File, source: Item<*>) = info(FileOps.create(dir, source.name, source.dir))
     override fun read(ref: File): InputStream = Files.newInputStream(ref.toPath(), NOFOLLOW_LINKS)
     override fun write(ref: File): OutputStream = Files.newOutputStream(ref.toPath(), WRITE, NOFOLLOW_LINKS)
+    override fun preserveFileTime(ref: File, source: Item<*>) {
+        // Match FileOps: preserve regular-file timestamps when the filesystem supports them.
+        source.modifiedMillis?.let { ref.setLastModified(it) }
+    }
     override fun remove(ref: File) = Files.delete(ref.toPath())
 }
 
@@ -181,10 +187,64 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
     }
 }
 
+// Mirror the desktop local copy-name sequence. Android's Linux local filenames use
+// NAME_MAX=255 bytes; never split a UTF-8 code point when reserving the suffix.
+internal class LocalCopyName(name: String, directory: Boolean, private val maxBytes: Int = 255) {
+    companion object {
+        const val MAX_COPIES = 100_000
+        private val compound = listOf(".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz4",
+            ".tar.lzma", ".tar.lz", ".tar.br", ".tar.z", ".cpio.gz", ".cpio.xz")
+        private val numbered = Regex("""^(.+) \(copy ([1-9][0-9]*)\)$""", RegexOption.DOT_MATCHES_ALL)
+    }
+
+    private val stem: String
+    private val extension: String
+    val first: Int
+    init {
+        val split = if (directory) name.length else {
+            compound.firstOrNull { name.length > it.length && name.endsWith(it, ignoreCase = true) }
+                ?.let { name.length - it.length }
+                ?: name.lastIndexOf('.').takeIf { it > 0 && it + 1 < name.length }
+                ?: name.length
+        }
+        val base = name.substring(0, split)
+        extension = name.substring(split)
+        val number = numbered.matchEntire(base)
+        val index = number?.groupValues?.get(2)?.toIntOrNull()
+        when {
+            base.endsWith(" (copy)") && base.length > 7 -> {
+                stem = base.dropLast(7)
+                first = 2
+            }
+            number != null && index != null && index in 2 until MAX_COPIES -> {
+                stem = number.groupValues[1]
+                first = index + 1
+            }
+            else -> {
+                stem = base
+                first = 1
+            }
+        }
+    }
+
+    fun candidate(index: Int): String {
+        require(index in first..MAX_COPIES)
+        val suffix = if (index == 1) " (copy)" else " (copy $index)"
+        val room = maxBytes - suffix.toByteArray(Charsets.UTF_8).size - extension.toByteArray(Charsets.UTF_8).size
+        require(room > 0) { "Filename extension is too long to add a copy suffix" }
+        var end = stem.length
+        while (end > 0 && stem.substring(0, end).toByteArray(Charsets.UTF_8).size > room)
+            end = stem.offsetByCodePoints(end, -1)
+        require(end > 0) { "Filename is too long to add a copy suffix" }
+        return stem.substring(0, end) + suffix + extension
+    }
+}
+
 private data class Node<T>(val item: Item<T>, val parent: Int)
 
 // Snapshot before creation. Opaque document IDs can repeat across overlapping tree grants.
-private fun <T> snapshot(store: Store<T>, source: T, moving: Boolean, checkAccess: () -> Unit): List<Node<T>> {
+private fun <T> snapshot(store: Store<T>, source: T, moving: Boolean, checkAccess: () -> Unit,
+                         localNames: Boolean = false): List<Node<T>> {
     checkAccess()
     val nodes = arrayListOf(Node(store.info(source), -1))
     val ids = HashSet<Any>()
@@ -192,7 +252,7 @@ private fun <T> snapshot(store: Store<T>, source: T, moving: Boolean, checkAcces
     while (i < nodes.size) {
         checkAccess()
         val item = nodes[i].item
-        validName(item.name)
+        if (localNames) FileOps.requireLocalName(item.name) else validName(item.name)
         require(ids.add(item.id)) { "Duplicate or cyclic entry: ${item.name}" }
         require(!moving || item.deletable) { "Cannot delete ${item.name}" }
         if (item.dir) {
@@ -214,10 +274,14 @@ internal fun <S,D> transfer(from: Store<S>, source: S, to: Store<D>, parent: D, 
     if (export) require(!target.dir && target.size == 0L && !from.info(source).dir) {
         "Choose a new empty document for one file"
     } else require(target.dir) { "Choose a destination folder" }
-    val tree = snapshot(from, source, move, checkAccess)
+    // Local Linux names need not obey remote document-provider naming limits.
+    val tree = snapshot(from, source, move, checkAccess, source is File && parent is File)
     require(tree.none { it.item.id == target.id }) { "Cannot paste into itself" }
-    val name = tree.first().item.name
-    if (!export) {
+    var name = tree.first().item.name
+    val duplicate = !move && !export && source is File && parent is File &&
+        source.absoluteFile.parentFile == parent.absoluteFile
+    val names = if (duplicate) LocalCopyName(name, tree.first().item.dir) else null
+    if (!export && names == null) {
         val exists = if (parent is File) Files.exists(parent.resolve(name).toPath(), NOFOLLOW_LINKS)
             else to.children(parent).any { it.name == name }
         require(!exists) { "Name already exists" }
@@ -250,13 +314,29 @@ internal fun <S,D> transfer(from: Store<S>, source: S, to: Store<D>, parent: D, 
             val item = node.item
             val dir = if (node.parent < 0) parent else created[node.parent].ref
             checkAccess()
-            val dest = if (export) to.info(parent) else to.create(dir, item)
+            val dest = if (export) to.info(parent) else if (i == 0 && names != null) {
+                // Reserve the root name using the filesystem's atomic no-overwrite
+                // create. Retry only root name collisions, never a partial child copy.
+                var result: Item<D>? = null
+                for (index in names.first..LocalCopyName.MAX_COPIES) {
+                    checkAccess()
+                    name = names.candidate(index)
+                    try {
+                        result = to.create(dir, item.copy(name = name))
+                        break
+                    } catch (_: java.nio.file.FileAlreadyExistsException) {
+                        // Another exact name won the race; it belongs to that writer.
+                    }
+                }
+                result ?: throw IOException("No free copy name")
+            } else to.create(dir, item)
             require(!export || dest == target) { "Destination changed" }
             require(dest.dir || dest.size <= 0) { "Destination not empty" }
             created += dest
             if (!item.dir) {
                 checkAccess()
                 hashes[i] = to.write(dest.ref).use { stream(from.read(item.ref), it, item.size) }
+                to.preserveFileTime(dest.ref, item)
             }
         }
         for ((i, dest) in created.withIndex()) {
@@ -288,6 +368,7 @@ internal fun <S,D> transfer(from: Store<S>, source: S, to: Store<D>, parent: D, 
             if (!item.dir) check(stream(from.read(item.ref), null, item.size).contentEquals(hashes[i])) { "Source changed" }
             else check(from.children(item.ref).isEmpty()) { "Source folder changed" }
             checkAccess()
+            check(from.info(item.ref) == item) { "Source changed" }
             from.remove(item.ref)
         }
     } catch (error: Exception) {
