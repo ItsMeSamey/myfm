@@ -25,11 +25,24 @@ if os.environ.get('MYFM_MENU_MTP')=='1' and args and args[0].startswith('mtp-'):
 if args==['mtp-detect']:print('[]');sys.exit(0)
 if not args or args[0].startswith('mtp-') or args[0] in ('open','open-with','batch','privileged-unlink','new-file','mkdir','rename-record'):sys.exit(92)
 with open(os.environ['MYFM_MENU_LOCAL_AUDIT'],'a') as f:f.write(json.dumps(args)+'\\n')
+if args==['usage-session']:
+    import subprocess,threading
+    peer=subprocess.Popen([os.environ['MYFM_MTP_RW_REAL_CORE'],*args],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+    def pump(source,sink,audit):
+        try:
+            with open(audit,'ab',buffering=0) as f:
+                for line in source:
+                    f.write(line);sink.write(line);sink.flush()
+        except (BrokenPipeError,OSError):pass
+        finally:
+            if sink==peer.stdin:sink.close()
+    threading.Thread(target=pump,args=(sys.stdin.buffer,peer.stdin,os.environ['MYFM_MENU_USAGE_COMMANDS']),daemon=True).start()
+    pump(peer.stdout,sys.stdout.buffer,os.environ['MYFM_MENU_USAGE_EVENTS']);sys.exit(peer.wait())
 os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'],*args])
 ''');worker.chmod(0o700)
  d=Desktop(root,a.wm,str(a.weston),a.parent_pid,a.parent_mnt,use_portal=False)
  def client(tag,route,names=(),mtp=False,trash=False):
-  base=root/tag;base.mkdir(mode=0o700);env=dict(d.env,WAYLAND_DEBUG='client',QT_QPA_PLATFORMTHEME='xdgdesktopportal',GDK_BACKEND='wayland',MYFM_PRIVATE_DRAG_TEST='1',MYFM_PRIVATE_DND_ROOT=str(root),MYFM_TEST_TRASH_HOME_ONLY='1',MYFM_MENU_MTP='1' if mtp else '0',MYFM_MENU_WORKER=str(WORKER),MYFM_MTP_RW_REAL_CORE=str(a.core),MYFM_MTP_RW_TEST_DIR=str(base),MYFM_MTP_RW_AUDIT=str(base/'mtp-audit.jsonl'),MYFM_MTP_READONLY_EMPTY='1',MYFM_MENU_LOCAL_AUDIT=str(base/'local-audit.jsonl'))
+  base=root/tag;base.mkdir(mode=0o700);env=dict(d.env,WAYLAND_DEBUG='client',QT_QPA_PLATFORMTHEME='xdgdesktopportal',GDK_BACKEND='wayland',MYFM_PRIVATE_DRAG_TEST='1',MYFM_PRIVATE_DND_ROOT=str(root),MYFM_TEST_TRASH_HOME_ONLY='1',MYFM_MENU_MTP='1' if mtp else '0',MYFM_MENU_WORKER=str(WORKER),MYFM_MTP_RW_REAL_CORE=str(a.core),MYFM_MTP_RW_TEST_DIR=str(base),MYFM_MTP_RW_AUDIT=str(base/'mtp-audit.jsonl'),MYFM_MTP_READONLY_EMPTY='1',MYFM_MENU_LOCAL_AUDIT=str(base/'local-audit.jsonl'),MYFM_MENU_USAGE_COMMANDS=str(base/'usage-commands.jsonl'),MYFM_MENU_USAGE_EVENTS=str(base/'usage-events.jsonl'))
   for key,name in (('HOME','home'),('XDG_CONFIG_HOME','config'),('XDG_DATA_HOME','data'),('XDG_CACHE_HOME','cache'),('XDG_STATE_HOME','state'),('TMPDIR','tmp')):
    path=base/name;path.mkdir(mode=0o700);env[key]=str(path)
   if trash:
@@ -128,6 +141,41 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
    finally:d.ipc('key',code=42,pressed=False);d.ipc('key',code=29,pressed=False)
    audit=root/'usage/local-audit.jsonl';wait(lambda:audit.exists() and any('usage-session' in line for line in audit.read_text().splitlines()),'actual analysis session',5)
    time.sleep(.6);repeat_blank('usage',d.geometry(c,'target'));assert not any(route.iterdir());d.stop(c)
+  if 'usage-refresh' in a.cases:
+   route=root/'owned-usage-refresh';route.mkdir();old=route/'target.txt';old.write_bytes(b'old');keep=route/'keep.txt';keep.write_bytes(b'keep bytes')
+   child=route/'child';child.mkdir();(child/'nested.txt').write_bytes(b'nested owned')
+   c=client('usage-refresh',route);d.ipc('focus',id=c[1]);wait(lambda:re.search(r'wl_keyboard[#@]\d+\.enter\([^,]+, wl_surface[#@]\d+,',log('usage-refresh')),'actual initial analysis keyboard focus',3)
+   d.ipc('key',code=29,pressed=True);d.ipc('key',code=42,pressed=True)
+   try:key(22)
+   finally:d.ipc('key',code=42,pressed=False);d.ipc('key',code=29,pressed=False)
+   base=root/'usage-refresh'
+   def records(file):
+    try:return [json.loads(line) for line in (base/file).read_text().splitlines()]
+    except (FileNotFoundError,json.JSONDecodeError):return []
+   def complete(req):
+    rows={};ended=False
+    for e in records('usage-events.jsonl'):
+     if e.get('request')!=req:continue
+     if e['type']=='begin':rows={};ended=False
+     elif e['type']=='rows':
+      for row in e['rows']:rows[row[0]]=row
+     elif e['type']=='remove':rows.pop(e['node'],None)
+     elif e['type']=='state' and e['status']=='complete':ended=True
+    return {r[1]:r for r in rows.values()} if ended and {'target.txt','keep.txt','child'}.issubset(r[1] for r in rows.values()) else None
+   first=wait(lambda:next((e for e in records('usage-commands.jsonl') if e.get('op')=='subscribe' and e.get('path')==str(route)),None),'first real GUI subscription',5)
+   initial=wait(lambda:complete(first['request']),'actual initial size-view worker completion',6)
+   assert initial['target.txt'][4]==3 and initial['keep.txt'][4]==len(b'keep bytes'),initial
+   before=old.stat().st_ino;replacement=root/'new-target';replacement.write_bytes(b'new exact replacement bytes');os.replace(replacement,old);assert old.stat().st_ino!=before
+   # Actual keyboard F5 goes through the focused MyFM action, not a fake command.
+   d.ipc('focus',id=c[1]);time.sleep(.25);key(63)
+   refresh=wait(lambda:next((e for e in records('usage-commands.jsonl') if e.get('op')=='subscribe' and e.get('path')==str(route) and e.get('force') and e['request']!=first['request']),None),'actual physical F5 force refresh',5)
+   updated=wait(lambda:complete(refresh['request']),'actual refreshed size-view completion',8)
+   assert updated['target.txt'][4]==len(b'new exact replacement bytes') and updated['target.txt'][0]!=initial['target.txt'][0],(initial,updated)
+   assert updated['keep.txt'][0]==initial['keep.txt'][0] and updated['child'][0]==initial['child'][0],(initial,updated)
+   assert len([e for e in records('usage-commands.jsonl') if e.get('op')=='subscribe' and e.get('force')])==1
+   assert old.read_bytes()==b'new exact replacement bytes' and keep.read_bytes()==b'keep bytes' and (child/'nested.txt').read_bytes()==b'nested owned'
+   assert len([a for a in records('local-audit.jsonl') if a==['usage-session']])==1
+   print('NATIVE_USAGE_REFRESH_PASS actual F5, exact replaced token and untouched tokens, one retained worker',flush=True);d.stop(c)
   if 'cross' in a.cases:
    paths=[];clients=[]
    for tag in ('cross-a','cross-b'):
@@ -142,4 +190,4 @@ if __name__=='__main__':
  p=argparse.ArgumentParser()
  for name in ('root','gui','core','wm','weston'):p.add_argument('--'+name,type=pathlib.Path,required=True)
  for name in ('pid','mnt','net'):p.add_argument('--parent-'+name,required=True)
- p.add_argument('--cases',nargs='+',choices=('local','empty','trash','mtp','usage','cross','reentry'),default=['local','empty','trash','mtp','usage','cross','reentry']);run(p.parse_args())
+ p.add_argument('--cases',nargs='+',choices=('local','empty','trash','mtp','usage','usage-refresh','cross','reentry'),default=['local','empty','trash','mtp','usage','cross','reentry']);run(p.parse_args())

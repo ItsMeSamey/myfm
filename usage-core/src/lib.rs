@@ -54,6 +54,29 @@ const CHUNK: usize = 256;
 const PROTOCOL: u64 = 1;
 const ROW_BATCH: usize = 256;
 const MAX_CURSORS: usize = 32;
+// Pressure reclamation needs only a bounded oldest-work batch; allocating
+// a candidate for every cached directory when room() has already failed
+// can exhaust the very RAM that reclamation is trying to free.
+const RECLAIM_BATCH: usize = 64;
+struct ReclaimCandidates {
+    rows: [(u64, Id); RECLAIM_BATCH],
+    len: usize,
+}
+impl ReclaimCandidates {
+    fn new() -> Self { Self { rows: [(0, NONE); RECLAIM_BATCH], len: 0 } }
+    fn insert(&mut self, candidate: (u64, Id)) {
+        let pos = self.rows[..self.len].partition_point(|row| *row < candidate);
+        if pos == RECLAIM_BATCH { return; }
+        let end = self.len.min(RECLAIM_BATCH - 1);
+        self.rows.copy_within(pos..end, pos + 1);
+        self.rows[pos] = candidate;
+        self.len = (self.len + 1).min(RECLAIM_BATCH);
+    }
+    fn iter(&self) -> impl Iterator<Item = (u64, Id)> + '_ {
+        self.rows[..self.len].iter().copied()
+    }
+}
+
 const DIR: u16 = 1;
 const LINK: u16 = 2;
 const FULL_KEY: u16 = 4;
@@ -440,7 +463,7 @@ impl Arena {
             .saturating_add(self.free_names.iter().map(spare).sum::<usize>())
             .saturating_add(self.directory_slack)
     }
-    fn room(&mut self, parent: Id, name: &[u8], dir: bool, full_key: bool, wide: bool) -> io::Result<()> {
+    fn room(&mut self, parent: Id, name: &[u8], dir: bool, full_key: bool, wide: bool, add_child: bool) -> io::Result<()> {
         if name.len() > 255 {
             return Err(io::Error::other("directory entry name too long"));
         }
@@ -458,7 +481,7 @@ impl Arena {
         let grow_w = wide && self.free_wide_inodes.is_empty() && self.wide_inodes.len() == self.wide_inodes.capacity();
         let grow_s = new_name && self.names.capacity() - self.names.len() < name.len();
         let child_cap = (parent != NONE).then(|| self.directory(parent).children.capacity()).unwrap_or(0);
-        let grow_c = parent != NONE && self.directory(parent).children.len() == child_cap;
+        let grow_c = add_child && parent != NONE && self.directory(parent).children.len() == child_cap;
         let grow_ch = self.changed.capacity() - self.changed.len() < MAX_DEPTH + 1;
         let growth = |cap: usize, minimum: usize, need: bool| if need { (cap / 2).max(minimum) } else { 0 };
         let planned = |small: bool| {
@@ -563,13 +586,16 @@ impl Arena {
         false
     }
     fn allocate(&mut self, parent: Id, name: &[u8], meta: Meta) -> io::Result<Id> {
+        self.allocate_slot(parent, name, meta, true)
+    }
+    fn allocate_slot(&mut self, parent: Id, name: &[u8], meta: Meta, add_child: bool) -> io::Result<Id> {
         // Same-device links and ordinary files share the parent's device.
         // Only wider inodes need a single u64 side entry; a full Key is
         // reserved for the uncommon cross-device leaf. Hardlink dedup still
         // uses the exact original (device,inode) pair.
         let full_key = !meta.dir && self.directory(parent).key.dev != meta.key.dev;
         let wide = !meta.dir && !full_key && meta.key.ino > u32::MAX as u64;
-        self.room(parent, name, meta.dir, full_key, wide)?;
+        self.room(parent, name, meta.dir, full_key, wide, add_child)?;
         let cycle = meta.dir && self.cycle(parent, meta.key);
         let mut flags = SEEN
             | if meta.dir { DIR } else { 0 }
@@ -883,7 +909,16 @@ impl Arena {
         name: &[u8],
         meta: Meta,
     ) -> io::Result<(Id, u64)> {
-        let new = self.allocate(parent, name, meta)?;
+        // Replacement owns an existing listing slot; do not ask for the
+        // capacity of a new child. Validate before allocating the new token.
+        let d = self.directory(parent);
+        let slot = match prior_index {
+            Some(i) if d.work.as_ref().is_some_and(|w| i < w.prior) && d.children.get(i) == Some(&old) => Some(i),
+            Some(_) => None,
+            None => d.children.iter().position(|&x| x == old),
+        }.filter(|_| self.node(old).live() && self.name(old) == name)
+            .ok_or_else(|| io::Error::other("usage replacement listing changed"))?;
+        let new = self.allocate_slot(parent, name, meta, false)?;
         let old_token = self.token(old);
         self.change(
             old,
@@ -891,13 +926,9 @@ impl Arena {
             (Totals::default(), Totals::default()),
         );
         self.edit_directory(parent, |d| {
-            if let Some(i) = prior_index {
-                // The sorted prefix remains intact when replacing the entry.
-                debug_assert!(i < d.work.as_ref().unwrap().prior && d.children[i] == old);
-                d.children[i] = new;
-            } else {
-                if let Some(i) = d.children.iter().position(|&x| x == old) { d.children[i] = new; }
-                else { d.children.push(new); }
+            // The sorted prefix or existing extra slot remains intact.
+            d.children[slot] = new;
+            if prior_index.is_none() {
                 if let Some(work) = d.work.as_mut() {
                     for i in &mut work.extras { if *i == old { *i = new; } }
                 }
@@ -1339,26 +1370,23 @@ impl Engine {
         // Drop cold subtree roots only if no running/paused view overlaps.
         // Reuse free arena slots and name spans. Their cached parent becomes
         // incomplete, so a future request will relist only that directory.
-        let mut candidates: Vec<_> = self
-            .arena
-            .nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, n)| {
-                (n.live() && n.dir() && n.parent != NONE && !self.overlaps(i as Id)
-                    && (protect == NONE || !self.arena.contains(i as Id, protect, true))).then(|| {
-                    (
-                        self.arena
-                            .directory(i as Id)
-                            .rev
-                            .max(self.arena.directory(i as Id).last_used),
-                        i as Id,
-                    )
-                })
-            })
-            .collect();
-        candidates.sort_unstable();
-        for (_, id) in candidates {
+        let mut candidates = ReclaimCandidates::new();
+        for (i, n) in self.arena.nodes.iter().enumerate() {
+            let id = i as Id;
+            if !n.live() || !n.dir() || n.parent == NONE || self.overlaps(id)
+                || (protect != NONE && self.arena.contains(id, protect, true)) {
+                continue;
+            }
+            let directory = self.arena.directory(id);
+            // An immediate row of an overlapping/reading parent cannot be
+            // removed. If it has no cached descendants, it frees nothing.
+            if directory.children.is_empty() && (self.overlaps(n.parent)
+                || self.arena.directory(n.parent).state == Listing::Reading) {
+                continue;
+            }
+            candidates.insert((directory.rev.max(directory.last_used), id));
+        }
+        for (_, id) in candidates.iter() {
             if !self.arena.node(id).live()
                 || self.overlaps(id)
                 || protect != NONE && self.arena.contains(id, protect, true)
@@ -1393,7 +1421,7 @@ impl Engine {
                 self.removals.push((p, t));
                 self.arena.reset_listing(parent);
             }
-            if self.arena.free.len() >= 64 {
+            if self.arena.free.len() >= RECLAIM_BATCH {
                 break;
             }
         }
@@ -1404,6 +1432,31 @@ impl Engine {
             Err(first) => {
                 self.reclaim(parent);
                 self.arena.allocate(parent, name, meta).map_err(|_| first)
+            }
+        }
+    }
+    fn replace_listed(&mut self, parent: Id, old: Id, prior_index: Option<usize>, name: &[u8], meta: Meta) -> io::Result<(Id,u64)> {
+        if self.arena.directory(parent).work.is_none() || self.arena.find_listed(parent,name) != Some((old,prior_index)) {
+            return Err(io::Error::other("usage replacement listing changed"));
+        }
+        let parent_token = self.arena.token(parent);
+        let generation = self.arena.directory(parent).generation;
+        let old_token = self.arena.token(old);
+        match self.arena.replace_child(parent,old,prior_index,name,meta) {
+            Ok(value) => Ok(value),
+            Err(first) => {
+                // Same pressure path as insertion. Reclamation may evict
+                // cold descendants, never assume a stale slot or token.
+                self.reclaim(parent);
+                if self.arena.live(parent_token) != Some(parent)
+                    || self.arena.directory(parent).generation != generation
+                    || self.arena.directory(parent).work.is_none()
+                    || self.arena.live(old_token) != Some(old) {
+                    return Err(first);
+                }
+                let Some((current,slot)) = self.arena.find_listed(parent,name) else { return Err(first); };
+                if current != old { return Err(first); }
+                self.arena.replace_child(parent,current,slot,name,meta).map_err(|_| first)
             }
         }
     }
@@ -1649,8 +1702,7 @@ impl Engine {
                     self.observe_membership(old, e.meta);
                     Ok(old)
                 } else {
-                    self.arena
-                        .replace_child(id, old, prior_index, name, e.meta)
+                    self.replace_listed(id, old, prior_index, name, e.meta)
                         .map(|(new, t)| {
                             self.removals.push((self.arena.token(id), t));
                             new
@@ -3859,6 +3911,137 @@ mod tests {
         assert_eq!(a.directory_bytes, a.dirs.iter().flatten().map(Directory::heap_bytes).sum::<usize>());
         assert_eq!(a.free_wide_inodes.len(), 1);
         assert_eq!(a.free_keys.len(), 1);
+    }
+    #[test]
+    fn pressure_candidate_batch_is_bounded_and_keeps_exact_oldest_order() {
+        let mut candidates = ReclaimCandidates::new();
+        let mut reference = Vec::new();
+        for id in (0..100_003u32).rev() {
+            let candidate = ((u64::from(id) * 1237) % 401, id);
+            reference.push(candidate);
+            candidates.insert(candidate);
+        }
+        reference.sort_unstable();
+        assert!(std::mem::size_of::<ReclaimCandidates>() <= 1040);
+        assert_eq!(candidates.iter().collect::<Vec<_>>(), reference[..RECLAIM_BATCH]);
+    }
+    #[test]
+    fn pressure_reclaim_exact_oldest_batch_preserves_protected_branch() {
+        let mut e = Engine::new(MAX_CACHE, 1);
+        let root = e.arena.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();
+        e.arena.root = Some(root);
+        let mut tokens = Vec::new();
+        for i in 0..96u32 {
+            let p = e.arena.allocate(root,format!("cold-{i:02}").as_bytes(),fake_meta(1,u64::from(i)+2,true,false,1)).unwrap();
+            e.arena.add_child(root,p,false);
+            e.arena.set_state(p,Listing::Done,0);
+            tokens.push(e.arena.token(p));
+        }
+        let protect = e.arena.live(tokens[0]).unwrap();
+        e.arena.set_state(root,Listing::Done,0);
+        e.reclaim(protect);
+        assert!(e.arena.live(tokens[0]).is_some());
+        for (i, token) in tokens.iter().enumerate().skip(1) {
+            assert_eq!(e.arena.live(*token).is_none(), i <= RECLAIM_BATCH);
+        }
+        assert_eq!(e.arena.free.len(), RECLAIM_BATCH);
+        assert_eq!(e.arena.directory(root).children.len(), 96 - RECLAIM_BATCH);
+    }
+    #[test]
+    fn pressure_reclaim_skips_empty_retained_mounts_and_keeps_immediate_rows() {
+        let mut e = Engine::new(MAX_CACHE, 1);
+        let root = e.arena.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();
+        e.arena.root = Some(root);
+        let mut mounts = Vec::new();
+        let mut leaves = Vec::new();
+        // These older empty mounts must not fill the bounded candidate batch.
+        for i in 0..(RECLAIM_BATCH+16) {
+            let m = e.arena.allocate(root,format!("empty-{i:02}").as_bytes(),fake_meta(2,(i+2) as u64,true,false,1)).unwrap();
+            e.arena.add_child(root,m,false);
+            e.arena.set_state(m,Listing::Done,0);
+            mounts.push(e.arena.token(m));
+        }
+        for i in 0..RECLAIM_BATCH {
+            let m = e.arena.allocate(root,format!("data-{i:02}").as_bytes(),fake_meta(2,(i+1000) as u64,true,false,1)).unwrap();
+            e.arena.add_child(root,m,false);
+            let leaf = e.arena.allocate(m,b"leaf",fake_meta(2,(i+2000) as u64,false,false,7)).unwrap();
+            e.arena.add_child(m,leaf,false);
+            e.arena.set_state(m,Listing::Done,0);
+            mounts.push(e.arena.token(m));
+            leaves.push(e.arena.token(leaf));
+        }
+        e.arena.set_state(root,Listing::Done,0);
+        e.subs.insert(1,Subscription{epoch:1,request:1,resolving:false,path:"/synthetic".into(),root:Some(e.arena.token(root)),expected:None,cross:false,summary_only:true,force_pending:false,mode:Mode::Active,revision:0,status:"scanning",reset:false});
+        e.reclaim(root);
+        assert!(mounts.iter().all(|&token|e.arena.live(token).is_some()));
+        assert!(leaves.iter().all(|&token|e.arena.live(token).is_none()));
+        assert_eq!(e.arena.directory(root).children.len(),mounts.len());
+        assert_eq!(e.arena.free.len(),RECLAIM_BATCH);
+    }
+    #[test]
+    fn pressure_replacement_reuses_existing_full_parent_child_slot() {
+        let mut a = Arena::new(Budget::fixed(MAX_CACHE));
+        let root = a.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();
+        a.root=Some(root);
+        for i in 0..4u32 {
+            let child=a.allocate(root,format!("file{i}").as_bytes(),fake_meta(1,u64::from(i)+2,false,false,3)).unwrap();
+            a.add_child(root,child,false);
+        }
+        a.prepare(root);
+        let cap=a.directory(root).children.capacity();
+        assert_eq!(cap,a.directory(root).children.len());
+        let (old,slot)=a.find_listed(root,b"file0").unwrap();
+        let token=a.token(old);
+        let before=a.totals(root).0.allocated;
+        a.budget=Budget::fixed(a.estimate());
+        // Baseline reserve assumed a fifth child although replacement only
+        // edits an existing slot. Exact fixed budget rejects that growth.
+        assert!(a.room(root,b"file0",false,false,false,true).is_err());
+        let (new,removed)=a.replace_child(root,old,slot,b"file0",fake_meta(1,100,false,false,9)).unwrap();
+        assert_eq!(removed,token);assert!(a.live(token).is_none());
+        assert_eq!(a.find_listed(root,b"file0"),Some((new,slot)));
+        assert_eq!(a.directory(root).children.capacity(),cap);
+        assert_eq!(a.totals(root).0.allocated,before+6);
+    }
+    #[test]
+    fn pressure_replacement_reclaims_cold_cache_then_readmits_exact_live_slot() {
+        let mut e=Engine::new(MAX_CACHE,1);
+        let root=e.arena.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();e.arena.root=Some(root);
+        let active=e.arena.allocate(root,b"active",fake_meta(1,2,true,false,1)).unwrap();e.arena.add_child(root,active,false);
+        let cold=e.arena.allocate(root,b"cold",fake_meta(1,3,true,false,1)).unwrap();e.arena.add_child(root,cold,false);
+        let old=e.arena.allocate(active,b"target",fake_meta(1,4,false,false,3)).unwrap();e.arena.add_child(active,old,false);
+        let mut n=0;let mut cold_leaves=Vec::new();
+        while e.arena.nodes.len()<e.arena.nodes.capacity() {
+            let id=e.arena.allocate(cold,format!("c{n:05}").as_bytes(),fake_meta(1,100+n,false,false,7)).unwrap();
+            e.arena.add_child(cold,id,false);cold_leaves.push(e.arena.token(id));n+=1;
+        }
+        assert!(!cold_leaves.is_empty());assert!(e.arena.free.is_empty());
+        e.arena.set_state(cold,Listing::Done,0);e.arena.set_state(root,Listing::Done,0);
+        e.arena.prepare(active);
+        let token=e.arena.token(active);let old_token=e.arena.token(old);let cold_token=e.arena.token(cold);
+        e.subs.insert(1,Subscription{epoch:1,request:1,resolving:false,path:"/synthetic/active".into(),root:Some(token),expected:None,cross:false,summary_only:true,force_pending:false,mode:Mode::Active,revision:0,status:"scanning",reset:false});
+        let generation=e.arena.directory(active).generation;
+        let (old_id,slot)=e.arena.find_listed(active,b"target").unwrap();assert_eq!(old_id,old);
+        let meta=fake_meta(1,10_000,false,false,19);
+        e.arena.budget=Budget::fixed(e.arena.estimate());
+        // Prior Arena-only replacement would stop the actual directory scan.
+        assert!(e.arena.replace_child(active,old,slot,b"target",meta).is_err());
+        assert_eq!(e.arena.live(old_token),Some(old));
+        // Invalid/replaced slot must not enter reclamation/alter unrelated cold cache.
+        assert!(e.replace_listed(active,old,Some(999),b"target",meta).is_err());
+        assert!(cold_leaves.iter().all(|&t|e.arena.live(t).is_some()));
+        e.merge(token,generation,ListingChunk{names:b"target".to_vec(),entries:vec![Entry{offset:0,len:6,meta}],errors:0,cursor:None,finished:true,fatal:None,directory_meta:None,opened_membership:None});
+        assert_eq!(e.arena.directory(active).state,Listing::Done);
+        assert!(e.arena.live(old_token).is_none());
+        let replacement=e.arena.directory(active).children[0];
+        assert!(e.arena.matches(replacement,meta));
+        assert_eq!(e.arena.directory(active).children.len(),1);
+        assert_eq!(e.arena.directory(active).generation,generation);
+        assert_eq!(e.arena.totals(active).0.allocated,20);
+        assert_eq!(e.arena.live(cold_token),Some(cold));
+        assert!(cold_leaves.iter().all(|&t|e.arena.live(t).is_none()));
+        assert_eq!(e.arena.totals(root).0.allocated,22);
+        assert!(e.removals.contains(&(token,old_token)));
     }
     #[test]
     fn adaptive_active_tree_complete_beyond_previous_64mib_without_real_files() {
