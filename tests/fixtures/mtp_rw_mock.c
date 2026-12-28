@@ -29,6 +29,9 @@ static uint32_t next_id=100;
 static int opened,closed;
 static LIBMTP_error_t last_error;
 static int failed;
+static int drop_storage_change,drop_readonly,drop_free_change;
+static void drop_external_change(void);
+
 static void audit(const char *fmt,...) {
     const char *path=getenv("MYFM_MTP_RW_LOG");
     if(!path)abort();
@@ -48,6 +51,7 @@ static int fail(LIBMTP_error_number_t e){failed=1;last_error.errornumber=e;last_
 /* Simulate an external device change after UI admission, before the next
  * native observation. The file is owned by the test, never by the user. */
 static void external_change(void){
+    drop_external_change();
     const char *path=getenv("MYFM_MTP_RW_CONTROL");if(!path)return;
     FILE *in=fopen(path,"r");if(!in)return;
     char command[64]={0};if(!fgets(command,sizeof(command),in))command[0]=0;fclose(in);unlink(path);
@@ -56,6 +60,27 @@ static void external_change(void){
     }else if(!strncmp(command,"move43",6)){
         struct object*x=find(43);if(!x)abort();x->parent=12;x->mtime++;audit("external move43");
     }else abort();
+}
+/* Separate exact checked-drop controls: old fixture behavior unchanged. */
+static void drop_external_change(void){
+ const char*path=getenv("MYFM_MTP_DROP_CONTROL");if(!path)return;
+ FILE*in=fopen(path,"r");if(!in)return;char command[256]={0};
+ if(!fgets(command,sizeof(command),in))command[0]=0;fclose(in);unlink(path);
+ command[strcspn(command,"\n")]=0;
+ if(!strcmp(command,"storage-change"))drop_storage_change=1;
+ else if(!strcmp(command,"storage-readonly"))drop_readonly=1;
+ else if(!strcmp(command,"free-change"))drop_free_change=1;
+ else if(!strcmp(command,"delay-storage")){
+  const char*release=getenv("MYFM_MTP_DROP_RELEASE");if(!release)abort();
+  audit("drop storage blocked");
+  for(int i=0;i<1000&&access(release,F_OK)!=0;i++)usleep(10000);
+  if(access(release,F_OK)!=0)abort();
+ }
+ else if(!strcmp(command,"replace11")){struct object*x=find(11);if(!x)abort();strcpy(x->name,"replacement-owned");x->mtime++;}
+ else if(!strcmp(command,"replace14")){struct object*x=find(14);if(!x)abort();strcpy(x->name,"replacement-nested");x->mtime++;}
+ else if(!strncmp(command,"collision:",10))add(next_id++,7,11,command+10,0,"independent",11);
+ else abort();
+ audit("drop external %s",command);
 }
 void LIBMTP_Init(void){puts("synthetic MTP init diagnostic");}
 LIBMTP_error_number_t LIBMTP_Detect_Raw_Devices(LIBMTP_raw_device_t **raw,int *n){
@@ -80,12 +105,16 @@ void LIBMTP_Clear_Errorstack(LIBMTP_mtpdevice_t*d){(void)d;failed=0;}
 LIBMTP_error_t *LIBMTP_Get_Errorstack(LIBMTP_mtpdevice_t*d){(void)d;return failed?&last_error:NULL;}
 void LIBMTP_Dump_Errorstack(LIBMTP_mtpdevice_t*d){(void)d;puts("synthetic native failure");}
 int LIBMTP_Get_Storage(LIBMTP_mtpdevice_t*d,int sort){
-    (void)sort;if(!d->storage){
+    (void)sort;drop_external_change();if(!d->storage){
         d->storage=calloc(1,sizeof(*d->storage));d->storage->next=calloc(1,sizeof(*d->storage));
         LIBMTP_devicestorage_t*a=d->storage,*b=a->next;
         a->id=7;a->StorageDescription="Fixture writable";a->MaxCapacity=1000000;a->FreeSpaceInBytes=900000;a->AccessCapability=0;
         b->id=8;b->StorageDescription="Fixture read-only";b->MaxCapacity=1000000;b->FreeSpaceInBytes=900000;b->AccessCapability=1;b->prev=a;
-    }return 0;
+    }
+    if(drop_storage_change)d->storage->VolumeIdentifier="replacement-volume";
+    if(drop_readonly)d->storage->AccessCapability=1;
+    if(drop_free_change)d->storage->FreeSpaceInBytes=800000;
+    return 0;
 }
 int LIBMTP_Get_Children(LIBMTP_mtpdevice_t*d,uint32_t storage,uint32_t parent,uint32_t**handles){
     (void)d;external_change();*handles=NULL;parent=parent_id(parent);
@@ -132,6 +161,7 @@ int LIBMTP_Send_File_From_File_Descriptor(LIBMTP_mtpdevice_t*d,int fd,LIBMTP_fil
     if(mode("late-collision-put"))add(next_id++,f->storage_id,f->parent_id,f->filename,0,"independent",11);
     struct object*x=add(next_id++,f->storage_id,f->parent_id,f->filename,0,buffer,n);f->item_id=x->id;
     audit("put-committed %u",x->id);
+    if(mode("drop-parent-touch")&&parent_id(f->parent_id)!=ROOT){struct object*p=find(f->parent_id);if(p)p->mtime++;}
     if(mode("metadata-after-put")){audit("put-metadata-failed");return fail(LIBMTP_ERROR_GENERAL);}
     return 0;
 }
@@ -152,7 +182,7 @@ uint32_t LIBMTP_Create_Folder(LIBMTP_mtpdevice_t*d,char*name,uint32_t parent,uin
     /* LIBMTP_Create_Folder requires 0xffffffff for root, unlike
      * descriptor upload. Redmi rejects zero with Invalid Object Handle. */
     if(parent==0||!valid_parent(storage,parent)){fail(LIBMTP_ERROR_GENERAL);return 0;}
-    struct object*x=add(next_id++,storage,parent,name,1,NULL,0);audit("mkdir-committed %u",x->id);return x->id;
+    struct object*x=add(next_id++,storage,parent,name,1,NULL,0);audit("mkdir-committed %u",x->id);if(mode("drop-parent-touch")&&parent!=ROOT){struct object*p=find(parent);if(p)p->mtime++;}return x->id;
 }
 static int rename_object(uint32_t id,const char*name){external_change();audit("rename-attempt %u %s",id,name);struct object*x=find(id);if(!x||x->storage!=7||strlen(name)>=sizeof(x->name))return fail(LIBMTP_ERROR_GENERAL);strcpy(x->name,name);x->mtime++;audit("rename-committed %u",id);return 0;}
 int LIBMTP_Set_Object_Filename(LIBMTP_mtpdevice_t*d,uint32_t id,char*name){(void)d;return rename_object(id,name);}

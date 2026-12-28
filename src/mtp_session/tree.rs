@@ -570,6 +570,10 @@ impl LocalTree {
     }
 }
 fn scan_local(path: &Path) -> Result<LocalTree> {
+    scan_local_bounded(path,MAX_NODES,MAX_NAMES)
+}
+fn scan_local_bounded(path:&Path,node_limit:usize,name_limit:usize)->Result<LocalTree>{
+    if node_limit==0{return Err(rejected("Combined upload selection exceeds node capacity"));}
     if !path.is_absolute() {
         return Err(rejected("Upload tree source must be an absolute path"));
     }
@@ -578,6 +582,7 @@ fn scan_local(path: &Path) -> Result<LocalTree> {
         .and_then(|n| n.to_str())
         .ok_or_else(|| rejected("Invalid upload folder name"))?;
     basename(name)?;
+    if name.len()>name_limit{return Err(rejected("Combined upload selection exceeds name capacity"));}
     let path_c = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| rejected("Invalid upload tree path"))?;
     let root = open_path(
@@ -622,6 +627,10 @@ fn scan_local(path: &Path) -> Result<LocalTree> {
                     .into_string()
                     .map_err(|_| rejected("Local upload tree contains a non-UTF-8 filename"))?;
                 basename(&name)?;
+                if tree.nodes.len()+children.len()>=node_limit||
+                    name.len()>name_limit.saturating_sub(names){
+                    return Err(rejected("Combined upload selection exceeds plan capacity"));
+                }
                 bound(
                     &mut names,
                     name.len(),
@@ -744,13 +753,17 @@ pub(super) fn upload_tree(
     device: &Device,
     ids: &[u32],
     path: &Path,
-    mut progress: Option<&mut Progress<'_>>,
+    progress: Option<&mut Progress<'_>>,
     attempted: &mut bool,
 ) -> Result<Value> {
     let tree = scan_local(path)?;
+    let destination = find_destination(device, ids)?;
+    upload_prepared_tree(device,ids,&tree,destination,None,progress,attempted)
+}
+fn upload_prepared_tree(device:&Device,ids:&[u32],tree:&LocalTree,destination:Option<Receipt>,
+    volume:Option<&StorageReceipt>,mut progress:Option<&mut Progress<'_>>,attempted:&mut bool)->Result<Value>{
     let mut done = Counts::default();
     let total = tree.counts.total();
-    let destination = find_destination(device, ids)?;
     let root_parent = Admission::parent(ids);
     // Root cannot merge/overwrite an existing remote folder. Every child
     // destination will be newly created by this operation and checked again
@@ -774,7 +787,7 @@ pub(super) fn upload_tree(
                 None => destination.as_ref(),
             };
             let current = target
-                .map(|r| parent_receipt(device, r, true, 128))
+                .map(|r| parent_receipt(device,r,node.parent.is_some()||volume.is_none(),128))
                 .transpose()?;
             let parent = current.as_ref().map_or(ROOT, |r| r.id);
             let expected_parent = current.as_ref().map_or(ROOT, |r| r.parent);
@@ -783,7 +796,7 @@ pub(super) fn upload_tree(
             let name = basename(&node.name)?;
             if node.stamp.folder() {
                 *attempted = true;
-                let created = device.request_checked(
+                let created = device.request_checked_volume(
                     ids[2],
                     parent,
                     3,
@@ -792,6 +805,7 @@ pub(super) fn upload_tree(
                     0,
                     expected_parent,
                     current.as_ref(),
+                    volume,
                     None,
                 )?;
                 remote[i] = Some(created_object(
@@ -807,7 +821,7 @@ pub(super) fn upload_tree(
                     return Err(rejected("Local file changed before tree upload"));
                 }
                 *attempted = true;
-                let created = device.request_checked(
+                let created = device.request_checked_volume(
                     ids[2],
                     parent,
                     2,
@@ -816,6 +830,7 @@ pub(super) fn upload_tree(
                     node.stamp.size,
                     expected_parent,
                     current.as_ref(),
+                    volume,
                     None,
                 )?;
                 created_object(
@@ -842,6 +857,165 @@ pub(super) fn upload_tree(
         }
     }
     Ok(done.json())
+}
+
+
+// A deferred upload retains the exact original regular inode or bounded
+// local tree. Plan creation and verification are entirely read-only.
+enum PreparedLocal { Regular(File,LocalStamp), Tree(LocalTree) }
+struct PreparedUpload {path:PathBuf,name:String,local:PreparedLocal}
+impl LocalStamp{
+    fn drop_receipt(self)->String{
+        format!("{}:{}:{}:{}:{}:{}",self.dev,self.ino,self.ctime,self.ctime_ns,self.size,self.mode)
+    }
+}
+fn open_upload_root(path:&Path)->Result<File>{
+    if !path.is_absolute(){return Err(rejected("Upload source must be absolute"));}
+    let name=CString::new(path.as_os_str().as_bytes()).map_err(|_|rejected("Invalid upload source"))?;
+    open_path(libc::AT_FDCWD,&name,libc::O_PATH|libc::O_NOFOLLOW|libc::O_CLOEXEC,NO_MAGICLINKS|NO_SYMLINKS)
+}
+impl PreparedUpload{
+    fn prepare(path:PathBuf,identity:&str,remaining_nodes:usize,remaining_names:usize)->Result<Self>{
+        let name=path.file_name().and_then(|v|v.to_str()).ok_or_else(||rejected("Invalid upload source name"))?.to_owned();
+        basename(&name)?;
+        if remaining_nodes==0||name.len()>remaining_names{return Err(rejected("Combined upload selection exceeds plan capacity"));}
+        let pinned=open_upload_root(&path)?;
+        let prior=stamp(&pinned)?;
+        if prior.drop_receipt()!=identity{return Err(rejected("Upload source changed before drop preparation"));}
+        let local=if prior.regular(){PreparedLocal::Regular(pinned,prior)}
+            else if prior.folder(){
+                let tree=scan_local_bounded(&path,remaining_nodes,remaining_names)?;
+                if tree.nodes[0].stamp!=prior||stamp(&pinned)?!=prior{return Err(rejected("Upload source changed during drop preparation"));}
+                PreparedLocal::Tree(tree)
+            }else{return Err(rejected("Upload source is not a regular file or directory"));};
+        Ok(Self{path,name,local})
+    }
+    fn witness(&self)->LocalStamp{
+        match &self.local{PreparedLocal::Regular(_,s)=>*s,PreparedLocal::Tree(t)=>t.nodes[0].stamp}
+    }
+    fn counts(&self)->(usize,usize){
+        match &self.local{
+            PreparedLocal::Regular(..)=>(1,self.name.len()),
+            PreparedLocal::Tree(t)=>(t.nodes.len(),t.nodes.iter().map(|n|n.name.len()).sum()),
+        }
+    }
+    fn verify(&self)->Result<()>{
+        if stamp(&open_upload_root(&self.path)?)?!=self.witness(){return Err(rejected("Upload source path changed while deciding"));}
+        match &self.local{
+            PreparedLocal::Regular(fd,witness)=>{
+                if stamp(fd)?!=*witness{return Err(rejected("Upload source changed while deciding"));}
+                let readable=File::open(format!("/proc/self/fd/{}",fd.as_raw_fd())).map_err(|e|rejected(e.to_string()))?;
+                if stamp(&readable)?!=*witness{return Err(rejected("Upload source changed while checking access"));}
+            }
+            PreparedLocal::Tree(tree)=>{
+                // Every original directory stamp protects its immediate
+                // child set, and every original node/ancestor is reopened
+                // beneath the exact retained root without following links.
+                for (index,node) in tree.nodes.iter().enumerate(){
+                    cancelled()?;let original=tree.open_node(index)?;
+                    if node.stamp.regular(){
+                        let readable=File::open(format!("/proc/self/fd/{}",original.as_raw_fd())).map_err(|e|rejected(e.to_string()))?;
+                        if stamp(&readable)?!=node.stamp{return Err(rejected("Upload tree changed while checking access"));}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn upload(&self,device:&Device,ids:&[u32],destination:Option<Receipt>,volume:&StorageReceipt,
+        progress:Option<&mut Progress<'_>>,attempted:&mut bool)->Result<Value>{
+        // put_next already verified every captured node and its access.
+        // Recheck the visible root immediately before use; individual
+        // opened files/tree ancestry continue to enforce exact stamps.
+        if stamp(&open_upload_root(&self.path)?)?!=self.witness(){return Err(rejected("Upload source path changed before transfer"));}
+        match &self.local{
+            PreparedLocal::Regular(pinned,prior)=>{
+                let file=File::open(format!("/proc/self/fd/{}",pinned.as_raw_fd())).map_err(|e|rejected(e.to_string()))?;
+                let metadata=file.metadata().map_err(|e|rejected(e.to_string()))?;
+                if LocalStamp::from(&metadata)!=*prior{return Err(rejected("Upload source changed before transfer"));}
+                upload_opened(device,ids,&self.name,&basename(&self.name)?,&file,&metadata,destination.as_ref(),Some(volume),progress,attempted)?;
+                Ok(serde_json::json!({"files":1,"folders":0,"bytes":prior.size,"unknownSizes":0}))
+            }
+            PreparedLocal::Tree(tree)=>upload_prepared_tree(device,ids,tree,destination,Some(volume),progress,attempted),
+        }
+    }
+}
+fn destination_ancestry(device:&Device,ids:&[u32],displayed:Option<&Receipt>)->Result<Vec<Receipt>>{
+    if ids.len()<3||ids.len()>MAX_DEPTH+3{return Err(rejected("Invalid selected upload destination"));}
+    let mut ancestors=Vec::new();
+    ancestors.try_reserve_exact(ids.len()-3).map_err(|_|rejected("Upload destination ancestry exceeds capacity"))?;
+    for length in 4..=ids.len(){
+        let parent=find_destination(device,&ids[..length])?.ok_or_else(||rejected("Upload destination folder disappeared"))?;
+        ancestors.push(parent);
+    }
+    if displayed.is_some_and(|r|ancestors.last()!=Some(r)){return Err(rejected("Displayed upload folder changed before planning"));}
+    Ok(ancestors)
+}
+pub(super) struct PutDropPlan{
+    token:u64,ids:Vec<u32>,volume:StorageReceipt,ancestors:Vec<Receipt>,items:Vec<PreparedUpload>,
+    next:usize,committed:bool,
+}
+impl PutDropPlan{
+    pub(super) fn prepare(device:&Device,ids:&[u32],displayed:Option<&Receipt>,token:u64,rows:&Value)->Result<Self>{
+        if ids.len()<3||ids.len()>MAX_DEPTH+3{return Err(rejected("Invalid selected upload destination"));}
+        let rows=rows.as_array().filter(|r|!r.is_empty()&&r.len()<=128).ok_or_else(||rejected("Invalid upload drop selection"))?;
+        let volume=device.storage_receipt(ids[2])?;
+        let ancestors=destination_ancestry(device,ids,displayed)?;
+        let mut items=Vec::new();items.try_reserve_exact(rows.len()).map_err(|_|rejected("Upload selection exceeds capacity"))?;
+        let mut names=HashSet::new();let(mut remaining_nodes,mut remaining_names)=(MAX_NODES,MAX_NAMES);
+        for row in rows{
+            cancelled()?;
+            if row.as_object().map(|r|r.len())!=Some(2){return Err(rejected("Invalid upload source receipt"));}
+            let path=row["path"].as_str().filter(|v|!v.contains('\0')).ok_or_else(||rejected("Invalid upload path"))?;
+            let identity=row["identity"].as_str().ok_or_else(||rejected("Missing upload source receipt"))?;
+            let item=PreparedUpload::prepare(PathBuf::from(path),identity,remaining_nodes,remaining_names)?;
+            if !names.insert(item.name.to_lowercase()){return Err(rejected("Upload selection contains colliding names"));}
+            let (nodes,name_bytes)=item.counts();remaining_nodes=remaining_nodes.checked_sub(nodes).ok_or_else(||rejected("Upload plan exceeds node capacity"))?;
+            remaining_names=remaining_names.checked_sub(name_bytes).ok_or_else(||rejected("Upload plan exceeds name capacity"))?;
+            items.push(item);
+        }
+        let result=Self{token,ids:ids.to_vec(),volume,ancestors,items,next:0,committed:false};
+        result.verify(device,true)?;Ok(result)
+    }
+    pub(super) fn matches(&self,ids:&[u32],token:u64)->bool{self.token==token&&self.ids==ids}
+    pub(super) fn count(&self)->usize{self.items.len()}
+    pub(super) fn completed(&self)->usize{self.next}
+    pub(super) fn done(&self)->bool{self.next==self.items.len()}
+    fn verify(&self,device:&Device,all:bool)->Result<()>{
+        if device.storage_receipt(self.volume.id)?!=self.volume{return Err(rejected("Upload destination storage changed"));}
+        for r in &self.ancestors{parent_receipt(device,r,false,128)?;}
+        let parents=strict_listing(device,self.volume.id,Admission::parent(&self.ids))?;
+        let items=if all{&self.items[self.next..]}else{&self.items[self.next..self.next+1]};
+        for item in items{item.verify()?;parents.check_name(&item.name,None)?;}
+        Ok(())
+    }
+    pub(super) fn commit(&mut self,device:&Device)->Result<()>{
+        if self.committed||self.done(){return Err(rejected("Upload drop plan already consumed"));}
+        self.verify(device,true)?;self.committed=true;Ok(())
+    }
+    pub(super) fn put_next(&mut self,device:&Device,index:usize,progress:Option<&mut Progress<'_>>,attempted:&mut bool)->Result<Value>{
+        if !self.committed||self.done()||index!=self.next{return Err(rejected("Unexpected or replayed upload drop index"));}
+        // Recheck before every independently completed root. Any error
+        // retires this plan in the session loop; no retry authority.
+        self.verify(device,false)?;
+        let mut result=self.items[index].upload(device,&self.ids,self.ancestors.last().cloned(),&self.volume,progress,attempted)?;
+        self.next+=1;
+        // Only the original direct parent may change as our own child was
+        // added. Never replace any other ancestor or storage receipt.
+        if let Some(parent)=self.ancestors.last_mut(){
+            match parent_receipt(device,parent,true,128){
+                Ok(current)=>*parent=current,
+                Err((status,why))=>{
+                    // This root's publication was verified. Report that
+                    // exact completion, but stop rather than invent
+                    // authority for a subsequent root.
+                    result["warning"]=serde_json::json!(why);
+                    result["sessionLost"]=serde_json::json!(status==LOST);
+                }
+            }
+        }
+        result["done"]=serde_json::json!(self.next);result["total"]=serde_json::json!(self.items.len());Ok(result)
+    }
 }
 
 struct LocalTreeStage {
@@ -1183,4 +1357,59 @@ pub(super) fn download_tree(
             else {"No partial destination was published; the caller owns the private staging tree for cleanup."};
         (status,format!("MTP tree download stopped after {} files and {} folders in private staging. {state} {reason}",done.files,done.folders))
     })
+}
+
+#[cfg(test)]
+mod put_drop_local_tests{
+    use super::*;
+    struct Owned(PathBuf);
+    impl Owned{fn path(&self)->&Path{&self.0}}
+    impl Drop for Owned{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    fn own()->Owned{
+        use std::sync::atomic::{AtomicU64,Ordering};static COUNTER:AtomicU64=AtomicU64::new(0);
+        let parent=std::env::temp_dir();
+        let path=parent.join(format!("myfm-put-plan-test-{}-{}",std::process::id(),COUNTER.fetch_add(1,Ordering::Relaxed)));
+        fs::create_dir(&path).unwrap();Owned(path)
+    }
+    fn prepare(path:&Path)->PreparedUpload{
+        let receipt=stamp(&open_upload_root(path).unwrap()).unwrap().drop_receipt();
+        PreparedUpload::prepare(path.to_path_buf(),&receipt,MAX_NODES,MAX_NAMES).unwrap()
+    }
+    #[test]
+    fn prepared_regular_rejects_replaced_path_and_same_length_changed_bytes(){
+        let temp=own();let path=temp.path().join("file");
+        fs::write(&path,b"old").unwrap();let plan=prepare(&path);plan.verify().unwrap();
+        fs::rename(&path,temp.path().join("retained")).unwrap();fs::write(&path,b"new").unwrap();
+        assert!(plan.verify().is_err());assert_eq!(fs::read(&path).unwrap(),b"new");
+        let plan=prepare(&path);fs::write(&path,b"abc").unwrap();
+        assert!(plan.verify().is_err());assert_eq!(fs::read(&path).unwrap(),b"abc");
+    }
+    #[test]
+    fn prepared_tree_rejects_descendant_change_with_unchanged_root_and_new_child(){
+        let temp=own();let root=temp.path().join("root");let sub=root.join("sub");
+        fs::create_dir_all(&sub).unwrap();fs::write(sub.join("file"),b"old").unwrap();
+        let plan=prepare(&root);plan.verify().unwrap();let prior=plan.witness();
+        fs::write(sub.join("file"),b"new").unwrap();
+        assert!(stamp(&open_upload_root(&root).unwrap()).unwrap()==prior);
+        assert!(plan.verify().is_err());
+        let plan=prepare(&root);fs::write(sub.join("added"),b"new").unwrap();
+        assert!(plan.verify().is_err());assert!(sub.join("added").exists());
+    }
+    #[test]
+    fn initial_drop_receipt_not_reacquired_after_source_change(){
+        let temp=own();let path=temp.path().join("file");fs::write(&path,b"old").unwrap();
+        let receipt=stamp(&open_upload_root(&path).unwrap()).unwrap().drop_receipt();
+        fs::rename(&path,temp.path().join("retained")).unwrap();fs::write(&path,b"new").unwrap();
+        assert!(PreparedUpload::prepare(path,&receipt,MAX_NODES,MAX_NAMES).is_err());
+    }
+    #[test]
+    fn bounded_tree_refuses_unsupported_and_combined_capacity(){
+        let temp=own();let root=temp.path().join("root");fs::create_dir(&root).unwrap();fs::write(root.join("hidden"),b"a").unwrap();
+        let receipt=stamp(&open_upload_root(&root).unwrap()).unwrap().drop_receipt();
+        assert!(PreparedUpload::prepare(root.clone(),&receipt,1,MAX_NAMES).is_err());
+        assert!(PreparedUpload::prepare(root.clone(),&receipt,MAX_NODES,root.file_name().unwrap().len()).is_err());
+        std::os::unix::fs::symlink(root.join("hidden"),root.join("link")).unwrap();
+        let receipt=stamp(&open_upload_root(&root).unwrap()).unwrap().drop_receipt();
+        assert!(PreparedUpload::prepare(root,&receipt,MAX_NODES,MAX_NAMES).is_err());
+    }
 }

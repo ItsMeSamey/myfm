@@ -38,11 +38,51 @@ struct ExpectedObject {
     mtime: i64,
     folder: u32,
 }
+#[repr(C)]
+struct ExpectedStorage {
+    id: u32, storage_type: u16, filesystem_type: u16, access: u16,
+    capacity: u64, description: *const c_char, volume: *const c_char,
+}
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct StorageReceipt {
+    id: u32, storage_type: u16, filesystem_type: u16, access: u16,
+    capacity: u64, description: Option<CString>, volume: Option<CString>,
+}
+impl StorageReceipt {
+    fn raw(&self)->ExpectedStorage {
+        ExpectedStorage {id:self.id, storage_type:self.storage_type,filesystem_type:self.filesystem_type,
+            access:self.access,capacity:self.capacity,
+            description:self.description.as_ref().map_or(std::ptr::null(),|v|v.as_ptr()),
+            volume:self.volume.as_ref().map_or(std::ptr::null(),|v|v.as_ptr())}
+    }
+}
+extern "C" fn storage_emit(ctx:*mut c_void,raw:*const ExpectedStorage)->i32{
+    if ctx.is_null()||raw.is_null(){return 1;}
+    let result=unsafe{&mut *ctx.cast::<Option<StorageReceipt>>()};
+    let raw=unsafe{&*raw};if result.is_some()||raw.id==0||raw.access!=0{return 1;}
+    fn text(p:*const c_char)->Option<Option<CString>>{
+        if p.is_null(){return Some(None);}
+        // C storage snapshot bounds these strings before this callback.
+        let v=unsafe{CStr::from_ptr(p)};
+        (v.to_bytes().len()<=4096).then(||Some(v.to_owned()))
+    }
+    let (Some(description),Some(volume))=(text(raw.description),text(raw.volume))else{return 1;};
+    *result=Some(StorageReceipt{id:raw.id,storage_type:raw.storage_type,filesystem_type:raw.filesystem_type,
+        access:raw.access,capacity:raw.capacity,description,volume});0
+}
 unsafe extern "C" {
     fn mtp_session_install_cancel();
     fn mtp_session_cancelled() -> i32;
     fn mtp_session_open(bus: u32, dev: u32) -> *mut c_void;
     fn mtp_session_close(handle: *mut c_void);
+    fn mtp_session_storage_receipt(handle:*mut c_void,storage:u32,
+        emit:extern "C" fn(*mut c_void,*const ExpectedStorage)->i32,ctx:*mut c_void)->i32;
+    fn mtp_session_request_storage_checked(
+        handle:*mut c_void,storage:u32,parent:u32,op:u32,fd:i32,name:*const c_char,size:u64,
+        expected_parent:u32,expected:*const ExpectedObject,volume:*const ExpectedStorage,
+        progress:Option<extern "C" fn(*mut c_void,u64,u64)->i32>,progress_ctx:*mut c_void,
+        emit:extern "C" fn(*mut c_void,*const c_char,u64,i64,u32,u32)->i32,ctx:*mut c_void,
+    )->i32;
     fn mtp_session_request(
         handle: *mut c_void,
         storage: u32,
@@ -206,8 +246,22 @@ impl Device {
         size: u64,
         expected_parent: u32,
         expected: Option<&Receipt>,
-        mut progress: Option<&mut Progress<'_>>,
+        progress: Option<&mut Progress<'_>>,
     ) -> Result<Rows, (u32, String)> {
+        self.request_checked_volume(storage,parent,op,fd,name,size,expected_parent,expected,None,progress)
+    }
+    fn storage_receipt(&self,storage:u32)->Result<StorageReceipt,(u32,String)>{
+        let mut result:Option<StorageReceipt>=None;
+        let status=unsafe{mtp_session_storage_receipt(self.0.as_ptr(),storage,storage_emit,(&mut result as *mut Option<StorageReceipt>).cast())};
+        if status == -2{return Err((LOST,"MTP device session lost while checking storage".into()));}
+        if status!=0{return Err(rejected("MTP storage disappeared, changed, or is read-only"));}
+        result.filter(|r|r.id==storage).ok_or_else(||rejected("Invalid MTP storage receipt"))
+    }
+    fn request_checked_volume(
+        &self,storage:u32,parent:u32,op:u32,fd:i32,name:Option<&CStr>,size:u64,
+        expected_parent:u32,expected:Option<&Receipt>,volume:Option<&StorageReceipt>,
+        mut progress:Option<&mut Progress<'_>>,
+    )->Result<Rows,(u32,String)>{
         let mut rows = Rows::default();
         let expected_name=expected.map(|r|CString::new(r.name.as_slice()))
             .transpose().map_err(|_|rejected("Invalid MTP receipt filename"))?;
@@ -217,7 +271,15 @@ impl Device {
         let progress_ctx = progress.as_deref_mut()
             .map_or(std::ptr::null_mut(), |p| (p as *mut Progress<'_>).cast());
         let r = unsafe {
-            mtp_session_request(
+            if let Some(volume)=volume {
+                let storage_receipt=volume.raw();
+                mtp_session_request_storage_checked(
+                    self.0.as_ptr(),storage,parent,op,fd,name.map_or(std::ptr::null(), CStr::as_ptr),size,
+                    expected_parent,native_expected.as_ref().map_or(std::ptr::null(),|r|r as *const _),&storage_receipt,
+                    progress.as_ref().map(|_|progress_emit as extern "C" fn(*mut c_void,u64,u64)->i32),
+                    progress_ctx,emit,(&mut rows as *mut Rows).cast(),
+                )
+            }else{mtp_session_request(
                 self.0.as_ptr(),
                 storage,
                 parent,
@@ -231,7 +293,7 @@ impl Device {
                 progress_ctx,
                 emit,
                 (&mut rows as *mut Rows).cast(),
-            )
+            )}
         };
         if r == -2 || progress.is_some_and(|p| p.failed) {
             return Err((
@@ -246,7 +308,7 @@ impl Device {
             ));
         }
         if r == -4 {
-            return Err(rejected("MTP storage is read-only for this operation"));
+            return Err(rejected(if volume.is_some(){"MTP storage changed or is read-only for this operation"}else{"MTP storage is read-only for this operation"}));
         }
         if r == -5 {
             return Err(rejected("Device file exceeds the 8 GiB private preview limit; use Copy to download it"));
@@ -718,10 +780,14 @@ fn upload(device: &Device, ids: &[u32], path: &Path, progress:Option<&mut Progre
     let file = File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
         .map_err(|e| rejected(e.to_string()))?;
     drop(pinned);
+    upload_opened(device,ids,name_str,&name,&file,&metadata,None,None,progress,attempted)
+}
+fn upload_opened(device:&Device,ids:&[u32],name_str:&str,name:&CStr,file:&File,metadata:&fs::Metadata,
+    expected_parent:Option<&Receipt>,volume:Option<&StorageReceipt>,progress:Option<&mut Progress<'_>>,attempted:&mut bool)->Result<(),(u32,String)>{
     let parent=Admission::parent(ids);
     fresh_listing(device,ids[2],parent)?.check_name(name_str,None)?;
     *attempted=true;
-    let created=device.request_checked(ids[2],parent,2,file.as_raw_fd(),Some(&name),metadata.len(),folder_parent(ids),None,progress)?;
+    let created=device.request_checked_volume(ids[2],parent,2,file.as_raw_fd(),Some(name),metadata.len(),folder_parent(ids),expected_parent,volume,progress)?;
     let new_id=created.entries.first().filter(|_|created.entries.len()==1)
         .map(|e|e.reserved).ok_or_else(||rejected("Device did not report the new upload's object ID; refresh before retrying"))?;
     // A successful upload must create exactly one matching object with the
@@ -801,6 +867,7 @@ pub fn run(mount: &str) -> Result<(), String> {
     let mut admission = Admission {next_ticket:u64::from_ne_bytes(nonce)&((1u64<<52)-1),..Admission::default()};
     response(&mut out,0,OK,b"",None).map_err(|e|e.to_string())?;
     let mut tree_plan:Option<tree::DeletePlan>=None;
+    let mut put_plan:Option<tree::PutDropPlan>=None;
     let mut properties:Option<tree::PropertiesWalk>=None;
     let stdin = io::stdin();
     let mut input = stdin.lock();
@@ -826,6 +893,7 @@ pub fn run(mount: &str) -> Result<(), String> {
         let uri = request["uri"].as_str().unwrap_or("");
         let op = request["op"].as_str().unwrap_or("");
         enum Reply { Empty, Rows(Rows), Ticket(u64), Identity(String), Json(Value) }
+        let mut retire_after_reply=false;
         let result = (|| -> Result<Reply, (u32, String)> {
             let ids = location(uri)
                 .filter(|v| v[..2] == endpoint)
@@ -837,7 +905,49 @@ pub fn run(mount: &str) -> Result<(), String> {
             };
             let path=request["path"].as_str().unwrap_or("");
             let wants_progress=request["progress"].as_bool()==Some(true);
+            // Other navigation or device mutation revokes the private
+            // upload plan. Read-only metadata and ticket unpin do not.
+            if matches!(op,"scan"|"put"|"put-tree"|"mkdir"|"rename"|"delete"|"delete-tree"|"plan-delete-tree"){
+                put_plan=None;
+            }
             match op {
+                "prepare-put-drop" if ticket.is_none()&&ids.len()>=3&&admission.allowed_dir(&ids) => {
+                    if put_plan.is_some(){return Err(rejected("Previous upload drop plan is still held"));}
+                    let displayed=if ids.len()>3&&admission.latest==Some((ids[2],folder_parent(&ids))){
+                        admission.latest_rows.as_ref().and_then(|rows|rows.receipt(ids[2],folder_parent(&ids),Admission::parent(&ids)))
+                    }else{None};
+                    admission.next_ticket=admission.next_ticket.checked_add(1).ok_or_else(||rejected("MTP plan counter exhausted"))?;
+                    let plan=tree::PutDropPlan::prepare(&device,&ids,displayed.as_ref(),admission.next_ticket,&request["sources"])?;
+                    let value=serde_json::json!({"token":admission.next_ticket.to_string(),"total":plan.count()});
+                    put_plan=Some(plan);Ok(Reply::Json(value))
+                }
+                "commit-put-drop"|"drop-put-plan"|"put-drop-next" => {
+                    let token=ticket.ok_or_else(||rejected("Missing upload drop plan token"))?;
+                    if !put_plan.as_ref().is_some_and(|plan|plan.matches(&ids,token)){
+                        return Err(rejected("Unknown or stale upload drop plan"));
+                    }
+                    let mut plan=put_plan.take().expect("validated drop plan");
+                    if op=="drop-put-plan"{return Ok(Reply::Empty);}
+                    if op=="commit-put-drop"{
+                        plan.commit(&device)?;
+                        let total=plan.count();put_plan=Some(plan);
+                        return Ok(Reply::Json(serde_json::json!({"total":total})));
+                    }
+                    let index=request["index"].as_u64().and_then(|v|usize::try_from(v).ok())
+                        .ok_or_else(||rejected("Invalid upload drop index"))?;
+                    let mut progress=Progress{id,out:&mut out,last:None,failed:false};let mut attempted=false;
+                    let result=plan.put_next(&device,index,wants_progress.then_some(&mut progress),&mut attempted);
+                    if attempted{admission.invalidate_listing();properties=None;}
+                    match result{
+                        Ok(value)=>{
+                            retire_after_reply=value["sessionLost"].as_bool()==Some(true);
+                            if !plan.done()&&value["warning"].is_null(){put_plan=Some(plan);}
+                            Ok(Reply::Json(value))
+                        }
+                        Err((status,why))=>Err((status,format!("{} of {} selected roots fully copied; {}. {why}",plan.completed(),plan.count(),
+                            if attempted{"the current root may be partially uploaded; remaining not started"}else{"no current root write started"}))),
+                    }
+                }
                 "properties-begin" if ticket.is_none() => {
                     let root=admission.object(&ids,None).filter(|r|r.folder)
                         .ok_or_else(||rejected("Device properties require the current selected folder receipt"))?;
@@ -1048,6 +1158,7 @@ pub fn run(mount: &str) -> Result<(), String> {
                 if status == LOST {break;}
             }
         }
+        if retire_after_reply{break;}
     }
     Ok(())
 }

@@ -241,6 +241,11 @@ def run_cases(root, gui, core, wm, weston, cases, parent_pid_ns, parent_mnt_ns, 
     fake.write_text("#!"+sys.executable+"\n"+'''import os,runpy,sys
 a=sys.argv[1:]
 if a==["devices"]:print("[]");sys.exit(0)
+real=os.environ["MYFM_MTP_RW_REAL_CORE"]
+if os.environ.get("MYFM_DND_NATIVE_LIBMTP")=="1" and a and a[0] in ("mtp-session","mtp-detect"):
+    lib=os.environ["MYFM_TEST_FAKE_MTP_LIBRARY"]
+    assert lib=="/inputs/fake-libmtp.so" and os.path.isfile(lib)
+    os.execve(real,[real,*a],dict(os.environ,LD_PRELOAD=lib))
 if os.environ.get("MYFM_DND_MTP")=="1":
     runpy.run_path(os.environ["MYFM_DND_MTP_WORKER"],run_name="__main__")
     sys.exit(0)
@@ -263,10 +268,10 @@ os.execv(real,[real,*a])
                          ("XDG_CACHE_HOME","cache"),("XDG_STATE_HOME","state"),("TMPDIR","tmp")):
             target=p/name;target.mkdir(mode=0o700);env[key]=str(target)
         return env
-    def launch(case, location, env, sub, kind, names=(), destination="", label="", task_receipt="", task_count=1, clipboard_ready="", clipboard_revoke=False, ordinary_clipboard="", ordinary_proof="",drop_proof="",choice_ready=""):
+    def launch(case, location, env, sub, kind, names=(), destination="", label="", task_receipt="", task_count=1, clipboard_ready="", clipboard_revoke=False, ordinary_clipboard="", ordinary_proof="",drop_proof="",choice_ready="",task_title="Copy from device"):
         tag=case.name+"-"+sub
         return d.client(exe, str(location), env, dict(ready=str(case/(sub+".json")),kind=kind,
-                           tag=tag,names=list(names),destination=str(destination),label=label,taskReceipt=str(task_receipt),taskReceiptCount=task_count,clipboardReady=str(clipboard_ready),clipboardRevokeTest=clipboard_revoke,ordinaryClipboard=str(ordinary_clipboard),ordinaryClipboardProof=str(ordinary_proof),dropProof=str(drop_proof),choiceReady=str(choice_ready),clipboardTest=case.name in ("mtp-clipboard-repeat","mtp-clipboard-active-replacement")))
+                           tag=tag,names=list(names),destination=str(destination),label=label,taskReceipt=str(task_receipt),taskReceiptCount=task_count,taskTitle=task_title,clipboardReady=str(clipboard_ready),clipboardRevokeTest=clipboard_revoke,ordinaryClipboard=str(ordinary_clipboard),ordinaryClipboardProof=str(ordinary_proof),dropProof=str(drop_proof),choiceReady=str(choice_ready),clipboardTest=case.name in ("mtp-clipboard-repeat","mtp-clipboard-active-replacement")))
     def choose_virtual(ready,target,choice,preexisting=None,move_unavailable=False):
         def read():
             try:return json.loads(ready.read_text())
@@ -580,17 +585,44 @@ os.execv(real,[real,*a])
                     wait(lambda:contents(sink/clipboard.name,b"unrelated exact cut") and not clipboard.exists(),"cross-mount operation preserved unrelated native cut",8)
                     d.stop(a,owner)
                 else:d.stop(a)
-            elif name=="mtp-out":
+            elif name in ("mtp-out","mtp-out-cancel"):
                 env=client_env(case,"app",mtp=True)
                 dest=pathlib.Path(env["HOME"])
-                a=launch(case,"mtp:/99/1/3/4",env,"app","sidebar",["alpha.txt"],destination=dest)
+                task=case/"task.json"
+                # The production private observer does not admit MTP
+                # sidebar choiceReady; use actual compositor dialog
+                # ownership and screenshot, not an artificial UI event.
+                a=launch(case,"mtp:/99/1/3/4",env,"app","sidebar",["alpha.txt"],destination=dest,task_receipt=task)
                 d.drag(a,a,settle=1.5)
-                wait(lambda:contents(dest/"alpha.txt",b"alpha"),"mock MTP ticket copy")
+                def held():
+                    return next((v for v in d.windows().values() if v.get("modal") and v.get("parent")==a[1]),None)
+                modal=wait(held,"same-window authenticated MTP choice surface",5)
+                capture=d.ipc("screenshot")["capture_id"]
+                image=wait(lambda:d.ipc("screenshot_result",capture_id=capture).get("path"),"private MTP choice screenshot",4)
+                shutil.copyfile(image,case/"choice.png")
+                time.sleep(.15)
+                rows=[json.loads(x) for x in (case/"mtp-audit.jsonl").read_text().splitlines()]
+                assert not any(e.get("op") in ("get","get-tree","put","delete") for e in rows) and not task.exists()
+                assert not (dest/"alpha.txt").exists()
+                if name=="mtp-out-cancel":d.ipc("key",code=1,pressed=True);d.ipc("key",code=1,pressed=False)
+                else:
+                    d.ipc("key",code=15,pressed=True);d.ipc("key",code=15,pressed=False);time.sleep(.2)
+                    capture=d.ipc("screenshot")["capture_id"]
+                    image=wait(lambda:d.ipc("screenshot_result",capture_id=capture).get("path"),"private Copy focus screenshot",4)
+                    shutil.copyfile(image,case/"copy-focus.png")
+                    d.ipc("key",code=57,pressed=True);d.ipc("key",code=57,pressed=False)
+                wait(lambda:not held(),"actual MTP choice surface retired",5)
+                if name=="mtp-out":
+                    wait(lambda:contents(dest/"alpha.txt",b"alpha") and task.is_file(),"mock MTP ticket copy")
+                    assert json.loads(task.read_text())==dict(state=4,done=1,total=1,notify=True,error="")
+                else:
+                    wait(lambda:any(json.loads(x).get("op")=="unpin" for x in (case/"mtp-audit.jsonl").read_text().splitlines()),"cancel retires ticket")
+                    assert not (dest/"alpha.txt").exists() and not task.exists()
                 d.stop(a)
                 events=[json.loads(x) for x in (case/"mtp-audit.jsonl").read_text().splitlines()]
-                assert len([e for e in events if e.get("op")=="get" and e.get("result")=="ok"])==1,events
+                assert len([e for e in events if e.get("op")=="get" and e.get("result")=="ok"])==int(name=="mtp-out"),events
                 assert not any(e.get("op") in ("put","delete","delete-tree") for e in events),events
-            elif name in ("mtp-cooperative-copy","mtp-cooperative-conflict","mtp-cooperative-cancel"):
+            elif name in ("mtp-cooperative-copy","mtp-cooperative-conflict","mtp-cooperative-cancel","mtp-cooperative-native-cancel","mtp-cooperative-stale","mtp-cooperative-revoke"):
                 target=case/"receiver";target.mkdir()
                 src_env=client_env(case,"source",mtp=True)
                 src_env["MYFM_MTP_TREE_UI_TEST"]="1"
@@ -599,10 +631,11 @@ os.execv(real,[real,*a])
                 if name=="mtp-cooperative-conflict":
                     file(target/"alpha.txt",b"unrelated target sentinel")
                 a=launch(case,"mtp:/99/1/3/4",src_env,"source","source",["alpha.txt","RemoteTree"],task_receipt=source_receipt)
-                b=launch(case,target,dst_env,"receiver-app","blank",task_receipt=target_receipt)
+                choice=case/"choice.json"
+                b=launch(case,target,dst_env,"receiver-app","blank",task_receipt=target_receipt,choice_ready=str(choice))
                 # Both are actual native Qt clients; no URI/document portal
                 # is needed for the opaque cooperative MTP capability.
-                d.drag(a,b,cancel=name=="mtp-cooperative-cancel",settle=1.5)
+                d.drag(a,b,cancel=name=="mtp-cooperative-native-cancel",settle=1.5)
                 audit=case/"mtp-audit.jsonl"
                 def events():
                     if not audit.exists():return []
@@ -617,6 +650,24 @@ os.execv(real,[real,*a])
                     if not path.is_file():return None
                     try:return json.loads(path.read_text())
                     except json.JSONDecodeError:return None
+                if name!="mtp-cooperative-native-cancel":
+                    def held():
+                        try:return json.loads(choice.read_text()).get("focused")=="virtualDropCancel"
+                        except (FileNotFoundError,json.JSONDecodeError):return False
+                    wait(held,"actual cross-client authenticated MTP choice",5)
+                    if name=="mtp-cooperative-copy":time.sleep(4.2)
+                    assert not any(e.get("op") in ("get","get-tree","put","put-tree","delete") for e in events()),events()
+                    assert not source_receipt.exists() and not target_receipt.exists()
+                    if name=="mtp-cooperative-stale":
+                        old=target.with_name(target.name+"-retired");target.rename(old);target.mkdir()
+                    if name=="mtp-cooperative-revoke":
+                        # Real source route change while receiver still holds
+                        # the choice; no simulated cancel/transfer callback.
+                        d.ipc("focus",id=a[1]);time.sleep(.08)
+                        d.ipc("key",code=56,pressed=True);d.ipc("key",code=103,pressed=True);d.ipc("key",code=103,pressed=False);d.ipc("key",code=56,pressed=False)
+                    else:
+                        choose_virtual(choice,target/"alpha.txt","cancel" if name=="mtp-cooperative-cancel" else "copy",
+                                       preexisting=b"unrelated target sentinel" if name=="mtp-cooperative-conflict" else None,move_unavailable=True)
                 if name=="mtp-cooperative-copy":
                     wait(lambda:contents(target/"alpha.txt",b"alpha") and contents(target/"RemoteTree/nested/child.txt",b"tree-child"),"cooperative MTP regular and tree copy")
                     source_task=wait(lambda:receipt(source_receipt),"source terminal task receipt")
@@ -798,16 +849,102 @@ os.execv(real,[real,*a])
                 assert src.read_bytes()==data
                 print("NATIVE_MTP_CLIPBOARD_ACTIVE_REPLACEMENT_PASS first native receipt held, pins deferred, both copied, new ordinary clipboard retained",flush=True)
                 d.stop(a,b,ordinary)
+
+            elif name in ("mtp-in-checked-copy","mtp-in-checked-tree","mtp-in-checked-uncertain","mtp-in-checked-cancel","mtp-in-checked-stale-source","mtp-in-checked-stale-dest","mtp-in-checked-prepare-revoke"):
+                # Standard native URI-list from an actual raw Wayland
+                # client, not a fabricated QDropEvent or private URI. The
+                # receiving actual Rust worker opens only the synthetic
+                # libmtp ABI in this strict no-USB/no-portal fixture.
+                raw_peer=pathlib.Path(os.environ["MYFM_TEST_RAW_MTP_PEER"]);lib=pathlib.Path(os.environ["MYFM_TEST_FAKE_MTP_LIBRARY"])
+                assert str(raw_peer)=="/inputs/raw-uri-peer" and str(lib)=="/inputs/fake-libmtp.so" and raw_peer.is_file() and lib.is_file()
+                env=client_env(case,"app")
+                audit=case/"actual-native.log";control=case/"control";release=case/"release"
+                env.update(MYFM_DND_NATIVE_LIBMTP="1",MYFM_TEST_FAKE_MTP_LIBRARY=str(lib),
+                            MYFM_MTP_RW_LOG=str(audit),MYFM_MTP_RW_MODE="metadata-after-put" if name=="mtp-in-checked-uncertain" else "drop-parent-touch",MYFM_MTP_DROP_CONTROL=str(control),
+                            MYFM_MTP_DROP_RELEASE=str(release))
+                choice=case/"choice.json";task=case/"upload-task.json"
+                b=launch(case,"mtp:/99/2/7/11",env,"app","blank",choice_ready=str(choice),task_receipt=task,task_title="Copy to device")
+                raw_ready=case/"raw.json";raw_result=case/"raw-result.json";wire=case/"uri-list"
+                paths=[src]
+                if name=="mtp-in-checked-tree":
+                    folder=local/"upload-folder";folder.mkdir();file(folder/"child.txt",b"folder child");paths.append(folder)
+                wire.write_bytes(("".join(p.as_uri()+"\r\n" for p in paths)).encode())
+                raw_env=client_env(case,"raw")
+                prior=set(d.windows());tag=case.name+"-raw"
+                raw=d.launch([raw_peer,root,raw_ready,raw_result,wire,tag,"send","copy"],raw_env,tag)
+                ident=wait(lambda:next(iter(set(d.windows())-prior),None),"raw native URI source surface")
+                wait(lambda:raw_ready.is_file() and raw.poll() is None,"raw native URI source mapped")
+                a=(raw,ident,raw_ready)
+                def mutations():
+                    if not audit.exists():return []
+                    return [line for line in audit.read_text().splitlines() if line.startswith(("put-attempt","mkdir-attempt","delete-attempt","rename-attempt"))]
+                if name=="mtp-in-checked-prepare-revoke":control.write_text("delay-storage\n")
+                d.ipc("focus",id=ident);time.sleep(.3)
+                sx,sy=d.geometry(a,"point");tx,ty=d.geometry(b,"target");before=d.stats()["drags"]
+                d.ipc("pointer",x=sx,y=sy);time.sleep(.08);d.ipc("button",code=272,pressed=True)
+                wait(lambda:d.stats()["drags"]==before+1 and d.stats()["drag_active"],"real external URI drag admission")
+                for step in range(1,11):
+                    d.ipc("pointer",x=round(sx+(tx-sx)*step/10),y=round(sy+(ty-sy)*step/10));time.sleep(.04)
+                time.sleep(.4);d.ipc("button",code=272,pressed=False)
+                wait(lambda:raw_result.is_file() and json.loads(raw_result.read_text()).get("action")==1,"native accepted Copy transport only",5)
+                if name=="mtp-in-checked-prepare-revoke":
+                    wait(lambda:audit.is_file() and "drop storage blocked" in audit.read_text(),"actual worker read-only preparation blocked",5)
+                    assert not mutations() and not task.exists() and not choice.exists()
+                    d.ipc("focus",id=b[1])
+                    wait(lambda:d.windows().get(b[1],{}).get("focused"),"actual destination keyboard focus")
+                    time.sleep(.2) # allow the Wayland keyboard-enter to reach the Qt client
+                    d.ipc("key",code=56,pressed=True);d.ipc("key",code=103,pressed=True);d.ipc("key",code=103,pressed=False);d.ipc("key",code=56,pressed=False)
+                    # The test deliberately blocks a read-only worker. Give the
+                    # real route shortcut a dispatch turn before releasing it.
+                    time.sleep(.4)
+                    release.touch();time.sleep(1)
+                    assert not task.exists() and not mutations() and not choice.exists()
+                else:
+                    def held():
+                        try:return json.loads(choice.read_text()).get("focused")=="virtualDropCancel"
+                        except (FileNotFoundError,json.JSONDecodeError):return False
+                    wait(held,"actual prepared local-to-device Copy selection",8)
+                    assert not mutations() and not task.exists()
+                    if name=="mtp-in-checked-stale-source":
+                        src.rename(local/"retained source.txt");src.write_bytes(b"replacement")
+                    elif name=="mtp-in-checked-stale-dest":control.write_text("replace11\n")
+                    choose_virtual(choice,case/"no-local-target","cancel" if name=="mtp-in-checked-cancel" else "copy",move_unavailable=True)
+                    if name in ("mtp-in-checked-copy","mtp-in-checked-tree"):
+                        wait(lambda:task.is_file() and json.loads(task.read_text()).get("state")==4,"actual checked upload task completion",8)
+                        receipt=json.loads(task.read_text());assert receipt["done"]==receipt["total"]==len(paths),receipt
+                        attempts=mutations()
+                        assert len(attempts)==(3 if name=="mtp-in-checked-tree" else 1) and "put-attempt 7 11 drag source.txt" in attempts
+                        if name=="mtp-in-checked-tree":
+                            assert "mkdir-attempt 7 11 upload-folder" in attempts and any(v.endswith(" child.txt") for v in attempts)
+                            assert (folder/"child.txt").read_bytes()==b"folder child"
+                        assert "put-committed" in audit.read_text() and src.read_bytes()==data
+                    elif name=="mtp-in-checked-uncertain":
+                        wait(lambda:task.is_file(),"uncertain upload terminal receipt",8)
+                        receipt=json.loads(task.read_text());assert receipt["state"]==5 and receipt["done"]==0 and receipt["total"]==1,receipt
+                        assert "may be partially uploaded" in receipt["error"] and len(mutations())==1
+                        assert "put-committed" in audit.read_text() and src.read_bytes()==data
+                    elif name=="mtp-in-checked-stale-dest":
+                        wait(lambda:task.is_file(),"checked upload rejected stale destination task",8)
+                        assert json.loads(task.read_text())["state"]==5 and not mutations()
+                    else:
+                        time.sleep(.45);assert not mutations() and not task.exists()
+                d.stop(a,b)
             elif name=="mtp-in":
                 src.rename(local/"upload-a.txt");src=local/"upload-a.txt"
                 a=launch(case,local,client_env(case,"source"),"source","source",[src.name])
-                b=launch(case,"mtp:/99/1/3/4",client_env(case,"receiver",mtp=True),"receiver","blank")
+                choice=case/"choice.json"
+                b=launch(case,"mtp:/99/1/3/4",client_env(case,"receiver",mtp=True),"receiver","blank",choice_ready=str(choice))
                 d.drag(a,b)
                 def uploaded():
                     audit=case/"mtp-audit.jsonl"
                     if not audit.exists():return False
-                    return any(e.get("op")=="put" and e.get("result")=="ok" for e in map(json.loads,audit.read_text().splitlines()))
-                wait(uploaded,"mock MTP upload")
+                    return any(e.get("op")=="put-drop-next" and e.get("result")=="ok" for e in map(json.loads,audit.read_text().splitlines()))
+                def held():
+                    try:return json.loads(choice.read_text()).get("focused")=="virtualDropCancel"
+                    except (FileNotFoundError,json.JSONDecodeError):return False
+                wait(held,"actual portal MTP upload choice",5);assert not uploaded()
+                choose_virtual(choice,case/"no-local-target","copy",move_unavailable=True)
+                wait(uploaded,"mock checked MTP upload")
                 assert src.read_bytes()==data
                 d.stop(a,b)
             else:raise ValueError(name)
@@ -828,8 +965,8 @@ def main():
     parser.add_argument("--same-process-only",action="store_true")
     parser.add_argument("--cases",nargs="+",default=["local-folder","local-cross","local-sidebar","local-tab",
                                                          "local-move","local-cancel","local-self-copy","local-self-noop","local-blank-feedback","local-descendant","local-special",
-                                                        "local-trash","archive-sidebar","archive-sidebar-invalid","archive-sidebar-cancel","archive-cross","trash-out","trash-out-move","trash-out-cancel","trash-out-conflict","trash-nested-move","trash-nested-cancel","trash-nested-clipboard","trash-cross-move","trash-cross-file","trash-cross-cancel","trash-cross-stale","trash-cross-conflict","trash-cross-nested-move","trash-cross-nested-cancel","trash-cross-nested-stale","trash-cross-nested-conflict","trash-cross-nested-clipboard","trash-cross-nested-siblings","trash-cross-clipboard","mtp-out","mtp-in",
-                                                        "mtp-cooperative-copy","mtp-cooperative-conflict","mtp-cooperative-cancel","mtp-clipboard-repeat","mtp-clipboard-active-replacement"])
+                                                        "local-trash","archive-sidebar","archive-sidebar-invalid","archive-sidebar-cancel","archive-cross","trash-out","trash-out-move","trash-out-cancel","trash-out-conflict","trash-nested-move","trash-nested-cancel","trash-nested-clipboard","trash-cross-move","trash-cross-file","trash-cross-cancel","trash-cross-stale","trash-cross-conflict","trash-cross-nested-move","trash-cross-nested-cancel","trash-cross-nested-stale","trash-cross-nested-conflict","trash-cross-nested-clipboard","trash-cross-nested-siblings","trash-cross-clipboard","mtp-out","mtp-out-cancel","mtp-in",
+                                                        "mtp-cooperative-copy","mtp-cooperative-conflict","mtp-cooperative-cancel","mtp-cooperative-native-cancel","mtp-cooperative-stale","mtp-cooperative-revoke","mtp-clipboard-repeat","mtp-clipboard-active-replacement"])
     a=parser.parse_args()
     if a.inside:
         assert a.parent_pid_ns and os.readlink("/proc/self/ns/pid")!=a.parent_pid_ns

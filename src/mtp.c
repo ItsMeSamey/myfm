@@ -158,6 +158,49 @@ static int session_list(LIBMTP_mtpdevice_t*d,unsigned storage,unsigned parent,in
  free(handles);return 0;
 }
 struct expected_object {const char *name;uint64_t size;int64_t mtime;uint32_t folder;};
+/* Exact observable storage descriptor. Free-space counters are mutable
+ * outcomes, never identity. NULL and empty descriptions are distinct. */
+struct expected_storage {
+ uint32_t id;uint16_t storage_type,filesystem_type,access;
+ uint64_t capacity;const char *description,*volume;
+};
+typedef int (*storage_receipt_t)(void*,const struct expected_storage*);
+static LIBMTP_devicestorage_t *session_storage_fresh(LIBMTP_mtpdevice_t*d,uint32_t id){
+ if(!id||LIBMTP_Get_Storage(d,LIBMTP_STORAGE_SORTBY_NOTSORTED))return NULL;
+ LIBMTP_devicestorage_t*result=NULL;
+ for(LIBMTP_devicestorage_t*s=d->storage;s;s=s->next)if(s->id==id){
+  if(result)return NULL;result=s;
+ }
+ if(!result||result->AccessCapability!=0||
+   (result->StorageDescription&&strnlen(result->StorageDescription,4097)>4096)||
+   (result->VolumeIdentifier&&strnlen(result->VolumeIdentifier,4097)>4096))return NULL;
+ return result;
+}
+static int storage_failure(LIBMTP_mtpdevice_t*d,int otherwise){
+ if(session_cancelled)return -2;
+ for(LIBMTP_error_t*e=LIBMTP_Get_Errorstack(d);e;e=e->next)
+  if(e->errornumber==LIBMTP_ERROR_PTP_LAYER||e->errornumber==LIBMTP_ERROR_USB_LAYER||e->errornumber==LIBMTP_ERROR_CONNECTING)return -2;
+ return otherwise;
+}
+static int same_optional_text(const char*a,const char*b){return a&&b?!strcmp(a,b):a==b;}
+static int session_storage_matches(LIBMTP_mtpdevice_t*d,const struct expected_storage*e){
+ if(!e||session_cancelled)return 0;
+ LIBMTP_devicestorage_t*s=session_storage_fresh(d,e->id);
+ return s&&s->StorageType==e->storage_type&&s->FilesystemType==e->filesystem_type&&
+    s->AccessCapability==e->access&&s->MaxCapacity==e->capacity&&
+    same_optional_text(s->StorageDescription,e->description)&&same_optional_text(s->VolumeIdentifier,e->volume);
+}
+int mtp_session_storage_receipt(void*handle,uint32_t storage,storage_receipt_t emit,void*ctx){
+ if(!handle||session_cancelled)return -2;
+ LIBMTP_mtpdevice_t*d=handle;LIBMTP_Clear_Errorstack(d);
+ LIBMTP_devicestorage_t*s=session_storage_fresh(d,storage);
+ if(session_cancelled)return -2;
+ if(!s||!emit)return storage_failure(d,-1);
+ struct expected_storage value={s->id,s->StorageType,s->FilesystemType,s->AccessCapability,
+    s->MaxCapacity,s->StorageDescription,s->VolumeIdentifier};
+ return emit(ctx,&value)?-1:0;
+}
+
 /* Verify the device's own object identity immediately before a mutation.
  * Root parents are represented as either 0 or UINT32_MAX by devices. */
 static LIBMTP_file_t *session_object(LIBMTP_mtpdevice_t*d,unsigned storage,unsigned id,unsigned parent,const struct expected_object *expected){
@@ -246,4 +289,16 @@ int mtp_session_request(void *handle,unsigned storage,unsigned parent,unsigned o
  LIBMTP_error_t*error=LIBMTP_Get_Errorstack(d);
  if(error){LIBMTP_Dump_Errorstack(d);if(r)for(;error;error=error->next)if(error->errornumber==LIBMTP_ERROR_PTP_LAYER||error->errornumber==LIBMTP_ERROR_USB_LAYER||error->errornumber==LIBMTP_ERROR_CONNECTING){r=-2;break;}}
  if(session_cancelled)r=-2;fflush(stdout);return r;
+}
+
+/* The checked upload path supplies the pre-choice volume descriptor
+ * and a pre-choice or transaction-owned exact folder receipt. It cannot
+ * fall through to a path-only PUT. Old explicit Paste remains unchanged. */
+int mtp_session_request_storage_checked(void *handle,unsigned storage,unsigned parent,unsigned op,int fd,const char *name,uint64_t size,unsigned expected_parent,const struct expected_object*expected,const struct expected_storage*volume,session_progress_t progress,void *progress_ctx,session_emit_t emit,void *ctx){
+ if(!handle||session_cancelled)return -2;
+ if((op!=2&&op!=3)||!volume||volume->id!=storage||
+    (parent!=LIBMTP_FILES_AND_FOLDERS_ROOT&&(!expected||!expected->folder)))return -1;
+ LIBMTP_mtpdevice_t*d=handle;LIBMTP_Clear_Errorstack(d);
+ if(!session_storage_matches(d,volume))return storage_failure(d,-4);
+ return mtp_session_request(handle,storage,parent,op,fd,name,size,expected_parent,expected,progress,progress_ctx,emit,ctx);
 }

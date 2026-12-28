@@ -235,6 +235,7 @@ next_ticket = 100
 latest = None
 tickets = {}
 tree_plan = None
+put_drop_plan = None
 properties = None
 audit(op="open",endpoint=endpoint)
 frame(0, 0)
@@ -243,6 +244,7 @@ try:
         req = json.loads(line); op=req["op"]; uri=req["uri"]; request=req["id"]; path=req.get("path", ""); token=req.get("ticket")
         event = {"op":op,"uri":uri,"ticket":None if token is None else str(token),"path":path}
         if op == "scan":
+            put_drop_plan=None
             audit(**event)
             if uri == endpoint:
                 tree_plan=None
@@ -461,6 +463,36 @@ try:
             for saved,value in list(tickets.items()):
                 if value[1]==obj:tickets.pop(saved)
             audit(**event,object=obj,old_name=name,result="ok");frame(request,0);continue
+        # UI-only synthetic counterpart for the legacy portal fixture.
+        # The independent checked-drop test uses the actual Rust/libmtp
+        # worker, not this scripted transport.
+        if op in ("prepare-put-drop","commit-put-drop","drop-put-plan","put-drop-next"):
+            def current(row):
+                source=local(row["path"]);st=source.lstat();sec,ns=divmod(st.st_ctime_ns,10**9)
+                return source.is_file() and not source.is_symlink() and row["identity"]==f"{st.st_dev}:{st.st_ino}:{sec}:{ns}:{st.st_size}:{st.st_mode}"
+            if op=="prepare-put-drop":
+                sources=req.get("sources",[])
+                valid=uri==owned and latest==owned and put_drop_plan is None and token is None and len(sources)==1 and all(current(row) for row in sources)
+                if not valid:audit(**event,result="refused");frame(request,1,b"invalid upload plan");continue
+                next_ticket+=1;put_drop_plan=dict(token=str(next_ticket),uri=uri,sources=sources,committed=False)
+                audit(**event,result="ok");frame(request,0,json.dumps({"token":str(next_ticket),"total":1}).encode());continue
+            if not put_drop_plan or str(token)!=put_drop_plan["token"] or uri!=put_drop_plan["uri"]:
+                audit(**event,result="stale");frame(request,1,b"stale synthetic upload plan");continue
+            if op=="drop-put-plan":
+                put_drop_plan=None;audit(**event,result="ok");frame(request,0);continue
+            plan=put_drop_plan;put_drop_plan=None
+            if not all(current(row) for row in plan["sources"]):
+                audit(**event,result="stale");frame(request,1,b"upload source changed");continue
+            if op=="commit-put-drop" and not plan["committed"]:
+                plan["committed"]=True;put_drop_plan=plan
+                audit(**event,result="ok");frame(request,0,b'{"total":1}');continue
+            if op!="put-drop-next" or not plan["committed"] or req.get("index")!=0:
+                audit(**event,result="refused");frame(request,1,b"invalid upload plan decision");continue
+            source=local(plan["sources"][0]["path"]);assert source.name=="upload-a.txt"
+            data=source.read_bytes();next_id+=1;entries[next_id]=[source.name,data,0];latest=None
+            if req.get("progress"):frame(request,3,struct.pack("<QQ",len(data),len(data)))
+            audit(**event,object=next_id,name=source.name,result="ok")
+            frame(request,0,json.dumps(dict(files=1,folders=0,bytes=len(data),unknownSizes=0,done=1,total=1)).encode());continue
         if op in ("put","mkdir","put-tree"):
             if uri!=owned or latest!=owned:
                 audit(**event,result="unadmitted-destination");frame(request,1,b"destination not writable/admitted");continue

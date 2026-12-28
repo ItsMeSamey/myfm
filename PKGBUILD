@@ -2,7 +2,7 @@
 pkgname=itsmesamey.myfm
 conflicts=('myfm')
 pkgver=0.1.0
-pkgrel=89
+pkgrel=90
 pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
@@ -71,6 +71,13 @@ check(){
  python3 -B tests/blank_route_context.py || return 1
  python3 -B tests/ui_mtp_preview.py || return 1
  python3 -B tests/mtp_preview.py || return 1
+ python3 -B tests/mtp_put_drop.py || return 1
+ cc -O1 tests/mtp_checked_storage.c -lmtp -o "$sandbox/mtp-checked-storage" || return 1
+ "$sandbox/mtp-checked-storage" || return 1
+ c++ -std=c++20 -fPIC tests/mtp_deferred_drop.cpp -o "$sandbox/mtp-deferred-drop" $(pkg-config --cflags --libs Qt6Core Qt6Network) || return 1
+ "$sandbox/mtp-deferred-drop" --pure || return 1
+ "$sandbox/mtp-deferred-drop" --same-process || return 1
+ python3 -B tests/mtp_deferred_drop.py "$sandbox/mtp-deferred-drop" || return 1
  cc -O1 tests/mtp_preview_sink.c -lmtp -o "$sandbox/mtp-preview-sink" || return 1
  (cd "$sandbox"; ./mtp-preview-sink) || return 1
  python3 -B tests/ui_local_drop_choice.py
