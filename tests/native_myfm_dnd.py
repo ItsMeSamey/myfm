@@ -444,7 +444,17 @@ os.execv(real,[real,*a])
                 if action=="move":assert not stored.exists() and not (trash/"info"/(src.name+".trashinfo")).exists()
                 else:assert stored.read_bytes()==data and (trash/"info"/(src.name+".trashinfo")).is_file()
                 d.stop(a)
-            elif name in ("trash-nested-move","trash-nested-cancel"):
+            elif name in ("trash-nested-move","trash-nested-cancel","trash-nested-clipboard"):
+                owner=None
+                if name=="trash-nested-clipboard":
+                    clipboard=file(local/"unrelated-cut.txt",b"unrelated exact cut")
+                    sink=case/"paste-receiver";sink.mkdir()
+                    owner_env=client_env(case,"clipboard-owner");owner_env["WAYLAND_DEBUG"]="client"
+                    owner=launch(case,local,owner_env,"clipboard-owner","tab",[clipboard.name],destination=sink)
+                    d.ipc("focus",id=owner[1]);wire=root/(case.name+"-clipboard-owner.log")
+                    wait(lambda:"wl_keyboard" in wire.read_text(errors="replace") and ".enter(" in wire.read_text(errors="replace"),"native clipboard owner focus",4)
+                    d.ipc("key",code=29,pressed=True);d.ipc("key",code=45,pressed=True);d.ipc("key",code=45,pressed=False);d.ipc("key",code=29,pressed=False)
+                    wait(lambda:"set_selection(" in wire.read_text(errors="replace") and "application/x-kde-cutselection" in wire.read_text(errors="replace"),"native unrelated cut ownership",4)
                 env=client_env(case,"app")
                 trash=pathlib.Path(env["XDG_DATA_HOME"])/"Trash"
                 stored=trash/"files"/"folder";stored.mkdir(parents=True);(trash/"info").mkdir()
@@ -463,7 +473,7 @@ os.execv(real,[real,*a])
                     except (FileNotFoundError,json.JSONDecodeError):return False
                 wait(nested_ready,"real nested Trash navigation",5)
                 d.drag(a,a,settle=1.2)
-                action="move" if name=="trash-nested-move" else "cancel"
+                action="cancel" if name=="trash-nested-cancel" else "move"
                 choose_virtual(choice,dest/src.name,action)
                 if action=="cancel":time.sleep(.3);assert owned.read_bytes()==data and not (dest/src.name).exists()
                 else:
@@ -475,7 +485,19 @@ os.execv(real,[real,*a])
                     d.ipc("key",code=29,pressed=True);d.ipc("key",code=44,pressed=True);d.ipc("key",code=44,pressed=False);d.ipc("key",code=29,pressed=False)
                     wait(lambda:contents(owned,data) and not (dest/src.name).exists(),"real nested Trash Undo")
                 after=meta.stat();assert (after.st_ino,after.st_ctime_ns,after.st_size)==(before.st_ino,before.st_ctime_ns,before.st_size)
-                d.stop(a)
+                if owner:
+                    # Original owner remains a genuine separate app while
+                    # nested Move/Undo runs. Paste through its actual second
+                    # tab: the strict fixture intentionally has no external
+                    # XDG document portal for cross-process URI pastes.
+                    wire=root/(case.name+"-clipboard-owner.log")
+                    assert not re.search(r"wl_data_source#[0-9]+\.cancelled\(",wire.read_text(errors="replace")),"unrelated selection cancelled"
+                    d.ipc("focus",id=owner[1]);x,y=d.geometry(owner,"target");d.ipc("pointer",x=x,y=y);time.sleep(.06)
+                    d.ipc("button",code=272,pressed=True);d.ipc("button",code=272,pressed=False);time.sleep(.35)
+                    d.ipc("key",code=29,pressed=True);d.ipc("key",code=47,pressed=True);d.ipc("key",code=47,pressed=False);d.ipc("key",code=29,pressed=False)
+                    wait(lambda:contents(sink/clipboard.name,b"unrelated exact cut") and not clipboard.exists(),"original native cut selection still paste-moves",8)
+                    d.stop(a,owner)
+                else:d.stop(a)
             elif name=="mtp-out":
                 env=client_env(case,"app",mtp=True)
                 dest=pathlib.Path(env["HOME"])
@@ -724,7 +746,7 @@ def main():
     parser.add_argument("--same-process-only",action="store_true")
     parser.add_argument("--cases",nargs="+",default=["local-folder","local-cross","local-sidebar","local-tab",
                                                          "local-move","local-cancel","local-self-copy","local-self-noop","local-blank-feedback","local-descendant","local-special",
-                                                        "local-trash","archive-sidebar","archive-sidebar-invalid","archive-sidebar-cancel","archive-cross","trash-out","trash-out-move","trash-out-cancel","trash-out-conflict","trash-nested-move","trash-nested-cancel","mtp-out","mtp-in",
+                                                        "local-trash","archive-sidebar","archive-sidebar-invalid","archive-sidebar-cancel","archive-cross","trash-out","trash-out-move","trash-out-cancel","trash-out-conflict","trash-nested-move","trash-nested-cancel","trash-nested-clipboard","mtp-out","mtp-in",
                                                         "mtp-cooperative-copy","mtp-cooperative-conflict","mtp-cooperative-cancel","mtp-clipboard-repeat","mtp-clipboard-active-replacement"])
     a=parser.parse_args()
     if a.inside:
