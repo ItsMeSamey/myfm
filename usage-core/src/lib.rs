@@ -2450,7 +2450,7 @@ impl Engine {
             let cross = s.cross;
             let reset = s.reset;
             if reset {
-                out.begin(view, epoch, s.request, &s.path, Some(self.arena.key(root)))?;
+                out.begin(view, epoch, s.request, &s.path, Some((self.arena.key(root),self.arena.token(root))))?;
             }
             if s.summary_only {
                 // Exclude the selected folder entry itself, exactly as the
@@ -2634,7 +2634,7 @@ trait EventSink {
         epoch: u64,
         request: u64,
         path: &Path,
-        key: Option<Key>,
+        receipt: Option<(Key,u64)>,
     ) -> io::Result<()>;
     fn begin_rows(&mut self, view: u64, epoch: u64, request: u64) -> io::Result<()>;
     fn row(
@@ -2672,12 +2672,14 @@ impl<W: Write> EventSink for W {
         epoch: u64,
         request: u64,
         path: &Path,
-        _key: Option<Key>,
+        receipt: Option<(Key,u64)>,
     ) -> io::Result<()> {
-        wire_json(
-            self,
-            &json!({"type":"begin","version":PROTOCOL,"id":view,"epoch":epoch,"request":request,"path":path.to_string_lossy()}),
-        )
+        let mut event=json!({"type":"begin","version":PROTOCOL,"id":view,"epoch":epoch,"request":request,"path":path.to_string_lossy()});
+        if let Some((key,token))=receipt {
+            event["root_dev"]=json!(key.dev.to_string());event["root_ino"]=json!(key.ino.to_string());
+            event["root_token"]=json!(token.to_string());
+        }
+        wire_json(self,&event)
     }
     fn begin_rows(&mut self, view: u64, epoch: u64, request: u64) -> io::Result<()> {
         write!(
@@ -3130,14 +3132,14 @@ impl EventSink for NativeSink {
         epoch: u64,
         request: u64,
         path: &Path,
-        key: Option<Key>,
+        receipt: Option<(Key,u64)>,
     ) -> io::Result<()> {
         self.send(Event::Begin {
             view,
             request,
             epoch,
             path: path.to_owned(),
-            root_identity: key.map(|key| (key.dev, key.ino)),
+            root_identity: receipt.map(|(key,_)| (key.dev, key.ino)),
         })
     }
     fn begin_rows(&mut self, view: u64, epoch: u64, request: u64) -> io::Result<()> {
@@ -4253,6 +4255,25 @@ mod tests {
             assert!(a.allocate(root,b"must-not-reuse",fake_meta(1,4,false,false,1)).is_err());
             let mut output=Vec::<u8>::new();assert!(e.publish(&mut output).is_err());assert!(output.is_empty());
         }
+    }
+    #[test]
+    fn usage_json_begin_carries_exact_root_receipt_and_replaced_root_token() {
+        let mut e=Engine::new(MAX_CACHE,1);
+        let dev=(1u64<<55)+7;let ino=(1u64<<56)+9;
+        let root=e.arena.allocate(NONE,b"",fake_meta(dev,ino,true,false,1)).unwrap();e.arena.root=Some(root);
+        let token=e.arena.token(root);e.arena.set_state(root,Listing::Done,0);
+        e.subs.insert(1,Subscription{epoch:1,request:1,resolving:false,path:"/".into(),root:Some(token),expected:None,cross:true,summary_only:false,force_pending:false,mode:Mode::Active,revision:0,status:"scanning",reset:true});
+        let mut out=Vec::<u8>::new();e.publish(&mut out).unwrap();
+        let begin:Value=serde_json::from_slice(out.split(|&b|b==b'\n').next().unwrap()).unwrap();
+        assert_eq!(begin["root_dev"],dev.to_string());assert_eq!(begin["root_ino"],ino.to_string());assert_eq!(begin["root_token"],token.to_string());
+        // A new root at the same path never inherits the prior serial.
+        e.arena.detach(root).unwrap();let replacement=e.arena.allocate(NONE,b"",fake_meta(dev,ino+1,true,false,1)).unwrap();e.arena.root=Some(replacement);e.arena.set_state(replacement,Listing::Done,0);
+        let next=e.arena.token(replacement);assert_ne!(token,next);
+        let sub=e.subs.get_mut(&1).unwrap();sub.root=Some(next);sub.request=2;sub.epoch=2;sub.reset=true;
+        out.clear();e.publish(&mut out).unwrap();let begin:Value=serde_json::from_slice(out.split(|&b|b==b'\n').next().unwrap()).unwrap();
+        assert_eq!(begin["root_token"],next.to_string());assert_eq!(begin["root_dev"],dev.to_string());assert_eq!(begin["root_ino"],(ino+1).to_string());
+        // Error/unknown-root begins do not provide restoration authority.
+        out.clear();out.begin(1,3,3,Path::new("/"),None).unwrap();let invalid:Value=serde_json::from_slice(&out).unwrap();assert!(invalid.get("root_token").is_none());
     }
     #[test]
     fn pressure_cached_ensure_reclaims_cold_sibling_and_replaces_exact_directory() {

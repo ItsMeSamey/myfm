@@ -26,13 +26,22 @@ if args==['mtp-detect']:print('[]');sys.exit(0)
 if not args or args[0].startswith('mtp-') or args[0] in ('open','open-with','batch','privileged-unlink','new-file','mkdir','rename-record'):sys.exit(92)
 with open(os.environ['MYFM_MENU_LOCAL_AUDIT'],'a') as f:f.write(json.dumps(args)+'\\n')
 if args==['usage-session']:
-    import subprocess,threading
+    import subprocess,threading,pathlib,time
     peer=subprocess.Popen([os.environ['MYFM_MTP_RW_REAL_CORE'],*args],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
     def pump(source,sink,audit):
         try:
             with open(audit,'ab',buffering=0) as f:
                 for line in source:
-                    f.write(line);sink.write(line);sink.flush()
+                    f.write(line)
+                    if audit==os.environ['MYFM_MENU_USAGE_EVENTS']:
+                        gate=pathlib.Path(os.environ['MYFM_MENU_USAGE_GATE']);event=json.loads(line)
+                        if event.get('type')=='begin' and gate.is_file() and gate.read_text().strip()==str(event.get('request')):
+                            request=str(event['request']);held=gate.with_name('usage-held-'+request);held.touch()
+                            released=gate.with_name('usage-release-'+request);deadline=time.monotonic()+10
+                            while not released.exists():
+                                if time.monotonic()>deadline:raise RuntimeError('private usage gate expired')
+                                time.sleep(.01)
+                    sink.write(line);sink.flush()
         except (BrokenPipeError,OSError):pass
         finally:
             if sink==peer.stdin:sink.close()
@@ -41,14 +50,52 @@ if args==['usage-session']:
 os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'],*args])
 ''');worker.chmod(0o700)
  d=Desktop(root,a.wm,str(a.weston),a.parent_pid,a.parent_mnt,use_portal=False)
- def client(tag,route,names=(),mtp=False,trash=False):
-  base=root/tag;base.mkdir(mode=0o700);env=dict(d.env,WAYLAND_DEBUG='client',QT_QPA_PLATFORMTHEME='xdgdesktopportal',GDK_BACKEND='wayland',MYFM_PRIVATE_DRAG_TEST='1',MYFM_PRIVATE_DND_ROOT=str(root),MYFM_TEST_TRASH_HOME_ONLY='1',MYFM_MENU_MTP='1' if mtp else '0',MYFM_MENU_WORKER=str(WORKER),MYFM_MTP_RW_REAL_CORE=str(a.core),MYFM_MTP_RW_TEST_DIR=str(base),MYFM_MTP_RW_AUDIT=str(base/'mtp-audit.jsonl'),MYFM_MTP_READONLY_EMPTY='1',MYFM_MENU_LOCAL_AUDIT=str(base/'local-audit.jsonl'),MYFM_MENU_USAGE_COMMANDS=str(base/'usage-commands.jsonl'),MYFM_MENU_USAGE_EVENTS=str(base/'usage-events.jsonl'))
+ def client(tag,route,names=(),mtp=False,trash=False,usage_observe=False):
+  base=root/tag;base.mkdir(mode=0o700);env=dict(d.env,WAYLAND_DEBUG='client',QT_QPA_PLATFORMTHEME='xdgdesktopportal',GDK_BACKEND='wayland',MYFM_PRIVATE_DRAG_TEST='1',MYFM_PRIVATE_DND_ROOT=str(root),MYFM_TEST_TRASH_HOME_ONLY='1',MYFM_MENU_MTP='1' if mtp else '0',MYFM_MENU_WORKER=str(WORKER),MYFM_MTP_RW_REAL_CORE=str(a.core),MYFM_MTP_RW_TEST_DIR=str(base),MYFM_MTP_RW_AUDIT=str(base/'mtp-audit.jsonl'),MYFM_MTP_READONLY_EMPTY='1',MYFM_MENU_LOCAL_AUDIT=str(base/'local-audit.jsonl'),MYFM_MENU_USAGE_COMMANDS=str(base/'usage-commands.jsonl'),MYFM_MENU_USAGE_EVENTS=str(base/'usage-events.jsonl'),MYFM_MENU_USAGE_GATE=str(base/'usage-gate'))
+  env['QT_SCALE_FACTOR']=str(a.client_scale)
   for key,name in (('HOME','home'),('XDG_CONFIG_HOME','config'),('XDG_DATA_HOME','data'),('XDG_CACHE_HOME','cache'),('XDG_STATE_HOME','state'),('TMPDIR','tmp')):
    path=base/name;path.mkdir(mode=0o700);env[key]=str(path)
   if trash:
    folder=base/'data/Trash/files/empty';folder.mkdir(parents=True);info=base/'data/Trash/info';info.mkdir();origin=base/'original/empty';(info/'empty.trashinfo').write_text('[Trash Info]\nPath='+urllib.parse.quote(str(origin))+'\nDeletionDate=2026-12-24T00:00:00\n')
-  return d.client(exe,str(route),env,dict(ready=str(base/'points.json'),kind='folder' if tag in ('reentry-second-folder','reentry-inside-menu') else 'blank',label='other' if tag=='reentry-inside-menu' else 'folder',tag=tag,names=list(names)))
+  plan=dict(ready=str(base/'points.json'),kind='folder' if tag in ('reentry-second-folder','reentry-inside-menu') or usage_observe else 'blank',label='other' if tag=='reentry-inside-menu' else 'folder',tag=tag,names=list(names))
+  if usage_observe:plan.update(usageObservation=str(base/'usage-observation.json'),usageNames=['target.txt','keep.txt','folder'])
+  c=d.client(exe,str(route),env,plan)
+  if a.client_scale==2:
+   def actual_scale():
+    dims=json.loads(c[2].read_text());window=d.windows().get(c[1])
+    if not window:return None
+    w,h=window['rect'][2:];wire=log(tag)
+    # Qt Wayland fractional-scale/viewporter path can keep wl_buffer
+    # scale=1. The actual doubled application logical size must match the
+    # compositor configure, viewport destination and committed buffer.
+    if w!=dims['width']*2 or h!=dims['height']*2:return None
+    if not re.search(r'xdg_toplevel[#@]\d+\.configure\('+str(w)+r', '+str(h)+r',',wire):return None
+    if not re.search(r'wp_viewport[#@]\d+\.set_destination\('+str(w)+r', '+str(h)+r'\)',wire):return None
+    if not re.search(r'create_buffer\(new id wl_buffer[#@]\d+, [^,]+, '+str(w)+r', '+str(h)+r',',wire):return None
+    return (dims['width'],dims['height'],w,h)
+   print('NATIVE_ACTUAL_2X',tag,wait(actual_scale,'actual doubled Qt logical and Wayland destination/buffer geometry',4),flush=True)
+  return c
  def log(tag):return (root/(tag+'.log')).read_text(errors='replace')
+ def projection(rect,logical,point):
+  # Derive exact compositor-to-Qt coordinate relation from actual
+  # observed undecorated window bounds, never assume physical == logical.
+  if not rect or not logical.get('width') or not logical.get('height'):return None
+  w,h=rect[2:];lw,lh=logical['width'],logical['height']
+  factor=next((n for n in (1,a.client_scale) if w==lw*n and h==lh*n),None)
+  if factor is None:return None
+  px,py=point
+  assert 0<=px<lw and 0<=py<lh,(rect,logical,point)
+  return rect[0]+px*factor,rect[1]+py*factor
+ def geometry(client,point):
+  proc,ident,ready=client
+  def aligned():
+   assert proc.poll() is None,(proc.returncode,ready)
+   w=d.windows().get(ident)
+   if not w or not ready.exists():return None
+   p=json.loads(ready.read_text());pos=p.get(point)
+   return projection(w['rect'],p,pos) if pos else None
+  return wait(aligned,'actual matching compositor/client scaled geometry '+ready.name)
+
  def button(code,pressed):d.ipc('button',code=code,pressed=pressed)
  def click(code=273):button(code,True);time.sleep(.045);button(code,False);time.sleep(.07)
  def move(point):d.ipc('pointer',x=point[0],y=point[1]);time.sleep(.04)
@@ -80,7 +127,7 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
   if 'local' in a.cases:
    for tag,isfolder in (('folder',True),('file',False)):
     route=root/(tag+'-route');route.mkdir();item=route/('folder' if isfolder else 'file.txt');item.mkdir() if isfolder else item.write_text('generated')
-    c=client(tag,route,[item.name]);d.ipc('focus',id=c[1]);point=d.geometry(c,'source');blank=d.geometry(c,'target')
+    c=client(tag,route,[item.name]);d.ipc('focus',id=c[1]);point=geometry(c,'source');blank=geometry(c,'target')
     role=open_at(tag,point,'first item');start=len(log(tag));move(blank);click(272);wait(lambda:destroyed(tag,start,role),'outside left closes popup',3)
     escape(tag,open_at(tag,point,'second item'));escape(tag,open_at(tag,point,'third stationary',True));repeat_blank(tag,blank)
     role=open_at(tag,point,'before outside right');start=len(log(tag));move(blank);click();wait(lambda:destroyed(tag,start,role),'outside right closes popup',3)
@@ -95,7 +142,7 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
    for where in ('same','blank','second-folder','inside-menu'):
     tag='reentry-'+where;route=root/(tag+'-route');route.mkdir();(route/'folder').mkdir();(route/'other').mkdir()
     original_name='other' if where=='second-folder' else 'folder'
-    c=client(tag,route,[original_name]);d.ipc('focus',id=c[1]);point=d.geometry(c,'source');second=point if where=='same' else d.geometry(c,'target')
+    c=client(tag,route,[original_name]);d.ipc('focus',id=c[1]);point=geometry(c,'source');second=point if where=='same' else geometry(c,'target')
     original=open_at(tag,point,'original folder');start=len(log(tag))
     if second!=point:move(second)
     click();time.sleep(.15)
@@ -126,21 +173,21 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
     audit=root/tag/'local-audit.jsonl';wait(lambda:any(json.loads(l)[:2]==['scan',str(route/original_name)] for l in audit.read_text().splitlines()),'normal primary double-click exact navigation',5)
     assert (route/'folder').is_dir() and (route/'other').is_dir();d.stop(c)
   if 'empty' in a.cases:
-   route=root/'empty-local';route.mkdir();c=client('empty',route);d.ipc('focus',id=c[1]);repeat_blank('empty',d.geometry(c,'target'));assert not any(route.iterdir());d.stop(c)
+   route=root/'empty-local';route.mkdir();c=client('empty',route);d.ipc('focus',id=c[1]);repeat_blank('empty',geometry(c,'target'));assert not any(route.iterdir());d.stop(c)
   if 'trash' in a.cases:
-   c=client('trash','trash:/',['empty'],trash=True);d.ipc('focus',id=c[1]);point=d.geometry(c,'source');blank=d.geometry(c,'target');repeat_blank('trash',blank)
+   c=client('trash','trash:/',['empty'],trash=True);d.ipc('focus',id=c[1]);point=geometry(c,'source');blank=geometry(c,'target');repeat_blank('trash',blank)
    move(point);click(272);click(272)
    audit=root/'trash/local-audit.jsonl';wait(lambda:audit.exists() and any('trash-browse' in line for line in audit.read_text().splitlines()),'actual Trash folder navigation',5)
    time.sleep(.25);repeat_blank('trash',blank);assert not any((root/'trash/data/Trash/files/empty').iterdir());d.stop(c)
   if 'mtp' in a.cases:
-   c=client('mtp','mtp:/99/1/5',mtp=True);d.ipc('focus',id=c[1]);repeat_blank('mtp',d.geometry(c,'target'))
+   c=client('mtp','mtp:/99/1/5',mtp=True);d.ipc('focus',id=c[1]);repeat_blank('mtp',geometry(c,'target'))
    events=[json.loads(line) for line in (root/'mtp/mtp-audit.jsonl').read_text().splitlines()];assert not any(e['op'] in ('put','mkdir','rename','delete','put-tree','delete-tree','get','unexpected-stateless','unexpected-external-open') for e in events),events;d.stop(c)
   if 'usage' in a.cases:
    route=root/'empty-usage';route.mkdir();c=client('usage',route);d.ipc('focus',id=c[1]);wait(lambda:re.search(r'wl_keyboard[#@]\d+\.enter\([^,]+, wl_surface[#@]\d+,',log('usage')),'actual usage client keyboard focus',3);d.ipc('key',code=29,pressed=True);d.ipc('key',code=42,pressed=True)
    try:key(22)
    finally:d.ipc('key',code=42,pressed=False);d.ipc('key',code=29,pressed=False)
    audit=root/'usage/local-audit.jsonl';wait(lambda:audit.exists() and any('usage-session' in line for line in audit.read_text().splitlines()),'actual analysis session',5)
-   time.sleep(.6);repeat_blank('usage',d.geometry(c,'target'));assert not any(route.iterdir());d.stop(c)
+   time.sleep(.6);repeat_blank('usage',geometry(c,'target'));assert not any(route.iterdir());d.stop(c)
   if 'usage-refresh' in a.cases or 'usage-refresh-scroll' in a.cases:
    test_scroll='usage-refresh-scroll' in a.cases
    route=root/'owned-usage-refresh';route.mkdir();old=route/'target.txt';old.write_bytes(b'old');keep=route/'keep.txt';keep.write_bytes(b'keep bytes')
@@ -223,6 +270,90 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
     assert img.cropbytes(x+200,y+140,x+min(width-20,540),y+height-20)!=after.cropbytes(x+200,y+140,x+min(width-20,540),y+height-20),'content did not scroll'
     print(f'NATIVE_USAGE_SCROLL_PASS physical thumb {thumb[0]}->{max(r[0] for r in moved)} and actual changed table pixels',flush=True)
    d.stop(c)
+  if 'usage-selection' in a.cases:
+   route=root/'owned-usage-selection';route.mkdir();(route/'folder').mkdir();(route/'folder'/'nested.txt').write_bytes(b'nested');(route/'target.txt').write_bytes(b'old');(route/'keep.txt').write_bytes(b'keep')
+   for n in range(96):(route/f'owned-scroll-{n:03}.txt').touch()
+   c=client('usage-selection',route,usage_observe=True);base=root/'usage-selection';d.ipc('focus',id=c[1]);wait(lambda:re.search(r'wl_keyboard[#@]\d+\.enter\([^,]+, wl_surface[#@]\d+,',log('usage-selection')),'actual usage selection keyboard focus',3)
+   d.ipc('key',code=29,pressed=True);d.ipc('key',code=42,pressed=True)
+   try:key(22)
+   finally:d.ipc('key',code=42,pressed=False);d.ipc('key',code=29,pressed=False)
+   def records(name):
+    try:return [json.loads(line) for line in (base/name).read_text().splitlines()]
+    except (FileNotFoundError,json.JSONDecodeError):return []
+   def observation():
+    try:return json.loads((base/'usage-observation.json').read_text())
+    except (FileNotFoundError,json.JSONDecodeError):return {}
+   def state(req):return next((e for e in records('usage-events.jsonl') if e.get('request')==req and e.get('type')=='state' and e.get('status')=='complete'),None)
+   def begin(req):return next((e for e in records('usage-events.jsonl') if e.get('request')==req and e.get('type')=='begin'),None)
+   def subscribe_after(prev,path):return next((e for e in records('usage-commands.jsonl') if e.get('op')=='subscribe' and e.get('request',0)>prev and e.get('path')==str(path)),None)
+   def point(name):
+    def aligned():
+     o=observation();rect=d.windows().get(c[1],{}).get('rect');pos=o.get('points',{}).get(name)
+     return projection(rect,o,pos) if rect and pos else None
+    return wait(aligned,'visible actual usage row '+name,5)
+   def actual_click(name,ctrl=False):
+    if ctrl:d.ipc('key',code=29,pressed=True)
+    try:move(point(name));click(272)
+    finally:
+     if ctrl:d.ipc('key',code=29,pressed=False)
+   def refresh_after(prev):
+    d.ipc('focus',id=c[1]);time.sleep(.2);key(63)
+    return wait(lambda:subscribe_after(prev,route),'real F5 subscription',6)['request']
+   first=wait(lambda:subscribe_after(0,route),'actual initial analysis subscription',6)['request'];wait(lambda:state(first),'initial analysis complete',8)
+   initial=wait(lambda:o if (o:=observation()).get('count')==99 and 'keep.txt' in o.get('points',{}) and 'target.txt' in o.get('points',{}) else None,'initial exact usage rows',5)
+   assert begin(first)['root_token'] and begin(first)['root_dev'] and begin(first)['root_ino']
+   target=initial['tokens']['target.txt'];keep=initial['tokens']['keep.txt'];actual_click('target.txt');actual_click('keep.txt',True)
+   wait(lambda:set(observation().get('selected',[]))=={target,keep} and observation().get('current')==keep,'physical multi-selection exact tokens',4)
+   o=observation();rect=d.windows()[c[1]]['rect'];sx,sy,sw,sh=o['scrollbar']
+   first_point=projection(rect,o,(sx+sw//2,sy+30));last_point=projection(rect,o,(sx+sw//2,sy+sh//2))
+   assert first_point and last_point;xx,start=first_point;end=last_point[1]
+   assert o['maximum']>0 and sw>0 and end>start;move((xx,start));button(272,True);time.sleep(.05)
+   for step in range(1,10):d.ipc('pointer',x=xx,y=round(start+(end-start)*step/9));time.sleep(.025)
+   button(272,False)
+   # Wait for an actual post-release observation to remain unchanged across
+   # multiple observer periods, not a stale frame from mid-thumb drag.
+   last=[None,0]
+   def settled_scroll():
+    o=observation();value=(o.get('top'),o.get('vertical'),tuple(o.get('selected',[])),o.get('current'))
+    now=time.monotonic()
+    if value!=last[0]:last[:]=[value,now]
+    return o if value[0] and value[1] and now-last[1]>=.15 else None
+   scrolled=wait(settled_scroll,'actual stable post-release scrolled observation',4)
+   anchor=scrolled['top'];assert set(scrolled['selected'])=={target,keep} and scrolled['current']==keep
+   print('NATIVE_USAGE_SELECTION_PRE_REFRESH',json.dumps(scrolled,sort_keys=True),flush=True)
+   replacement=root/'new-selection-target';replacement.write_bytes(b'new exact bytes');os.replace(replacement,route/'target.txt')
+   second=refresh_after(first);wait(lambda:state(second),'same-route refreshed complete',8)
+   try:restored=wait(lambda:o if (o:=observation()).get('count')==99 and set(o.get('selected',[]))=={keep} and o.get('current')==keep and o.get('top')==anchor else None,'exact unchanged token/current/top restored, replaced not selected',6)
+   except AssertionError:
+    print('NATIVE_USAGE_SELECTION_EXPECTED',anchor,keep,'ACTUAL',json.dumps(observation(),sort_keys=True),flush=True);raise
+   print('NATIVE_USAGE_SELECTION_RESTORED',json.dumps(restored,sort_keys=True),flush=True)
+   assert restored['tokens']['target.txt']!=target and restored['tokens']['keep.txt']==keep and begin(second)['root_token']==begin(first)['root_token']
+   # Hold actual worker begin, then intervene with an actual read-only
+   # previous projection click. Pending historical selection must cancel.
+   (base/'usage-gate').write_text(str(second+1));third=refresh_after(second);assert third==second+1
+   wait(lambda:(base/f'usage-held-{third}').exists(),'actual worker begin held',5);wait(lambda:o if (o:=observation()).get('live') is False and o.get('count')==99 else None,'actual cached read-only preview during delayed refresh',5)
+   x,y,w,h=d.windows()[c[1]]['rect'];move((x+w//2,y+h//2));click(272);(base/f'usage-release-{third}').touch();wait(lambda:state(third),'user-intervened refresh complete',8)
+   wait(lambda:observation().get('live') is True and observation().get('count')==99 and not observation().get('selected'),'intervening input prevents deferred old selection',5)
+   # The cancelled historical selection does not force a scroll reset.
+   # If keep is outside the actual viewport, give the live table focus
+   # and physically press Home before the next intentional selection.
+   if 'keep.txt' not in observation().get('points',{}):
+    x,y,w,h=d.windows()[c[1]]['rect'];move((x+w//2,y+h//2));click(272);key(102)
+    wait(lambda:'keep.txt' in observation().get('points',{}),'actual Home reveals next intended row',5)
+   # Replaced root at identical path must not inherit any old row token.
+   actual_click('keep.txt');wait(lambda:observation().get('current')==keep,'actual selected before root replacement',4)
+   retired=root/'retained-old-selection-root';route.rename(retired);route.mkdir();(route/'folder').mkdir();(route/'keep.txt').write_bytes(b'replacement keep');(route/'target.txt').write_bytes(b'replacement target')
+   fourth=refresh_after(third);wait(lambda:state(fourth),'replaced root refreshed complete',8)
+   current=wait(lambda:o if (o:=observation()).get('count')==3 and not o.get('selected') else None,'replaced root selection not restored',5)
+   assert begin(fourth)['root_token']!=begin(third)['root_token'] and current['tokens']['keep.txt']!=keep
+   # Delayed old begin delivered only after real Alt+Up route supersedes it.
+   actual_click('keep.txt');(base/'usage-gate').write_text(str(fourth+1));fifth=refresh_after(fourth);assert fifth==fourth+1
+   wait(lambda:(base/f'usage-held-{fifth}').exists(),'old route worker begin held',5)
+   d.ipc('key',code=56,pressed=True);key(103);d.ipc('key',code=56,pressed=False)
+   new=wait(lambda:subscribe_after(fifth,root),'actual new route subscription',6)['request'];(base/f'usage-release-{fifth}').touch()
+   wait(lambda:state(new),'superseding route complete',12);wait(lambda:observation().get('path')==str(root) and not observation().get('selected'),'stale old reply cannot restore selection across route',6)
+   assert (retired/'target.txt').read_bytes()==b'new exact bytes' and (route/'keep.txt').read_bytes()==b'replacement keep'
+   print('NATIVE_USAGE_SELECTION_PASS same-route F5 exact selected/current/top, changed row/root, intervening input, stale cross-route reply',flush=True);d.stop(c)
   if 'cross' in a.cases:
    paths=[];clients=[]
    for tag in ('cross-a','cross-b'):
@@ -237,4 +368,4 @@ if __name__=='__main__':
  p=argparse.ArgumentParser()
  for name in ('root','gui','core','wm','weston'):p.add_argument('--'+name,type=pathlib.Path,required=True)
  for name in ('pid','mnt','net'):p.add_argument('--parent-'+name,required=True)
- p.add_argument('--cases',nargs='+',choices=('local','empty','trash','mtp','usage','usage-refresh','usage-refresh-scroll','cross','reentry'),default=['local','empty','trash','mtp','usage','cross','reentry']);run(p.parse_args())
+ p.add_argument('--client-scale',type=int,choices=(1,2),default=1);p.add_argument('--cases',nargs='+',choices=('local','empty','trash','mtp','usage','usage-refresh','usage-refresh-scroll','usage-selection','cross','reentry'),default=['local','empty','trash','mtp','usage','cross','reentry']);run(p.parse_args())

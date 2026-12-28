@@ -6,7 +6,7 @@ void hidePrevious(){
  if(!previous)return;
  proxy->setSourceModel(model);
  delete previous;previous=nullptr;
- table->setEnabled(true);
+ table->setSelectionMode(QAbstractItemView::ExtendedSelection);
 }
 void requestPrevious(){
  hidePrevious();
@@ -20,8 +20,12 @@ void requestPrevious(){
  previous=new UsageRows(table);
  previous->apply(rows);
  previous->setApparent(findChild<QCheckBox*>("usageApparent")->isChecked());
- table->setEnabled(false);
+ // The previous projection is strictly read-only (safe=false in
+ // cached rows, selection/context/activation guards); keep actual wheel
+ // and pointer input visible so it can cancel deferred refresh history.
+ table->setSelectionMode(QAbstractItemView::NoSelection);
  proxy->setSourceModel(previous);
+ table->selectionModel()->clear();
  updateSummary();
 }
 void snapshotState(){
