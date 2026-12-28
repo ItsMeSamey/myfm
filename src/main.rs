@@ -961,6 +961,7 @@ fn main() -> ExitCode {
             "restore" | "trash-delete" => trash::change(arg(1)?, arg(2)?),
             "trash-empty" => trash::empty(),
             "trash-delete-task" => trash::delete_snapshot_task(),
+            "trash-restore-task" => trash::restore_snapshot_task(),
             "trash-watch" => {
                 trash::watch_paths();
                 Ok(())
