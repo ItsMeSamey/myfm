@@ -49,6 +49,38 @@ static QByteArray request(QJsonObject query) {
 }
 #endif
 
+// Only reviewed read-only roots/list use the cancellable process. Mutations,
+// transfer reads and writes keep their existing acknowledged request boundary.
+static QByteArray listingRequest(QJsonObject query,const std::shared_ptr<ListingRead>&read){
+    if(!read)return request(std::move(query));
+    const auto admitted=[&]{require(read->admitted(),"Linked device listing cancelled");};admitted();
+#ifdef MYFM_DEVICE_TEST
+    auto result=request(std::move(query));admitted();return result;
+#else
+    require(query["op"]=="roots"||query["op"]=="list","Invalid linked listing request");
+    const auto bytes=QJsonDocument(query).toJson(QJsonDocument::Compact);
+    QProcess helper;QEventLoop loop;QTimer timeout;timeout.setSingleShot(true);
+    bool timedOut=false,written=false;
+    QObject::connect(&helper,&QProcess::started,&loop,[&]{
+        if(timedOut||!read->admitted()){helper.kill();return;}
+        timeout.start(20000);written=helper.write(bytes)==bytes.size();
+        if(written)helper.closeWriteChannel();else helper.kill();
+    },Qt::QueuedConnection);
+    QObject::connect(&helper,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),&loop,&QEventLoop::quit);
+    QObject::connect(&helper,&QProcess::errorOccurred,&loop,[&](QProcess::ProcessError error){if(error==QProcess::FailedToStart)loop.quit();});
+    QObject::connect(&timeout,&QTimer::timeout,&loop,[&]{timedOut=true;helper.kill();if(helper.state()==QProcess::NotRunning)loop.quit();});
+    // Keep the exact QObject alive until retirement can no longer enqueue a
+    // kill. A queued cancellation targets this object's worker event loop.
+    struct Detach {ListingRead &read;QProcess *helper;~Detach(){read.detach(helper);}} detach{*read,&helper};
+    timeout.start(3000);require(read->start(&helper,QStringLiteral("/usr/bin/centeral-folders"),{}),"Linked device listing cancelled");
+    if(helper.state()!=QProcess::NotRunning)loop.exec();
+    timeout.stop();admitted();
+    require(!timedOut,"Device timed out. Check Centeral on both devices.");
+    require(written&&helper.exitStatus()==QProcess::NormalExit&&!helper.exitCode(),"Device unavailable or access denied. Check Centeral on both devices.");
+    return helper.readAllStandardOutput();
+#endif
+}
+
 static QJsonObject call(QJsonObject query) {
     const auto result=QJsonDocument::fromJson(request(query)).object();
     const auto error=result.value("error").toString().left(512);
@@ -91,7 +123,7 @@ static Node local(const QString &path) {
     return {path,QString("local:%1:%2").arg(s.st_dev).arg(s.st_ino),info.fileName(),
             S_ISDIR(s.st_mode)?0:s.st_size,bool(S_ISDIR(s.st_mode)),true,path!="/"};
 }
-static QList<Node> children(const Node &parent) {
+static QList<Node> children(const Node &parent,const std::shared_ptr<ListingRead>&read={}) {
     require(parent.dir,"Not a directory: "+parent.path);
     QList<Node> result;
     if (!parent.remote()) {
@@ -101,10 +133,11 @@ static QList<Node> children(const Node &parent) {
         return result;
     }
     const auto query=parent.path==root ? QJsonObject{{"op","roots"}} : QJsonObject{{"op","list"},{"id",parent.id}};
-    const auto doc=QJsonDocument::fromJson(request(query));
+    const auto doc=QJsonDocument::fromJson(listingRequest(query,read));
     require(doc.isArray(),"Invalid device listing.");
     QHash<QString,int> counts;
     for (auto row:doc.array()) {
+        if(read&&!read->admitted())throw QStringLiteral("Linked device listing cancelled");
         auto item=parse(row.toObject(),parent.path);
         require(item.trashed==parent.trash(),"Unexpected Trash entry.");
         ++counts[item.name];
@@ -112,6 +145,7 @@ static QList<Node> children(const Node &parent) {
     }
     QSet<QString> names;
     for (auto &item : result) {
+        if(read&&!read->admitted())throw QStringLiteral("Linked device listing cancelled");
         if (counts.value(item.name)>1) {
             require(parent.path.count('/')<=1 || parent.trash(),"Ambiguous device filename.");
             item.name+=" ("+QString::fromLatin1(QCryptographicHash::hash(item.id.toUtf8(),QCryptographicHash::Sha256).toHex().left(8))+")";
@@ -122,12 +156,12 @@ static QList<Node> children(const Node &parent) {
     }
     return result;
 }
-static Node lookup(const QString &path, Listing *page=nullptr, const QString &peer={}) {
+static Node lookup(const QString &path, Listing *page=nullptr, const QString &peer={},const std::shared_ptr<ListingRead>&read={}) {
     if (!inside(path)) return local(path);
     require(valid(path),"Invalid device path.");
     Node result{root,{}, {},0,true,false,false};
     for (const auto &name:path.mid(root.size()).split('/',Qt::SkipEmptyParts)) {
-        const auto items=children(result);
+        const auto items=children(result,read);
         const auto at=std::find_if(items.begin(),items.end(),[&](const Node &x){return x.name==name;});
         require(at!=items.end(),"Device path not found: "+path);
         if (result.path==root && !peer.isEmpty())
@@ -138,21 +172,21 @@ static Node lookup(const QString &path, Listing *page=nullptr, const QString &pe
     return result;
 }
 
-Listing list(const QString &path, const Folder &hint) {
+Listing list(const QString &path, const Folder &hint,const std::shared_ptr<ListingRead>&read) {
     Listing out;
     try {
         // Only navigation may use a hint. Centeral rechecks the account and device
         // for each list. Mutations and transfers always resolve the path afresh.
         const bool cached=path!=root && valid(path) && !hint.id.isEmpty();
         auto folder=cached ? Node{path,hint.id,path.section('/',-1),0,true,hint.writable,false}
-                           : lookup(path,&out);
+                           : lookup(path,&out,{},read);
         QList<Node> rows;
-        try { rows=children(folder); }
+        try { rows=children(folder,read); }
         catch (const QString &) {
-            if (!cached) throw;
-            folder=lookup(path,&out,hint.id.section('.',0,0));
+            if (!cached||(read&&!read->admitted())) throw;
+            folder=lookup(path,&out,hint.id.section('.',0,0),read);
             if (folder.id==hint.id) throw;
-            rows=children(folder);
+            rows=children(folder,read);
         }
         out.folder=folder.id;
         out.trash=folder.trash();
@@ -164,6 +198,7 @@ Listing list(const QString &path, const Folder &hint) {
         data.setByteOrder(QDataStream::LittleEndian);
         data<<quint32(rows.size());
         for (const auto &entry:rows) {
+            if(read&&!read->admitted())throw QStringLiteral("Linked device listing cancelled");
             const auto raw=entry.name.toUtf8();
             out.names<<entry.name;
             out.ids.insert(entry.path,entry.id);
@@ -187,6 +222,7 @@ Listing list(const QString &path, const Folder &hint) {
         }
         out.packet+=names;
     } catch (const QString &e) {out.error=e;}
+    if(read&&!read->admitted())return Listing{.error=QStringLiteral("Linked device listing cancelled")};
     return out;
 }
 

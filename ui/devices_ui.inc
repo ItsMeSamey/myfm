@@ -80,25 +80,44 @@ void deviceAccess() {
  });
 }
 
-void listDevices(QString p, quint64 id, bool record, int cursor) {
- const auto hint=deviceFolders.value(p);
- deviceWorker([p,hint]{return LinkedDevices::list(p,hint);},[=,this](LinkedDevices::Listing result){
-  if (generation!=id) return;
-  if (!result.error.isEmpty()) {navigationFailed(id,result.error);return;}
-  model.load(result.packet,[=,this](bool ok){
-   if (generation!=id) return;
-   if (!ok) {navigationFailed(id,"Invalid device listing");return;}
-   if(p==LinkedDevices::root) updatePeers(result);
-   else {
-    if (deviceFolders.size()+result.folders.size()>4096) deviceFolders.clear();
-    deviceFolders.insert(result.folders);
-   }
-   devicePage = result;
-   commitDirectory(p,record,cursor);
-   gridDelegate->setRemoteListing(p,result.ids,result.thumbnailVersions);
-   if (!model.rowCount()) status->setText(p==LinkedDevices::root ? "No linked devices" : "No files available");
-  });
+struct DeviceListingRequest{QString path;quint64 generation;bool record;int cursor;std::shared_ptr<LinkedDevices::ListingRead> read;};
+std::optional<DeviceListingRequest> pendingDeviceListing;
+std::shared_ptr<LinkedDevices::ListingRead> activeDeviceListing;
+QFutureWatcher<LinkedDevices::Listing>*deviceListingWatcher=nullptr;
+void cancelDeviceListing(){
+ pendingDeviceListing.reset();
+ if(activeDeviceListing)activeDeviceListing->cancel();
+}
+void startDeviceListing(){
+ if(shuttingDown||deviceListingWatcher||!pendingDeviceListing)return;
+ auto request=std::move(*pendingDeviceListing);pendingDeviceListing.reset();
+ if(request.generation!=generation)return;
+ const auto hint=deviceFolders.value(request.path);
+ activeDeviceListing=request.read;
+ auto*watch=new QFutureWatcher<LinkedDevices::Listing>(this);deviceListingWatcher=watch;
+ connect(watch,&QFutureWatcherBase::finished,this,[this,watch,request]{
+  if(deviceListingWatcher!=watch)return;
+  watch->deleteLater();deviceListingWatcher=nullptr;activeDeviceListing.reset();
+  const auto p=request.path;const auto id=request.generation;const auto record=request.record;const auto cursor=request.cursor;
+  if(!shuttingDown&&request.read->admitted()&&generation==id){
+   LinkedDevices::Listing result;try{result=watch->result();}catch(...){result.error="Linked-device listing failed unexpectedly.";}
+   if(!result.error.isEmpty())navigationFailed(id,result.error);
+   else model.load(result.packet,[=,this](bool ok){
+    if(generation!=id)return;
+    if(!ok){navigationFailed(id,"Invalid device listing");return;}
+    if(p==LinkedDevices::root)updatePeers(result);
+    else{if(deviceFolders.size()+result.folders.size()>4096)deviceFolders.clear();deviceFolders.insert(result.folders);}
+    devicePage=result;commitDirectory(p,record,cursor);gridDelegate->setRemoteListing(p,result.ids,result.thumbnailVersions);
+    if(!model.rowCount())status->setText(p==LinkedDevices::root?"No linked devices":"No files available");
+   });
+  }
+  startDeviceListing();
  });
+ watch->setFuture(QtConcurrent::run([request,hint]{return LinkedDevices::list(request.path,hint,request.read);}));
+}
+void listDevices(QString p,quint64 id,bool record,int cursor){
+ cancelDeviceListing();pendingDeviceListing=DeviceListingRequest{std::move(p),id,record,cursor,std::make_shared<LinkedDevices::ListingRead>()};
+ startDeviceListing();
 }
 
 void activateDevice(QModelIndex i) {

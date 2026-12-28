@@ -38,6 +38,8 @@ after('menu->setObjectName("mainMenu");',"""
  RemoteThumbnailPreference::instance().observe(remotePreview,[remotePreview](bool yes){const QSignalBlocker blocked(remotePreview);remotePreview->setChecked(yes);});
  connect(remotePreview,&QAction::toggled,this,[remotePreview](bool yes){auto&preference=RemoteThumbnailPreference::instance();preference.setEnabled(yes);const QSignalBlocker blocked(remotePreview);remotePreview->setChecked(preference.isEnabled());});
  """)
+replace(' void cancelScan(){retireReadWorker(std::exchange(scan,nullptr),this);}', ' void cancelScan(){cancelDeviceListing();retireReadWorker(std::exchange(scan,nullptr),this);}')
+after('if(shuttingDown)return;setCloseAfterOperations(false);nativeDestinationGesture=false;clearDestinationDropFeedback();shuttingDown=true;', 'cancelDeviceListing();')
 after('class Window:public QMainWindow{', '''
 #include "devices_ui.inc"
  QPointer<TrashDetails> trashReport;
