@@ -339,6 +339,7 @@ struct Arena {
     directory_slack: usize,
     changed: Vec<u64>,
     batch: Option<Id>,
+    retirement_failed: bool,
 }
 impl Arena {
     fn new(budget: Budget) -> Self {
@@ -361,7 +362,15 @@ impl Arena {
             directory_slack: 0,
             changed: Vec::new(),
             batch: None,
+            retirement_failed: false,
         }
+    }
+    fn check_retirement(&self) -> io::Result<()> {
+        if self.retirement_failed { Err(io::Error::other("Invalid usage subtree; scanner cache retired")) } else { Ok(()) }
+    }
+    fn failed_retirement(&mut self) -> io::Error {
+        self.retirement_failed = true;
+        io::Error::other("Invalid usage subtree; scanner cache retired")
     }
     fn tick(&mut self) -> u64 {
         self.rev = self.rev.wrapping_add(1).max(1);
@@ -589,6 +598,7 @@ impl Arena {
         self.allocate_slot(parent, name, meta, true)
     }
     fn allocate_slot(&mut self, parent: Id, name: &[u8], meta: Meta, add_child: bool) -> io::Result<Id> {
+        self.check_retirement()?;
         // Same-device links and ordinary files share the parent's device.
         // Only wider inodes need a single u64 side entry; a full Key is
         // reserved for the uncommon cross-device leaf. Hardlink dedup still
@@ -831,7 +841,8 @@ impl Arena {
             id = p;
         }
     }
-    fn detach(&mut self, id: Id) -> (u64, u64) {
+    fn detach(&mut self, id: Id) -> io::Result<(u64, u64)> {
+        self.check_retirement()?;
         let n = self.node(id);
         let token = self.token(id);
         let parent = n.parent;
@@ -854,13 +865,15 @@ impl Arena {
         } else {
             self.token(parent)
         };
-        self.free_subtree(id);
-        (parent_token, token)
+        self.free_subtree(id)?;
+        Ok((parent_token, token))
     }
-    fn remove_unseen(&mut self, parent: Id) -> Vec<u64> {
+    fn remove_unseen(&mut self, parent: Id) -> io::Result<Vec<u64>> {
+        self.check_retirement()?;
         let mut children = self.take_children(parent);
         let mut removed = Vec::new();
         children.retain(|&child| {
+            if self.retirement_failed { return true; }
             if self.node(child).flags & SEEN != 0 {
                 return true;
             }
@@ -870,33 +883,58 @@ impl Arena {
                 (Totals::default(), Totals::default()),
             );
             removed.push(self.token(child));
-            self.free_subtree(child);
-            false
+            self.free_subtree(child).is_err()
         });
+        self.check_retirement()?;
         self.put_children(parent, children);
-        removed
+        Ok(removed)
     }
-    fn free_subtree(&mut self, id: Id) {
-        let mut stack = Vec::new();
-        let mut next = Some(id);
-        while let Some(i) = next {
+    fn free_subtree(&mut self, root: Id) -> io::Result<()> {
+        self.check_retirement()?;
+        if !self.nodes.get(root as usize).is_some_and(|n|n.live()) { return Err(self.failed_retirement()); }
+        // Postorder using the current subtree's own child arrays and parent
+        // IDs. No auxiliary width/depth stack, no recursion. This method
+        // runs within the sole scheduler, with the subtree already detached
+        // from visible totals; intermediate listing work is never exposed.
+        let mut i = root;
+        loop {
             let n = self.node(i);
             if n.dir() {
-                let mut d = self.dirs[n.aux as usize].take().unwrap();
+                if self.dirs.get(n.aux as usize).is_none_or(Option::is_none) {
+                    return Err(self.failed_retirement());
+                }
+                if let Some(child) = self.edit_directory(i, |d| d.children.pop()) {
+                    // Child IDs are constructed only by this arena. A broken
+                    // internal edge must not let reclamation escape the owned
+                    // subtree; fail-stop the cache before touching that node.
+                    if child == i || child == root || !self.nodes.get(child as usize)
+                        .is_some_and(|n| n.live() && n.parent == i) {
+                        return Err(self.failed_retirement());
+                    }
+                    i = child;
+                    continue;
+                }
+                let d = self.dirs[n.aux as usize].take().unwrap();
                 self.directory_bytes = self.directory_bytes.saturating_sub(d.heap_bytes());
                 self.directory_slack = self.directory_slack.saturating_sub(d.slack_bytes());
-                stack.append(&mut d.children);
                 self.free_dirs.push(n.aux);
             } else if n.flags & FULL_KEY != 0 {
+                if self.keys.get(n.aux as usize).is_none() { return Err(self.failed_retirement()); }
                 self.free_keys.push(n.aux);
             } else if n.flags & WIDE_INODE != 0 {
+                if self.wide_inodes.get(n.aux as usize).is_none() { return Err(self.failed_retirement()); }
                 self.free_wide_inodes.push(n.aux);
+            }
+            if n.name_len > 255 || (n.name as usize).checked_add(n.name_len as usize).is_none_or(|end|end>self.names.len()) {
+                return Err(self.failed_retirement());
             }
             self.free_names[n.name_len as usize].push(n.name);
             self.nodes[i as usize].flags = DEAD;
             self.free.push(i);
-            next = stack.pop();
+            if i == root { break; } // never follow the detached root's parent
+            i = n.parent;
         }
+        Ok(())
     }
     // Replace an entry at the same raw name, preserving the sorted prior
     // segment while allocating a fresh stable token. In-flight old results
@@ -909,6 +947,7 @@ impl Arena {
         name: &[u8],
         meta: Meta,
     ) -> io::Result<(Id, u64)> {
+        self.check_retirement()?;
         // Replacement owns an existing listing slot; do not ask for the
         // capacity of a new child. Validate before allocating the new token.
         let d = self.directory(parent);
@@ -934,7 +973,7 @@ impl Arena {
                 }
             }
         });
-        self.free_subtree(old);
+        self.free_subtree(old)?;
         self.change(
             new,
             (Totals::default(), Totals::default()),
@@ -1366,7 +1405,8 @@ impl Engine {
             self.queue(id);
         }
     }
-    fn reclaim(&mut self, protect: Id) {
+    fn reclaim(&mut self, protect: Id) -> io::Result<()> {
+        self.arena.check_retirement()?;
         // Drop cold subtree roots only if no running/paused view overlaps.
         // Reuse free arena slots and name spans. Their cached parent becomes
         // incomplete, so a future request will relist only that directory.
@@ -1402,35 +1442,46 @@ impl Engine {
                 // Preserve the mount/parent's immediate row and directory
                 // identity. A future cross-mount request can repopulate it.
                 let children = self.arena.take_children(id);
-                let token = self.arena.token(id);
-                let old_batch = self.arena.batch.replace(id);
+                // No running/paused subscription overlaps this cold root.
+                // Its immediate descendants cannot belong to any live
+                // projection; a stopped/resumed or newly subscribed view
+                // receives a full begin/reset. Do not allocate one removal
+                // and one changed token per dead child under pressure.
                 for child in children {
-                    self.arena.change(
-                        child,
-                        self.arena.totals(child),
-                        (Totals::default(), Totals::default()),
-                    );
-                    self.removals.push((token, self.arena.token(child)));
-                    self.arena.free_subtree(child);
+                    if child == id || !self.arena.nodes.get(child as usize)
+                        .is_some_and(|n|n.live() && n.parent==id) {
+                        return Err(self.arena.failed_retirement());
+                    }
+                    self.arena.free_subtree(child)?;
                 }
-                self.arena.batch = old_batch;
-                self.arena.change(id, before, self.arena.totals(id));
+                let mut own=self.arena.node(id).own();
+                self.arena.edit_directory(id,|d|{
+                    own.replace(Totals::default(),d.listing_totals());
+                    d.set_pair(own,own);
+                });
+                // The retained mount row and its visible ancestors receive
+                // the exact aggregate delta once (including cross-mount
+                // totals), and reset_listing marks the scan incomplete.
+                self.arena.change(id,before,self.arena.totals(id));
                 self.arena.reset_listing(id);
             } else {
-                let (p, t) = self.arena.detach(id);
-                self.removals.push((p, t));
+                // Parent also has no overlapping view; no consumer needs
+                // this cold removal event. Its next view resets fully.
+                self.arena.detach(id)?;
                 self.arena.reset_listing(parent);
             }
             if self.arena.free.len() >= RECLAIM_BATCH {
                 break;
             }
         }
+        Ok(())
     }
     fn allocate(&mut self, parent: Id, name: &[u8], meta: Meta) -> io::Result<Id> {
+        self.arena.check_retirement()?;
         match self.arena.allocate(parent, name, meta) {
             Ok(id) => Ok(id),
             Err(first) => {
-                self.reclaim(parent);
+                self.reclaim(parent)?;
                 self.arena.allocate(parent, name, meta).map_err(|_| first)
             }
         }
@@ -1447,7 +1498,8 @@ impl Engine {
             Err(first) => {
                 // Same pressure path as insertion. Reclamation may evict
                 // cold descendants, never assume a stale slot or token.
-                self.reclaim(parent);
+                self.arena.check_retirement()?;
+                self.reclaim(parent)?;
                 if self.arena.live(parent_token) != Some(parent)
                     || self.arena.directory(parent).generation != generation
                     || self.arena.directory(parent).work.is_none()
@@ -1457,6 +1509,32 @@ impl Engine {
                 let Some((current,slot)) = self.arena.find_listed(parent,name) else { return Err(first); };
                 if current != old { return Err(first); }
                 self.arena.replace_child(parent,current,slot,name,meta).map_err(|_| first)
+            }
+        }
+    }
+    fn replace_cached(&mut self, parent: Id, old: Id, name: &[u8], meta: Meta) -> io::Result<(Id,u64)> {
+        self.arena.check_retirement()?;
+        if self.arena.find(parent,name) != Some(old) {
+            return Err(io::Error::other("usage replacement cache changed"));
+        }
+        let parent_token=self.arena.token(parent);
+        let old_token=self.arena.token(old);
+        let reading=self.arena.directory(parent).state==Listing::Reading;
+        let generation=self.arena.directory(parent).generation;
+        match self.arena.replace_child(parent,old,None,name,meta) {
+            Ok(value)=>Ok(value),
+            Err(first)=>{
+                self.arena.check_retirement()?;
+                // The resolving parent need not yet have a subscribed view.
+                // Protect the exact old child and all its ancestors, not
+                // merely the parent, across unrelated cold-cache eviction.
+                self.reclaim(old)?;
+                if self.arena.live(parent_token)!=Some(parent) || self.arena.live(old_token)!=Some(old)
+                    || (reading && self.arena.directory(parent).generation!=generation)
+                    || self.arena.find(parent,name)!=Some(old) {
+                    return Err(first);
+                }
+                self.arena.replace_child(parent,old,None,name,meta).map_err(|_|first)
             }
         }
     }
@@ -1487,12 +1565,12 @@ impl Engine {
                     self.observe_membership(old, meta);
                     old
                 } else if parent == NONE {
-                    let _ = self.arena.detach(old);
+                    self.arena.detach(old)?;
                     let id = self.allocate(NONE, n, meta)?;
                     self.arena.root = Some(id);
                     id
                 } else {
-                    let (id, token) = self.arena.replace_child(parent, old, None, n, meta)?;
+                    let (id, token) = self.replace_cached(parent, old, n, meta)?;
                     self.removals.push((self.arena.token(parent), token));
                     id
                 }
@@ -1721,6 +1799,7 @@ impl Engine {
                     }
                 }
                 Err(e) => {
+                    if self.arena.retirement_failed { return; }
                     failed = Some(e.to_string());
                     errors = errors.saturating_add(1);
                     break;
@@ -1741,7 +1820,8 @@ impl Engine {
             if errors == 0 {
                 let before = self.arena.totals(id);
                 self.arena.batch = Some(id);
-                for t in self.arena.remove_unseen(id) {
+                let Ok(removed) = self.arena.remove_unseen(id) else { return; };
+                for t in removed {
                     self.removals.push((token, t));
                 }
                 self.arena.batch = None;
@@ -2034,7 +2114,7 @@ impl Engine {
         }
         match (old, metadata) {
             (Some(id), Err(e)) if e.kind() == io::ErrorKind::NotFound => {
-                let (p, t) = self.arena.detach(id);
+                let Ok((p,t)) = self.arena.detach(id) else { return; };
                 self.removals.push((p, t));
                 if let Some(p) = parent {
                     self.queue(p);
@@ -2043,12 +2123,19 @@ impl Engine {
             (Some(id), Ok(m)) => {
                 if !self.arena.matches(id, m) {
                     if let (Some(p), Some(n)) = (parent, name) {
-                        if let Ok((child, t)) = self.arena.replace_child(p, id, None, n, m) {
-                            self.removals.push((self.arena.token(p), t));
-                            if self.arena.node(child).dir() {
-                                self.queue(child);
+                        match self.replace_cached(p,id,n,m) {
+                            Ok((child,t))=>{
+                                self.removals.push((self.arena.token(p),t));
+                                if self.arena.node(child).dir(){self.queue(child);}
+                                self.queue(p);
                             }
-                            self.queue(p);
+                            Err(_)=>{
+                                // Never leave the old observation marked as
+                                // complete when the replacement cannot fit.
+                                if self.arena.retirement_failed{return;}
+                                self.arena.reset_listing(p);
+                                self.queue(p);
+                            }
                         }
                     }
                 } else {
@@ -2133,6 +2220,7 @@ impl Engine {
                         self.invalidate(&path, false);
                     }
                 }
+                self.arena.check_retirement()?;
                 let s = self.subs.get_mut(&view).unwrap();
                 if s.reset {
                     out.begin(view, epoch, s.request, &s.path, None)?;
@@ -2269,6 +2357,7 @@ impl Engine {
         )
     }
     fn publish(&mut self, out: &mut impl EventSink) -> io::Result<()> {
+        self.arena.check_retirement()?;
         let roots: HashSet<_> = self
             .subs
             .values()
@@ -2639,9 +2728,18 @@ fn run_engine(
     out: &mut impl EventSink,
     stop: Option<&AtomicBool>,
 ) -> io::Result<()> {
-    let mut engine = Engine::with_budget(Budget::adaptive(), workers);
+    run_engine_from(Engine::with_budget(Budget::adaptive(), workers), rx, jobs, out, stop)
+}
+fn run_engine_from(
+    mut engine: Engine,
+    rx: mpsc::Receiver<Message>,
+    jobs: mpsc::SyncSender<Job>,
+    out: &mut impl EventSink,
+    stop: Option<&AtomicBool>,
+) -> io::Result<()> {
     let mut last = Instant::now();
     loop {
+        engine.arena.check_retirement()?;
         if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
             return Ok(());
         }
@@ -2681,6 +2779,7 @@ fn run_engine(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
+        engine.arena.check_retirement()?;
         if engine.dirty
             && (last.elapsed() >= Duration::from_millis(80)
                 || engine.inflight == 0 && engine.frontier.is_empty() && engine.resolves.is_empty())
@@ -3913,6 +4012,181 @@ mod tests {
         assert_eq!(a.free_keys.len(), 1);
     }
     #[test]
+    fn retirement_postorder_reuses_own_child_arrays_and_keeps_parent_tokens() {
+        let mut a=Arena::new(Budget::fixed(MAX_CACHE));
+        let root=a.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();a.root=Some(root);
+        let keep=a.allocate(root,b"keep",fake_meta(1,2,false,false,7)).unwrap();a.add_child(root,keep,false);
+        let branch=a.allocate(root,b"branch",fake_meta(1,3,true,false,1)).unwrap();a.add_child(root,branch,false);
+        let root_token=a.token(root);let keep_token=a.token(keep);let branch_token=a.token(branch);
+        let mut removed=vec![branch_token];let mut parent=branch;
+        for n in 0..255u64 {
+            let folder=a.allocate(parent,b"deep",fake_meta(1,100+n,true,false,1)).unwrap();a.add_child(parent,folder,false);removed.push(a.token(folder));parent=folder;
+        }
+        for n in 0..8192u64 {
+            let dev=if n%3==0 {2} else {1};let ino=if n%3==1 {1u64<<40|n} else {20_000+n};
+            let leaf=a.allocate(parent,format!("file-{n:05}").as_bytes(),fake_meta(dev,ino,false,false,3)).unwrap();a.add_child(parent,leaf,false);removed.push(a.token(leaf));
+        }
+        a.prepare(parent); // also retire listing extras/cursor accounting if present
+        let (outer,retired)=a.detach(branch).unwrap();
+        assert_eq!((outer,retired),(root_token,branch_token));
+        assert_eq!(a.live(root_token),Some(root));assert_eq!(a.live(keep_token),Some(keep));
+        assert!(removed.iter().all(|&t|a.live(t).is_none()));
+        assert_eq!(a.free.len(),removed.len());assert_eq!(a.directory(root).children,vec![keep]);
+        assert_eq!(a.totals(root).0.allocated,8);assert_eq!(a.totals(root).1.allocated,8);
+        assert_eq!(a.free_dirs.len(),256);
+        assert_eq!(a.free_keys.len(),(0..8192).filter(|n|n%3==0).count());
+        assert_eq!(a.free_wide_inodes.len(),(0..8192).filter(|n|n%3==1).count());
+        assert_eq!(a.directory_bytes,a.dirs.iter().flatten().map(Directory::heap_bytes).sum::<usize>());
+        assert_eq!(a.directory_slack,a.dirs.iter().flatten().map(Directory::slack_bytes).sum::<usize>());
+        let before=a.nodes.len();let reused=a.allocate(root,b"again",fake_meta(1,999_999,false,false,9)).unwrap();a.add_child(root,reused,false);
+        assert_eq!(a.nodes.len(),before);assert!(removed.iter().all(|&t|a.live(t).is_none()));
+        assert_eq!(a.totals(root).0.allocated,17);
+    }
+    #[test]
+    fn retirement_postorder_rejects_foreign_and_back_edges_before_touching_other_nodes() {
+        for back_edge in [false,true] {
+            let mut a=Arena::new(Budget::fixed(MAX_CACHE));
+            let root=a.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();a.root=Some(root);
+            let sibling=a.allocate(root,b"keep",fake_meta(1,2,false,false,7)).unwrap();a.add_child(root,sibling,false);
+            let branch=a.allocate(root,b"branch",fake_meta(1,3,true,false,1)).unwrap();a.add_child(root,branch,false);
+            let root_token=a.token(root);let sibling_token=a.token(sibling);let branch_token=a.token(branch);
+            // Deliberately corrupt the arena edge (not reachable by normal
+            // filesystem metadata); guard must refuse before touching it.
+            let bad=if back_edge {branch} else {sibling};
+            a.edit_directory(branch,|d|d.children.push(bad));
+            assert!(a.free_subtree(branch).is_err());
+            assert!(a.check_retirement().is_err());
+            assert_eq!(a.live(root_token),Some(root));assert_eq!(a.live(sibling_token),Some(sibling));assert_eq!(a.live(branch_token),Some(branch));
+            assert!(a.free.is_empty());
+        }
+    }
+    #[test]
+    fn retirement_error_stops_desktop_and_native_scheduler_before_publication() {
+        fn poisoned() -> Engine {
+            let mut e=Engine::new(MAX_CACHE,1);
+            let root=e.arena.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();e.arena.root=Some(root);
+            let keep=e.arena.allocate(root,b"keep",fake_meta(1,2,false,false,7)).unwrap();e.arena.add_child(root,keep,false);
+            let branch=e.arena.allocate(root,b"branch",fake_meta(1,3,true,false,1)).unwrap();e.arena.add_child(root,branch,false);
+            let keep_token=e.arena.token(keep);
+            e.arena.edit_directory(branch,|d|d.children.push(keep));
+            assert!(e.arena.free_subtree(branch).is_err());
+            assert_eq!(e.arena.live(keep_token),Some(keep));
+            assert!(e.arena.allocate(root,b"must-not-reuse",fake_meta(1,4,false,false,1)).is_err());
+            e.dirty=true;e
+        }
+        // Real production scheduler entry and both real sink types. No
+        // error/complete row can be accidentally published from poisoned data.
+        let (_tx,rx)=mpsc::sync_channel(1);let (jobs,_job_rx)=mpsc::sync_channel(1);
+        let mut desktop=Vec::<u8>::new();
+        assert!(run_engine_from(poisoned(),rx,jobs,&mut desktop,None).is_err());
+        assert!(desktop.is_empty());
+        let (_tx,rx)=mpsc::sync_channel(1);let (jobs,_job_rx)=mpsc::sync_channel(1);
+        let (events,event_rx)=mpsc::sync_channel(1);
+        let mut native=NativeSink{events,wake:Arc::new(create_wake().unwrap()),rows:None};
+        assert!(run_engine_from(poisoned(),rx,jobs,&mut native,None).is_err());
+        drop(native);
+        assert!(matches!(event_rx.try_recv(),Err(mpsc::TryRecvError::Disconnected)));
+    }
+    #[test]
+    fn pressure_cached_ensure_reclaims_cold_sibling_and_replaces_exact_directory() {
+        let mut e=Engine::new(MAX_CACHE,1);
+        let root=e.arena.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();e.arena.root=Some(root);
+        let parent=e.arena.allocate(root,b"parent",fake_meta(1,2,true,false,1)).unwrap();e.arena.add_child(root,parent,false);
+        let old=e.arena.allocate(parent,b"target",fake_meta(1,3,true,false,3)).unwrap();e.arena.add_child(parent,old,false);
+        let cold=e.arena.allocate(root,b"cold",fake_meta(1,4,true,false,1)).unwrap();e.arena.add_child(root,cold,false);
+        let old_token=e.arena.token(old);let parent_token=e.arena.token(parent);let cold_token=e.arena.token(cold);
+        let mut n=0;
+        while e.arena.nodes.len()<e.arena.nodes.capacity(){
+            let id=e.arena.allocate(cold,format!("c{n:05}").as_bytes(),fake_meta(1,100+n,false,false,7)).unwrap();e.arena.add_child(cold,id,false);n+=1;
+        }
+        e.arena.set_state(old,Listing::Done,0);e.arena.sort_children(parent);e.arena.set_state(parent,Listing::Done,0);e.arena.sort_children(root);e.arena.set_state(root,Listing::Done,0);
+        e.arena.budget=Budget::fixed(e.arena.estimate());
+        let replacement=fake_meta(1,10_000,true,false,19);
+        assert!(e.arena.replace_child(parent,old,None,b"target",replacement).is_err());
+        // No resolved active subscription owns parent yet. Parent-only
+        // protection could evict the old root while allocating its replacement.
+        let current=e.ensure(vec![(OsString::new(),fake_meta(1,1,true,false,1)),("parent".into(),fake_meta(1,2,true,false,1)),("target".into(),replacement)]).unwrap();
+        assert_eq!(e.arena.live(parent_token),Some(parent));assert!(e.arena.live(old_token).is_none());
+        assert!(e.arena.live(cold_token).is_none());
+        assert_eq!(e.arena.find(parent,b"target"),Some(current));assert!(e.arena.matches(current,replacement));
+        assert_eq!(e.arena.directory(parent).children.len(),1);assert_eq!(e.arena.totals(parent).0.allocated,20);
+    }
+    #[test]
+    fn pressure_owned_invalidation_marks_old_observation_incomplete_if_no_replacement_room() {
+        // Real local file replacement, generated fixture only; force the
+        // arena's node vector full with active cached entries so nothing can
+        // be reclaimed. A failed allocation must not silently retain Done.
+        let f=Fixture::new();let path=f.0.join("target.txt");fs::write(&path,b"old").unwrap();
+        let mut e=Engine::new(MAX_CACHE,1);
+        let (_,parts)=resolve(f.0.clone(),None).unwrap();let parent=e.ensure(parts).unwrap();
+        let old=e.arena.allocate(parent,b"target.txt",Meta::from(fs::metadata(&path).unwrap())).unwrap();e.arena.add_child(parent,old,false);
+        let old_token=e.arena.token(old);let mut n=0;
+        while e.arena.nodes.len()<e.arena.nodes.capacity(){
+            let id=e.arena.allocate(parent,format!("f{n:05}").as_bytes(),fake_meta(e.arena.key(parent).dev,100+n,false,false,1)).unwrap();e.arena.add_child(parent,id,false);n+=1;
+        }
+        e.arena.sort_children(parent);e.arena.set_state(parent,Listing::Done,0);
+        e.subs.insert(1,Subscription{epoch:1,request:1,resolving:false,path:f.0.clone(),root:Some(e.arena.token(parent)),expected:None,cross:true,summary_only:false,force_pending:false,mode:Mode::Active,revision:0,status:"complete",reset:false});
+        let fresh=f.0.join("fresh");fs::write(&fresh,b"new exact bytes").unwrap();fs::rename(&fresh,&path).unwrap();
+        assert!(!e.arena.matches(old,Meta::from(fs::metadata(&path).unwrap())));
+        e.arena.budget=Budget::fixed(e.arena.estimate());
+        e.invalidate(&path,false);
+        assert_eq!(e.arena.live(old_token),Some(old));
+        assert_eq!(e.arena.directory(parent).state,Listing::Unknown);
+        assert_eq!(e.arena.totals(parent).0.pending,1);
+        assert!(e.arena.directory(parent).queued);
+        assert!(e.frontier.contains(&e.arena.token(parent)));
+        assert_eq!(fs::read(&path).unwrap(),b"new exact bytes");
+    }
+    #[test]
+    fn pressure_cold_retirement_notifies_only_visible_mount_and_resets_stopped_views() {
+        for protected_mode in [Mode::Paused,Mode::Active] {
+        let mut e=Engine::new(MAX_CACHE,1);
+        let root=e.arena.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();e.arena.root=Some(root);
+        let cold=e.arena.allocate(root,b"cold",fake_meta(2,2,true,false,1)).unwrap();e.arena.add_child(root,cold,false);
+        let protected=e.arena.allocate(root,b"protected",fake_meta(3,3,true,false,1)).unwrap();e.arena.add_child(root,protected,false);
+        let nested=e.arena.allocate(protected,b"nested",fake_meta(3,4,true,false,1)).unwrap();e.arena.add_child(protected,nested,false);
+        let kept=e.arena.allocate(nested,b"kept.txt",fake_meta(3,5,false,false,5)).unwrap();e.arena.add_child(nested,kept,false);
+        let protected_token=e.arena.token(protected);let nested_token=e.arena.token(nested);let kept_token=e.arena.token(kept);let cold_token=e.arena.token(cold);
+        let mut dead=Vec::new();for n in 0..96u64{
+            let leaf=e.arena.allocate(cold,format!("file{n:03}").as_bytes(),fake_meta(2,100+n,false,false,3)).unwrap();e.arena.add_child(cold,leaf,false);dead.push(e.arena.token(leaf));
+        }
+        for id in [cold,nested,protected,root]{e.arena.sort_children(id);e.arena.set_state(id,Listing::Done,0);}
+        for (view,id,mode,cross) in [(1,root,Mode::Active,false),(2,cold,Mode::Stopped,true),(3,nested,protected_mode,true)]{
+            e.subs.insert(view,Subscription{epoch:1,request:1,resolving:false,path:format!("/synthetic/{view}").into(),root:Some(e.arena.token(id)),expected:None,cross,summary_only:false,force_pending:false,mode,revision:0,status:"complete",reset:false});
+        }
+        let before=e.arena.totals(root);let _=e.arena.take_changes(&HashSet::new());
+        assert!(e.arena.changed.is_empty());assert!(e.removals.is_empty());
+        e.reclaim(root).unwrap();
+        assert!(dead.iter().all(|&t|e.arena.live(t).is_none()));
+        assert_eq!(e.arena.live(cold_token),Some(cold));assert_eq!(e.arena.live(protected_token),Some(protected));assert_eq!(e.arena.live(nested_token),Some(nested));assert_eq!(e.arena.live(kept_token),Some(kept));
+        assert_eq!(e.arena.totals(root).0.allocated,before.0.allocated);
+        assert_eq!(e.arena.totals(root).1.allocated,before.1.allocated-96*3);
+        assert_eq!(e.arena.totals(cold).1.allocated,1);assert_eq!(e.arena.totals(cold).1.pending,1);
+        assert!(e.removals.is_empty());assert!(e.arena.changed.iter().all(|&t|e.arena.live(t).is_some()));
+        assert!(e.arena.changed.contains(&cold_token));assert!(e.arena.changed.len()<=2);
+        let mut out=Vec::<u8>::new();e.publish(&mut out).unwrap();
+        let read=|bytes:&[u8]|->Vec<Value>{bytes.split(|&x|x==b'\n').filter(|l|!l.is_empty()).map(|l|serde_json::from_slice(l).unwrap()).collect()};
+        let events=read(&out);assert!(events.iter().any(|v|v["id"]==1 && v["type"]=="rows"));
+        assert!(!events.iter().any(|v|v["type"]=="remove"));
+        // Stopped and paused views resume with an explicit new begin/reset;
+        // the cold view is now empty/pending, while the protected nested
+        // view receives its exact surviving row identity.
+        out.clear();e.command(json!({"op":"resume","id":2,"request":1}),&mut out).unwrap();e.command(json!({"op":"resume","id":3,"request":1}),&mut out).unwrap();e.publish(&mut out).unwrap();
+        let events=read(&out);for id in [2,3]{assert!(events.iter().any(|v|v["id"]==id && v["type"]=="begin"));}
+        assert!(!events.iter().any(|v|v["id"]==2 && v["type"]=="rows" && v["rows"].as_array().is_some_and(|r|!r.is_empty())));
+        assert!(events.iter().any(|v|v["id"]==3 && v["type"]=="rows" && v["rows"].as_array().is_some_and(|rows|rows.iter().any(|r|r[0]==kept_token))));
+        assert_eq!(e.arena.live(kept_token),Some(kept));
+        // Actual new subscription path resolves to the same retained mount,
+        // but obtains a full reset rather than inheriting retired old rows.
+        out.clear();e.command(json!({"op":"subscribe","version":1,"id":4,"request":1,"path":"/cold","cross_mounts":true}),&mut out).unwrap();
+        let Some(Job::Resolve{epoch,id,..})=e.resolves.pop_front() else {panic!("missing new resolve")};assert_eq!(id,4);
+        e.resolved(id,epoch,Ok(("/cold".into(),vec![(OsString::new(),fake_meta(1,1,true,false,1)),("cold".into(),fake_meta(2,2,true,false,1))])),&mut out).unwrap();e.publish(&mut out).unwrap();
+        assert_eq!(e.subs[&4].root,Some(cold_token));
+        let events=read(&out);assert!(events.iter().any(|v|v["id"]==4 && v["type"]=="begin"));
+        assert!(!events.iter().any(|v|v["id"]==4 && v["type"]=="rows" && v["rows"].as_array().is_some_and(|r|!r.is_empty())));
+        }
+    }
+    #[test]
     fn pressure_candidate_batch_is_bounded_and_keeps_exact_oldest_order() {
         let mut candidates = ReclaimCandidates::new();
         let mut reference = Vec::new();
@@ -3939,7 +4213,7 @@ mod tests {
         }
         let protect = e.arena.live(tokens[0]).unwrap();
         e.arena.set_state(root,Listing::Done,0);
-        e.reclaim(protect);
+        e.reclaim(protect).unwrap();
         assert!(e.arena.live(tokens[0]).is_some());
         for (i, token) in tokens.iter().enumerate().skip(1) {
             assert_eq!(e.arena.live(*token).is_none(), i <= RECLAIM_BATCH);
@@ -3972,7 +4246,7 @@ mod tests {
         }
         e.arena.set_state(root,Listing::Done,0);
         e.subs.insert(1,Subscription{epoch:1,request:1,resolving:false,path:"/synthetic".into(),root:Some(e.arena.token(root)),expected:None,cross:false,summary_only:true,force_pending:false,mode:Mode::Active,revision:0,status:"scanning",reset:false});
-        e.reclaim(root);
+        e.reclaim(root).unwrap();
         assert!(mounts.iter().all(|&token|e.arena.live(token).is_some()));
         assert!(leaves.iter().all(|&token|e.arena.live(token).is_none()));
         assert_eq!(e.arena.directory(root).children.len(),mounts.len());

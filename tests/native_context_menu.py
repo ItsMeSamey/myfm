@@ -141,7 +141,8 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
    finally:d.ipc('key',code=42,pressed=False);d.ipc('key',code=29,pressed=False)
    audit=root/'usage/local-audit.jsonl';wait(lambda:audit.exists() and any('usage-session' in line for line in audit.read_text().splitlines()),'actual analysis session',5)
    time.sleep(.6);repeat_blank('usage',d.geometry(c,'target'));assert not any(route.iterdir());d.stop(c)
-  if 'usage-refresh' in a.cases:
+  if 'usage-refresh' in a.cases or 'usage-refresh-scroll' in a.cases:
+   test_scroll='usage-refresh-scroll' in a.cases
    route=root/'owned-usage-refresh';route.mkdir();old=route/'target.txt';old.write_bytes(b'old');keep=route/'keep.txt';keep.write_bytes(b'keep bytes')
    child=route/'child';child.mkdir();(child/'nested.txt').write_bytes(b'nested owned')
    c=client('usage-refresh',route);d.ipc('focus',id=c[1]);wait(lambda:re.search(r'wl_keyboard[#@]\d+\.enter\([^,]+, wl_surface[#@]\d+,',log('usage-refresh')),'actual initial analysis keyboard focus',3)
@@ -166,6 +167,8 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
    initial=wait(lambda:complete(first['request']),'actual initial size-view worker completion',6)
    assert initial['target.txt'][4]==3 and initial['keep.txt'][4]==len(b'keep bytes'),initial
    before=old.stat().st_ino;replacement=root/'new-target';replacement.write_bytes(b'new exact replacement bytes');os.replace(replacement,old);assert old.stat().st_ino!=before
+   if test_scroll:
+    for n in range(96):(route/f'owned-scroll-{n:03}.txt').touch()
    # Actual keyboard F5 goes through the focused MyFM action, not a fake command.
    d.ipc('focus',id=c[1]);time.sleep(.25);key(63)
    refresh=wait(lambda:next((e for e in records('usage-commands.jsonl') if e.get('op')=='subscribe' and e.get('path')==str(route) and e.get('force') and e['request']!=first['request']),None),'actual physical F5 force refresh',5)
@@ -175,7 +178,51 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
    assert len([e for e in records('usage-commands.jsonl') if e.get('op')=='subscribe' and e.get('force')])==1
    assert old.read_bytes()==b'new exact replacement bytes' and keep.read_bytes()==b'keep bytes' and (child/'nested.txt').read_bytes()==b'nested owned'
    assert len([a for a in records('local-audit.jsonl') if a==['usage-session']])==1
-   print('NATIVE_USAGE_REFRESH_PASS actual F5, exact replaced token and untouched tokens, one retained worker',flush=True);d.stop(c)
+   print('NATIVE_USAGE_REFRESH_PASS actual F5, exact replaced token and untouched tokens, one retained worker',flush=True)
+   if test_scroll:
+    # Physical vertical scrollbar drag in the actual analysis table. Locate
+    # the six-pixel track and thumb from compositor-captured owned pixels;
+    # no Qt test hook sets slider state or synthesizes a mouse event.
+    import shutil,struct
+    class RGBImage:
+     def __init__(self,path):
+      with path.open('rb') as f:header=f.read(24)
+      assert header[:8]==b'\x89PNG\r\n\x1a\n' and header[12:16]==b'IHDR' and len(header)==24
+      self.width,self.height=struct.unpack('>II',header[16:24]);assert 0<self.width<=4096 and 0<self.height<=4096
+      self.data=subprocess.check_output(['ffmpeg','-v','error','-threads','1','-i',str(path),'-f','rawvideo','-pix_fmt','rgb24','-'],timeout=8)
+      assert len(self.data)==self.width*self.height*3
+     def getpixel(self,point):
+      x,y=point;offset=(y*self.width+x)*3;return tuple(self.data[offset:offset+3])
+     def cropbytes(self,x0,y0,x1,y1):
+      return b''.join(self.data[(y*self.width+x0)*3:(y*self.width+x1)*3] for y in range(y0,y1))
+    assert len(updated)==99,updated.keys()
+    x,y,width,height=d.windows()[c[1]]['rect']
+    def shot(name):
+     capture=d.ipc('screenshot')['capture_id'];path=wait(lambda:d.ipc('screenshot_result',capture_id=capture).get('path'),'private usage scrollbar screenshot',4)
+     out=base/name;shutil.copyfile(path,out);return RGBImage(out)
+    def runs(img,column,lo,hi):
+     out=[];start=lo;color=img.getpixel((column,lo))
+     for yy in range(lo+1,hi):
+      pixel=img.getpixel((column,yy))
+      if pixel!=color:out.append((start,yy,color));start=yy;color=pixel
+     out.append((start,hi,color));return out
+    move((x+width//2,y+34));time.sleep(.3);img=shot('scroll-before.png');lo=y+140;hi=y+height-12
+    candidates=[]
+    for xx in range(x+width-9,x+width-1):
+     rr=runs(img,xx,lo,hi)
+     for first,second in zip(rr,rr[1:]):
+      if first[0]<=lo+20 and second[1]>=hi-20 and first[1]-first[0]>=25 and second[1]-second[0]>=60 and sum(abs(a-b) for a,b in zip(first[2],second[2]))>=18:
+       candidates.append((first[1]-first[0]+second[1]-second[0],xx,first,second))
+    assert candidates,[(xx,[(a,b,c) for a,b,c in runs(img,xx,lo,hi) if b-a>5]) for xx in range(x+width-9,x+width-1)]
+    _,xx,thumb,track=max(candidates);sy=(thumb[0]+thumb[1])//2;dy=min(track[1]-25,sy+(hi-lo)//2)
+    move((xx,sy));button(272,True);time.sleep(.06)
+    for step in range(1,13):d.ipc('pointer',x=xx,y=round(sy+(dy-sy)*step/12));time.sleep(.025)
+    button(272,False);move((x+width//2,y+34));time.sleep(.3);after=shot('scroll-after.png')
+    moved=[r for r in runs(after,xx,lo,hi) if r[2]==thumb[2] and r[1]-r[0]>=20]
+    assert moved and max(r[0] for r in moved)>=thumb[0]+80,(thumb,track,moved,runs(after,xx,lo,hi))
+    assert img.cropbytes(x+200,y+140,x+min(width-20,540),y+height-20)!=after.cropbytes(x+200,y+140,x+min(width-20,540),y+height-20),'content did not scroll'
+    print(f'NATIVE_USAGE_SCROLL_PASS physical thumb {thumb[0]}->{max(r[0] for r in moved)} and actual changed table pixels',flush=True)
+   d.stop(c)
   if 'cross' in a.cases:
    paths=[];clients=[]
    for tag in ('cross-a','cross-b'):
@@ -190,4 +237,4 @@ if __name__=='__main__':
  p=argparse.ArgumentParser()
  for name in ('root','gui','core','wm','weston'):p.add_argument('--'+name,type=pathlib.Path,required=True)
  for name in ('pid','mnt','net'):p.add_argument('--parent-'+name,required=True)
- p.add_argument('--cases',nargs='+',choices=('local','empty','trash','mtp','usage','usage-refresh','cross','reentry'),default=['local','empty','trash','mtp','usage','cross','reentry']);run(p.parse_args())
+ p.add_argument('--cases',nargs='+',choices=('local','empty','trash','mtp','usage','usage-refresh','usage-refresh-scroll','cross','reentry'),default=['local','empty','trash','mtp','usage','cross','reentry']);run(p.parse_args())
