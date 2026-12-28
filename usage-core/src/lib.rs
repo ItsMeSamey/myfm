@@ -38,11 +38,15 @@ mod portable;
 #[cfg(not(target_os = "linux"))]
 use portable::{DirectoryCursor, Wake, create_wake, drain_wake, open_directory, signal_wake};
 
+mod memory;
+use memory::Budget;
+
 mod leaf;
 pub use leaf::{LeafRoot, RootInspection, inspect_leaf_root, inspect_root};
 
 type Id = u32;
 const NONE: Id = u32::MAX;
+#[cfg(test)]
 const MAX_CACHE: usize = 64 * 1024 * 1024;
 const MAX_SUBS: usize = 64;
 const MAX_DEPTH: usize = 256;
@@ -52,7 +56,8 @@ const ROW_BATCH: usize = 256;
 const MAX_CURSORS: usize = 32;
 const DIR: u16 = 1;
 const LINK: u16 = 2;
-const DEVICE: u16 = 4;
+const FULL_KEY: u16 = 4;
+const WIDE_INODE: u16 = 256;
 const DEAD: u16 = 8;
 const SEEN: u16 = 16;
 const CYCLE: u16 = 32;
@@ -125,7 +130,25 @@ impl Meta {
         }
     }
 }
+// Exact u64 storage at four-byte alignment, with ordinary safe loads.
+// The arena's 32-bit indices and flags no longer leave four unused bytes
+// at the end of every file node. No packed or unaligned references.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+struct SizeParts {
+    lo: u32,
+    hi: u32,
+}
+impl SizeParts {
+    const fn new(value: u64) -> Self {
+        Self { lo: value as u32, hi: (value >> 32) as u32 }
+    }
+    const fn get(self) -> u64 {
+        (self.hi as u64) << 32 | self.lo as u64
+    }
+}
 #[derive(Clone, Copy, Debug)]
+#[repr(C)]
 struct Node {
     parent: Id,
     name: u32,
@@ -133,9 +156,12 @@ struct Node {
     flags: u16,
     aux: Id,
     serial: u32,
-    allocated: u64,
-    apparent: u64,
+    allocated: SizeParts,
+    apparent: SizeParts,
 }
+// The representation is deliberately exact on Linux and Android, no
+// architecture-specific packing or truncation of filesystem sizes.
+const _: () = assert!(std::mem::size_of::<Node>() == 36);
 impl Node {
     fn dir(self) -> bool {
         self.flags & DIR != 0
@@ -148,8 +174,8 @@ impl Node {
     }
     fn own(self) -> Totals {
         Totals {
-            allocated: if self.link() { 0 } else { self.allocated },
-            apparent: if self.link() { 0 } else { self.apparent },
+            allocated: if self.link() { 0 } else { self.allocated.get() },
+            apparent: if self.link() { 0 } else { self.apparent.get() },
             items: 1,
             links: u32::from(self.link()),
             ..Totals::default()
@@ -166,6 +192,33 @@ enum Listing {
     Reading,
     Done,
     Error,
+}
+// Only a reading directory needs a cursor, sorted-prefix bookkeeping,
+// mutation overrides and extras. Completed/cold directories retain just
+// their metadata, child IDs and aggregate totals, not empty Vec/HashSet headers.
+#[derive(Default)]
+struct ListingWork {
+    cursor: Option<DirectoryCursor>,
+    prior: usize,
+    extras: Vec<Id>,
+    overrides: Option<HashSet<Vec<u8>>>,
+    override_bytes: usize,
+}
+impl ListingWork {
+    fn heap_bytes(&self) -> usize {
+        // HashSet's reported capacity is usable buckets, not raw backing
+        // slots; 32 bytes per Vec<u8> key slot conservatively includes its
+        // control bytes/load factor. Name storage is counted separately.
+        std::mem::size_of::<Self>()
+            .saturating_add(self.extras.capacity() * std::mem::size_of::<Id>())
+            .saturating_add(self.overrides.as_ref().map_or(0, |s| s.capacity() * 32))
+            .saturating_add(self.override_bytes)
+            // A libc directory stream has its own bounded read buffer.
+            .saturating_add(usize::from(self.cursor.is_some()) * 32 * 1024)
+    }
+    fn slack_bytes(&self) -> usize {
+        (self.extras.capacity() - self.extras.len()) * std::mem::size_of::<Id>()
+    }
 }
 struct Directory {
     key: Key,
@@ -184,15 +237,7 @@ struct Directory {
     last_used: u64,
     queued: bool,
     inflight: bool,
-    cursor: Option<DirectoryCursor>,
-    // At start of each enumeration sort old children only. Search that prefix
-    // by raw name; new regular entries append O(1). Extras are rare paths
-    // explicitly resolved by another subscriber during this enumeration.
-    prior: usize,
-    extras: Vec<Id>,
-    // Exact mutations observed while an older listing cursor is running.
-    // Ignore that cursor's stale metadata for these names only.
-    overrides: Option<HashSet<Vec<u8>>>,
+    work: Option<Box<ListingWork>>,
 }
 impl Directory {
     fn new(key: Key, own: Totals, cycle: bool, rev: u64) -> Self {
@@ -216,11 +261,17 @@ impl Directory {
             last_used: 0,
             queued: false,
             inflight: false,
-            cursor: None,
-            prior: 0,
-            extras: Vec::new(),
-            overrides: None,
+            work: None,
         }
+    }
+    fn heap_bytes(&self) -> usize {
+        (self.children.capacity() * std::mem::size_of::<Id>())
+            .saturating_add(usize::from(self.all.is_some()) * std::mem::size_of::<Totals>())
+            .saturating_add(self.work.as_deref().map_or(0, ListingWork::heap_bytes))
+    }
+    fn slack_bytes(&self) -> usize {
+        ((self.children.capacity() - self.children.len()) * std::mem::size_of::<Id>())
+            .saturating_add(self.work.as_deref().map_or(0, ListingWork::slack_bytes))
     }
     fn all(&self) -> Totals {
         self.all.as_deref().copied().unwrap_or(self.same)
@@ -253,17 +304,21 @@ struct Arena {
     free_dirs: Vec<Id>,
     keys: Vec<Key>,
     free_keys: Vec<Id>,
+    wide_inodes: Vec<u64>,
+    free_wide_inodes: Vec<Id>,
     names: Vec<u8>,
     free_names: [Vec<u32>; 256],
     rev: u64,
     serial: u32,
     root: Option<Id>,
-    limit: usize,
+    budget: Budget,
+    directory_bytes: usize,
+    directory_slack: usize,
     changed: Vec<u64>,
     batch: Option<Id>,
 }
 impl Arena {
-    fn new(limit: usize) -> Self {
+    fn new(budget: Budget) -> Self {
         Self {
             nodes: Vec::new(),
             free: Vec::new(),
@@ -271,12 +326,16 @@ impl Arena {
             free_dirs: Vec::new(),
             keys: Vec::new(),
             free_keys: Vec::new(),
+            wide_inodes: Vec::new(),
+            free_wide_inodes: Vec::new(),
             names: Vec::new(),
             free_names: std::array::from_fn(|_| Vec::new()),
             rev: 0,
             serial: 0,
             root: None,
-            limit,
+            budget,
+            directory_bytes: 0,
+            directory_slack: 0,
             changed: Vec::new(),
             batch: None,
         }
@@ -305,6 +364,24 @@ impl Arena {
         let aux = self.node(id).aux;
         self.dirs[aux as usize].as_mut().unwrap()
     }
+    // Maintain the actual nested allocation accounting incrementally. Only
+    // allocation-changing operations use this helper; no whole-tree scan per file.
+    fn edit_directory<R>(&mut self, id: Id, edit: impl FnOnce(&mut Directory) -> R) -> R {
+        let aux = self.node(id).aux as usize;
+        let directory = self.dirs[aux].as_mut().unwrap();
+        let before = directory.heap_bytes();
+        let slack = directory.slack_bytes();
+        let result = edit(directory);
+        self.directory_bytes = self.directory_bytes.saturating_sub(before).saturating_add(directory.heap_bytes());
+        self.directory_slack = self.directory_slack.saturating_sub(slack).saturating_add(directory.slack_bytes());
+        result
+    }
+    fn take_children(&mut self, id: Id) -> Vec<Id> {
+        self.edit_directory(id, |d| std::mem::take(&mut d.children))
+    }
+    fn put_children(&mut self, id: Id, children: Vec<Id>) {
+        self.edit_directory(id, |d| d.children = children);
+    }
     fn touch(&mut self, id: Id) {
         let now = self.tick();
         self.directory_mut(id).last_used = now;
@@ -317,12 +394,13 @@ impl Arena {
         let n = self.node(id);
         if n.dir() {
             self.directory(id).key
-        } else if n.flags & (LINK | DEVICE) != 0 {
+        } else if n.flags & FULL_KEY != 0 {
             self.keys[n.aux as usize]
         } else {
             Key {
                 dev: self.directory(n.parent).key.dev,
-                ino: u64::from(n.aux),
+                ino: if n.flags & WIDE_INODE != 0 { self.wide_inodes[n.aux as usize] }
+                     else { u64::from(n.aux) },
             }
         }
     }
@@ -336,73 +414,94 @@ impl Arena {
             (t, t)
         }
     }
-    // Conservative bound including vector growth and free slot bookkeeping.
-    // A single large live tree cannot silently exceed the cap.
+    // Capacity bytes, not an arbitrary multiplier on every entry. The
+    // nested directory counters include actual vectors, optional boxes,
+    // mutation names and conservative allocator/control/cursor overhead.
     fn estimate(&self) -> usize {
-        self.nodes
-            .capacity()
-            .saturating_mul(std::mem::size_of::<Node>() + 32)
-            .saturating_add(
-                self.dirs
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<Option<Directory>>() + 40),
-            )
-            .saturating_add(
-                self.keys
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<Key>() + 8),
-            )
-            .saturating_add(self.names.capacity().saturating_mul(2))
+        fn cap<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(std::mem::size_of::<T>()) }
+        std::mem::size_of::<Self>()
+            .saturating_add(cap(&self.nodes)).saturating_add(cap(&self.free))
+            .saturating_add(cap(&self.dirs)).saturating_add(cap(&self.free_dirs))
+            .saturating_add(cap(&self.keys)).saturating_add(cap(&self.free_keys))
+            .saturating_add(cap(&self.wide_inodes)).saturating_add(cap(&self.free_wide_inodes))
+            .saturating_add(cap(&self.names)).saturating_add(cap(&self.changed))
+            .saturating_add(self.free_names.iter().map(cap).sum::<usize>())
+            .saturating_add(self.directory_bytes)
     }
-    fn room(&mut self, name: &[u8], dir: bool, extra_key: bool) -> io::Result<()> {
+    fn slack(&self) -> usize {
+        fn spare<T>(v: &Vec<T>) -> usize {
+            (v.capacity() - v.len()).saturating_mul(std::mem::size_of::<T>())
+        }
+        spare(&self.nodes).saturating_add(spare(&self.free))
+            .saturating_add(spare(&self.dirs)).saturating_add(spare(&self.free_dirs))
+            .saturating_add(spare(&self.keys)).saturating_add(spare(&self.free_keys))
+            .saturating_add(spare(&self.wide_inodes)).saturating_add(spare(&self.free_wide_inodes))
+            .saturating_add(spare(&self.names)).saturating_add(spare(&self.changed))
+            .saturating_add(self.free_names.iter().map(spare).sum::<usize>())
+            .saturating_add(self.directory_slack)
+    }
+    fn room(&mut self, parent: Id, name: &[u8], dir: bool, full_key: bool, wide: bool) -> io::Result<()> {
         if name.len() > 255 {
             return Err(io::Error::other("directory entry name too long"));
         }
+        let new_name = self.free_names[name.len()].is_empty();
+        if (new_name && self.names.len().checked_add(name.len()).is_none_or(|end| end > u32::MAX as usize))
+            || (self.free.is_empty() && self.nodes.len() >= NONE as usize)
+            || (dir && self.free_dirs.is_empty() && self.dirs.len() >= NONE as usize)
+            || (full_key && self.free_keys.is_empty() && self.keys.len() >= NONE as usize)
+            || (wide && self.free_wide_inodes.is_empty() && self.wide_inodes.len() >= NONE as usize) {
+            return Err(io::Error::other("usage cache address space exhausted"));
+        }
         let grow_n = self.free.is_empty() && self.nodes.len() == self.nodes.capacity();
         let grow_d = dir && self.free_dirs.is_empty() && self.dirs.len() == self.dirs.capacity();
-        let grow_k =
-            extra_key && self.free_keys.is_empty() && self.keys.len() == self.keys.capacity();
-        let grow_s = self.free_names[name.len()].is_empty()
-            && self.names.capacity() - self.names.len() < name.len();
-        let growth =
-            |cap: usize, minimum: usize, need: bool| if need { (cap / 2).max(minimum) } else { 0 };
-        let mut n = growth(self.nodes.capacity(), 64, grow_n);
-        let mut d = growth(self.dirs.capacity(), 64, grow_d);
-        let mut k = growth(self.keys.capacity(), 64, grow_k);
-        let mut text = growth(self.names.capacity(), 4096, grow_s);
-        let cost = |n: usize, d: usize, k: usize, text: usize| {
-            n * (std::mem::size_of::<Node>() + 32)
-                + d * (std::mem::size_of::<Option<Directory>>() + 40)
-                + k * (std::mem::size_of::<Key>() + 8)
-                + 2 * text
+        let grow_k = full_key && self.free_keys.is_empty() && self.keys.len() == self.keys.capacity();
+        let grow_w = wide && self.free_wide_inodes.is_empty() && self.wide_inodes.len() == self.wide_inodes.capacity();
+        let grow_s = new_name && self.names.capacity() - self.names.len() < name.len();
+        let child_cap = (parent != NONE).then(|| self.directory(parent).children.capacity()).unwrap_or(0);
+        let grow_c = parent != NONE && self.directory(parent).children.len() == child_cap;
+        let grow_ch = self.changed.capacity() - self.changed.len() < MAX_DEPTH + 1;
+        let growth = |cap: usize, minimum: usize, need: bool| if need { (cap / 2).max(minimum) } else { 0 };
+        let planned = |small: bool| {
+            let amount = |cap, minimum, need| if small { minimum * usize::from(need) } else { growth(cap, minimum, need) };
+            [amount(self.nodes.capacity(),64,grow_n), amount(self.dirs.capacity(),64,grow_d),
+             amount(self.keys.capacity(),64,grow_k), amount(self.wide_inodes.capacity(),64,grow_w),
+             amount(self.names.capacity(),4096,grow_s), amount(child_cap,4,grow_c),
+             amount(self.changed.capacity(),MAX_DEPTH+1,grow_ch)]
         };
-        if self.estimate().saturating_add(cost(n, d, k, text)) > self.limit {
-            n = 64 * usize::from(grow_n);
-            d = 64 * usize::from(grow_d);
-            k = 64 * usize::from(grow_k);
-            text = 4096 * usize::from(grow_s);
+        let cost = |v: [usize;7]| {
+            v[0].saturating_mul(std::mem::size_of::<Node>())
+                .saturating_add(v[1].saturating_mul(std::mem::size_of::<Option<Directory>>()))
+                .saturating_add(v[2].saturating_mul(std::mem::size_of::<Key>()))
+                .saturating_add(v[3].saturating_mul(std::mem::size_of::<u64>()))
+                .saturating_add(v[4]).saturating_add(v[5].saturating_mul(std::mem::size_of::<Id>()))
+                .saturating_add(v[6].saturating_mul(std::mem::size_of::<u64>()))
+        };
+        let mut plan = planned(false);
+        if plan.iter().all(|&n| n == 0) { return Ok(()); }
+        let small_plan = planned(true);
+        let current = self.estimate();
+        let slack = self.slack();
+        if !self.budget.admit(current, cost(plan), slack) {
+            plan = small_plan;
+            if !self.budget.admit(current, cost(plan), slack) {
+                return Err(io::Error::other("usage scan could not safely grow its cache with available memory"));
+            }
         }
-        if self.estimate().saturating_add(cost(n, d, k, text)) > self.limit {
-            return Err(io::Error::other(
-                "usage cache memory limit reached; narrow the scan or close unused views",
-            ));
-        }
-        // Geometric slot/byte growth avoids reallocating the arena every
-        // few files. Switch to small pages near the explicit memory cap.
+        // Fallible reserve each actual vector, including the parent's child
+        // list and change notifications. Smaller growth near genuine pressure.
         let err = |_| io::Error::other("usage cache allocation failed");
-        if n > 0 {
-            self.nodes.try_reserve_exact(n).map_err(err)?;
+        let [n,d,k,w,text,children,changed] = plan;
+        if n > 0 { self.nodes.try_reserve_exact(n).map_err(err)?; }
+        if d > 0 { self.dirs.try_reserve_exact(d).map_err(err)?; }
+        if k > 0 { self.keys.try_reserve_exact(k).map_err(err)?; }
+        if w > 0 { self.wide_inodes.try_reserve_exact(w).map_err(err)?; }
+        if text > 0 { self.names.try_reserve_exact((self.names.capacity()-self.names.len())+text).map_err(err)?; }
+        if children > 0 {
+            self.edit_directory(parent, |d| d.children.try_reserve_exact(children)).map_err(err)?;
         }
-        if d > 0 {
-            self.dirs.try_reserve_exact(d).map_err(err)?;
-        }
-        if k > 0 {
-            self.keys.try_reserve_exact(k).map_err(err)?;
-        }
-        if text > 0 {
-            self.names
-                .try_reserve_exact((self.names.capacity() - self.names.len()) + text)
-                .map_err(err)?;
+        if changed > 0 {
+            let spare=self.changed.capacity()-self.changed.len();
+            self.changed.try_reserve_exact(spare.saturating_add(changed)).map_err(err)?;
         }
         Ok(())
     }
@@ -418,9 +517,9 @@ impl Arena {
         }
     }
     fn sort_children(&mut self, id: Id) {
-        let mut children = std::mem::take(&mut self.directory_mut(id).children);
+        let mut children = self.take_children(id);
         children.sort_unstable_by(|&a, &b| self.name(a).cmp(self.name(b)));
-        self.directory_mut(id).children = children;
+        self.put_children(id, children);
     }
     fn path(&self, mut id: Id) -> PathBuf {
         let mut chain = Vec::new();
@@ -464,19 +563,19 @@ impl Arena {
         false
     }
     fn allocate(&mut self, parent: Id, name: &[u8], meta: Meta) -> io::Result<Id> {
-        // Ordinary same-device inodes fit directly in the existing aux field.
-        // Large inode numbers, cross-device entries and hardlinks use the
-        // existing sparse full-key table: no extra bytes per ordinary node.
-        let extra_key = !meta.dir
-            && (meta.link
-                || meta.key.ino > u32::MAX as u64
-                || self.directory(parent).key.dev != meta.key.dev);
-        self.room(name, meta.dir, extra_key)?;
+        // Same-device links and ordinary files share the parent's device.
+        // Only wider inodes need a single u64 side entry; a full Key is
+        // reserved for the uncommon cross-device leaf. Hardlink dedup still
+        // uses the exact original (device,inode) pair.
+        let full_key = !meta.dir && self.directory(parent).key.dev != meta.key.dev;
+        let wide = !meta.dir && !full_key && meta.key.ino > u32::MAX as u64;
+        self.room(parent, name, meta.dir, full_key, wide)?;
         let cycle = meta.dir && self.cycle(parent, meta.key);
         let mut flags = SEEN
             | if meta.dir { DIR } else { 0 }
             | if meta.link { LINK } else { 0 }
-            | if extra_key && !meta.link { DEVICE } else { 0 }
+            | if full_key { FULL_KEY } else { 0 }
+            | if wide { WIDE_INODE } else { 0 }
             | if cycle { CYCLE } else { 0 }
             | if meta.notreg { NOTREG } else { 0 };
         if parent == NONE {
@@ -500,8 +599,8 @@ impl Arena {
             flags,
             aux: NONE,
             serial,
-            allocated: meta.bytes,
-            apparent: meta.apparent,
+            allocated: SizeParts::new(meta.bytes),
+            apparent: SizeParts::new(meta.apparent),
         };
         if meta.dir {
             let d = Directory::new(meta.key, n.own(), cycle, rev);
@@ -513,13 +612,22 @@ impl Arena {
                 self.dirs.push(Some(d));
                 i
             };
-        } else if extra_key {
+        } else if full_key {
             n.aux = if let Some(i) = self.free_keys.pop() {
                 self.keys[i as usize] = meta.key;
                 i
             } else {
                 let i = self.keys.len() as Id;
                 self.keys.push(meta.key);
+                i
+            };
+        } else if wide {
+            n.aux = if let Some(i) = self.free_wide_inodes.pop() {
+                self.wide_inodes[i as usize] = meta.key.ino;
+                i
+            } else {
+                let i = self.wide_inodes.len() as Id;
+                self.wide_inodes.push(meta.key.ino);
                 i
             };
         } else {
@@ -552,19 +660,17 @@ impl Arena {
             }
             let same = self.key(id).dev == self.key(parent).dev;
             let in_batch = self.batch == Some(parent);
-            let d = self.directory_mut(parent);
-            let before = d.pair();
-            let mut after = before;
-            if same {
-                after.0.replace(old.0, new.0);
-            }
-            after.1.replace(old.1, new.1);
-            d.set_pair(after.0, after.1);
-            if in_batch {
-                return;
-            }
+            let (before, after) = self.edit_directory(parent, |d| {
+                let before = d.pair();
+                let mut after = before;
+                if same { after.0.replace(old.0, new.0); }
+                after.1.replace(old.1, new.1);
+                d.set_pair(after.0, after.1);
+                (before, d.pair())
+            });
+            if in_batch { return; }
             old = before;
-            new = d.pair();
+            new = after;
             id = parent;
         }
     }
@@ -597,70 +703,63 @@ impl Arena {
         } else {
             None
         };
-        let d = self.directory_mut(parent);
-        if let Some(pos) = pos {
-            d.children.insert(pos, id);
-        } else {
-            d.children.push(id);
-        }
-        if external && d.state == Listing::Reading {
-            d.extras.push(id);
-        }
+        self.edit_directory(parent, |d| {
+            if let Some(pos) = pos { d.children.insert(pos, id); }
+            else { d.children.push(id); }
+            if external && d.state == Listing::Reading {
+                d.work.as_mut().unwrap().extras.push(id);
+            }
+        });
         self.change(id, (Totals::default(), Totals::default()), self.totals(id));
     }
     fn set_state(&mut self, id: Id, state: Listing, errors: u32) {
         let before = self.totals(id);
-        let d = self.directory_mut(id);
-        let old = d.listing_totals();
-        d.state = state;
-        d.errors = errors;
-        let new = d.listing_totals();
-        let mut pair = d.pair();
-        pair.0.replace(old, new);
-        pair.1.replace(old, new);
-        d.set_pair(pair.0, pair.1);
+        self.edit_directory(id, |d| {
+            let old = d.listing_totals();
+            d.state = state;
+            d.errors = errors;
+            let new = d.listing_totals();
+            let mut pair = d.pair();
+            pair.0.replace(old, new);
+            pair.1.replace(old, new);
+            d.set_pair(pair.0, pair.1);
+        });
         self.change(id, before, self.totals(id));
     }
     fn reset_listing(&mut self, id: Id) {
         if self.node(id).flags & CYCLE != 0 {
             return;
         }
-        let d = self.directory_mut(id);
-        d.generation = d.generation.wrapping_add(1).max(1);
-        d.cursor = None;
-        d.inflight = false;
-        d.queued = false;
-        d.prior = 0;
-        d.extras.clear();
-        d.overrides = None;
+        self.edit_directory(id, |d| {
+            d.generation = d.generation.wrapping_add(1).max(1);
+            d.inflight = false;
+            d.queued = false;
+            d.work = None;
+        });
         self.set_state(id, Listing::Unknown, 0);
     }
     fn prepare(&mut self, id: Id) {
         if self.directory(id).state != Listing::Unknown {
             return;
         }
-        let mut children = std::mem::take(&mut self.directory_mut(id).children);
+        let mut children = self.take_children(id);
         children.sort_unstable_by(|&a, &b| self.name(a).cmp(self.name(b)));
-        for &c in &children {
-            self.nodes[c as usize].flags &= !SEEN;
-        }
-        let d = self.directory_mut(id);
-        d.prior = children.len();
-        d.children = children;
-        d.extras.clear();
-        d.overrides = None;
+        for &c in &children { self.nodes[c as usize].flags &= !SEEN; }
+        self.edit_directory(id, |d| {
+            d.work = Some(Box::new(ListingWork { prior: children.len(), ..ListingWork::default() }));
+            d.children = children;
+        });
         self.set_state(id, Listing::Reading, 0);
     }
     fn find_listed(&self, parent: Id, name: &[u8]) -> Option<(Id, Option<usize>)> {
         let d = self.directory(parent);
-        d.children[..d.prior]
+        let work = d.work.as_ref().unwrap();
+        d.children[..work.prior]
             .binary_search_by(|&id| self.name(id).cmp(name))
             .ok()
             .map(|i| (d.children[i], Some(i)))
-            .or_else(|| {
-                d.extras.iter().copied().find(|&id| self.name(id) == name)
-                    .map(|id| (id, None))
-            })
+            .or_else(|| work.extras.iter().copied().find(|&id| self.name(id) == name)
+                .map(|id| (id, None)))
     }
     fn matches(&self, id: Id, meta: Meta) -> bool {
         let n = self.node(id);
@@ -673,19 +772,20 @@ impl Arena {
     fn update_meta(&mut self, id: Id, meta: Meta) {
         let n = self.node(id);
         self.nodes[id as usize].flags |= SEEN;
-        if n.allocated == meta.bytes && n.apparent == meta.apparent {
+        if n.allocated.get() == meta.bytes && n.apparent.get() == meta.apparent {
             return;
         }
         let before = self.totals(id);
-        self.nodes[id as usize].allocated = meta.bytes;
-        self.nodes[id as usize].apparent = meta.apparent;
+        self.nodes[id as usize].allocated = SizeParts::new(meta.bytes);
+        self.nodes[id as usize].apparent = SizeParts::new(meta.apparent);
         if n.dir() {
             let own = self.node(id).own();
-            let d = self.directory_mut(id);
-            let mut pair = d.pair();
-            pair.0.replace(n.own(), own);
-            pair.1.replace(n.own(), own);
-            d.set_pair(pair.0, pair.1);
+            self.edit_directory(id, |d| {
+                let mut pair = d.pair();
+                pair.0.replace(n.own(), own);
+                pair.1.replace(n.own(), own);
+                d.set_pair(pair.0, pair.1);
+            });
         }
         self.change(id, before, self.totals(id));
     }
@@ -711,14 +811,15 @@ impl Arena {
         let parent = n.parent;
         if parent != NONE {
             self.change(id, self.totals(id), (Totals::default(), Totals::default()));
-            let d = self.directory_mut(parent);
-            if let Some(i) = d.children.iter().position(|&x| x == id) {
-                d.children.remove(i);
-                if i < d.prior {
-                    d.prior -= 1;
+            self.edit_directory(parent, |d| {
+                if let Some(i) = d.children.iter().position(|&x| x == id) {
+                    d.children.remove(i);
+                    if let Some(work) = d.work.as_mut() {
+                        if i < work.prior { work.prior -= 1; }
+                    }
                 }
-            }
-            d.extras.retain(|&x| x != id);
+                if let Some(work) = d.work.as_mut() { work.extras.retain(|&x| x != id); }
+            });
         } else {
             self.root = None;
         }
@@ -731,7 +832,7 @@ impl Arena {
         (parent_token, token)
     }
     fn remove_unseen(&mut self, parent: Id) -> Vec<u64> {
-        let mut children = std::mem::take(&mut self.directory_mut(parent).children);
+        let mut children = self.take_children(parent);
         let mut removed = Vec::new();
         children.retain(|&child| {
             if self.node(child).flags & SEEN != 0 {
@@ -746,7 +847,7 @@ impl Arena {
             self.free_subtree(child);
             false
         });
-        self.directory_mut(parent).children = children;
+        self.put_children(parent, children);
         removed
     }
     fn free_subtree(&mut self, id: Id) {
@@ -756,10 +857,14 @@ impl Arena {
             let n = self.node(i);
             if n.dir() {
                 let mut d = self.dirs[n.aux as usize].take().unwrap();
+                self.directory_bytes = self.directory_bytes.saturating_sub(d.heap_bytes());
+                self.directory_slack = self.directory_slack.saturating_sub(d.slack_bytes());
                 stack.append(&mut d.children);
                 self.free_dirs.push(n.aux);
-            } else if n.flags & (LINK | DEVICE) != 0 {
+            } else if n.flags & FULL_KEY != 0 {
                 self.free_keys.push(n.aux);
+            } else if n.flags & WIDE_INODE != 0 {
+                self.free_wide_inodes.push(n.aux);
             }
             self.free_names[n.name_len as usize].push(n.name);
             self.nodes[i as usize].flags = DEAD;
@@ -785,24 +890,19 @@ impl Arena {
             self.totals(old),
             (Totals::default(), Totals::default()),
         );
-        let d = self.directory_mut(parent);
-        if let Some(i) = prior_index {
-            // Allocation leaves the sorted prefix intact. Extras are appended
-            // after that prefix and cannot contain this entry.
-            debug_assert!(i < d.prior && d.children[i] == old);
-            d.children[i] = new;
-        } else {
-            if let Some(i) = d.children.iter().position(|&x| x == old) {
+        self.edit_directory(parent, |d| {
+            if let Some(i) = prior_index {
+                // The sorted prefix remains intact when replacing the entry.
+                debug_assert!(i < d.work.as_ref().unwrap().prior && d.children[i] == old);
                 d.children[i] = new;
             } else {
-                d.children.push(new);
-            }
-            for i in &mut d.extras {
-                if *i == old {
-                    *i = new;
+                if let Some(i) = d.children.iter().position(|&x| x == old) { d.children[i] = new; }
+                else { d.children.push(new); }
+                if let Some(work) = d.work.as_mut() {
+                    for i in &mut work.extras { if *i == old { *i = new; } }
                 }
             }
-        }
+        });
         self.free_subtree(old);
         self.change(
             new,
@@ -819,8 +919,8 @@ impl Arena {
             let n = self.node(i);
             if n.link() {
                 if seen.insert(self.key(i)) {
-                    totals.allocated = totals.allocated.saturating_add(n.allocated);
-                    totals.apparent = totals.apparent.saturating_add(n.apparent);
+                    totals.allocated = totals.allocated.saturating_add(n.allocated.get());
+                    totals.apparent = totals.apparent.saturating_add(n.apparent.get());
                 }
                 continue;
             }
@@ -1168,9 +1268,11 @@ struct Engine {
     fatal: HashMap<u64, String>,
 }
 impl Engine {
-    fn new(limit: usize, workers: usize) -> Self {
+    #[cfg(test)]
+    fn new(limit: usize, workers: usize) -> Self { Self::with_budget(Budget::fixed(limit), workers) }
+    fn with_budget(budget: Budget, workers: usize) -> Self {
         Self {
-            arena: Arena::new(limit),
+            arena: Arena::new(budget),
             subs: HashMap::new(),
             epochs: 0,
             frontier: VecDeque::new(),
@@ -1243,7 +1345,8 @@ impl Engine {
             .iter()
             .enumerate()
             .filter_map(|(i, n)| {
-                (n.live() && n.dir() && n.parent != NONE).then(|| {
+                (n.live() && n.dir() && n.parent != NONE && !self.overlaps(i as Id)
+                    && (protect == NONE || !self.arena.contains(i as Id, protect, true))).then(|| {
                     (
                         self.arena
                             .directory(i as Id)
@@ -1270,7 +1373,7 @@ impl Engine {
                 let before = self.arena.totals(id);
                 // Preserve the mount/parent's immediate row and directory
                 // identity. A future cross-mount request can repopulate it.
-                let children = std::mem::take(&mut self.arena.directory_mut(id).children);
+                let children = self.arena.take_children(id);
                 let token = self.arena.token(id);
                 let old_batch = self.arena.batch.replace(id);
                 for child in children {
@@ -1462,15 +1565,16 @@ impl Engine {
             self.arena.prepare(id);
             self.work.insert(token);
             let path = self.arena.path(id);
-            let d = self.arena.directory_mut(id);
-            d.inflight = true;
-            let job = Job::Scan {
-                token,
-                generation: d.generation,
-                path,
-                key: d.key,
-                cursor: d.cursor.take(),
-            };
+            let job = self.arena.edit_directory(id, |d| {
+                d.inflight = true;
+                Job::Scan {
+                    token,
+                    generation: d.generation,
+                    path,
+                    key: d.key,
+                    cursor: d.work.as_mut().unwrap().cursor.take(),
+                }
+            });
             if tx.send(job).is_err() {
                 return;
             }
@@ -1487,7 +1591,7 @@ impl Engine {
         });
         for &token in &self.work {
             let id = self.arena.live(token).unwrap();
-            if self.arena.directory(id).cursor.is_some() {
+            if self.arena.directory(id).work.as_ref().is_some_and(|w| w.cursor.is_some()) {
                 count += 1;
                 if !self.demand(id) {
                     candidates.push((self.arena.directory(id).rev, token, id));
@@ -1533,8 +1637,7 @@ impl Engine {
             if self
                 .arena
                 .directory(id)
-                .overrides
-                .as_ref()
+                .work.as_ref().and_then(|w| w.overrides.as_ref())
                 .is_some_and(|set| set.contains(name))
             {
                 continue;
@@ -1576,8 +1679,7 @@ impl Engine {
         self.arena.change(id, before, self.arena.totals(id));
         if let Some(message) = failed {
             self.work.remove(&token);
-            self.arena.directory_mut(id).cursor = None;
-            self.arena.directory_mut(id).overrides = None;
+            self.arena.edit_directory(id, |d| d.work = None);
             self.arena.set_state(id, Listing::Error, errors.max(1));
             self.fatal.insert(token, message);
         } else if result.finished {
@@ -1593,15 +1695,11 @@ impl Engine {
                 self.arena.batch = None;
                 self.arena.change(id, before, self.arena.totals(id));
             }
-            let d = self.arena.directory_mut(id);
-            d.prior = 0;
-            d.extras.clear();
-            d.overrides = None;
-            d.cursor = None;
+            self.arena.edit_directory(id, |d| d.work = None);
             self.arena.sort_children(id);
             self.arena.set_state(id, Listing::Done, errors);
         } else {
-            self.arena.directory_mut(id).cursor = result.cursor;
+            self.arena.edit_directory(id, |d| d.work.as_mut().unwrap().cursor = result.cursor);
             if errors != self.arena.directory(id).errors {
                 self.arena.set_state(id, Listing::Reading, errors);
             }
@@ -1781,8 +1879,8 @@ impl Engine {
                 self.trim_cursors();
                 if self.subs.is_empty() && self.arena.estimate() > 24 * 1024 * 1024 {
                     let serial = self.arena.serial;
-                    let limit = self.arena.limit;
-                    self.arena = Arena::new(limit);
+                    let budget = self.arena.budget.fresh();
+                    self.arena = Arena::new(budget);
                     self.arena.serial = serial;
                     self.frontier.clear();
                     self.work.clear();
@@ -1869,17 +1967,17 @@ impl Engine {
                         .as_ref()
                         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
             {
-                let set = self
-                    .arena
-                    .directory_mut(p)
-                    .overrides
-                    .get_or_insert_with(HashSet::new);
-                if set.len() < 256 {
-                    set.insert(n.to_vec());
-                } else {
-                    self.arena.reset_listing(p);
-                    self.queue(p);
-                }
+                let retained = self.arena.edit_directory(p, |d| {
+                    let work = d.work.as_mut().unwrap();
+                    let set = work.overrides.get_or_insert_with(HashSet::new);
+                    if set.contains(n) { return true; }
+                    if set.len() >= 256 { return false; }
+                    let name = n.to_vec();
+                    work.override_bytes = work.override_bytes.saturating_add(name.capacity());
+                    set.insert(name);
+                    true
+                });
+                if !retained { self.arena.reset_listing(p); self.queue(p); }
             }
         }
         match (old, metadata) {
@@ -2068,8 +2166,8 @@ impl Engine {
             write!(
                 writer,
                 ",\"dsize\":{},\"asize\":{}",
-                if counted { node.allocated } else { 0 },
-                if counted { node.apparent } else { 0 }
+                if counted { node.allocated.get() } else { 0 },
+                if counted { node.apparent.get() } else { 0 }
             )?;
             if node.flags & NOTREG != 0 {
                 writer.write_all(b",\"notreg\":true")?;
@@ -2489,7 +2587,7 @@ fn run_engine(
     out: &mut impl EventSink,
     stop: Option<&AtomicBool>,
 ) -> io::Result<()> {
-    let mut engine = Engine::new(MAX_CACHE, workers);
+    let mut engine = Engine::with_budget(Budget::adaptive(), workers);
     let mut last = Instant::now();
     loop {
         if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
@@ -3697,6 +3795,135 @@ mod tests {
             notreg: false,
             membership: Membership::default(),
         }
+    }
+    #[test]
+    fn compact_node_sizes_are_exact_and_unpadded() {
+        assert_eq!(std::mem::size_of::<SizeParts>(), 8);
+        assert_eq!(std::mem::align_of::<SizeParts>(), 4);
+        assert_eq!(std::mem::size_of::<Node>(), 36);
+        assert_eq!(std::mem::align_of::<Node>(), 4);
+        for value in [0, 1, u32::MAX as u64, (u32::MAX as u64)+1, 1<<48, u64::MAX] {
+            assert_eq!(SizeParts::new(value).get(),value);
+        }
+        let mut arena = Arena::new(Budget::fixed(MAX_CACHE));
+        let root=arena.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();
+        arena.root=Some(root);
+        let mut first=fake_meta(1,2,false,false,1<<42);
+        first.apparent=(1<<48)+7;
+        let id=arena.allocate(root,b"wide-size",first).unwrap();
+        arena.add_child(root,id,false);
+        assert_eq!(arena.totals(id).1.allocated,first.bytes);
+        assert_eq!(arena.totals(id).1.apparent,first.apparent);
+        let mut next=first;
+        next.bytes=(1<<55)+3; next.apparent=(1<<56)+5;
+        arena.update_meta(id,next);
+        assert_eq!(arena.totals(id).1.allocated,next.bytes);
+        assert_eq!(arena.totals(id).1.apparent,next.apparent);
+        assert_eq!(arena.totals(root).1.allocated,next.bytes+1);
+        assert_eq!(arena.totals(root).1.apparent,next.apparent+1);
+    }
+    #[test]
+    fn compact_keys_and_sparse_listing_state_preserve_exact_identity() {
+        let mut engine = Engine::new(MAX_CACHE, 1);
+        let a = &mut engine.arena;
+        let root = a.allocate(NONE, b"", fake_meta(1, 1, true, false, 1)).unwrap();
+        a.root = Some(root);
+        let folder = a.allocate(root, b"folder", fake_meta(1, 2, true, false, 1)).unwrap();
+        a.add_child(root, folder, false);
+        assert!(a.directory(folder).work.is_none());
+        a.prepare(folder);
+        assert!(a.directory(folder).work.is_some());
+        let inode = u64::from(u32::MAX) + 42;
+        for (name, meta) in [
+            (b"hard-a".as_slice(), fake_meta(1, 55, false, true, 10)),
+            (b"hard-b".as_slice(), fake_meta(1, 55, false, true, 10)),
+            (b"wide".as_slice(), fake_meta(1, inode, false, false, 12)),
+            (b"other-device".as_slice(), fake_meta(2, inode, false, false, 13)),
+        ] {
+            let id = a.allocate(folder, name, meta).unwrap();
+            a.add_child(folder, id, false);
+            assert_eq!(a.key(id), meta.key);
+        }
+        assert_eq!(a.keys.len(), 1); // only the cross-device leaf
+        assert_eq!(a.wide_inodes.len(), 1); // one same-device wide inode
+        let mut totals = a.totals(folder).1;
+        a.hardlinks(folder, true, &mut HashSet::new(), &mut totals);
+        assert_eq!(totals.allocated, 36); // own 1 + wide 12 + other 13 + one hardlink 10
+        a.reset_listing(folder);
+        assert!(a.directory(folder).work.is_none());
+        let expected: usize = a.dirs.iter().flatten().map(Directory::heap_bytes).sum();
+        let slack: usize = a.dirs.iter().flatten().map(Directory::slack_bytes).sum();
+        assert_eq!(a.directory_bytes, expected);
+        assert_eq!(a.directory_slack, slack);
+        let _ = a.detach(folder);
+        assert_eq!(a.directory_bytes, a.dirs.iter().flatten().map(Directory::heap_bytes).sum::<usize>());
+        assert_eq!(a.free_wide_inodes.len(), 1);
+        assert_eq!(a.free_keys.len(), 1);
+    }
+    #[test]
+    fn adaptive_active_tree_complete_beyond_previous_64mib_without_real_files() {
+        // A generated many-directory scan drives the same merge/identity/totals
+        // machinery as a real whole drive. No filesystem creation or traversal.
+        let budget = Budget::synthetic(memory::Memory { available: 1024*1024*1024, capacity: 2*1024*1024*1024 });
+        let mut e = Engine::with_budget(budget, 1);
+        let root = e.arena.allocate(NONE, b"", fake_meta(1, 1, true, false, 1)).unwrap();
+        e.arena.root = Some(root);
+        let token = e.arena.token(root);
+        e.subs.insert(1, Subscription { epoch: 1, request: 1, resolving: false,
+            path: PathBuf::from("/synthetic"), root: Some(token), expected: None,
+            cross: true, summary_only: true, force_pending: false, mode: Mode::Active,
+            revision: 0, status: "scanning", reset: true });
+        e.arena.prepare(root);
+        const DIRS: usize = 128;
+        const FILES: usize = 12_000;
+        fn chunk(first: usize, count: usize, dirs: bool, base: u64, finished: bool) -> ListingChunk {
+            let mut names = Vec::new(); let mut entries = Vec::new();
+            for i in first..first+count {
+                let name = format!("entry-{i:06x}");
+                let offset = names.len() as u32;
+                names.extend_from_slice(name.as_bytes());
+                let inode = base + i as u64;
+                entries.push(Entry { offset, len:name.len() as u16,
+                    meta: fake_meta(1, inode, dirs, false, 1) });
+            }
+            ListingChunk { names, entries, errors: 0, cursor: None, finished, fatal: None,
+                directory_meta: None, opened_membership: None }
+        }
+        let generation = e.arena.directory(root).generation;
+        e.merge(token, generation, chunk(0, DIRS, true, 2, true));
+        assert_eq!(e.arena.directory(root).state, Listing::Done);
+        let dirs = e.arena.directory(root).children.clone();
+        assert_eq!(dirs.len(), DIRS);
+        let no_rows = HashSet::new();
+        for (index, child) in dirs.into_iter().enumerate() {
+            e.frontier.clear();
+            e.arena.directory_mut(child).queued = false;
+            e.arena.prepare(child);
+            let child_token = e.arena.token(child);
+            let generation = e.arena.directory(child).generation;
+            for first in (0..FILES).step_by(CHUNK) {
+                let count = CHUNK.min(FILES-first);
+                let base = u64::from(u32::MAX) + 100_000 + (index*FILES) as u64;
+                e.merge(child_token, generation, chunk(first,count,false,base,first+count==FILES));
+                assert_ne!(e.arena.directory(child).state, Listing::Error);
+                e.frontier.clear(); e.arena.directory_mut(child).queued = false;
+                e.arena.take_changes(&no_rows);
+            }
+            assert_eq!(e.arena.directory(child).state, Listing::Done);
+            assert!(e.arena.directory(child).work.is_none());
+        }
+        let total = e.arena.totals(root).1;
+        let expected = 1 + DIRS + DIRS*FILES;
+        assert_eq!(total.items, expected as u32);
+        assert_eq!(total.allocated, expected as u64);
+        assert_eq!(total.pending, 0); assert_eq!(total.errors, 0);
+        assert!(e.fatal.is_empty());
+        assert!(e.arena.estimate() > MAX_CACHE, "the old arbitrary cap was crossed");
+        assert!(e.arena.estimate() / expected < 128, "packed capacity bytes per entry");
+        assert_eq!(e.arena.directory_bytes,e.arena.dirs.iter().flatten().map(Directory::heap_bytes).sum::<usize>());
+        assert_eq!(e.arena.directory_slack,e.arena.dirs.iter().flatten().map(Directory::slack_bytes).sum::<usize>());
+        eprintln!("USAGE_SYNTHETIC_COMPLETE entries={expected} capacity_bytes={} capacity_per_entry={} node_bytes={} directory_bytes={}",
+            e.arena.estimate(), e.arena.estimate()/expected, std::mem::size_of::<Node>(), std::mem::size_of::<Directory>());
     }
     #[test]
     fn refresh_reuses_sorted_slots_and_handles_external_entries() {
