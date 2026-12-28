@@ -1,0 +1,107 @@
+"""Native context-menu regression on the existing isolated MyWM Desktop harness.
+
+The package GUI is real. Its existing private geometry hook only identifies
+viewport coordinates; every menu invocation/dismissal and navigation uses real
+Wayland pointer/key events. No real device, host bus, user files or picker.
+"""
+import argparse,json,os,pathlib,re,shlex,stat,subprocess,time,urllib.parse
+from native_myfm_dnd import Desktop,wait,WORKER
+
+
+def run(a):
+ root=a.root;assert root.is_absolute() and root.resolve()==root and root.is_dir() and not any(root.iterdir())
+ assert stat.S_IMODE(root.stat().st_mode)==0o700 and root.stat().st_uid==os.getuid()
+ for kind in ('pid','mnt','net'):assert os.readlink('/proc/self/ns/'+kind)!=getattr(a,'parent_'+kind)
+ assert not any(pathlib.Path(p).exists() for p in ('/dev/dri','/dev/nvidiactl','/dev/snd','/dev/bus/usb','/dev/fuse'))
+ assert all(p.is_absolute() and p.is_file() for p in (a.gui,a.core,a.wm))
+ install=root/'install';(install/'build').mkdir(parents=True);(install/'target/release').mkdir(parents=True)
+ exe=install/'build/myfm';subprocess.run(['cp','--reflink=auto',a.gui,exe],check=True)
+ worker=install/'target/release/myfm-core';worker.write_text('''#!/usr/bin/python3
+import json,os,runpy,sys
+args=sys.argv[1:]
+if args==['devices']:print('[]');sys.exit(0)
+if os.environ.get('MYFM_MENU_MTP')=='1' and args and args[0].startswith('mtp-'):
+    runpy.run_path(os.environ['MYFM_MENU_WORKER'],run_name='__main__');sys.exit(0)
+if args==['mtp-detect']:print('[]');sys.exit(0)
+if not args or args[0].startswith('mtp-') or args[0] in ('open','open-with','batch','privileged-unlink','new-file','mkdir','rename-record'):sys.exit(92)
+with open(os.environ['MYFM_MENU_LOCAL_AUDIT'],'a') as f:f.write(json.dumps(args[:1])+'\\n')
+os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'],*args])
+''');worker.chmod(0o700)
+ d=Desktop(root,a.wm,str(a.weston),a.parent_pid,a.parent_mnt,use_portal=False)
+ def client(tag,route,names=(),mtp=False,trash=False):
+  base=root/tag;base.mkdir(mode=0o700);env=dict(d.env,WAYLAND_DEBUG='client',QT_QPA_PLATFORMTHEME='xdgdesktopportal',GDK_BACKEND='wayland',MYFM_PRIVATE_DRAG_TEST='1',MYFM_PRIVATE_DND_ROOT=str(root),MYFM_TEST_TRASH_HOME_ONLY='1',MYFM_MENU_MTP='1' if mtp else '0',MYFM_MENU_WORKER=str(WORKER),MYFM_MTP_RW_REAL_CORE=str(a.core),MYFM_MTP_RW_TEST_DIR=str(base),MYFM_MTP_RW_AUDIT=str(base/'mtp-audit.jsonl'),MYFM_MTP_READONLY_EMPTY='1',MYFM_MENU_LOCAL_AUDIT=str(base/'local-audit.jsonl'))
+  for key,name in (('HOME','home'),('XDG_CONFIG_HOME','config'),('XDG_DATA_HOME','data'),('XDG_CACHE_HOME','cache'),('XDG_STATE_HOME','state'),('TMPDIR','tmp')):
+   path=base/name;path.mkdir(mode=0o700);env[key]=str(path)
+  if trash:
+   folder=base/'data/Trash/files/empty';folder.mkdir(parents=True);info=base/'data/Trash/info';info.mkdir();origin=base/'original/empty';(info/'empty.trashinfo').write_text('[Trash Info]\nPath='+urllib.parse.quote(str(origin))+'\nDeletionDate=2026-12-24T00:00:00\n')
+  return d.client(exe,str(route),env,dict(ready=str(base/'points.json'),kind='blank',tag=tag,names=list(names)))
+ def log(tag):return (root/(tag+'.log')).read_text(errors='replace')
+ def button(code,pressed):d.ipc('button',code=code,pressed=pressed)
+ def click(code=273):button(code,True);time.sleep(.045);button(code,False);time.sleep(.07)
+ def move(point):d.ipc('pointer',x=point[0],y=point[1]);time.sleep(.04)
+ def key(code):d.ipc('key',code=code,pressed=True);d.ipc('key',code=code,pressed=False)
+ def popup(tag,start,label):
+  def mapped():
+   wire=log(tag)[start:]
+   role=re.search(r'xdg_popup[#@](\d+)\.configure\(',wire)
+   if not role:return None
+   surface=re.search(r'xdg_surface[#@](\d+)\.get_popup\(new id xdg_popup[#@]'+role.group(1)+r',',wire)
+   if not surface:return None
+   raw=re.search(r'get_xdg_surface\(new id xdg_surface[#@]'+surface.group(1)+r', wl_surface[#@](\d+)\)',wire)
+   if not raw:return None
+   tail=wire[role.end():];obj=raw.group(1)
+   return role.group(1) if re.search(r'wl_surface[#@]'+obj+r'\.attach\(wl_buffer[#@]\d+',tail) and re.search(r'wl_surface[#@]'+obj+r'\.commit\(',tail) else None
+  try:result=wait(mapped,tag+' '+label,3)
+  except Exception:
+   print('CONTEXT_NATIVE_FAILURE',tag,label,log(tag)[start:][-9000:],flush=True);raise
+  print('CONTEXT_NATIVE_MAPPED',tag,label,result,flush=True);return result
+ def open_at(tag,point,label,stationary=False):
+  if not stationary:move(point)
+  start=len(log(tag));click();return popup(tag,start,label)
+ def destroyed(tag,start,role):return re.search(r'xdg_popup[#@]'+role+r'\.destroy\(',log(tag)[start:])
+ def escape(tag,role):
+  start=len(log(tag));key(1);wait(lambda:destroyed(tag,start,role),'Escape removes actual popup',3);time.sleep(.08)
+ def repeat_blank(tag,point):
+  for n in range(3):escape(tag,open_at(tag,point,'blank-'+str(n),stationary=n>0))
+ try:
+  if 'local' in a.cases:
+   for tag,isfolder in (('folder',True),('file',False)):
+    route=root/(tag+'-route');route.mkdir();item=route/('folder' if isfolder else 'file.txt');item.mkdir() if isfolder else item.write_text('generated')
+    c=client(tag,route,[item.name]);d.ipc('focus',id=c[1]);point=d.geometry(c,'source');blank=d.geometry(c,'target')
+    role=open_at(tag,point,'first item');start=len(log(tag));move(blank);click(272);wait(lambda:destroyed(tag,start,role),'outside left closes popup',3)
+    escape(tag,open_at(tag,point,'second item'));escape(tag,open_at(tag,point,'third stationary',True));repeat_blank(tag,blank)
+    role=open_at(tag,point,'before outside right');start=len(log(tag));move(blank);click();wait(lambda:destroyed(tag,start,role),'outside right closes popup',3)
+    # An outside right to the same root may solely dismiss the old menu.
+    # The next ordinary right at the unchanged point must open a fresh one.
+    escape(tag,open_at(tag,blank,'blank after outside right',True));assert item.exists();d.stop(c)
+  if 'empty' in a.cases:
+   route=root/'empty-local';route.mkdir();c=client('empty',route);d.ipc('focus',id=c[1]);repeat_blank('empty',d.geometry(c,'target'));assert not any(route.iterdir());d.stop(c)
+  if 'trash' in a.cases:
+   c=client('trash','trash:/',['empty'],trash=True);d.ipc('focus',id=c[1]);point=d.geometry(c,'source');blank=d.geometry(c,'target');repeat_blank('trash',blank)
+   move(point);click(272);click(272)
+   audit=root/'trash/local-audit.jsonl';wait(lambda:audit.exists() and any('trash-browse' in line for line in audit.read_text().splitlines()),'actual Trash folder navigation',5)
+   time.sleep(.25);repeat_blank('trash',blank);assert not any((root/'trash/data/Trash/files/empty').iterdir());d.stop(c)
+  if 'mtp' in a.cases:
+   c=client('mtp','mtp:/99/1/5',mtp=True);d.ipc('focus',id=c[1]);repeat_blank('mtp',d.geometry(c,'target'))
+   events=[json.loads(line) for line in (root/'mtp/mtp-audit.jsonl').read_text().splitlines()];assert not any(e['op'] in ('put','mkdir','rename','delete','put-tree','delete-tree','get','unexpected-stateless','unexpected-external-open') for e in events),events;d.stop(c)
+  if 'usage' in a.cases:
+   route=root/'empty-usage';route.mkdir();c=client('usage',route);d.ipc('focus',id=c[1]);d.ipc('key',code=29,pressed=True);d.ipc('key',code=42,pressed=True)
+   try:key(22)
+   finally:d.ipc('key',code=42,pressed=False);d.ipc('key',code=29,pressed=False)
+   audit=root/'usage/local-audit.jsonl';wait(lambda:audit.exists() and any('usage-session' in line for line in audit.read_text().splitlines()),'actual analysis session',5)
+   time.sleep(.6);repeat_blank('usage',d.geometry(c,'target'));assert not any(route.iterdir());d.stop(c)
+  if 'cross' in a.cases:
+   paths=[];clients=[]
+   for tag in ('cross-a','cross-b'):
+    route=root/(tag+'-route');route.mkdir();(route/'file.txt').write_text(tag);paths.append(route);clients.append(client(tag,route,['file.txt']))
+   aclient,bclient=clients;ap=d.geometry(aclient,'source');bp=d.geometry(bclient,'source');d.ipc('focus',id=aclient[1]);role=open_at('cross-a',ap,'A item')
+   abefore=len(log('cross-a'));bbefore=len(log('cross-b'));move(bp);click();wait(lambda:destroyed('cross-a',abefore,role),'A popup retired on cross-client click',3)
+   brole=popup('cross-b',bbefore,'B right first, not swallowed');escape('cross-b',brole);escape('cross-b',open_at('cross-b',bp,'B second ordinary stationary',True));d.stop(*clients)
+  print('NATIVE_CONTEXT_MENU_PASS',','.join(a.cases),flush=True)
+ finally:d.close()
+
+if __name__=='__main__':
+ p=argparse.ArgumentParser()
+ for name in ('root','gui','core','wm','weston'):p.add_argument('--'+name,type=pathlib.Path,required=True)
+ for name in ('pid','mnt','net'):p.add_argument('--parent-'+name,required=True)
+ p.add_argument('--cases',nargs='+',choices=('local','empty','trash','mtp','usage','cross'),default=['local','empty','trash','mtp','usage','cross']);run(p.parse_args())

@@ -300,7 +300,8 @@ try:
                     frame(request,4,rows(listing[1:]))
                 latest=owned;frame(request,0,rows(listing))
             elif uri == readonly:
-                latest=readonly; name,data,flags=entries[51];frame(request,0,rows([(name,len(data),flags,51)]))
+                latest=readonly; name,data,flags=entries[51]
+                frame(request,0,rows([] if os.environ.get("MYFM_MTP_READONLY_EMPTY") == "1" else [(name,len(data),flags,51)]))
             else:
                 latest=None;frame(request,1,b"unadmitted folder")
             continue
