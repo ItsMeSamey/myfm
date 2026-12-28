@@ -9,8 +9,8 @@ const RECEIPT_LIMIT:usize=1024*1024;
 const ATTR_LIMIT:usize=256*1024;
 type Result<T>=std::result::Result<T,String>;
 fn err(e:io::Error)->String{e.to_string()}
-fn hex(bytes:&[u8])->String{use std::fmt::Write;let mut s=String::with_capacity(bytes.len()*2);for b in bytes{let _=write!(s,"{b:02x}");}s}
-fn unhex(s:&str,limit:usize)->Result<Vec<u8>>{
+pub(super) fn hex(bytes:&[u8])->String{use std::fmt::Write;let mut s=String::with_capacity(bytes.len()*2);for b in bytes{let _=write!(s,"{b:02x}");}s}
+pub(super) fn unhex(s:&str,limit:usize)->Result<Vec<u8>>{
     if s.len()%2!=0||s.len()/2>limit{return Err("Invalid bounded hex receipt".into());}
     fn digit(c:u8)->Option<u8>{match c{b'0'..=b'9'=>Some(c-b'0'),b'a'..=b'f'=>Some(c-b'a'+10),_=>None}}
     let mut b=Vec::new();b.try_reserve_exact(s.len()/2).map_err(|_|"Cannot allocate receipt")?;
@@ -39,7 +39,7 @@ fn remove_exact(parent:&File,name:&OsStr,hold:&File,expected:&str)->Result<()>{
     if unsafe{libc::unlinkat(parent.as_raw_fd(),n.as_ptr(),0)}!=0{return Err(err(io::Error::last_os_error()));}Ok(())
 }
 fn stamp_matches(hold:&File,m:&fs::Metadata)->bool{hold.metadata().is_ok_and(|v|detached_stamp(&v)==detached_stamp(m))}
-fn copy_item(source:&Path,target:&Path)->Result<()>{
+pub(super) fn copy_item(source:&Path,target:&Path)->Result<()>{
     let mut child=Command::new("cp").args(["-a","--reflink=auto","--one-file-system","--no-target-directory","--"])
         .arg(source).arg(target).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(err)?;
     let mut output=child.stderr.take().ok_or("Missing copy diagnostics")?;let mut text=Vec::new();let mut buffer=[0u8;4096];
@@ -139,9 +139,9 @@ impl TrashDirs{
 
 // Private stage never recursively deletes unknown contents. Failures
 // preserve payload/info/receipt under exact acquired directory.
-struct Stage{owner:File,owner_path:PathBuf,dir:File,name:OsString,path:PathBuf,record:File,record_id:String}
+pub(super) struct Stage{owner:File,owner_path:PathBuf,pub(super) dir:File,name:OsString,path:PathBuf,record:File,record_id:String}
 impl Stage{
-    fn new(owner:&File,owner_path:&Path,record:&Value)->Result<Self>{
+    pub(super) fn new(owner:&File,owner_path:&Path,record:&Value)->Result<Self>{
         current_dir(owner,owner_path)?;
         let raw=serde_json::to_vec(record).map_err(|e|e.to_string())?;
         if raw.len()>RECEIPT_LIMIT{return Err("Cross-mount recovery receipt too large".into());}
@@ -156,15 +156,15 @@ impl Stage{
         let stage=Self{owner:owner.try_clone().map_err(err)?,owner_path:owner_path.to_owned(),dir,name,path,record_id:id(&f)?,record:f};
         stage.current()?;sync_dir(&stage.dir)?;sync_dir(&stage.owner)?;Ok(stage)
     }
-    fn current(&self)->Result<()>{
+    pub(super) fn current(&self)->Result<()>{
         current_dir(&self.owner,&self.owner_path)?;
         let named=crate::delete::open_child(&self.owner,&self.name)?;
         if !private_dir(&self.dir)||stable_dir(&named)?!=stable_dir(&self.dir)?{return Err("Private recovery directory changed".into());}
         exact(&self.dir,OsStr::new("receipt.json"),&self.record,&self.record_id)
     }
-    fn at(&self,name:&str)->PathBuf{held_path(&self.dir).join(name)}
-    fn recovery(&self,e:impl std::fmt::Display)->String{format!("{e}; inspect retained recovery at {}",self.path.display())}
-    fn finish(&self)->Result<()>{
+    pub(super) fn at(&self,name:&str)->PathBuf{held_path(&self.dir).join(name)}
+    pub(super) fn recovery(&self,e:impl std::fmt::Display)->String{format!("{e}; inspect retained recovery at {}",self.path.display())}
+    pub(super) fn finish(&self)->Result<()>{
         self.current()?;
         let names=fs::read_dir(held_path(&self.dir)).map_err(err)?.map(|e|e.map(|v|v.file_name())).collect::<std::result::Result<Vec<_>,_>>().map_err(err)?;
         if names!=[OsString::from("receipt.json")]{return Err(self.recovery("Unknown recovery content retained"));}

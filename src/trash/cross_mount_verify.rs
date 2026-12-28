@@ -175,6 +175,11 @@ pub(crate) fn apply_new_fd_attrs(f:&File,wanted:&[(Vec<u8>,Vec<u8>)],limit:usize
     }
     if read_fd_attrs(f,limit)?!=wanted{return Err("Restored metadata attributes differ".into());}Ok(())
 }
+// Retained parent .trashinfo is not reconstructed for nested Move. Hash
+// all attributes one value at a time rather than allocate an undo snapshot.
+pub(crate) fn fd_attrs_digest(f:&File)->Result<[u8;32]>{
+    let mut h=Sha256::new();h.update(b"myfm-cross-fd-attrs-v1");hash_attrs(&AttrReader::Fd(f),&mut h)?;Ok(h.finalize().into())
+}
 fn hash_attrs(a:&AttrReader<'_>,h:&mut Sha256)->Result<()>{
     let names=a.list()?;h.update((names.len() as u64).to_le_bytes());
     for name in names{let value=a.value(&name)?;frame(h,&name);frame(h,&value);}Ok(())

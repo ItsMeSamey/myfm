@@ -1123,6 +1123,7 @@ fn main() -> ExitCode {
             "undo-trash" => trash::undo_restore(arg(2)?,arg(3)?,arg(4)?,arg(5)?),
             "undo-trash-nested" => trash::undo_nested_move(arg(2)?),
             "undo-trash-cross-mount" => {if a.len()!=2{return Err("Unexpected cross-mount undo arguments".into());}trash::undo_cross_mount_move()},
+            "undo-trash-nested-cross" => {if a.len()!=2{return Err("Unexpected nested cross-mount undo arguments".into());}trash::undo_nested_cross_mount_move()},
             "rename" => {
                 let s = std::ffi::CString::new(arg(2)?).map_err(|e| e.to_string())?;
                 let d = std::ffi::CString::new(arg(3)?).map_err(|e| e.to_string())?;

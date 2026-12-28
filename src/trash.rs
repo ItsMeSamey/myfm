@@ -1352,6 +1352,7 @@ fn transfer_item(listed: &HashMap<String,Value>, row: &Value, dest: &Path, movin
 }
 pub fn undo_nested_move(raw:&str)->Result<(),String>{nested_move::undo(raw)}
 pub fn undo_cross_mount_move()->Result<(),String>{cross_mount_move::undo_stdin()}
+pub fn undo_nested_cross_mount_move()->Result<(),String>{nested_move::undo_cross_stdin()}
 pub fn transfer_paste(mode: &str, destination: &str, descriptors: &[String]) -> Result<(), String> {
     transfer_paste_controlled(mode,destination,descriptors,None)
 }
@@ -1428,8 +1429,12 @@ fn transfer_paste_impl(mode:&str,destination:&str,descriptors:&[String],control:
         }else if let Some(source)=nested.get(&i){
             let stored=descriptor(row,"stored")?;
             if blocked_roots.contains(stored){Err("Earlier nested move left this Trash root uncertain; remaining children retained".into())}
+            else if source.is_cross(){match source.execute_cross(checked.expect("checked nested cross-mount Move"),&mut nested_state,|_|{}){
+                Ok((target,undo,update,warning))=>{nested_receipt=Some((undo,update,true));Ok((target,warning))}
+                Err(e)=>{blocked_roots.insert(stored.to_owned());Err(e)}
+            }}
             else{match source.execute(checked.expect("checked nested Move"),&mut nested_state,||{}){
-                Ok((target,undo,update))=>{nested_receipt=Some((undo,update));Ok((target,None))}
+                Ok((target,undo,update))=>{nested_receipt=Some((undo,update,false));Ok((target,None))}
                 Err(e)=>{blocked_roots.insert(stored.to_owned());Err(e)}
             }}
         }else{transfer_item(&listed,row,&dest_fd,moving,checked)};
@@ -1442,11 +1447,11 @@ fn transfer_paste_impl(mode:&str,destination:&str,descriptors:&[String],control:
                     if let Some(undo)=cross_receipt{
                         let _=emit(format_args!("undo-trash-cross-mount {undo}"));
                         let _=emit(format_args!("trash-root {}",json!({"stored":stored,"old":old,"identity":""})));
-                    }else if let Some((undo,update))=nested_receipt{
+                    }else if let Some((undo,update,cross_mount))=nested_receipt{
                         // Exact transitions only; the old generic Trash
                         // dev/inode refresh may revive other stale aliases.
                         let _=emit(format_args!("nested-root-update {update}"));
-                        let _=emit(format_args!("undo-trash-nested {undo}"));
+                        let _=if cross_mount{emit(format_args!("undo-trash-nested-cross {undo}"))}else{emit(format_args!("undo-trash-nested {undo}"))};
                     }else{
                         let now=fs::symlink_metadata(stored).ok().map(|m|browse_identity(&m))
                             .filter(|id|same_object(id,old)).unwrap_or_default();

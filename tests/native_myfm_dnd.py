@@ -498,9 +498,9 @@ os.execv(real,[real,*a])
                     wait(lambda:contents(sink/clipboard.name,b"unrelated exact cut") and not clipboard.exists(),"original native cut selection still paste-moves",8)
                     d.stop(a,owner)
                 else:d.stop(a)
-            elif name in ("trash-cross-move","trash-cross-file","trash-cross-cancel","trash-cross-stale","trash-cross-conflict","trash-cross-nested-disabled","trash-cross-clipboard"):
+            elif name in ("trash-cross-move","trash-cross-file","trash-cross-cancel","trash-cross-stale","trash-cross-conflict","trash-cross-nested-move","trash-cross-nested-cancel","trash-cross-nested-stale","trash-cross-nested-conflict","trash-cross-nested-clipboard","trash-cross-nested-siblings","trash-cross-clipboard"):
                 owner=None
-                if name=="trash-cross-clipboard":
+                if name in ("trash-cross-clipboard","trash-cross-nested-clipboard"):
                     clipboard=file(local/"unrelated-cut.txt",b"unrelated exact cut")
                     sink=case/"paste-receiver";sink.mkdir();owner_env=client_env(case,"clipboard-owner");owner_env["WAYLAND_DEBUG"]="client"
                     owner=launch(case,local,owner_env,"clipboard-owner","tab",[clipboard.name],destination=sink)
@@ -516,6 +516,7 @@ os.execv(real,[real,*a])
                 stored=files/"owned";meta=infos/"owned.trashinfo"
                 if dir_source:stored.mkdir();owned=file(stored/src.name,data)
                 else:owned=file(stored,data)
+                sibling=file(stored/"second nested.txt",b"second nested receipt") if name=="trash-cross-nested-siblings" else None
                 text=("[Trash Info]\nPath="+urllib.parse.quote(str(local/display))+"\nDeletionDate=2026-12-24T00:00:00\nX-Retain=exact\n").encode()
                 file(meta,text);meta.chmod(0o640);before=meta.stat()
                 dest=pathlib.Path("/cross")/case.name;dest.mkdir();env["HOME"]=str(dest)
@@ -524,31 +525,31 @@ os.execv(real,[real,*a])
                     try:return next(l.split(":",1)[1].strip() for l in pathlib.Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines() if l.startswith("mnt_id:"))
                     finally:os.close(fd)
                 assert mount(files)!=mount(dest),"cross-mount native fixture requires actual distinct mount IDs"
-                nested=name=="trash-cross-nested-disabled";target=dest/(src.name if nested else display)
-                conflict=b"independent existing destination" if name=="trash-cross-conflict" else None
+                nested=name.startswith("trash-cross-nested-");target=dest/(src.name if nested else display)
+                conflict=b"independent existing destination" if name in ("trash-cross-conflict","trash-cross-nested-conflict") else None
                 if conflict is not None:file(target,conflict)
                 choice=case/"choice.json";ready=case/"app.json"
                 if nested:
                     a=d.client(exe,"trash:/",env,dict(ready=str(ready),kind="sidebar",tag=case.name+"-app",
-                         names=[src.name],destination=str(dest),choiceReady=str(choice),trashFolder=display))
+                         names=[src.name]+([sibling.name] if sibling else []),destination=str(dest),choiceReady=str(choice),trashFolder=display))
                     d.ipc("focus",id=a[1]);x,y=d.geometry(a,"source");d.ipc("pointer",x=x,y=y);time.sleep(.08)
                     for _ in range(2):
                         d.ipc("button",code=272,pressed=True);time.sleep(.035);d.ipc("button",code=272,pressed=False);time.sleep(.07)
                     def nested_ready():
                         try:return json.loads(ready.read_text()).get("nested") is True
                         except (FileNotFoundError,json.JSONDecodeError):return False
-                    wait(nested_ready,"native nested Trash navigation for cross-mount refusal",5)
+                    wait(nested_ready,"native nested Trash navigation for cross-mount choice",5)
                 else:a=launch(case,"trash:/",env,"app","sidebar",[display],destination=dest,choice_ready=str(choice))
                 d.drag(a,a,settle=1.2)
-                action="cancel" if name in ("trash-cross-cancel","trash-cross-conflict","trash-cross-nested-disabled") else "move"
+                action="cancel" if name in ("trash-cross-cancel","trash-cross-conflict","trash-cross-nested-cancel","trash-cross-nested-conflict") else "move"
                 retired=None
-                if name=="trash-cross-stale":
+                if name in ("trash-cross-stale","trash-cross-nested-stale"):
                     def modal_ready():
                         try:return json.loads(choice.read_text()).get("focused")=="virtualDropCancel"
                         except (FileNotFoundError,json.JSONDecodeError):return False
                     wait(modal_ready,"actual cross-mount choice before destination replacement",4)
                     retired=dest.with_name(dest.name+"-retired");dest.rename(retired);dest.mkdir()
-                choose_virtual(choice,target,action,preexisting=conflict,move_unavailable=conflict is not None or nested)
+                choose_virtual(choice,target,action,preexisting=conflict,move_unavailable=conflict is not None)
                 if action=="cancel" or retired:
                     time.sleep(.3);assert owned.read_bytes()==data and meta.read_bytes()==text
                     if conflict is not None:assert target.read_bytes()==conflict
@@ -556,12 +557,19 @@ os.execv(real,[real,*a])
                     if retired:assert not (retired/target.name).exists()
                     assert not list(dest.glob(".myfm-cross-move-*"))
                 else:
-                    final=target/src.name if dir_source else target
-                    wait(lambda:contents(final,data) and not stored.exists() and not meta.exists(),"actual durable cross-mount Trash Move",8)
+                    final=target/src.name if dir_source and not nested else target
+                    wait(lambda:contents(final,data) and ((stored.is_dir() and meta.is_file() and not owned.exists()) if nested else (not stored.exists() and not meta.exists())) and (not sibling or (not sibling.exists() and contents(dest/sibling.name,b"second nested receipt"))),"actual durable cross-mount Trash Move",8)
+                    if nested:assert meta.read_bytes()==text and meta.stat().st_ino==before.st_ino and meta.stat().st_ctime_ns==before.st_ctime_ns
                     d.ipc("focus",id=a[1]);time.sleep(.3)
                     d.ipc("key",code=29,pressed=True);d.ipc("key",code=44,pressed=True);d.ipc("key",code=44,pressed=False);d.ipc("key",code=29,pressed=False)
+                    if sibling:
+                        wait(lambda:(owned.exists()!=sibling.exists()),"one actual sibling Undo",8)
+                        time.sleep(.35)
+                        d.ipc("key",code=29,pressed=True);d.ipc("key",code=44,pressed=True);d.ipc("key",code=44,pressed=False);d.ipc("key",code=29,pressed=False)
+                        wait(lambda:contents(sibling,b"second nested receipt") and not (dest/sibling.name).exists(),"earlier sibling receipt Undo after root advance",8)
                     wait(lambda:contents(owned,data) and meta.is_file() and not target.exists(),"actual cross-mount Undo",8)
                     after=meta.stat();assert meta.read_bytes()==text and (after.st_mode,after.st_mtime_ns)==(before.st_mode,before.st_mtime_ns)
+                    if nested:assert (after.st_ino,after.st_ctime_ns)==(before.st_ino,before.st_ctime_ns)
                     assert not list(trash.glob(".myfm-cross-move-*")) and not list(dest.glob(".myfm-cross-move-*"))
                 if owner:
                     wire=root/(case.name+"-clipboard-owner.log")
@@ -820,7 +828,7 @@ def main():
     parser.add_argument("--same-process-only",action="store_true")
     parser.add_argument("--cases",nargs="+",default=["local-folder","local-cross","local-sidebar","local-tab",
                                                          "local-move","local-cancel","local-self-copy","local-self-noop","local-blank-feedback","local-descendant","local-special",
-                                                        "local-trash","archive-sidebar","archive-sidebar-invalid","archive-sidebar-cancel","archive-cross","trash-out","trash-out-move","trash-out-cancel","trash-out-conflict","trash-nested-move","trash-nested-cancel","trash-nested-clipboard","trash-cross-move","trash-cross-file","trash-cross-cancel","trash-cross-stale","trash-cross-conflict","trash-cross-nested-disabled","trash-cross-clipboard","mtp-out","mtp-in",
+                                                        "local-trash","archive-sidebar","archive-sidebar-invalid","archive-sidebar-cancel","archive-cross","trash-out","trash-out-move","trash-out-cancel","trash-out-conflict","trash-nested-move","trash-nested-cancel","trash-nested-clipboard","trash-cross-move","trash-cross-file","trash-cross-cancel","trash-cross-stale","trash-cross-conflict","trash-cross-nested-move","trash-cross-nested-cancel","trash-cross-nested-stale","trash-cross-nested-conflict","trash-cross-nested-clipboard","trash-cross-nested-siblings","trash-cross-clipboard","mtp-out","mtp-in",
                                                         "mtp-cooperative-copy","mtp-cooperative-conflict","mtp-cooperative-cancel","mtp-clipboard-repeat","mtp-clipboard-active-replacement"])
     a=parser.parse_args()
     if a.inside:

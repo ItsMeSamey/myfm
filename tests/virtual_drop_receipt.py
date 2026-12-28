@@ -92,18 +92,19 @@ with tempfile.TemporaryDirectory(dir=ROOT/'.tmp',prefix='virtual-drop-receipt-')
  # Malformed nested receipt and cross-mount Move refused, never auto-copy.
  bad=[dict(mr[0],relative='nested')]
  run(receipt('trash',move_dest,bad,'move'),False);assert not list(move_dest.iterdir())
- # Cross-mount whole-item worker is covered in its private distinct
- # mount suite. Nested cross-mount remains explicitly unsupported.
+ # Complete and nested cross-mount success are covered in the private
+ # actual mount suite. A stale nested receipt still refuses, never copies.
  nested_dir=files/'cross-nested';nested_dir.mkdir();leaf=nested_dir/'child';leaf.write_bytes(b'nested cross')
  (infos/'cross-nested.trashinfo').write_text('[Trash Info]\nPath='+urllib.parse.quote(str(original/'cross-nested'))+'\nDeletionDate=2026-12-28T00:00:00\n')
  e=next(e for e in json.loads(subprocess.check_output([CORE,'trash-list'],env=env,timeout=5)) if e['file']==str(nested_dir))
  m=leaf.lstat();leaf_id=':'.join(map(str,(m.st_dev,m.st_ino,m.st_ctime_ns//10**9,m.st_ctime_ns%10**9,m.st_size,m.st_mode)))
  nested=json.loads(subprocess.check_output([CORE,'trash-transfer-describe-checked',e['file'],e['identity'],'child',leaf_id,e['info_identity']],env=env,timeout=5))
+ leaf.write_bytes(b'new nested bytes')
  with tempfile.TemporaryDirectory(prefix='myfm-virtual-move-cross-',dir='/dev/shm') as other:
-  cross=pathlib.Path(other);run(receipt('trash',cross,nested,'move'),False);assert not list(cross.iterdir()) and leaf.read_bytes()==b'nested cross'
+  cross=pathlib.Path(other);run(receipt('trash',cross,nested,'move'),False);assert not list(cross.iterdir()) and leaf.read_bytes()==b'new nested bytes'
 
  run(receipt('trash',move_dest,mr,'move'),True)
  assert (move_dest/'move-a').read_bytes()==b'move a' and (move_dest/'move-b').read_bytes()==b'move b'
  assert all(not (files/n).exists() and not (infos/(n+'.trashinfo')).exists() for n in ('move-a','move-b'))
- print('VIRTUAL_DROP_RECEIPT_PASS checked Copy and same-mount full-item Move; stale source/destination, cp race, preflight conflict, malformed nested receipt/unsupported nested cross-mount Move')
+ print('VIRTUAL_DROP_RECEIPT_PASS checked Copy and same-mount full-item Move; stale source/destination, cp race, preflight conflict, malformed/stale nested cross-mount receipt')
 
