@@ -82,9 +82,11 @@ public:
         tree->setUniformRowHeights(true);
         tree->setTextElideMode(Qt::ElideMiddle);
         tree->header()->setStretchLastSection(false);
-        tree->header()->setSectionResizeMode(1,QHeaderView::Stretch);
-        tree->header()->setSectionResizeMode(2,QHeaderView::ResizeToContents);
+        tree->header()->setSectionResizeMode(QHeaderView::Interactive);
+        tree->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
         tree->setColumnWidth(0,210);
+        tree->setColumnWidth(1,350);
+        tree->setColumnWidth(2,120);
         layout->addWidget(tree);
         layout->addWidget(buttons);
         copy->setEnabled(false);
