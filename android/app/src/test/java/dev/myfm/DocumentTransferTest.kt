@@ -35,6 +35,7 @@ class DocumentTransferTest {
         override fun isChildDocument(parent: String, id: String) = parent == namespace && id in files
         private fun cursor(columns: Array<out String>?, ids: Collection<String>) =
             MatrixCursor(requireNotNull(columns)).apply {
+                assertFalse(columns.any { it in setOf(dev.myfm.centeral.PARTITION,dev.myfm.centeral.TRASH,dev.myfm.centeral.THUMBNAIL_VERSION) })
                 for (id in ids) {
                     val file = files.getValue(id)
                     newRow().add(Doc.COLUMN_DOCUMENT_ID,id).add(Doc.COLUMN_DISPLAY_NAME,file.name)
@@ -67,7 +68,7 @@ class DocumentTransferTest {
                 writePermission = readPermission
             })
             ShadowContentResolver.registerProviderInternal(authority,provider)
-            val remote = RemoteFiles(app.contentResolver)
+            val remote = RemoteFiles(app.contentResolver,centeralAuthority="different.centeral")
             val tree = Docs.buildTreeDocumentUri(authority,namespace)
             assertThrows(IllegalArgumentException::class.java) {
                 DeviceCatalog(app).all(Docs.buildTreeDocumentUri("other",namespace))

@@ -22,13 +22,15 @@ import java.util.zip.ZipFile
 import kotlin.math.roundToInt
 
 /** Main-thread bindings. Each row sets its fallback glyph before binding. */
-internal class Thumbnails(context: Context, private val scope: CoroutineScope) {
+internal class Thumbnails(context: Context, private val scope: CoroutineScope,
+                          private val linkedFolders: dev.myfm.centeral.Folders =
+                              dev.myfm.centeral.Centeral(context.applicationContext)) {
     private val appContext = context.applicationContext
     private val colors = context.palette()
     private val side = (40 * context.resources.displayMetrics.density).roundToInt().coerceIn(40,192)
     private val size = Size(side,side)
     private val workers = Dispatchers.IO.limitedParallelism(2)
-    private data class Key(val source: Any, val bytes: Long, val modified: Long = 0)
+    private data class Key(val source: Any, val bytes: Long, val modified: Long = 0, val version:String?=null)
     private class Request(val key: Key) {
         val views = mutableSetOf<ImageView>()
         val signal = CancellationSignal()
@@ -57,10 +59,26 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope) {
         misses.evictAll()
     }
 
+    fun invalidateRemote() {
+        bindings.filterValues { it.key.version != null }.keys.toList().forEach(::clear)
+        cache.snapshot().keys.filter { it.version!=null }.forEach { cache.remove(it) }
+        misses.snapshot().keys.filter { it.version!=null }.forEach { misses.remove(it) }
+    }
+
     fun bind(view: ImageView, entry: Entry? = null, app: AppUsage? = null, remote: RemoteEntry? = null) {
         clear(view)
         when {
             remote != null -> {
+                if(remote.uri.authority==appContext.packageName+".centeral") {
+                    val version=remote.thumbnailVersion ?: return
+                    if(remote.directory || remote.trashed)return
+                    load(view,Key(remote.uri,remote.size,version=version)) { signal ->
+                        val png=linkedFolders.thumbnail(
+                            DocumentsContract.getDocumentId(remote.uri),version,signal)
+                        sampledImage(ImageDecoder.createSource(ByteBuffer.wrap(png)),side)
+                    }
+                    return
+                }
                 if (remote.flags and DocumentsContract.Document.FLAG_SUPPORTS_THUMBNAIL == 0) return
                 load(view,Key(remote.uri,remote.size)) { signal ->
                     if (Build.VERSION.SDK_INT >= 29) appContext.contentResolver.loadThumbnail(remote.uri,size,signal)

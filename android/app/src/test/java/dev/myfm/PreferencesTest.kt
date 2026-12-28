@@ -22,7 +22,7 @@ class PreferencesTest {
 
     @Test fun restoresPageAndKeepsBrowser() {
         val prefs = RuntimeEnvironment.getApplication().getSharedPreferences("browser",0)
-        prefs.edit().putInt("intro",3).putBoolean("hidden",false).remove("showHidden").commit()
+        prefs.edit().putInt("intro",3).putBoolean("hidden",false).remove("showHidden").remove("remoteThumbnails").commit()
         val controller = Robolectric.buildActivity(MainActivity::class.java)
             .setup(Bundle().apply { putBoolean("settings",true) })
         try {
@@ -37,7 +37,7 @@ class PreferencesTest {
             assertTrue(labels.none { it in listOf("Downloads","Root","Devices","Mount device","Share folders") })
             assertEquals("Settings",settings.accessibilityPaneTitle)
             val rows = settings.descendants.filterIsInstance<NativeToggleRow>().toList()
-            assertEquals(5,rows.size)
+            assertEquals(6,rows.size)
             val lock = shadowOf(activity.getSystemService(android.app.KeyguardManager::class.java))
             lock.setIsDeviceSecure(false)
             assertTrue(rows.last().performClick())
@@ -48,7 +48,11 @@ class PreferencesTest {
             assertTrue(rows.all { it.width > 0 && it.height >= 48 })
             assertTrue(rows[0].performClick())
             assertTrue(rows[1].performClick())
+            assertFalse(prefs.contains("remoteThumbnails"))
+            assertTrue(rows[2].performClick())
             settle()
+            assertTrue(prefs.contains("remoteThumbnails"))
+            assertFalse(prefs.getBoolean("remoteThumbnails",true))
             assertFalse(prefs.getBoolean("showHidden",true))
             assertFalse(prefs.getBoolean("thumbnails",true))
             activity.onBackPressedDispatcher.onBackPressed()

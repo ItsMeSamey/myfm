@@ -15,6 +15,7 @@ import java.io.FileNotFoundException
 
 internal const val PARTITION = "myfm_partition"
 internal const val TRASH = "myfm_trash"
+internal const val THUMBNAIL_VERSION = "myfm_thumbnail_version"
 private val columns = arrayOf(Doc.COLUMN_DOCUMENT_ID, Doc.COLUMN_DISPLAY_NAME, Doc.COLUMN_MIME_TYPE,
     Doc.COLUMN_FLAGS, Doc.COLUMN_SIZE)
 private val device = Regex("[a-f0-9]{64}_[a-f0-9]{64}")
@@ -88,10 +89,14 @@ class RemoteDocuments : ContentProvider() {
             if (disk == null && row.optBoolean("rename", true)) flags = flags or Doc.FLAG_SUPPORTS_RENAME
             if (disk == null && row.optBoolean("delete", true)) flags = flags or Doc.FLAG_SUPPORTS_DELETE
         }
+        val thumbnail=row.optString("thumbnailVersion").takeIf {
+            !dir && item.matches(key) && !row.optBoolean("trashed") && it.matches(Regex("[a-f0-9]{64}"))
+        }
         newRow().add(Doc.COLUMN_DOCUMENT_ID, key).add(Doc.COLUMN_DISPLAY_NAME, name)
             .add(Doc.COLUMN_MIME_TYPE, mime).add(Doc.COLUMN_FLAGS, flags)
             .add(Doc.COLUMN_SIZE, row.optLong("size", -1).takeIf { it >= 0 && !dir })
             .add(PARTITION, disk?.toString())
+            .add(THUMBNAIL_VERSION,thumbnail)
             .add(TRASH, when { row.optBoolean("trashed") -> 2; row.optBoolean("trash",true) -> 1; else -> 0 })
     }
 

@@ -39,23 +39,73 @@ internal fun folderIcon(name: String) = when (name.lowercase()) {
     else -> if (name.startsWith('.')) R.drawable.mdi_folder_hidden else R.drawable.mdi_folder
 }
 
-internal fun fileGlyph(context: Context, colors: NativeColorScheme, file: File, directory: Boolean): Drawable {
-    fun vector(id: Int, tint: Int) = context.getDrawable(id)!!.mutate().apply { setTint(tint) }
-    if (directory) return vector(folderIcon(file.name),colors.primary)
-    when (file.extension.lowercase()) {
-        "apk", "apks", "apkm", "xapk", "aab" -> return vector(R.drawable.mdi_package_variant,colors.tertiary)
-        "pdf" -> return vector(R.drawable.mdi_file_pdf_box,colors.tertiary)
-        "doc", "docx", "odt" -> return vector(R.drawable.mdi_file_word,colors.secondary)
-        "xls", "xlsx", "ods", "csv" -> return vector(R.drawable.mdi_file_excel,colors.secondary)
-        "ppt", "pptx", "odp" -> return vector(R.drawable.mdi_file_powerpoint,colors.secondary)
-        "xml", "kt", "rs", "json", "py", "js", "sh", "cpp", "java" -> return vector(R.drawable.mdi_file_code,colors.secondary)
+// A provider's specific MIME takes precedence over a misleading name. ZIP,
+// OLE and plain/octet-stream are containers or generic labels, not office
+// subtypes; retain useful filename detail in those cases. No file I/O is
+// needed to classify either a local row or a remote metadata-only row.
+private val ebookMimes = setOf("application/epub+zip", "application/x-mobipocket-ebook", "application/vnd.amazon.ebook")
+private val codeMimes = setOf("application/json", "application/xml", "text/xml", "application/javascript", "text/javascript",
+    "application/x-sh", "text/x-shellscript")
+private val archiveMimes = setOf("application/zip", "application/x-zip-compressed", "application/x-7z-compressed",
+    "application/x-rar-compressed", "application/vnd.rar", "application/x-tar", "application/gzip",
+    "application/x-gzip", "application/x-bzip2", "application/x-xz", "application/zstd")
+
+private fun mimeIcon(type: String): Int? = when {
+    type == "application/pdf" -> R.drawable.mdi_file_pdf_box
+    type == "application/vnd.android.package-archive" -> R.drawable.mdi_package_variant
+    type == "application/msword" || type == "application/rtf" || type == "text/rtf" ||
+        type.startsWith("application/vnd.ms-word") ||
+        type.startsWith("application/vnd.openxmlformats-officedocument.wordprocessingml.") ||
+        type.startsWith("application/vnd.oasis.opendocument.text") -> R.drawable.mdi_file_word
+    type == "text/csv" || type == "text/tab-separated-values" ||
+        type.startsWith("application/vnd.ms-excel") ||
+        type.startsWith("application/vnd.openxmlformats-officedocument.spreadsheetml.") ||
+        type.startsWith("application/vnd.oasis.opendocument.spreadsheet") -> R.drawable.mdi_file_excel
+    type.startsWith("application/vnd.ms-powerpoint") ||
+        type.startsWith("application/vnd.openxmlformats-officedocument.presentationml.") ||
+        type.startsWith("application/vnd.oasis.opendocument.presentation") -> R.drawable.mdi_file_powerpoint
+    type in ebookMimes -> R.drawable.mdi_file_document
+    type in codeMimes -> R.drawable.mdi_file_code
+    type in archiveMimes -> R.drawable.mdi_zip_box
+    type.startsWith("image/") -> R.drawable.mdi_file_image
+    type.startsWith("video/") -> R.drawable.mdi_file_video
+    type.startsWith("audio/") -> R.drawable.mdi_file_music
+    type.startsWith("text/") -> R.drawable.mdi_file_document
+    else -> null
+}
+
+private fun extensionIcon(ext: String): Int? = when (ext) {
+    "apk", "apks", "apkm", "xapk", "aab" -> R.drawable.mdi_package_variant
+    "pdf" -> R.drawable.mdi_file_pdf_box
+    "doc", "docx", "docm", "dot", "dotx", "dotm", "odt", "ott", "fodt", "rtf" -> R.drawable.mdi_file_word
+    "xls", "xlsx", "xlsm", "xlsb", "xlt", "xltx", "xltm", "ods", "ots", "fods", "csv", "tsv" -> R.drawable.mdi_file_excel
+    "ppt", "pptx", "pptm", "pps", "ppsx", "ppsm", "pot", "potx", "potm", "odp", "otp", "fodp" -> R.drawable.mdi_file_powerpoint
+    "epub", "mobi", "azw", "azw3" -> R.drawable.mdi_file_document
+    "xml", "kt", "rs", "json", "py", "js", "sh", "cpp", "java" -> R.drawable.mdi_file_code
+    else -> null
+}
+
+private val genericMime = setOf("application/octet-stream", "application/zip", "application/x-zip-compressed",
+    "application/x-ole-storage", "application/vnd.ms-office", "application/x-cdf", "application/cdfv2", "text/plain")
+
+internal fun fileIconId(file: File, directory: Boolean, suppliedMime: String? = null): Int {
+    if (directory) return folderIcon(file.name)
+    val supplied = suppliedMime?.substringBefore(';')?.trim()?.lowercase()
+    if (supplied != null && supplied !in genericMime) mimeIcon(supplied)?.let { return it }
+    extensionIcon(file.extension.lowercase())?.let { return it }
+    if (Archives.supports(file)) return R.drawable.mdi_zip_box
+    return mimeIcon(Preview.mime(file)) ?: mimeIcon(supplied.orEmpty()) ?: R.drawable.mdi_file
+}
+
+internal fun fileGlyph(context: Context, colors: NativeColorScheme, file: File, directory: Boolean,
+                       suppliedMime: String? = null): Drawable {
+    val id = fileIconId(file,directory,suppliedMime)
+    val tint = if (directory) colors.primary else when (id) {
+        R.drawable.mdi_package_variant, R.drawable.mdi_file_pdf_box,
+        R.drawable.mdi_file_image, R.drawable.mdi_file_music -> colors.tertiary
+        R.drawable.mdi_file_video -> colors.primary
+        R.drawable.mdi_file -> colors.onSurfaceVariant
+        else -> colors.secondary
     }
-    if (Archives.supports(file)) return vector(R.drawable.mdi_zip_box,colors.secondary)
-    return when (Preview.mime(file).substringBefore('/')) {
-        "image" -> vector(R.drawable.mdi_file_image,colors.tertiary)
-        "video" -> vector(R.drawable.mdi_file_video,colors.primary)
-        "audio" -> vector(R.drawable.mdi_file_music,colors.tertiary)
-        "text" -> vector(R.drawable.mdi_file_document,colors.secondary)
-        else -> vector(R.drawable.mdi_file,colors.onSurfaceVariant)
-    }
+    return context.getDrawable(id)!!.mutate().apply { setTint(tint) }
 }

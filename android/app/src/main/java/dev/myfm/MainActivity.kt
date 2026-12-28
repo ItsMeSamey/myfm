@@ -129,6 +129,7 @@ class MainActivity : ComponentActivity() {
             cancel.set(true)
             load?.cancel()
             entryMotion.close()
+            adapter.stopRemote(list)
         }
         init {
             val top = header
@@ -178,6 +179,10 @@ class MainActivity : ComponentActivity() {
             progress.indeterminateTintList = android.content.res.ColorStateList.valueOf(ink)
             list.layoutManager = layout
             list.adapter = adapter
+            list.addOnScrollListener(object:RecyclerView.OnScrollListener(){
+                override fun onScrolled(recyclerView:RecyclerView,dx:Int,dy:Int) { adapter.remoteVisible(recyclerView) }
+            })
+            list.addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> adapter.remoteVisible(list) }
             list.isVerticalScrollBarEnabled = true
             empty.setPadding(dp(15))
             screen.fill(FrameLayout(this@MainActivity).apply { addView(list); addView(progress,FrameLayout.LayoutParams(-1,dp(2))); addView(empty,FrameLayout.LayoutParams(dp(78),dp(78),Gravity.CENTER)) })
@@ -199,11 +204,12 @@ class MainActivity : ComponentActivity() {
     }
     private data class Clip(val source: Any, val name: String, val move: Boolean)
     private var clipboard: Clip? = null
-    private val remote by lazy { RemoteFiles(contentResolver) }
+    private val remote by lazy { RemoteFiles(contentResolver,centeralAuthority=packageName+".centeral") }
     private val catalog by lazy { DeviceCatalog(this) }
     private val thumbnails by lazy { Thumbnails(this,lifecycleScope) }
     private var hidden = true
     private var showThumbnails = true
+    private var showRemoteThumbnails = true
     private var waiting = false
     private var writing = false
     private val connected = mutableSetOf(Mode.Local).apply { if (dev.myfm.centeral.RootVolume.enabled) add(Mode.Root) }
@@ -256,6 +262,7 @@ class MainActivity : ComponentActivity() {
         }
         if (!prefs.contains("panes") && !prefs.contains("intro")) prefs.edit().putInt("intro",0).apply()
         showThumbnails = prefs.getBoolean("thumbnails",true)
+        showRemoteThumbnails = prefs.getBoolean("remoteThumbnails",true)
         // Older versions wrote "hidden" even when the user had never chosen a setting.
         hidden = prefs.getBoolean("showHidden",true)
         val saved = JSONArray(prefs.getString("panes","[]"))
@@ -277,6 +284,7 @@ class MainActivity : ComponentActivity() {
         repeat(panes.size) { browsers += Browser() }
         deck.overview.isClickable = true
         deck.onOverview = {
+            browsers.forEach { it.adapter.stopRemote(it.list) }
             fromBrowser = true
             dismissModal()
             remember()
@@ -289,7 +297,7 @@ class MainActivity : ComponentActivity() {
             switch(destination(index,panes.size,offset))
             help?.let { if (it.page == 2 || it.page == 3 && kotlin.math.abs(offset)>1) it.advance() }
         }
-        deck.onOpened = { syncBack(); help?.let { if (it.page == 1) it.advance() } }
+        deck.onOpened = { syncBack(); browser.list.post { browser.adapter.remoteVisible(browser.list) }; help?.let { if (it.page == 1) it.advance() } }
         deck.onFocus = { select(it) }
         overview()
         setContentView(deck)
@@ -492,7 +500,7 @@ class MainActivity : ComponentActivity() {
             .put("trash",p.trash).put("apps",p.apps).put("q",p.query).put("scroll",p.scroll).put("sort",p.sort).put("offset",p.offset).put("analysis",p.analysis).put("device",p.device?.encode()).put("archive",p.archive?.encode()))
         prefs.edit().putString("panes",state.toString()).putInt("index",index).apply()
     }
-    override fun onStop() { stopped = true; recent.clear(); super.onStop() }
+    override fun onStop() { stopped = true; browsers.forEach { it.adapter.stopRemote(it.list) }; recent.clear(); super.onStop() }
     override fun onPause() { remember(); save(); super.onPause() }
     override fun onResume() {
         super.onResume()
@@ -506,14 +514,16 @@ class MainActivity : ComponentActivity() {
                 browsers[i].loadPane(panes[i],false)
         }
         stopped = false
-        deck.post { intro() }
+        deck.post { intro(); browser.adapter.remoteVisible(browser.list) }
     }
     override fun onDestroy() { transitions.close(); dismissModal(); browsers.forEach { it.close() }; access.close(); super.onDestroy() }
     private fun select(i: Int) {
         dismissModal()
         remember()
+        browser.adapter.stopRemote(browser.list)
         index = i
         deck.select(i)
+        browser.list.post { browser.adapter.remoteVisible(browser.list) }
         markSelection()
         save()
     }
@@ -765,12 +775,14 @@ class MainActivity : ComponentActivity() {
         ?: remote?.let {
             if (it.bin) glyph(Icon.Delete,colors.primary)
             else if (it.partition != null) getDrawable(R.drawable.mdi_harddisk)!!.mutate().apply { setTint(colors.primary) }
-            else fileGlyph(this@MainActivity,colors,File(it.name),it.directory)
+            else fileGlyph(this@MainActivity,colors,File(it.name),it.directory,it.mime)
         }
         ?: glyph(icon,colors.primary)
 
     private inner class Cell(val group: LinearLayout) : RecyclerView.ViewHolder(group) {
         val image = ImageView(this@MainActivity)
+        var remoteRow:Row?=null
+        var thumbBound=false
         private fun text(role: NativeTypographyRole, quiet: Boolean = false) =
             widgets.text(secondary=quiet,role=role).apply { isSingleLine = true; ellipsize = TextUtils.TruncateAt.END }
         val name = text(NativeTypographyRole.TITLE_MEDIUM)
@@ -801,7 +813,30 @@ class MainActivity : ComponentActivity() {
             data = items
             notifyDataSetChanged()
         }
-        override fun onViewRecycled(holder: Cell) { thumbnails.clear(holder.image) }
+        private fun unbindRemote(holder:Cell) {
+            if(holder.thumbBound) {
+                thumbnails.clear(holder.image)
+                holder.remoteRow?.let { holder.image.setImageDrawable(it.drawable()) }
+            }
+            holder.thumbBound=false
+        }
+        private fun updateRemote(holder:Cell) {
+            val row=holder.remoteRow ?: return
+            val rect=android.graphics.Rect()
+            val visible=showThumbnails && showRemoteThumbnails && !stopped && !deck.expanded && preferences==null && help==null && holder.group.parent===browser.list && holder.group.isAttachedToWindow && holder.group.isShown &&
+                holder.group.getGlobalVisibleRect(rect) && !rect.isEmpty
+            if(!visible) { unbindRemote(holder);return }
+            if(!holder.thumbBound) { holder.thumbBound=true;thumbnails.bind(holder.image,remote=row.remote) }
+        }
+        fun remoteVisible(list:RecyclerView) {
+            for(i in 0 until list.childCount)(list.getChildViewHolder(list.getChildAt(i)) as? Cell)?.let(::updateRemote)
+        }
+        fun stopRemote(list:RecyclerView) {
+            for(i in 0 until list.childCount)(list.getChildViewHolder(list.getChildAt(i)) as? Cell)?.let(::unbindRemote)
+        }
+        override fun onViewAttachedToWindow(holder:Cell) { holder.group.post { updateRemote(holder) } }
+        override fun onViewDetachedFromWindow(holder:Cell) { unbindRemote(holder) }
+        override fun onViewRecycled(holder: Cell) { thumbnails.clear(holder.image);holder.thumbBound=false;holder.remoteRow=null }
         override fun getItemCount() = data.size
         override fun onCreateViewHolder(parent: ViewGroup, type: Int) = Cell(line())
         override fun onBindViewHolder(holder: Cell, i: Int) = with(holder) {
@@ -812,8 +847,10 @@ class MainActivity : ComponentActivity() {
             info.isVisible = r.info.isNotEmpty() && (maximum == 0L || r.app != null)
             info.text = r.info
             bytes.text = if (r.bytes < 0) "" else (if (r.partial) "≥ " else "") + size(r.bytes)
+            thumbnails.clear(image);thumbBound=false;remoteRow=r.takeIf { it.remote!=null }
             image.setImageDrawable(r.drawable())
-            if (showThumbnails) thumbnails.bind(image,r.entry?.takeIf { direct && it.reader == Mode.Local && it.document == null },r.app,r.remote)
+            if(r.remote!=null) holder.group.post { updateRemote(holder) }
+            else if (showThumbnails) thumbnails.bind(image,r.entry?.takeIf { direct && it.reader == Mode.Local && it.document == null },r.app)
             else thumbnails.clear(image)
             group.tap {
                 if (!list.isEnabled) return@tap
@@ -864,6 +901,7 @@ class MainActivity : ComponentActivity() {
         dismissModal()
         if (preferences != null) return
         remember()
+        browser.adapter.stopRemote(browser.list)
         search.clearFocus()
         WindowInsetsControllerCompat(window,deck).hide(WindowInsetsCompat.Type.ime())
         deck.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -886,6 +924,7 @@ class MainActivity : ComponentActivity() {
         syncBack()
         (page.parent as? ViewGroup)?.removeView(page)
         deck.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        browser.list.post { browser.adapter.remoteVisible(browser.list) }
         if (deck.expanded) refreshPeers()
     }
 
@@ -992,6 +1031,15 @@ class MainActivity : ComponentActivity() {
                 browsers.forEach { it.adapter.notifyDataSetChanged() }
             })
             widgets.bindToggle(previews,showThumbnails)
+            lateinit var remotePreviews:NativeToggleRow
+            remotePreviews=browsing.append(widgets.toggle("Remote thumbnails") { value ->
+                showRemoteThumbnails=value
+                widgets.bindToggle(remotePreviews,value)
+                prefs.edit().putBoolean("remoteThumbnails",value).apply()
+                browsers.forEach { it.adapter.stopRemote(it.list) }
+                thumbnails.invalidateRemote()
+            })
+            widgets.bindToggle(remotePreviews,showRemoteThumbnails)
             val storage = section("Permissions")
             permission(storage,"All files access",::filesAllowed) {
                 if (Build.VERSION.SDK_INT < 30 && filesAllowed())

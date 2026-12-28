@@ -6,6 +6,7 @@ import android.provider.DocumentsContract as Docs
 import android.provider.DocumentsContract.Document as Doc
 import dev.myfm.centeral.PARTITION
 import dev.myfm.centeral.TRASH
+import dev.myfm.centeral.THUMBNAIL_VERSION
 import org.json.JSONObject
 import java.io.*
 import java.nio.file.Files
@@ -31,7 +32,8 @@ data class Partition(val device: String, val filesystem: String, val bytes: Long
 
 data class RemoteEntry(val uri: Uri, val name: String, val directory: Boolean, val size: Long,
                        val mime: String, val flags: Int, val partition: Partition? = null,
-                       val trashed: Boolean = false, val trashable: Boolean = false)
+                       val trashed: Boolean = false, val trashable: Boolean = false,
+                       val thumbnailVersion: String? = null)
 
 private fun validName(name: String) {
     require(name.isNotBlank() && name != "." && name != ".." &&
@@ -76,19 +78,26 @@ internal object LocalStore : Store<File> {
     override fun remove(ref: File) = Files.delete(ref.toPath())
 }
 
-class RemoteFiles(private val resolver: ContentResolver, private val checkAccess: () -> Unit = {}) {
+class RemoteFiles(private val resolver: ContentResolver, private val checkAccess: () -> Unit = {},
+                  private val centeralAuthority: String? = null) {
     fun root(tree: Uri): Uri = Docs.buildDocumentUriUsingTree(tree, Docs.getTreeDocumentId(tree))
     private fun isRoot(uri: Uri) = Docs.isTreeUri(uri) && uri == root(uri)
 
     private fun query(uri: Uri): List<RemoteEntry> {
         checkAccess()
-        val columns = arrayOf(Doc.COLUMN_DOCUMENT_ID, Doc.COLUMN_DISPLAY_NAME, Doc.COLUMN_MIME_TYPE,
-            Doc.COLUMN_SIZE, Doc.COLUMN_FLAGS, PARTITION, TRASH)
+        // Private capabilities belong only to our Centeral document provider.
+        // Other providers may reject unknown projection columns or return
+        // unsolicited values; neither makes them a Centeral capability source.
+        val centeralProvider = centeralAuthority != null && uri.authority == centeralAuthority
+        val baseColumns = arrayOf(Doc.COLUMN_DOCUMENT_ID, Doc.COLUMN_DISPLAY_NAME, Doc.COLUMN_MIME_TYPE,
+            Doc.COLUMN_SIZE, Doc.COLUMN_FLAGS)
+        val columns = if (centeralProvider) baseColumns + arrayOf(PARTITION, TRASH, THUMBNAIL_VERSION) else baseColumns
         val cursor = resolver.query(uri, columns, android.os.Bundle.EMPTY, null) ?: throw IOException("Provider unavailable")
         return cursor.use {
             val rows = mutableListOf<RemoteEntry>()
-            val disk = it.getColumnIndex(PARTITION)
-            val trash = it.getColumnIndex(TRASH)
+            val disk = if (centeralProvider) it.getColumnIndex(PARTITION) else -1
+            val trash = if (centeralProvider) it.getColumnIndex(TRASH) else -1
+            val thumb = if (centeralProvider) it.getColumnIndex(THUMBNAIL_VERSION) else -1
             while (it.moveToNext()) {
                 val id = requireNotNull(it.getString(0))
                 val name = requireNotNull(it.getString(1))
@@ -98,7 +107,8 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
                 rows += RemoteEntry(ref, name, mime == Doc.MIME_TYPE_DIR,
                     if (it.isNull(3)) -1 else it.getLong(3), mime, it.getInt(4),
                     if (disk >= 0 && !it.isNull(disk)) Partition.parse(it.getString(disk)) else null,
-                    trash >= 0 && it.getInt(trash) == 2, trash >= 0 && it.getInt(trash) == 1)
+                    trash >= 0 && it.getInt(trash) == 2, trash >= 0 && it.getInt(trash) == 1,
+                    if(thumb>=0 && !it.isNull(thumb)) it.getString(thumb).takeIf { v -> v.matches(Regex("[a-f0-9]{64}")) } else null)
             }
             it.extras.getString(Docs.EXTRA_ERROR)?.let { message -> throw IOException(message) }
             if (it.extras.getBoolean(Docs.EXTRA_LOADING)) throw IOException("Folder still loading. Try again.")

@@ -27,6 +27,8 @@ internal interface Folders {
     fun list(id: String?): JSONArray
     fun stat(id: String, signal: CancellationSignal? = null): JSONObject
     fun read(id: String, offset: Long, length: Int, signal: CancellationSignal?): ByteArray
+    fun thumbnail(id:String, version:String, signal:CancellationSignal?):ByteArray =
+        throw UnsupportedOperationException("Remote thumbnail unavailable")
     fun change(op: String, id: String, fields: JSONObject.() -> Unit = {}): JSONObject
 }
 
@@ -56,11 +58,17 @@ internal class Centeral(private val context: Context) : Folders {
     }
 
     // Centeral accepts one length-prefixed JSON request per socket. Reads return raw bytes.
-    private fun exchange(request: JSONObject, signal: CancellationSignal? = null, limit: Int = 800000) = connected {
+    private fun exchange(request: JSONObject, signal: CancellationSignal? = null, limit: Int = 800000,
+        cancelRead:Boolean = false) = connected {
         signal?.throwIfCanceled()
         val payload = request.toString().toByteArray()
         require(payload.size in 1 until 600000)
         requireNotNull(resolver.openFileDescriptor(Uri.withAppendedPath(uri, "request"), "rw", signal)).use {
+            if(cancelRead)signal?.setOnCancelListener {
+                runCatching { android.system.Os.shutdown(it.fileDescriptor,android.system.OsConstants.SHUT_RDWR) }
+                runCatching { it.close() }
+            }
+            try {
             val output = DataOutputStream(FileOutputStream(it.fileDescriptor))
             output.writeInt(payload.size)
             output.write(payload)
@@ -71,6 +79,7 @@ internal class Centeral(private val context: Context) : Folders {
                 input.readFully(bytes)
                 signal?.throwIfCanceled()
             }
+            } finally { if(cancelRead)signal?.setOnCancelListener(null) }
         }
     }
 
@@ -87,6 +96,16 @@ internal class Centeral(private val context: Context) : Folders {
     override fun read(id: String, offset: Long, length: Int, signal: CancellationSignal?): ByteArray {
         require(offset >= 0 && length in 1..BLOCK)
         return exchange(request("read", id).put("offset", offset).put("length", length), signal, length)
+    }
+
+    override fun thumbnail(id:String, version:String, signal:CancellationSignal?):ByteArray {
+        require(version.matches(Regex("[a-f0-9]{64}")))
+        val png=exchange(request("thumbnail",id).put("edge",128).put("version",version),signal,96*1024,true)
+        require(png.size>=33 && png.copyOfRange(0,8).contentEquals(byteArrayOf(0x89.toByte(),80,78,71,13,10,26,10)))
+        val header=java.nio.ByteBuffer.wrap(png)
+        require(header.getInt(8)==13 && header.getInt(12)==0x49484452 &&
+            header.getInt(16) in 1..128 && header.getInt(20) in 1..128)
+        return png
     }
 
     override fun change(op: String, id: String, fields: JSONObject.() -> Unit) =

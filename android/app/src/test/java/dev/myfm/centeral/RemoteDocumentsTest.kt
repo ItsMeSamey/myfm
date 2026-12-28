@@ -30,7 +30,7 @@ class RemoteDocumentsTest {
     private val share = "$peer.share"
     private val note = "$peer.note"
     private val tree = Docs.buildTreeDocumentUri(authority, "devices_$account")
-    private val files = RemoteFiles(app.contentResolver)
+    private val files = RemoteFiles(app.contentResolver,centeralAuthority=authority)
     private val root = files.root(tree)
     private val noteUri = Docs.buildDocumentUriUsingTree(tree, note)
     private val volume = "$peer.volume"
@@ -39,6 +39,7 @@ class RemoteDocumentsTest {
     private var current = account
     private var listed = peer
     private var name: String? = null
+    private var thumbVersion:String?=null
     private var bytes = "old".toByteArray()
     private val backend = object : Folders {
         override fun account() = current
@@ -54,6 +55,7 @@ class RemoteDocumentsTest {
             put("mime", if (id == note) "text/plain" else Doc.MIME_TYPE_DIR)
             put("writable", id == note || id == share)
             put("size",bytes.size)
+            if(id==note)thumbVersion?.let { put("thumbnailVersion",it) }
             if (id == share || id == volume) put("partition",disk)
         }
         override fun read(id: String, offset: Long, length: Int, signal: CancellationSignal?) =
@@ -96,6 +98,18 @@ class RemoteDocumentsTest {
 
     private fun partition() = JSONObject().put("device","nvme0n1p6").put("filesystem","xfs")
         .put("bytes",123456789012L).put("mounted",false).put("canUnmount",false)
+
+    @Test fun thumbnailCapabilityMustBeExplicitAndVersioned() {
+        name="sample.png"
+        val parent=files.list(files.list(root).single().uri).single().uri
+        assertNull(files.list(parent).single().thumbnailVersion)
+        thumbVersion="invalid"
+        assertNull(files.list(parent).single().thumbnailVersion)
+        thumbVersion="a".repeat(64)
+        assertEquals(thumbVersion,files.list(parent).single().thumbnailVersion)
+        thumbVersion="b".repeat(64)
+        assertEquals(thumbVersion,files.stat(noteUri).thumbnailVersion)
+    }
 
     @Test fun devicePartitionMountAndUnmount() {
         disk = partition()
