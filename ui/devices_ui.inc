@@ -88,6 +88,7 @@ void listDevices(QString p, quint64 id, bool record, int cursor) {
    }
    devicePage = result;
    commitDirectory(p,record,cursor);
+   gridDelegate->setRemoteListing(p,result.ids,result.thumbnailVersions);
    if (!model.rowCount()) status->setText(p==LinkedDevices::root ? "No linked devices" : "No files available");
   });
  });

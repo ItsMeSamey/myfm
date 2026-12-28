@@ -18,9 +18,26 @@ after('#include "directory_self_watch.hpp"', '''
 #include "desktop_cli.hpp"
 #include "admin_review.hpp"
 #include "trash_details.hpp"
-#include "linked_devices.hpp"''')
+#include "linked_devices.hpp"
+#include "remote_thumbnail_grid.hpp"''')
 after('int main(int argc,char**argv){', '''
  if (auto status = DesktopCli::dispatch(argc, argv)) return *status;''')
+after(' mutable QCache<QString,QPixmap> thumbnails{16384};', '\n RemoteThumbnailGrid *remoteThumbnails=nullptr;')
+after(' void setDirectory(QString p){','\n  if(remoteThumbnails)remoteThumbnails->setDirectory(p);')
+replace(' void setExposed(bool exposed){\n  if(!visual->setOpen(exposed))return;', ' void setExposed(bool exposed){\n  if(remoteThumbnails)remoteThumbnails->setExposed(exposed);\n  if(!visual->setOpen(exposed))return;')
+replace(' void retire(){visual->setOpen(false);retired_=true;stopThumbnailObservation();',' void retire(){if(remoteThumbnails)remoteThumbnails->retire();visual->setOpen(false);retired_=true;stopThumbnailObservation();')
+after(' explicit GridDelegate(QObject*p):QStyledItemDelegate(p){','if(auto*v=qobject_cast<QListView*>(p))remoteThumbnails=new RemoteThumbnailGrid(v,this);')
+# A remote render uses the same icon rectangle and falls back to ordinary glyphs.
+replace('if(thumb&&!thumb->isNull()){auto scaled=thumb->size();', 'if(remoteThumbnails&&remoteThumbnails->paint(p,ir,name,i)){}else if(thumb&&!thumb->isNull()){auto scaled=thumb->size();')
+# Public API in the GridDelegate before existing setDirectory.
+replace(' void setDirectory(QString p){', """ void setRemoteListing(const QString&p,const QHash<QString,QString>&ids,const QHash<QString,QString>&versions){if(remoteThumbnails)remoteThumbnails->setListing(p,ids,versions);}
+ void enableRemoteThumbnails(bool yes){if(remoteThumbnails)remoteThumbnails->setEnabled(yes);}
+ void setDirectory(QString p){""")
+after('menu->setObjectName("mainMenu");',"""
+ auto*remotePreview=menu->addAction("Remote Thumbnails");liveActionIcon(remotePreview,"view-preview",QStyle::SP_FileIcon);remotePreview->setCheckable(true);
+ remotePreview->setChecked(QSettings("ItsMeSamey","myfm").value("remoteThumbnails",true).toBool());
+ connect(remotePreview,&QAction::toggled,this,[this](bool yes){QSettings("ItsMeSamey","myfm").setValue("remoteThumbnails",yes);if(gridDelegate)gridDelegate->enableRemoteThumbnails(yes);});
+ """)
 after('class Window:public QMainWindow{', '''
 #include "devices_ui.inc"
  QPointer<TrashDetails> trashReport;
@@ -130,8 +147,8 @@ replace('if(trashBrowsePath(path)){if(item&&model.safe(index.row())){','''
   menu.exec(v->viewport()->mapToGlobal(point));return;
  }
  if(trashBrowsePath(path)){if(item&&model.safe(index.row())){''')
-replace('}if(compatiblePaste(path,QApplication::clipboard()->mimeData()))add(&menu,"Paste"',
-        '}if((local&&ownsDeviceClipboard())||compatiblePaste(path,QApplication::clipboard()->mimeData()))add(&menu,"Paste"')
+replace('}if(contextPasteAvailable(path,QApplication::clipboard()->mimeData()))add(&menu,"Paste"',
+        '}if((local&&ownsDeviceClipboard())||contextPasteAvailable(path,QApplication::clipboard()->mimeData()))add(&menu,"Paste"')
 replace('QProcess::startDetached(QCoreApplication::applicationFilePath(),{target});',
         'QProcess::startDetached(QCoreApplication::applicationFilePath(),{target,"--new-window"});')
 replace('menu.addSeparator();auto*a=add("Empty Trash",trashIconName(trashFull)', '''

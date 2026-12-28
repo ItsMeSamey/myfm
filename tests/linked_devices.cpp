@@ -118,5 +118,40 @@ int main() {
     assert(changeItems({discarded},"delete").isEmpty() && removed && list(bin).names.isEmpty());
     peer="another_device"; folder=peer+".docs";
     assert(!list(docs,refreshed.folders.value(docs)).error.isEmpty());
-    puts("Device transfers, rollback, cached handles, account switch and Trash passed");
+    // Exact bounded request only for an advertised validated receipt.
+    const QString v=QString(64,'a'), validPeer=QString(64,'a')+"_"+QString(64,'b'),
+        id=validPeer+".image";
+    // Existing peers omit the capability. Malformed/directory receipts
+    // must not reach the visible-thumbnail producer either.
+    request=[&](QJsonObject q)->QByteArray {
+        assert(q["op"]=="list" && q["id"]==validPeer+".folder");
+        QJsonArray rows;
+        for(auto name:{"legacy.png","wrong.png","image.png","directory"}){
+            const auto label=QString::fromLatin1(name);const bool dir=label=="directory";
+            QJsonObject row{{"name",label},{"id",validPeer+"."+label.section('.',0,0)},
+                {"mime",dir?directory:QString("image/png")},{"writable",false},{"size",dir?0:100}};
+            if(label=="wrong.png")row["thumbnailVersion"]="bad";
+            if(label=="image.png"||dir)row["thumbnailVersion"]=v;
+            rows.append(row);
+        }
+        return QJsonDocument(rows).toJson();
+    };
+    const auto capabilities=list(docs,{validPeer+".folder",false});
+    assert(capabilities.error.isEmpty() && capabilities.names.size()==4);
+    assert(capabilities.thumbnailVersions.size()==1 && capabilities.thumbnailVersions.value(docs+"/image.png")==v);
+    assert(!capabilities.thumbnailVersions.contains(docs+"/legacy.png"));
+    QByteArray png=QByteArray::fromHex("89504e470d0a1a0a0000000d4948445200000080000000480802000000");
+    png.append(QByteArray(10,'x')); // transport checks dimensions only; decoder validates image content
+    int thumbCalls=0;bool oversized=false;
+    request=[&](QJsonObject q){
+       ++thumbCalls;
+       assert(q==QJsonObject({{"op","thumbnail"},{"id",id},{"edge",128},{"version",v}}));
+       return oversized?QByteArray(96*1024+1,'x'):png;
+    };
+    assert(thumbnail(id,v,[]{return false;}).isEmpty() && thumbCalls==0);
+    assert(thumbnail("invalid",v,[]{return true;}).isEmpty() && thumbCalls==0);
+    assert(thumbnail(id,v,[]{return true;})==png && thumbCalls==1);
+    oversized=true;
+    assert(thumbnail(id,v,[]{return true;}).isEmpty() && thumbCalls==2);
+    puts("Device transfers, rollback, cached handles, account switch, Trash and thumbnail receipt passed");
 }

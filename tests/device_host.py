@@ -1,5 +1,6 @@
 """Synthetic temporary trees. No account or mount needed."""
-import json, os, runpy, subprocess, tempfile, unittest
+import base64, json, os, runpy, struct, subprocess, tempfile, unittest, zlib
+from unittest.mock import patch
 from pathlib import Path
 
 host = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/myfm-devices'))
@@ -27,6 +28,59 @@ class Shares(unittest.TestCase):
     def query(self, op, node=None, **args):
         result = self.share.query(dict(op=op, id=node['id'] if node else None, **args))
         return [r for r in result if r['id']!='trash'] if op=='roots' else result
+
+    def test_thumbnail_capability_requires_host_worker(self):
+        (self.path/'sample.png').write_bytes(b'fixture')
+        with patch.object(os,'access',return_value=False):
+            file,=self.query('list',self.root)
+            self.assertNotIn('thumbnailVersion',file)
+
+    def test_remote_thumbnail_authorized_versioned_fd(self):
+        # This test exercises the protocol admission and pinned FD, not Qt.
+        with patch.object(os,'access',return_value=True):
+            self._test_remote_thumbnail_authorized_versioned_fd()
+
+    def _test_remote_thumbnail_authorized_versioned_fd(self):
+        path=self.path/'sample.png'
+        path.write_bytes(b'fixture original')
+        file,=self.query('list',self.root)
+        version=file['thumbnailVersion']
+        self.assertRegex(version,'^[0-9a-f]{64}$')
+        def chunk(tag,payload):
+            return struct.pack('>I',len(payload))+tag+payload+struct.pack('>I',zlib.crc32(tag+payload))
+        png=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',1,1,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(b'\x00\xff\x00\x00'))+chunk(b'IEND',b'')
+        def decode(args,**kw):
+            fd,=kw['pass_fds']
+            self.assertEqual(args,['/usr/bin/myfm','--host-thumbnail',str(fd)])
+            self.assertEqual(os.fstat(fd).st_ino,path.stat().st_ino)
+            self.assertEqual(os.pread(fd,100,0),b'fixture original')
+            return subprocess.CompletedProcess(args,0,png)
+        with patch.object(subprocess,'run',side_effect=decode) as worker:
+            self.grants[0]['writable']=False
+            self.save()
+            self.assertEqual(self.query('thumbnail',file,edge=128,version=version),dict(version=version,png=base64.b64encode(png).decode("ascii")))
+            for args in [dict(edge=129,version=version),dict(edge=128,version='0'*64),dict(edge=128,version=version,path='/private')]:
+                with self.assertRaises(PermissionError): self.query('thumbnail',file,**args)
+            self.assertEqual(worker.call_count,1)
+            # Same-sized rewrite invalidates the old receipt, not only names.
+            path.write_bytes(b'changed original')
+            self.assertNotEqual(self.query('stat',file)['thumbnailVersion'],version)
+            with self.assertRaises(PermissionError): self.query('thumbnail',file,edge=128,version=version)
+            self.assertEqual(worker.call_count,1)
+            self.grants.clear();self.save()
+            with self.assertRaises((KeyError,PermissionError)): self.query('thumbnail',file,edge=128,version=version)
+
+    @unittest.skipUnless(os.access('/usr/bin/ffmpeg',os.X_OK),'optional video decoder unavailable')
+    def test_remote_video_thumbnail_real_host_decoder(self):
+        path=self.path/'synthetic.mp4'
+        subprocess.run(['/usr/bin/ffmpeg','-v','error','-nostdin','-f','lavfi','-i',
+            'color=c=red:s=320x180:d=0.2','-frames:v','1','-threads','1','-c:v','mpeg4',str(path)],check=True,timeout=8)
+        file,=self.query('list',self.root)
+        result=self.query('thumbnail',file,edge=128,version=file['thumbnailVersion'])
+        png=base64.b64decode(result['png'],validate=True)
+        self.assertEqual(png[:8],b'\x89PNG\r\n\x1a\n')
+        self.assertEqual(struct.unpack('>II',png[16:24]),(128,72))
+        self.assertLessEqual(len(png),96*1024)
 
     def test_operations(self):
         self.assertFalse(self.root['delete'])

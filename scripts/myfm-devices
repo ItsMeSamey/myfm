@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -I
 """Serve only approved trees for the current Centeral account."""
-import argparse, ctypes, fcntl, hashlib, json, mimetypes, os, re, stat, subprocess, sys, tempfile
+import argparse, base64, ctypes, fcntl, hashlib, json, mimetypes, os, re, stat, subprocess, sys, tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -10,6 +10,51 @@ HOME = Path.home()
 CFG = HOME / '.config/myfm/devices'
 FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 LIMIT = 262144
+THUMBNAIL_MAX = 96 * 1024
+THUMBNAIL_TYPES = {'.png','.jpg','.jpeg','.webp','.gif','.bmp','.avif','.tiff','.tif'}
+THUMBNAIL_VIDEO = {'.mp4':'mov','.mov':'mov','.mkv':'matroska','.webm':'matroska','.avi':'avi'}
+
+def thumbnail_type(name):
+    ext=Path(name).suffix.lower()
+    return (ext in THUMBNAIL_TYPES and os.access('/usr/bin/myfm',os.X_OK)
+            or ext in THUMBNAIL_VIDEO and os.access('/usr/bin/ffmpeg',os.X_OK)
+            or ext=='.pdf' and os.access('/usr/bin/pdftoppm',os.X_OK))
+
+def thumb_version(info):
+    # Content change, inode replacement and filesystem mount changes invalidate.
+    return hashlib.sha256(json.dumps([info.st_dev, info.st_ino, info.st_size,
+        info.st_mtime_ns, info.st_ctime_ns],separators=(',',':')).encode()).hexdigest()
+
+
+def thumbnail(fd, info, name, version):
+    check(thumbnail_type(name) and thumb_version(info)==version)
+    ext=Path(name).suffix.lower()
+    # The worker receives the already authorized inode, never a peer path.
+    # It cannot reopen a symlink or any path. Its image output is bounded.
+    if ext in THUMBNAIL_VIDEO:
+        # fd: supports seeking on regular files; no pathname or nested network
+        # protocols, playlists, external mov references, or unbounded threads.
+        command=['/usr/bin/ffmpeg','-v','error','-nostdin','-threads','1','-filter_threads','1',
+            '-max_alloc','67108864','-protocol_whitelist','fd','-fd',str(fd),
+            '-f',THUMBNAIL_VIDEO[ext]]
+        if THUMBNAIL_VIDEO[ext]=='mov':
+            command+=['-enable_drefs','0','-use_absolute_path','0']
+        command+=['-max_pixels','16000000','-i','fd:','-map','0:v:0','-frames:v','1',
+            '-vf','scale=128:128:force_original_aspect_ratio=decrease','-map_metadata','-1','-f','image2pipe','-vcodec','png','pipe:1']
+        result=subprocess.run(command,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+            pass_fds=(fd,),timeout=4,check=True)
+    elif ext=='.pdf':
+        result=subprocess.run(['/usr/bin/pdftoppm','-f','1','-l','1','-scale-to','128','-singlefile','-png','-'],
+            stdin=fd,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=4,check=True)
+    else:
+        result=subprocess.run(['/usr/bin/myfm','--host-thumbnail',str(fd)],
+            stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+            pass_fds=(fd,),timeout=4,check=True)
+    data = result.stdout
+    check(33 <= len(data) <= THUMBNAIL_MAX and data.startswith(b'\x89PNG\r\n\x1a\n'))
+    check(data[8:16]==b'\x00\x00\x00\rIHDR' and all(1 <= int.from_bytes(data[i:i+4],'big') <= 128 for i in (16,20)))
+    check(thumb_version(os.fstat(fd))==version)
+    return dict(version=version,png=base64.b64encode(data).decode("ascii"))
 DENIED = {'.trash', '.config', '.local', '.cache', '.mozilla', '.pki', '.docker', '.kube', '.git',
           '.bash_history', '.zsh_history', '.npmrc', '.pypirc', '.authinfo', '.xauthority',
           'cookies', 'cookies.sqlite', 'login data', 'shadow', 'gshadow', 'wallets','.ssh', '.gnupg', '.git-credentials', '.netrc', '.aws', '.password-store','keyrings', 'keystore', 'credentials', 'passwords', 'mypass', 'mysync',
@@ -243,8 +288,11 @@ class DeviceHost:
         mime = DIR if directory else mimetypes.guess_type(name)[0] or 'application/octet-stream'
         writable = grant.get('writable') is True
         mutable = writable and bool(parts)
-        return dict(name=name, id=key, mime=mime, size=info.st_size,
+        item = dict(name=name, id=key, mime=mime, size=info.st_size,
                     writable=writable, rename=mutable, delete=mutable, move=mutable, trash=mutable)
+        if not directory and thumbnail_type(name):
+            item['thumbnailVersion'] = thumb_version(info)
+        return item
 
     @contextmanager
     def resolve(self, key, grants, *, mutate=False, write=False):
@@ -543,6 +591,17 @@ class DeviceHost:
                             continue
                         check(len(result) <= 1024)
                 return result
+            if op == 'thumbnail' and not directory:
+                check(set(q)=={'op','id','edge','version'} and q['edge']==128 and
+                      isinstance(q['version'],str) and re.fullmatch('[0-9a-f]{64}',q['version']))
+                try:
+                    result=thumbnail(fd,info,parts[-1],q['version'])
+                    # Recheck the current grant and path identity after decoding.
+                    with self.resolve(q['id'],self.active()) as (_,now,_,_,_):
+                        check(thumb_version(now)==q['version'])
+                    return result
+                except subprocess.SubprocessError:
+                    raise PermissionError from None
             if op == 'read' and not directory:
                 length = number(q['length'])
                 check(0 < length <= LIMIT)

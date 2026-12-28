@@ -1,5 +1,6 @@
 #pragma once
 #include <QtCore>
+#include <functional>
 
 namespace LinkedDevices {
 inline const QString root = QStringLiteral("devices:/");
@@ -20,12 +21,14 @@ struct Listing {
     QStringList names;
     QByteArray packet;
     QHash<QString,QString> ids;
+    QHash<QString,QString> thumbnailVersions;
     QSet<QString> removable, trashable;
     bool trash = false;
     QString folder;
     bool writable = false;
 };
 bool valid(const QString &path);
+QByteArray thumbnail(const QString &id,const QString &version,const std::function<bool()> &admitted);
 Listing list(const QString &path, const Folder &hint = {});
 QString transfer(const QStringList &sources, const QString &destination, bool move,
                  const QHash<QString,QString> &expected = {});

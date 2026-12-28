@@ -2,6 +2,11 @@
 #include "desktop_cli.hpp"
 #include "linked_devices.hpp"
 #include <QtConcurrent>
+#include <QImageReader>
+#include <QPainter>
+#include <QBuffer>
+#include <sys/stat.h>
+#include <fcntl.h>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <dirent.h>
@@ -109,9 +114,41 @@ static int print(const Result &result) {
     return fwrite(result.output.constData(),1,result.output.size(),stdout) == size_t(result.output.size()) ? 0 : 1;
 }
 
+static int hostThumbnail(int &argc, char **argv, const QStringList &args) {
+    // Internal bounded host-side decoder. Accept only an inherited, read-only
+    // regular FD; a peer cannot select or reopen a pathname.
+    if (args.size()!=2) return 1;
+    bool ok=false; const int fd=args[1].toInt(&ok);
+    struct stat st{};
+    if(!ok || fd<3 || fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_nlink!=1
+       || (fcntl(fd,F_GETFL)&O_ACCMODE)!=O_RDONLY) return 1;
+    QCoreApplication app(argc,argv);
+    QImageReader::setAllocationLimit(64);
+    QFile file;
+    if(!file.open(fd,QIODevice::ReadOnly,QFileDevice::DontCloseHandle)) return 1;
+    QImageReader reader(&file);
+    reader.setAutoTransform(true);
+    // Do not admit SVG/XML, playlist or document decoders through remote input.
+    const auto format=reader.format().toLower();
+    if(!QList<QByteArray>{"png","jpeg","jpg","webp","gif","bmp","avif","tiff"}.contains(format)) return 1;
+    const auto original=reader.size();
+    if(!original.isValid() || original.width()>32768 || original.height()>32768 ||
+       qint64(original.width())*original.height()>16000000) return 1;
+    auto size=original;size.scale(128,128,Qt::KeepAspectRatio);reader.setScaledSize(size);
+    auto image=reader.read();
+    if(image.isNull())return 1;
+    if(image.width()>128 || image.height()>128)image=image.scaled(128,128,Qt::KeepAspectRatio,Qt::SmoothTransformation);
+    // Discard source image metadata (EXIF/text/ICC) with a fresh raster.
+    QImage raster(image.size(),QImage::Format_ARGB32);raster.fill(Qt::transparent);
+    { QPainter painter(&raster);painter.drawImage(0,0,image); }
+    QByteArray bytes;QBuffer out(&bytes);out.open(QIODevice::WriteOnly);
+    if(!raster.save(&out,"PNG") || bytes.size()>96*1024 || bytes.size()<33)return 1;
+    return fwrite(bytes.constData(),1,bytes.size(),stdout)==size_t(bytes.size())?0:1;
+}
 std::optional<int> dispatch(int &argc, char **argv) {
     QStringList args;
     for (int i=1; i<argc; ++i) args << QFile::decodeName(argv[i]);
+    if(args.value(0)=="--host-thumbnail")return hostThumbnail(argc,argv,args);
     if (args == QStringList{"--help"}) { fputs(usage,stdout); return 0; }
     QString op = "open";
     if (!args.isEmpty()) {

@@ -2,10 +2,14 @@
 // Centeral owns account checks, device discovery and opaque document handles.
 #include "linked_devices.hpp"
 #include <fcntl.h>
+#include <QtEndian>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace LinkedDevices {
+static bool thumbnailVersion(const QString &value) {
+    return QRegularExpression("^[0-9a-f]{64}$").match(value).hasMatch();
+}
 static const QString directory = "vnd.android.document/directory";
 static constexpr int block = 256 * 1024;
 
@@ -56,6 +60,7 @@ struct Node {
     bool dir, writable, removable;
     bool trashable=false, trashed=false;
     qint64 trashedAt=0;
+    QString thumbnailVersion;
     bool trash() const { return path.count('/')==2 && id.endsWith(".trash"); }
     bool remote() const {return inside(path);}
 };
@@ -65,7 +70,9 @@ static Node parse(const QJsonObject &obj, const QString &parent) {
     require(component(name) && !id.isEmpty() && !obj["mime"].toString().isEmpty(),"Invalid device entry.");
     return {child(parent,name),id,name,dir?0:obj["size"].toInteger(-1),dir,write,
             write&&obj["delete"].toBool(true),obj["trash"].toBool(true),obj["trashed"].toBool(),
-            obj["trashedAt"].toInteger()/1000};
+            obj["trashedAt"].toInteger()/1000,
+            !dir&&!obj["trashed"].toBool()&&thumbnailVersion(obj["thumbnailVersion"].toString())
+                ?obj["thumbnailVersion"].toString():QString()};
 }
 static Node local(const QString &path) {
     struct stat s{};
@@ -152,6 +159,7 @@ Listing list(const QString &path, const Folder &hint) {
             const auto raw=entry.name.toUtf8();
             out.names<<entry.name;
             out.ids.insert(entry.path,entry.id);
+            if(!entry.thumbnailVersion.isEmpty())out.thumbnailVersions.insert(entry.path,entry.thumbnailVersion);
             if (entry.removable) {
                 out.removable.insert(entry.path);
                 if (entry.trashable && !entry.trashed) out.trashable.insert(entry.path);
@@ -166,6 +174,35 @@ Listing list(const QString &path, const Folder &hint) {
     return out;
 }
 
+QByteArray thumbnail(const QString &id,const QString &version,const std::function<bool()> &admitted) {
+    if(!admitted() || !thumbnailVersion(version) ||
+        !QRegularExpression("^[a-f0-9]{64}_[a-f0-9]{64}\\.[a-zA-Z0-9_-]{1,128}$").match(id).hasMatch())return {};
+    const QJsonObject q{{"op","thumbnail"},{"id",id},{"edge",128},{"version",version}};
+    QByteArray data;
+#ifdef MYFM_DEVICE_TEST
+    try{data=request(q);}catch(...){return {};}
+#else
+    QProcess helper; helper.setStandardErrorFile(QProcess::nullDevice());
+    helper.start("/usr/bin/centeral-folders",QStringList{});
+    if(!helper.waitForStarted(1000))return {};
+    auto bytes=QJsonDocument(q).toJson(QJsonDocument::Compact);
+    if(helper.write(bytes)!=bytes.size()){helper.kill();helper.waitForFinished();return {};}
+    helper.closeWriteChannel();
+    QElapsedTimer timer;timer.start();
+    while(helper.state()!=QProcess::NotRunning && admitted() && timer.elapsed()<16000){
+        helper.waitForReadyRead(80);data+=helper.readAllStandardOutput();
+        if(data.size()>96*1024)break;
+    }
+    if(helper.state()!=QProcess::NotRunning){helper.kill();helper.waitForFinished(1000);return {};}
+    if(helper.exitStatus()!=QProcess::NormalExit||helper.exitCode())return {};
+    data+=helper.readAllStandardOutput();
+#endif
+    if(!admitted()||data.size()<33||data.size()>96*1024||
+       !data.startsWith(QByteArray::fromHex("89504e470d0a1a0a0000000d49484452")))return {};
+    auto u32=[&](int off){return qFromBigEndian<quint32>(reinterpret_cast<const uchar*>(data.constData()+off));};
+    if(!u32(16)||!u32(20)||u32(16)>128||u32(20)>128)return {};
+    return data;
+}
 static Node fresh(const Node &node) {
     auto now=node.remote() ? parse(call({{"op","stat"},{"id",node.id}}),up(node.path)) : local(node.path);
     require(now.id==node.id && now.dir==node.dir && now.name==node.name,"Item replaced: "+node.path);
