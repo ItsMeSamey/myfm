@@ -188,6 +188,97 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
    finally:d.ipc('key',code=42,pressed=False);d.ipc('key',code=29,pressed=False)
    audit=root/'usage/local-audit.jsonl';wait(lambda:audit.exists() and any('usage-session' in line for line in audit.read_text().splitlines()),'actual analysis session',5)
    time.sleep(.6);repeat_blank('usage',geometry(c,'target'));assert not any(route.iterdir());d.stop(c)
+  if 'usage-hardlinks' in a.cases:
+   # Actual packaged worker and native UI, no external files. The exact
+   # same inode is visible from different immediate rows; after F5 the
+   # first owning row changes and the other row must acquire its bytes.
+   route=root/'owned-usage-hardlinks';route.mkdir();alpha=route/'alpha';beta=route/'beta';alpha.mkdir();beta.mkdir()
+   shared=alpha/'shared.bin';shared.write_bytes(b'share'*31)
+   alias=alpha/'alias.bin';os.link(shared,alias);remote_alias=beta/'same.bin';os.link(shared,remote_alias)
+   unique=beta/'unique.bin';unique.write_bytes(b'other'*17)
+   c=client('usage-hardlinks',route,['alpha','beta']);base=root/'usage-hardlinks'
+   d.ipc('focus',id=c[1]);wait(lambda:re.search(r'wl_keyboard[#@]\d+\.enter\([^,]+, wl_surface[#@]\d+,',log('usage-hardlinks')),'actual initial hardlink focus',3)
+   def records(file):
+    try:return [json.loads(line) for line in (base/file).read_text().splitlines()]
+    except (FileNotFoundError,json.JSONDecodeError):return []
+   def exact_size(paths):
+    seen=set();allocated=apparent=0
+    for path in paths:
+     st=path.lstat();key=(st.st_dev,st.st_ino)
+     if key in seen:continue
+     seen.add(key);allocated+=st.st_blocks*512;apparent+=st.st_size
+    return allocated,apparent
+   # Properties on alpha: use actual menu geometry and physical final row
+   # click, then wait for complete real scalar summary. No synthetic QAction.
+   original=set(d.windows());start=len(log('usage-hardlinks'))
+   role=open_at('usage-hardlinks',geometry(c,'source'),'hardlink folder Properties')
+   wire=log('usage-hardlinks')[start:]
+   cfg=re.findall(r'xdg_popup[#@]'+role+r'\.configure\((-?\d+), (-?\d+), (\d+), (\d+)\)',wire)
+   assert cfg,wire[-3000:]
+   px,py,pw,ph=map(int,cfg[-1]);rx,ry,_,_=d.windows()[c[1]]['rect']
+   target=(rx+px+pw//2,ry+py+ph-12);assert 0<=target[0]<1600 and 0<=target[1]<900
+   action_start=len(log('usage-hardlinks'));move(target);click(272)
+   wait(lambda:destroyed('usage-hardlinks',action_start,role),'actual Properties menu retired',3)
+   dialog=wait(lambda:next(iter(set(d.windows())-original),None),'actual Properties toplevel',5)
+   def actual_dialog():
+    wire=log('usage-hardlinks')[action_start:]
+    top=re.search(r'xdg_toplevel[#@](\d+)\.set_title\("Properties"\)',wire)
+    if not top:return None
+    xdg=re.search(r'xdg_surface[#@](\d+)\.get_toplevel\(new id xdg_toplevel[#@]'+top.group(1)+r'\)',wire)
+    if not xdg:return None
+    raw=re.search(r'get_xdg_surface\(new id xdg_surface[#@]'+xdg.group(1)+r', wl_surface[#@](\d+)\)',wire)
+    if not raw:return None
+    obj=raw.group(1)
+    if not re.search(r'xdg_toplevel[#@]'+top.group(1)+r'\.set_parent\(xdg_toplevel[#@]\d+\)',wire):return None
+    if not re.search(r'wl_surface[#@]'+obj+r'\.attach\(wl_buffer[#@]\d+',wire):return None
+    if not re.search(r'wl_keyboard[#@]\d+\.enter\(\d+, wl_surface[#@]'+obj+r',',wire):return None
+    painted=re.findall(r'wl_surface[#@]'+obj+r'\.damage_buffer\(0, 0, (\d+), (\d+)\)',wire)
+    rect=d.windows().get(dialog,{}).get('rect')
+    if not painted or not rect or tuple(rect[2:])!=tuple(map(int,painted[-1])):return None
+    return obj,rect
+   wait(actual_dialog,'actual mapped owned Properties dialog with focused matching surface and geometry',5)
+   req=wait(lambda:next((e for e in records('usage-commands.jsonl') if e.get('op')=='subscribe' and e.get('path')==str(alpha) and e.get('summary_only') is True),None),'actual alpha Properties summary subscription',5)
+   summary=wait(lambda:next((e for e in records('usage-events.jsonl') if e.get('type')=='summary' and e.get('id')==req['id'] and e.get('request')==req['request'] and e.get('status')=='complete'),None),'actual hardlink summary complete',8)
+   assert (int(summary['allocated']),int(summary['apparent']))==exact_size([shared,alias]) and summary['items']==2,summary
+   surface,(dx,dy,dw,dh)=wait(actual_dialog,'actual final Properties close geometry',5)
+   print('NATIVE_HARDLINK_PROPERTIES_DIALOG',surface,[dx,dy,dw,dh],flush=True)
+   close_start=len(log('usage-hardlinks'))
+   move((dx+dw-45,dy+dh-24));click(272);wait(lambda:dialog not in d.windows(),'actual Properties Close',5)
+   wait(lambda:re.search(r'xdg_toplevel[#@]\d+\.destroy\(',log('usage-hardlinks')[close_start:]),'Properties actual role destroyed',3)
+   # Physical analysis shortcut after the owned dialog closes.
+   command_start=len(records('usage-commands.jsonl'));event_start=len(records('usage-events.jsonl'))
+   d.ipc('key',code=29,pressed=True);d.ipc('key',code=42,pressed=True)
+   try:key(22)
+   finally:d.ipc('key',code=42,pressed=False);d.ipc('key',code=29,pressed=False)
+   def subscribe(after):
+    return next((e for e in records('usage-commands.jsonl')[after:] if e.get('op')=='subscribe' and e.get('path')==str(route) and not e.get('summary_only')),None)
+   def complete(req,after):
+    rows={};ended=False
+    for e in records('usage-events.jsonl')[after:]:
+     if e.get('id')!=req['id'] or e.get('request')!=req['request']:continue
+     if e['type']=='begin':rows={};ended=False
+     elif e['type']=='rows':
+      for row in e['rows']:rows[row[0]]=row
+     elif e['type']=='remove':rows.pop(e['node'],None)
+     elif e['type']=='state' and e['status']=='complete':ended=True
+    return {r[1]:r for r in rows.values()} if ended and {'alpha','beta'}=={r[1] for r in rows.values()} else None
+   first=wait(lambda:subscribe(command_start),'actual hardlink analysis subscription',5)
+   initial=wait(lambda:complete(first,event_start),'actual hardlink analysis complete',8)
+   assert tuple(initial['alpha'][3:5])==exact_size([alpha,shared,alias]),initial
+   assert tuple(initial['beta'][3:5])==exact_size([beta,unique]),initial
+   command_start=len(records('usage-commands.jsonl'));event_start=len(records('usage-events.jsonl'))
+   shared.unlink();alias.unlink();replacement=alpha/'replacement.bin';replacement.write_bytes(b'replacement'*41)
+   # Surviving beta alias becomes the first remaining identity owner. Actual
+   # F5 initiates the new worker generation and recomputes both rows.
+   key(63)
+   second=wait(lambda:subscribe(command_start),'actual hardlink F5 subscription',5)
+   final=wait(lambda:complete(second,event_start),'actual hardlink F5 complete',8)
+   assert tuple(final['alpha'][3:5])==exact_size([alpha,replacement]),final
+   assert tuple(final['beta'][3:5])==exact_size([beta,remote_alias,unique]),final
+   assert initial['alpha'][0]==final['alpha'][0] and initial['beta'][0]==final['beta'][0]
+   assert remote_alias.read_bytes()==b'share'*31 and unique.read_bytes()==b'other'*17
+   print('NATIVE_USAGE_HARDLINK_PASS physical Properties exact summary; physical size view and F5 exact cross-row identity attribution',json.dumps({'before':initial,'after':final,'summary':summary},sort_keys=True),flush=True)
+   d.stop(c)
   if 'usage-refresh' in a.cases or 'usage-refresh-scroll' in a.cases:
    test_scroll='usage-refresh-scroll' in a.cases
    route=root/'owned-usage-refresh';route.mkdir();old=route/'target.txt';old.write_bytes(b'old');keep=route/'keep.txt';keep.write_bytes(b'keep bytes')
@@ -368,4 +459,4 @@ if __name__=='__main__':
  p=argparse.ArgumentParser()
  for name in ('root','gui','core','wm','weston'):p.add_argument('--'+name,type=pathlib.Path,required=True)
  for name in ('pid','mnt','net'):p.add_argument('--parent-'+name,required=True)
- p.add_argument('--client-scale',type=int,choices=(1,2),default=1);p.add_argument('--cases',nargs='+',choices=('local','empty','trash','mtp','usage','usage-refresh','usage-refresh-scroll','usage-selection','cross','reentry'),default=['local','empty','trash','mtp','usage','cross','reentry']);run(p.parse_args())
+ p.add_argument('--client-scale',type=int,choices=(1,2),default=1);p.add_argument('--cases',nargs='+',choices=('local','empty','trash','mtp','usage','usage-refresh','usage-refresh-scroll','usage-selection','usage-hardlinks','cross','reentry'),default=['local','empty','trash','mtp','usage','cross','reentry']);run(p.parse_args())
