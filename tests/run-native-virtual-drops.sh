@@ -9,7 +9,7 @@ bwrap --unshare-all --cap-drop ALL --die-with-parent --new-session --clearenv --
  --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 --dir /etc \
  --ro-bind /etc/fonts /etc/fonts --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group \
  --ro-bind /etc/nsswitch.conf /etc/nsswitch.conf --ro-bind /etc/machine-id /etc/machine-id \
- --proc /proc --dev /dev --tmpfs /dev/shm --tmpfs /run --tmpfs /tmp --dir /source \
+ --proc /proc --dev /dev --tmpfs /dev/shm --tmpfs /cross --tmpfs /run --tmpfs /tmp --dir /source \
  --ro-bind "$tests" /source/tests --dir /inputs --ro-bind "$gui" /inputs/myfm --ro-bind "$core" /inputs/core \
  --ro-bind "$wm" /inputs/mywm --ro-bind "$weston" /weston --bind "$work" /fixture --chdir /fixture \
  --setenv PATH /usr/bin --setenv HOME /fixture --setenv LC_ALL C.UTF-8 \

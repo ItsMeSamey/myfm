@@ -1,5 +1,9 @@
 use serde_json::{Value, json};
 mod nested_move;
+mod cross_mount_verify;
+mod cross_mount_move;
+#[cfg(test)]
+mod cross_mount_verify_tests;
 use std::{
     collections::{HashMap,HashSet},
     env, fs, io,
@@ -1347,6 +1351,7 @@ fn transfer_item(listed: &HashMap<String,Value>, row: &Value, dest: &Path, movin
     Ok((target, None))
 }
 pub fn undo_nested_move(raw:&str)->Result<(),String>{nested_move::undo(raw)}
+pub fn undo_cross_mount_move()->Result<(),String>{cross_mount_move::undo_stdin()}
 pub fn transfer_paste(mode: &str, destination: &str, descriptors: &[String]) -> Result<(), String> {
     transfer_paste_controlled(mode,destination,descriptors,None)
 }
@@ -1390,13 +1395,17 @@ fn transfer_paste_impl(mode:&str,destination:&str,descriptors:&[String],control:
     if control.is_some_and(|c| !c.boundary()) {return Ok(());}
     let listed=transfer_listing();
     let mut nested_state=nested_move::State::default();
-    let mut nested=HashMap::new();
+    let mut nested=HashMap::new();let mut cross=HashMap::new();
     let mut blocked_roots=HashSet::new();
     if let Some(pinned)=checked.filter(|_|moving){
         let mut targets=HashSet::new();
         for (i,row) in rows.iter().enumerate(){
             let name=if descriptor(row,"relative")?.is_empty(){
-                checked_virtual_move_entry(&listed,row,pinned)?.1
+                let src=transfer_source(&listed,descriptor(row,"stored")?,descriptor(row,"root")?,"",true)?;
+                if mount_id(&src.parent)?!=mount_id(&pinned.handle)?{
+                    let src=cross_mount_move::Source::admit(&listed,row,pinned)?;
+                    let name=src.name().to_owned();cross.insert(i,src);name
+                }else{checked_virtual_move_entry(&listed,row,pinned)?.1}
             }else{
                 let src=nested_move::Source::admit(&listed,row,pinned,&mut nested_state)?;
                 let name=src.name().to_owned();nested.insert(i,src);name
@@ -1410,8 +1419,13 @@ fn transfer_paste_impl(mode:&str,destination:&str,descriptors:&[String],control:
         // clean stop never consumes an unstarted Trash capability.
         if control.is_some_and(|c| !c.boundary()) {break;}
         if let Some(pinned)=checked{pinned.check()?;}
-        let mut nested_receipt=None;
-        let outcome=if let Some(source)=nested.get(&i){
+        let mut nested_receipt=None;let mut cross_receipt=None;
+        let outcome=if let Some(source)=cross.get(&i){
+            match source.execute(checked.expect("checked cross-mount Move"),|_|{}){
+                Ok((target,undo,warning))=>{cross_receipt=Some(undo);Ok((target,warning))}
+                Err(e)=>Err(e)
+            }
+        }else if let Some(source)=nested.get(&i){
             let stored=descriptor(row,"stored")?;
             if blocked_roots.contains(stored){Err("Earlier nested move left this Trash root uncertain; remaining children retained".into())}
             else{match source.execute(checked.expect("checked nested Move"),&mut nested_state,||{}){
@@ -1425,7 +1439,10 @@ fn transfer_paste_impl(mode:&str,destination:&str,descriptors:&[String],control:
                     let _=emit(format_args!("trash-consumed {i}"));
                     let stored=row["stored"].as_str().unwrap();
                     let old=row["root"].as_str().unwrap();
-                    if let Some((undo,update))=nested_receipt{
+                    if let Some(undo)=cross_receipt{
+                        let _=emit(format_args!("undo-trash-cross-mount {undo}"));
+                        let _=emit(format_args!("trash-root {}",json!({"stored":stored,"old":old,"identity":""})));
+                    }else if let Some((undo,update))=nested_receipt{
                         // Exact transitions only; the old generic Trash
                         // dev/inode refresh may revive other stale aliases.
                         let _=emit(format_args!("nested-root-update {update}"));

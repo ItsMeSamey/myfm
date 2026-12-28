@@ -498,6 +498,80 @@ os.execv(real,[real,*a])
                     wait(lambda:contents(sink/clipboard.name,b"unrelated exact cut") and not clipboard.exists(),"original native cut selection still paste-moves",8)
                     d.stop(a,owner)
                 else:d.stop(a)
+            elif name in ("trash-cross-move","trash-cross-file","trash-cross-cancel","trash-cross-stale","trash-cross-conflict","trash-cross-nested-disabled","trash-cross-clipboard"):
+                owner=None
+                if name=="trash-cross-clipboard":
+                    clipboard=file(local/"unrelated-cut.txt",b"unrelated exact cut")
+                    sink=case/"paste-receiver";sink.mkdir();owner_env=client_env(case,"clipboard-owner");owner_env["WAYLAND_DEBUG"]="client"
+                    owner=launch(case,local,owner_env,"clipboard-owner","tab",[clipboard.name],destination=sink)
+                    d.ipc("focus",id=owner[1]);wire=root/(case.name+"-clipboard-owner.log")
+                    wait(lambda:"wl_keyboard" in wire.read_text(errors="replace") and ".enter(" in wire.read_text(errors="replace"),"native clipboard owner focus",4)
+                    d.ipc("key",code=29,pressed=True);d.ipc("key",code=45,pressed=True);d.ipc("key",code=45,pressed=False);d.ipc("key",code=29,pressed=False)
+                    wait(lambda:"set_selection(" in wire.read_text(errors="replace") and "application/x-kde-cutselection" in wire.read_text(errors="replace"),"native unrelated cut ownership",4)
+                env=client_env(case,"app")
+                trash=pathlib.Path(env["XDG_DATA_HOME"])/"Trash"
+                files=trash/"files";files.mkdir(parents=True);infos=trash/"info";infos.mkdir()
+                dir_source=name!="trash-cross-file"
+                display="folder" if dir_source else "folder.txt"
+                stored=files/"owned";meta=infos/"owned.trashinfo"
+                if dir_source:stored.mkdir();owned=file(stored/src.name,data)
+                else:owned=file(stored,data)
+                text=("[Trash Info]\nPath="+urllib.parse.quote(str(local/display))+"\nDeletionDate=2026-12-24T00:00:00\nX-Retain=exact\n").encode()
+                file(meta,text);meta.chmod(0o640);before=meta.stat()
+                dest=pathlib.Path("/cross")/case.name;dest.mkdir();env["HOME"]=str(dest)
+                def mount(path):
+                    fd=os.open(path,os.O_PATH|os.O_DIRECTORY)
+                    try:return next(l.split(":",1)[1].strip() for l in pathlib.Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines() if l.startswith("mnt_id:"))
+                    finally:os.close(fd)
+                assert mount(files)!=mount(dest),"cross-mount native fixture requires actual distinct mount IDs"
+                nested=name=="trash-cross-nested-disabled";target=dest/(src.name if nested else display)
+                conflict=b"independent existing destination" if name=="trash-cross-conflict" else None
+                if conflict is not None:file(target,conflict)
+                choice=case/"choice.json";ready=case/"app.json"
+                if nested:
+                    a=d.client(exe,"trash:/",env,dict(ready=str(ready),kind="sidebar",tag=case.name+"-app",
+                         names=[src.name],destination=str(dest),choiceReady=str(choice),trashFolder=display))
+                    d.ipc("focus",id=a[1]);x,y=d.geometry(a,"source");d.ipc("pointer",x=x,y=y);time.sleep(.08)
+                    for _ in range(2):
+                        d.ipc("button",code=272,pressed=True);time.sleep(.035);d.ipc("button",code=272,pressed=False);time.sleep(.07)
+                    def nested_ready():
+                        try:return json.loads(ready.read_text()).get("nested") is True
+                        except (FileNotFoundError,json.JSONDecodeError):return False
+                    wait(nested_ready,"native nested Trash navigation for cross-mount refusal",5)
+                else:a=launch(case,"trash:/",env,"app","sidebar",[display],destination=dest,choice_ready=str(choice))
+                d.drag(a,a,settle=1.2)
+                action="cancel" if name in ("trash-cross-cancel","trash-cross-conflict","trash-cross-nested-disabled") else "move"
+                retired=None
+                if name=="trash-cross-stale":
+                    def modal_ready():
+                        try:return json.loads(choice.read_text()).get("focused")=="virtualDropCancel"
+                        except (FileNotFoundError,json.JSONDecodeError):return False
+                    wait(modal_ready,"actual cross-mount choice before destination replacement",4)
+                    retired=dest.with_name(dest.name+"-retired");dest.rename(retired);dest.mkdir()
+                choose_virtual(choice,target,action,preexisting=conflict,move_unavailable=conflict is not None or nested)
+                if action=="cancel" or retired:
+                    time.sleep(.3);assert owned.read_bytes()==data and meta.read_bytes()==text
+                    if conflict is not None:assert target.read_bytes()==conflict
+                    else:assert not target.exists()
+                    if retired:assert not (retired/target.name).exists()
+                    assert not list(dest.glob(".myfm-cross-move-*"))
+                else:
+                    final=target/src.name if dir_source else target
+                    wait(lambda:contents(final,data) and not stored.exists() and not meta.exists(),"actual durable cross-mount Trash Move",8)
+                    d.ipc("focus",id=a[1]);time.sleep(.3)
+                    d.ipc("key",code=29,pressed=True);d.ipc("key",code=44,pressed=True);d.ipc("key",code=44,pressed=False);d.ipc("key",code=29,pressed=False)
+                    wait(lambda:contents(owned,data) and meta.is_file() and not target.exists(),"actual cross-mount Undo",8)
+                    after=meta.stat();assert meta.read_bytes()==text and (after.st_mode,after.st_mtime_ns)==(before.st_mode,before.st_mtime_ns)
+                    assert not list(trash.glob(".myfm-cross-move-*")) and not list(dest.glob(".myfm-cross-move-*"))
+                if owner:
+                    wire=root/(case.name+"-clipboard-owner.log")
+                    assert not re.search(r"wl_data_source#[0-9]+\.cancelled\(",wire.read_text(errors="replace")),"unrelated selection cancelled"
+                    d.ipc("focus",id=owner[1]);x,y=d.geometry(owner,"target");d.ipc("pointer",x=x,y=y);time.sleep(.06)
+                    d.ipc("button",code=272,pressed=True);d.ipc("button",code=272,pressed=False);time.sleep(.35)
+                    d.ipc("key",code=29,pressed=True);d.ipc("key",code=47,pressed=True);d.ipc("key",code=47,pressed=False);d.ipc("key",code=29,pressed=False)
+                    wait(lambda:contents(sink/clipboard.name,b"unrelated exact cut") and not clipboard.exists(),"cross-mount operation preserved unrelated native cut",8)
+                    d.stop(a,owner)
+                else:d.stop(a)
             elif name=="mtp-out":
                 env=client_env(case,"app",mtp=True)
                 dest=pathlib.Path(env["HOME"])
@@ -746,7 +820,7 @@ def main():
     parser.add_argument("--same-process-only",action="store_true")
     parser.add_argument("--cases",nargs="+",default=["local-folder","local-cross","local-sidebar","local-tab",
                                                          "local-move","local-cancel","local-self-copy","local-self-noop","local-blank-feedback","local-descendant","local-special",
-                                                        "local-trash","archive-sidebar","archive-sidebar-invalid","archive-sidebar-cancel","archive-cross","trash-out","trash-out-move","trash-out-cancel","trash-out-conflict","trash-nested-move","trash-nested-cancel","trash-nested-clipboard","mtp-out","mtp-in",
+                                                        "local-trash","archive-sidebar","archive-sidebar-invalid","archive-sidebar-cancel","archive-cross","trash-out","trash-out-move","trash-out-cancel","trash-out-conflict","trash-nested-move","trash-nested-cancel","trash-nested-clipboard","trash-cross-move","trash-cross-file","trash-cross-cancel","trash-cross-stale","trash-cross-conflict","trash-cross-nested-disabled","trash-cross-clipboard","mtp-out","mtp-in",
                                                         "mtp-cooperative-copy","mtp-cooperative-conflict","mtp-cooperative-cancel","mtp-clipboard-repeat","mtp-clipboard-active-replacement"])
     a=parser.parse_args()
     if a.inside:
