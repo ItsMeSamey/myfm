@@ -1384,6 +1384,9 @@ struct Engine {
     subs: HashMap<u64, Subscription>,
     epochs: u64,
     frontier: VecDeque<u64>,
+    frontier_failed:bool,
+    #[cfg(test)]
+    frontier_fail_reserve:bool,
     work: HashSet<u64>,
     resolves: VecDeque<Job>,
     workers: usize,
@@ -1403,6 +1406,9 @@ impl Engine {
             subs: HashMap::new(),
             epochs: 0,
             frontier: VecDeque::new(),
+            frontier_failed:false,
+            #[cfg(test)]
+            frontier_fail_reserve:false,
             work: HashSet::new(),
             resolves: VecDeque::new(),
             workers,
@@ -1437,17 +1443,50 @@ impl Engine {
                 })
         })
     }
-    fn queue(&mut self, id: Id) {
+    fn check_frontier(&self)->io::Result<()> {
+        if self.frontier_failed{Err(io::Error::other("Usage frontier allocation failed; scanner retired"))}else{Ok(())}
+    }
+    fn compact_frontier(&mut self){
+        // The sole scheduler owns exact queued live directory tokens.
+        // Retired slots may be reused before any worker becomes free, so
+        // stale tokens can accumulate without claim(). Compact in place
+        // only when at least half of all entries must be stale (amortized
+        // linear work, no arbitrary cap or new memory). Never discard a
+        // still-live parked claim; claim() clears its own queued flag.
+        let live=self.arena.dirs.len().saturating_sub(self.arena.free_dirs.len());
+        if !self.frontier.is_empty()&&self.frontier.len()>=live.saturating_mul(2){
+            let arena=&self.arena;
+            self.frontier.retain(|&token|arena.live(token).is_some());
+            if self.frontier.is_empty(){self.frontier=VecDeque::new();}
+        }
+    }
+    fn enqueue_frontier(&mut self,id:Id,front:bool)->io::Result<()> {
+        self.check_frontier()?;
+        if self.arena.directory(id).queued{return Ok(())}
+        self.compact_frontier();
+        let additional=1;
+        #[cfg(test)]
+        let additional=if self.frontier_fail_reserve{usize::MAX}else{additional};
+        if self.frontier.try_reserve(additional).or_else(|_|self.frontier.try_reserve_exact(additional)).is_err(){
+            self.frontier_failed=true;
+            return self.check_frontier();
+        }
+        let token=self.arena.token(id);
+        if front{self.frontier.push_front(token)}else{self.frontier.push_back(token)}
+        self.arena.directory_mut(id).queued=true;
+        Ok(())
+    }
+    fn queue(&mut self, id: Id)->io::Result<()> {
+        self.check_frontier()?;
         let d = self.arena.directory(id);
         if d.queued
             || d.inflight
             || matches!(d.state, Listing::Done | Listing::Error)
             || !self.demand(id)
         {
-            return;
+            return Ok(());
         }
-        self.arena.directory_mut(id).queued = true;
-        self.frontier.push_back(self.arena.token(id));
+        self.enqueue_frontier(id,false)
     }
     // Reverse child order matches the old LIFO traversal without
     // materializing every sibling in a temporary stack. A frame retains
@@ -1494,7 +1533,7 @@ impl Engine {
         self.walk_cached_dirs(root,cross,false,|engine,id,_|{
             let d=engine.arena.directory(id);
             if (if cross {d.all()} else {d.same}).pending==0{return Ok(None)}
-            engine.queue(id);
+            engine.queue(id)?;
             Ok(Some(false))
         }).map(|_|())
     }
@@ -1631,7 +1670,7 @@ impl Engine {
             }
         }
     }
-    fn observe_membership(&mut self, id: Id, meta: Meta) {
+    fn observe_membership(&mut self, id: Id, meta: Meta)->io::Result<()> {
         // Only an actual on-demand metadata observation can invalidate a
         // completed immediate listing. In-flight/paused cursors are shared
         // and must not restart. Keep descendants with unchanged stamps.
@@ -1639,9 +1678,10 @@ impl Engine {
             let d = self.arena.directory(id);
             if d.state == Listing::Done && d.listed_membership != meta.membership {
                 self.arena.reset_listing(id);
-                self.queue(id);
+                self.queue(id)?;
             }
         }
+        Ok(())
     }
     fn ensure(&mut self, parts: Vec<(OsString, Meta)>) -> io::Result<Id> {
         let mut parent = NONE;
@@ -1655,7 +1695,7 @@ impl Engine {
             let id = if let Some(old) = existing {
                 if self.arena.matches(old, meta) {
                     self.arena.update_meta(old, meta);
-                    self.observe_membership(old, meta);
+                    self.observe_membership(old, meta)?;
                     old
                 } else if parent == NONE {
                     self.arena.detach(old)?;
@@ -1689,7 +1729,7 @@ impl Engine {
             if cancel_inflight||matches!(engine.arena.directory(id).state,Listing::Done|Listing::Error){
                 engine.arena.reset_listing(id);
                 engine.work.remove(&engine.arena.token(id));
-                engine.queue(id);
+                engine.queue(id)?;
             }
             Ok(Some(false))
         }).map(|_|())
@@ -1734,7 +1774,7 @@ impl Engine {
             if !same_covered&&matches!(engine.arena.directory(id).state,Listing::Done|Listing::Error){
                 engine.arena.reset_listing(id);
                 engine.work.remove(&engine.arena.token(id));
-                engine.queue(id);
+                engine.queue(id)?;
             }
             Ok(Some(same_covered))
         }).map(|_|())
@@ -1810,12 +1850,12 @@ impl Engine {
             self.work.remove(&token);
         }
     }
-    fn merge(&mut self, token: u64, generation: u64, result: ListingChunk) {
+    fn merge(&mut self, token: u64, generation: u64, result: ListingChunk)->io::Result<()> {
         let Some(id) = self.arena.live(token) else {
-            return;
+            return Ok(());
         };
         if self.arena.directory(id).generation != generation {
-            return;
+            return Ok(());
         }
         self.arena.directory_mut(id).inflight = false;
         if let Some(stamp) = result.opened_membership {
@@ -1849,7 +1889,7 @@ impl Engine {
             let item = if let Some((old, prior_index)) = existing {
                 if self.arena.matches(old, e.meta) {
                     self.arena.update_meta(old, e.meta);
-                    self.observe_membership(old, e.meta);
+                    self.observe_membership(old, e.meta)?;
                     Ok(old)
                 } else {
                     self.replace_listed(id, old, prior_index, name, e.meta)
@@ -1867,11 +1907,11 @@ impl Engine {
             match item {
                 Ok(child) => {
                     if self.arena.node(child).dir() {
-                        self.queue(child);
+                        self.queue(child)?;
                     }
                 }
                 Err(e) => {
-                    if self.arena.retirement_failed { return; }
+                    if self.arena.retirement_failed { return Ok(()); }
                     failed = Some(e.to_string());
                     errors = errors.saturating_add(1);
                     break;
@@ -1892,7 +1932,7 @@ impl Engine {
             if errors == 0 {
                 let before = self.arena.totals(id);
                 self.arena.batch = Some(id);
-                let Ok(removed) = self.arena.remove_unseen(id) else { return; };
+                let Ok(removed) = self.arena.remove_unseen(id) else { return Ok(()); };
                 for t in removed {
                     self.removals.push((token, t));
                 }
@@ -1909,14 +1949,14 @@ impl Engine {
             }
             // Continue this cursor before opening more sibling cursors.
             if self.demand(id) {
-                self.arena.directory_mut(id).queued = true;
-                self.frontier.push_front(token);
+                self.enqueue_frontier(id,true)?;
             }
         }
         if !self.demand(id) {
             self.trim_cursors();
         }
         self.dirty = true;
+        Ok(())
     }
     fn command(&mut self, v: Value, out: &mut impl EventSink) -> io::Result<()> {
         self.command_path(v, None, None, out)
@@ -2086,10 +2126,15 @@ impl Engine {
                     let budget = self.arena.budget.fresh();
                     self.arena = Arena::new(budget);
                     self.arena.serial = serial;
-                    self.frontier.clear();
-                    self.work.clear();
-                    self.removals.clear();
-                    self.fatal.clear();
+                    // Arena and scheduler high-water belong only to the
+                    // retired cache. Do not retain their allocations after
+                    // the last subscriber releases a large shared view.
+                    // In-flight worker count and serial are preserved.
+                    self.frontier=VecDeque::new();
+                    self.work=HashSet::new();
+                    self.resolves=VecDeque::new();
+                    self.removals=Vec::new();
+                    self.fatal=HashMap::new();
                 }
             }
             "invalidate" => {
@@ -2181,7 +2226,7 @@ impl Engine {
                     set.insert(name);
                     true
                 });
-                if !retained { self.arena.reset_listing(p); self.queue(p); }
+                if !retained { self.arena.reset_listing(p); self.queue(p)?; }
             }
         }
         match (old, metadata) {
@@ -2189,7 +2234,7 @@ impl Engine {
                 let Ok((p,t)) = self.arena.detach(id) else { return Ok(()); };
                 self.removals.push((p, t));
                 if let Some(p) = parent {
-                    self.queue(p);
+                    self.queue(p)?;
                 }
             }
             (Some(id), Ok(m)) => {
@@ -2198,15 +2243,15 @@ impl Engine {
                         match self.replace_cached(p,id,n,m) {
                             Ok((child,t))=>{
                                 self.removals.push((self.arena.token(p),t));
-                                if self.arena.node(child).dir(){self.queue(child);}
-                                self.queue(p);
+                                if self.arena.node(child).dir(){self.queue(child)?;}
+                                self.queue(p)?;
                             }
                             Err(_)=>{
                                 // Never leave the old observation marked as
                                 // complete when the replacement cannot fit.
                                 if self.arena.retirement_failed{return Ok(());}
                                 self.arena.reset_listing(p);
-                                self.queue(p);
+                                self.queue(p)?;
                             }
                         }
                     }
@@ -2228,7 +2273,7 @@ impl Engine {
                         if let Ok(id) = self.allocate(p, n, m) {
                             self.arena.add_child(p, id, true);
                             if m.dir {
-                                self.queue(id);
+                                self.queue(id)?;
                             }
                         }
                     }
@@ -2237,10 +2282,10 @@ impl Engine {
             (Some(id), Err(_)) => {
                 if self.arena.node(id).dir() {
                     self.arena.reset_listing(id);
-                    self.queue(id);
+                    self.queue(id)?;
                 } else if let Some(p) = parent {
                     self.arena.reset_listing(p);
-                    self.queue(p);
+                    self.queue(p)?;
                 }
             }
             _ => {}
@@ -2294,6 +2339,7 @@ impl Engine {
                     }
                 }
                 self.arena.check_retirement()?;
+                self.check_frontier()?;
                 let s = self.subs.get_mut(&view).unwrap();
                 if s.reset {
                     out.begin(view, epoch, s.request, &s.path, None)?;
@@ -2431,6 +2477,7 @@ impl Engine {
     }
     fn publish(&mut self, out: &mut impl EventSink) -> io::Result<()> {
         self.arena.check_retirement()?;
+        self.check_frontier()?;
         let roots: HashSet<_> = self
             .subs
             .values()
@@ -2815,6 +2862,7 @@ fn run_engine_from(
     let mut last = Instant::now();
     loop {
         engine.arena.check_retirement()?;
+        engine.check_frontier()?;
         if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
             return Ok(());
         }
@@ -2850,11 +2898,13 @@ fn run_engine_from(
                 result,
             }) => {
                 engine.inflight -= 1;
-                engine.merge(token, generation, result);
+                engine.merge(token, generation, result)?;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         engine.arena.check_retirement()?;
+        engine.check_frontier()?;
+        engine.compact_frontier();
         if engine.dirty
             && (last.elapsed() >= Duration::from_millis(80)
                 || engine.inflight == 0 && engine.frontier.is_empty() && engine.resolves.is_empty())
@@ -3446,7 +3496,7 @@ mod tests {
                         *self.opened.entry(path.clone()).or_default() += 1;
                     }
                     let chunk = enumerate(&path, key, cursor);
-                    self.e.merge(token, generation, chunk);
+                    self.e.merge(token, generation, chunk).unwrap();
                 }
             }
             self.e.publish(&mut self.out).unwrap();
@@ -4284,6 +4334,99 @@ mod tests {
         assert!(job_rx.try_recv().is_err(),"no scan job from partially resumed owner");
     }
     #[test]
+    fn frontier_compacts_retired_tokens_while_worker_slots_busy_preserving_live_order(){
+        let mut e=Engine::new(MAX_CACHE,1);
+        let root=e.arena.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();e.arena.root=Some(root);
+        let stable=e.arena.allocate(root,b"a-stable",fake_meta(1,2,true,false,1)).unwrap();
+        e.arena.add_child(root,stable,false);
+        let mut child=e.arena.allocate(root,b"b-changing",fake_meta(1,3,true,false,1)).unwrap();
+        e.arena.add_child(root,child,false);
+        e.subs.insert(1,Subscription{epoch:1,request:1,resolving:false,path:"/owned-synthetic".into(),
+            root:Some(e.arena.token(root)),expected:None,cross:true,summary_only:false,force_pending:false,
+            mode:Mode::Active,revision:0,status:"scanning",reset:false});
+        e.seed(root,true).unwrap();
+        let root_token=e.arena.token(root);let stable_token=e.arena.token(stable);
+        let initial=e.arena.token(child);
+        let mut baseline=e.frontier.clone();
+        e.inflight=e.workers; // genuine saturated claim boundary
+        for i in 4..1028{
+            let old=e.arena.token(child);
+            let (fresh,retired)=e.replace_cached(root,child,b"b-changing",fake_meta(1,i,true,false,1)).unwrap();
+            assert_eq!(retired,old);assert!(e.arena.live(old).is_none());
+            child=fresh;
+            e.queue(child).unwrap();
+            baseline.push_back(e.arena.token(child)); // superseded FIFO never compacted
+            assert!(e.frontier.len()<=2*(e.arena.dirs.len()-e.arena.free_dirs.len()));
+        }
+        assert!(baseline.len()>1024);
+        let current=e.arena.token(child);assert_ne!(current,initial);
+        let live=e.frontier.iter().copied().filter(|&t|e.arena.live(t).is_some()).collect::<Vec<_>>();
+        assert_eq!(live,vec![root_token,stable_token,current]);
+        assert!(e.frontier.capacity()<=8);
+        // Paused/live parked ownership is not discarded by compaction.
+        e.subs.get_mut(&1).unwrap().mode=Mode::Paused;
+        e.compact_frontier();
+        assert!(e.arena.directory(root).queued&&e.arena.directory(stable).queued&&e.arena.directory(child).queued);
+        assert_eq!(e.frontier.iter().copied().filter(|&t|e.arena.live(t).is_some()).collect::<Vec<_>>(),live);
+        // Resume, then actual claim consumes each surviving original once
+        // in its unchanged FIFO order. Retired entries never reach a worker.
+        e.subs.get_mut(&1).unwrap().mode=Mode::Active;e.inflight=0;
+        let(tx,rx)=mpsc::sync_channel(1);
+        let mut claimed=Vec::new();
+        for _ in 0..3{
+            e.claim(&tx);
+            let Job::Scan{token,..}=rx.try_recv().unwrap()else{panic!("expected original scan")};
+            claimed.push(token);e.inflight-=1;
+        }
+        assert_eq!(claimed,live);e.claim(&tx);assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn frontier_fallible_admission_does_not_claim_or_publish(){
+        let mut e=Engine::new(MAX_CACHE,1);
+        let root=e.arena.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();e.arena.root=Some(root);
+        e.subs.insert(1,Subscription{epoch:1,request:1,resolving:false,path:"/owned-synthetic".into(),
+            root:Some(e.arena.token(root)),expected:None,cross:true,summary_only:false,force_pending:false,
+            mode:Mode::Active,revision:0,status:"scanning",reset:false});
+        e.frontier_fail_reserve=true;
+        assert!(e.queue(root).unwrap_err().to_string().contains("frontier allocation failed"));
+        assert!(!e.arena.directory(root).queued&&e.frontier.is_empty());
+        let mut out=Vec::new();assert!(e.publish(&mut out).is_err());assert!(out.is_empty());
+        // Independent original worker command path: actual failed admission
+        // retires before any partial projection or Scan Job is emitted.
+        e.frontier_failed=false;e.subs.get_mut(&1).unwrap().mode=Mode::Paused;
+        let(tx,rx)=mpsc::sync_channel(1);
+        tx.send(Message::Command(json!({"op":"resume","id":1,"request":1}))).unwrap();
+        let(jobs,job_rx)=mpsc::sync_channel(1);
+        let error=run_engine_from(e,rx,jobs,&mut out,None).unwrap_err();
+        assert!(error.to_string().contains("frontier allocation failed"));
+        assert!(out.is_empty()&&job_rx.try_recv().is_err());
+    }
+    #[test]
+    fn final_large_cache_unsubscribe_releases_scheduler_high_water_and_rejects_old_worker(){
+        let mut e=Engine::new(MAX_CACHE,1);
+        let root=e.arena.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();e.arena.root=Some(root);
+        e.subs.insert(1,Subscription{epoch:1,request:1,resolving:false,path:"/owned-synthetic".into(),
+            root:Some(e.arena.token(root)),expected:None,cross:true,summary_only:false,force_pending:false,
+            mode:Mode::Active,revision:0,status:"scanning",reset:false});
+        e.seed(root,true).unwrap();let(tx,rx)=mpsc::sync_channel(1);e.claim(&tx);
+        let Job::Scan{token,generation,..}=rx.try_recv().unwrap()else{panic!("expected old worker")};
+        e.arena.names.reserve_exact(25*1024*1024);
+        e.frontier.reserve(32768);e.work.reserve(32768);e.resolves.reserve(128);
+        e.removals.reserve(32768);e.fatal.reserve(32768);
+        assert!(e.arena.estimate()>24*1024*1024);
+        assert!(e.frontier.capacity()>0&&e.work.capacity()>0&&e.resolves.capacity()>0&&e.removals.capacity()>0&&e.fatal.capacity()>0);
+        let mut out=Vec::new();e.command(json!({"op":"unsubscribe","id":1,"request":1}),&mut out).unwrap();
+        assert!(e.arena.root.is_none());assert_eq!(e.inflight,1);
+        assert_eq!((e.frontier.capacity(),e.work.capacity(),e.resolves.capacity(),e.removals.capacity(),e.fatal.capacity()),(0,0,0,0,0));
+        let new=e.arena.allocate(NONE,b"",fake_meta(1,9,true,false,1)).unwrap();e.arena.root=Some(new);
+        assert_ne!(e.arena.token(new),token);
+        e.inflight-=1;
+        e.merge(token,generation,ListingChunk{names:b"stale".to_vec(),entries:vec![Entry{offset:0,len:5,
+            meta:fake_meta(1,10,false,false,3)}],errors:0,cursor:None,finished:true,fatal:None,
+            directory_meta:None,opened_membership:None}).unwrap();
+        assert!(e.arena.find(new,b"stale").is_none());
+    }
+    #[test]
     fn repeated_recursive_invalidation_keeps_one_frontier_owner_per_live_directory() {
         let mut e=Engine::new(MAX_CACHE,1);
         let root=e.arena.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();e.arena.root=Some(root);
@@ -4317,7 +4460,7 @@ mod tests {
         let stale=ListingChunk{names:b"stale".to_vec(),entries:vec![Entry{offset:0,len:5,
             meta:fake_meta(1,10_000,false,false,7)}],errors:0,cursor:None,finished:true,
             fatal:None,directory_meta:None,opened_membership:None};
-        e.inflight-=1;e.merge(root_token,generation,stale);
+        e.inflight-=1;e.merge(root_token,generation,stale).unwrap();
         assert!(e.arena.find(root,b"stale").is_none());
         assert!(e.arena.directory(root).queued);assert_eq!(e.arena.directory(root).generation,current_generation);
         let mut claimed=HashSet::new();
@@ -4332,7 +4475,7 @@ mod tests {
                 break;
             }
             e.inflight-=1;e.merge(token,generation,ListingChunk{names:vec![],entries:vec![],
-                errors:0,cursor:None,finished:true,fatal:None,directory_meta:None,opened_membership:None});
+                errors:0,cursor:None,finished:true,fatal:None,directory_meta:None,opened_membership:None}).unwrap();
         }
         assert_eq!(claimed,initial);
     }
@@ -4595,7 +4738,7 @@ mod tests {
         // Invalid/replaced slot must not enter reclamation/alter unrelated cold cache.
         assert!(e.replace_listed(active,old,Some(999),b"target",meta).is_err());
         assert!(cold_leaves.iter().all(|&t|e.arena.live(t).is_some()));
-        e.merge(token,generation,ListingChunk{names:b"target".to_vec(),entries:vec![Entry{offset:0,len:6,meta}],errors:0,cursor:None,finished:true,fatal:None,directory_meta:None,opened_membership:None});
+        e.merge(token,generation,ListingChunk{names:b"target".to_vec(),entries:vec![Entry{offset:0,len:6,meta}],errors:0,cursor:None,finished:true,fatal:None,directory_meta:None,opened_membership:None}).unwrap();
         assert_eq!(e.arena.directory(active).state,Listing::Done);
         assert!(e.arena.live(old_token).is_none());
         let replacement=e.arena.directory(active).children[0];
@@ -4638,7 +4781,7 @@ mod tests {
                 directory_meta: None, opened_membership: None }
         }
         let generation = e.arena.directory(root).generation;
-        e.merge(token, generation, chunk(0, DIRS, true, 2, true));
+        e.merge(token, generation, chunk(0, DIRS, true, 2, true)).unwrap();
         assert_eq!(e.arena.directory(root).state, Listing::Done);
         let dirs = e.arena.directory(root).children.clone();
         assert_eq!(dirs.len(), DIRS);
@@ -4652,7 +4795,7 @@ mod tests {
             for first in (0..FILES).step_by(CHUNK) {
                 let count = CHUNK.min(FILES-first);
                 let base = u64::from(u32::MAX) + 100_000 + (index*FILES) as u64;
-                e.merge(child_token, generation, chunk(first,count,false,base,first+count==FILES));
+                e.merge(child_token, generation, chunk(first,count,false,base,first+count==FILES)).unwrap();
                 assert_ne!(e.arena.directory(child).state, Listing::Error);
                 e.frontier.clear(); e.arena.directory_mut(child).queued = false;
                 e.arena.take_changes(&no_rows);
@@ -4764,7 +4907,7 @@ mod tests {
         e.merge(token, generation, ListingChunk {
             names: vec![], entries: vec![], errors: 0, cursor: None,
             finished: true, fatal: None, directory_meta: None, opened_membership: None,
-        });
+        }).unwrap();
         assert_eq!(e.root(&e.subs[&2]), Some(child));
         assert!(e.work.contains(&e.arena.token(child)));
         assert_eq!(e.arena.directory(root).state, Listing::Unknown);
@@ -4922,7 +5065,7 @@ mod tests {
                 names.extend_from_slice(name);
             }
             e.merge(token,generation,ListingChunk{names,entries:batch,errors:0,cursor:None,finished:true,
-                fatal:None,directory_meta:None,opened_membership:None});
+                fatal:None,directory_meta:None,opened_membership:None}).unwrap();
             e.publish(&mut out).unwrap();
         }
         assert_eq!(opened,HashMap::from([(pending,1),(mount,1),(nested,1)]));
@@ -5156,7 +5299,7 @@ mod tests {
         let root = h.e.arena.live(token).unwrap();
         assert_eq!(h.e.arena.directory(root).generation, generation);
         h.e.inflight -= 1;
-        h.e.merge(token, generation, chunk);
+        h.e.merge(token, generation, chunk).unwrap();
         h.e.publish(&mut h.out).unwrap();
         assert!(h.e.arena.lookup(&deleted).is_none());
         // Also remove an entry already merged into the index.
