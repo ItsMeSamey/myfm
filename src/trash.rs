@@ -555,6 +555,10 @@ fn restore_checked_entry(entry:&Value)->Result<(),String>{
     destination.created.keep=true;Ok(())
 }
 fn checked_trash_entry_after_detach(entry:&Value, restore:Option<(&Path,&Path)>, after_detach:impl FnOnce()) -> Result<(),String> {
+    checked_trash_entry_guarded(entry,restore,after_detach,||Ok(()))
+}
+fn checked_trash_entry_guarded(entry:&Value,restore:Option<(&Path,&Path)>,after_detach:impl FnOnce(),verify_destination:impl Fn()->Result<(),String>)->Result<(),String>{
+
     use std::os::fd::AsRawFd;
     let stored=Path::new(entry["file"].as_str().ok_or("Invalid Trash item")?);
     let info=Path::new(entry["info"].as_str().ok_or("Invalid Trash metadata")?);
@@ -582,6 +586,7 @@ fn checked_trash_entry_after_detach(entry:&Value, restore:Option<(&Path,&Path)>,
     if browse_identity(&object_meta)!=expected||!info_meta.is_file()||browse_identity(&info_meta)!=expected_info{return Err("Trash item or metadata changed since confirmation; no deletion".into());}
     let source=held_path(&files).join(leaf);let source_info=held_path(&infos).join(info_leaf);
     if object_meta.is_dir(){crate::delete::guard_mounts(&source)?;}
+    verify_destination()?;
     let object_stamp=detached_stamp(&object_meta);let info_stamp=detached_stamp(&info_meta);
     let mut pattern=std::ffi::CString::new(held_path(&root).join(".myfm-delete-XXXXXX").as_os_str().as_bytes()).map_err(|e|e.to_string())?.into_bytes_with_nul();
     if unsafe{libc::mkdtemp(pattern.as_mut_ptr().cast())}.is_null(){return Err(io::Error::last_os_error().to_string());}
@@ -608,6 +613,7 @@ fn checked_trash_entry_after_detach(entry:&Value, restore:Option<(&Path,&Path)>,
     // instead of associating an old payload with a different original path.
     let retain=|reason:&str|format!("{reason}; remaining detached entries retained for recovery at {} (not automatically restored)",recovery.display());
     if !current_matches(&source,expected)||!current_matches(&source_info,expected_info){return Err("Trash item or metadata changed since confirmation; no deletion".into());}
+    verify_destination()?;
     rename_noreplace(&source,&payload).map_err(|e|format!("Trash item retained: {e}"))?;
     if !detached_matches(&payload,object_stamp)||!object.metadata().is_ok_and(|m|detached_stamp(&m)==object_stamp){return Err(retain("Trash item changed during detach; no deletion"));}
     after_detach();
@@ -624,11 +630,13 @@ fn checked_trash_entry_after_detach(entry:&Value, restore:Option<(&Path,&Path)>,
         // The exact original path was recorded at trash time, not obtained
         // from mutable metadata at undo time. Both members are now detached.
         let visible_parent=||target.parent().and_then(|p|fs::metadata(p).ok()).zip(original.parent().and_then(|p|browse_open(libc::AT_FDCWD,p,true,false).ok()).and_then(|f|f.metadata().ok())).is_some_and(|(a,b)|(a.dev(),a.ino())==(b.dev(),b.ino()));
+        verify_destination().map_err(|e|retain(&e))?;
         if !visible_parent(){return Err(retain("Original directory changed; no restoration"));}
         if let Err(e)=rename_noreplace(&payload,target){return Err(retain(&format!("Could not restore to {}: {e}",original.display())));}
         if !visible_parent()||!detached_matches(target,object_stamp)||!object.metadata().is_ok_and(|m|detached_stamp(&m)==object_stamp){
             return Err(retain(&format!("Restored path changed; inspect {}",original.display())));
         }
+        verify_destination().map_err(|e|retain(&e))?;
         "Trash item restored"
     }else{
         if let Err(e)=crate::delete::remove_checked(&payload,Some(&staged_identity)){return Err(retain(&format!("Trash deletion incomplete: {e}")));}
@@ -1227,7 +1235,29 @@ fn remove_info(src: &TransferSource, expected: &str) -> Result<(), String> {
     }
     Ok(())
 }
-fn transfer_item(listed: &HashMap<String,Value>, row: &Value, dest: &Path, moving: bool) -> Result<(PathBuf, Option<String>), String> {
+// The paired Trash transaction can safely move an entire top-level item
+// on the same mount. Descendants and cross-mount moves need a different
+// paired publication/cleanup contract and are not admitted for drag Move.
+fn checked_virtual_move_entry(listed:&HashMap<String,Value>,row:&Value,dest:&crate::drop_ingress::VirtualDestination)->Result<(Value,String),String>{
+    dest.check()?;
+    let stored=descriptor(row,"stored")?;let root=descriptor(row,"root")?;
+    let expected=descriptor(row,"leaf")?;let info=descriptor(row,"info")?;
+    if !descriptor(row,"relative")?.is_empty()||root!=expected{return Err("Drag Move requires complete Trash items".into());}
+    let src=transfer_source(listed,stored,root,"",true)?;
+    if browse_identity(&src.metadata)!=expected||src.name!=descriptor(row,"name")?{return Err("Trash item changed before drag Move".into());}
+    transfer_info_identity(&src.entry,Some(info))?;
+    if mount_id(&src.parent)?!=mount_id(&dest.handle)?{return Err("Drag Move requires the same mount; Copy is available".into());}
+    let target=held_path(&dest.handle).join(&src.name);
+    match fs::symlink_metadata(target){Ok(_)=>return Err(format!("Destination exists: {}",src.name)),Err(e) if e.kind()==io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.to_string())}
+    Ok((src.entry,src.name))
+}
+fn transfer_item(listed: &HashMap<String,Value>, row: &Value, dest: &Path, moving: bool,checked:Option<&crate::drop_ingress::VirtualDestination>) -> Result<(PathBuf, Option<String>), String> {
+    if let Some(pinned)=checked.filter(|_|moving){
+        let (entry,name)=checked_virtual_move_entry(listed,row,pinned)?;
+        let target=dest.join(&name);let visible=pinned.path.join(&name);
+        checked_trash_entry_guarded(&entry,Some((&target,&visible)),||{},||pinned.check())?;
+        return Ok((target,None));
+    }
     let stored = descriptor(row,"stored")?;
     let root = descriptor(row,"root")?;
     let relative = descriptor(row,"relative")?;
@@ -1242,6 +1272,7 @@ fn transfer_item(listed: &HashMap<String,Value>, row: &Value, dest: &Path, movin
     if fs::symlink_metadata(&target).is_ok() {return Err(format!("Destination exists: {}",src.name));}
     verify_leaf(&source, expected)?;
     if src.metadata.is_dir() { crate::delete::guard_mounts(&source)?; }
+    if let Some(pinned)=checked{pinned.check()?;}
     if moving && src.metadata.dev() == fs::metadata(dest).map_err(|e| e.to_string())?.dev() {
         // Same-filesystem move is an atomic, non-overwriting rename. Only the
         // root move consumes its .trashinfo; moving descendants keeps it.
@@ -1273,7 +1304,9 @@ fn transfer_item(listed: &HashMap<String,Value>, row: &Value, dest: &Path, movin
     if let Some(receipt) = receipt {
         if tree_receipt(&source, src.metadata.dev())? != receipt { return Err("Trash folder changed during copy".into()); }
     }
+    if let Some(pinned)=checked{pinned.check()?;}
     rename_noreplace(&stage.payload(), &target).map_err(|e| e.to_string())?;
+    if let Some(pinned)=checked{pinned.check().map_err(|_|"Drop directory changed during publication; published data retained, Trash source unchanged".to_owned())?;}
     if !moving { return Ok((target, None)); }
     // Cross-device cut: only after the full copy is published atomically
     // detach the source in its own filesystem. Keep data recoverable if
@@ -1316,6 +1349,13 @@ pub fn transfer_paste(mode: &str, destination: &str, descriptors: &[String]) -> 
     transfer_paste_controlled(mode,destination,descriptors,None)
 }
 pub(super) fn transfer_paste_controlled(mode:&str,destination:&str,descriptors:&[String],control:Option<&super::task_control::Control>)->Result<(),String>{
+    transfer_paste_impl(mode,destination,descriptors,control,None)
+}
+pub(super) fn transfer_paste_checked(mode:&str,destination:&crate::drop_ingress::VirtualDestination,descriptors:&[String],control:&super::task_control::Control)->Result<(),String>{
+    let name=destination.path.to_str().ok_or("Invalid drop destination")?;
+    transfer_paste_impl(mode,name,descriptors,Some(control),Some(destination))
+}
+fn transfer_paste_impl(mode:&str,destination:&str,descriptors:&[String],control:Option<&super::task_control::Control>,checked:Option<&crate::drop_ingress::VirtualDestination>)->Result<(),String>{
     // Same boundary contract as ordinary Move: a started Trash item is
     // one transaction through staging, publication and possible source
     // cleanup. Never stop its cp/rename/deletion midway.
@@ -1324,11 +1364,11 @@ pub(super) fn transfer_paste_controlled(mode:&str,destination:&str,descriptors:&
         if let Some(c)=control { c.send_line(line) } else { super::task_control::write_line(line) }
     };
     let moving = match mode { "move"=>true,"copy"=>false,_=>return Err("Invalid Trash clipboard operation".into()) };
-    let dest = Path::new(destination).canonicalize().map_err(|e| e.to_string())?;
+    let dest=if let Some(pinned)=checked{pinned.check()?;pinned.path.clone()}else{Path::new(destination).canonicalize().map_err(|e|e.to_string())?};
     if !dest.is_dir() || roots().iter().any(|(r,_)| r.canonicalize().is_ok_and(|p| dest.starts_with(p))) {
         return Err("Choose a regular destination outside Trash".into());
     }
-    let dest_handle = browse_open(libc::AT_FDCWD, &dest, true, false)?;
+    let dest_handle=if let Some(pinned)=checked{pinned.handle.try_clone().map_err(|e|e.to_string())?}else{browse_open(libc::AT_FDCWD,&dest,true,false)?};
     let dest_fd = held_path(&dest_handle);
     let mut seen = HashSet::new();
     let mut rows = Vec::new();
@@ -1347,12 +1387,20 @@ pub(super) fn transfer_paste_controlled(mode:&str,destination:&str,descriptors:&
     if rows.is_empty() { return Err("Empty Trash clipboard".into()); }
     if control.is_some_and(|c| !c.boundary()) {return Ok(());}
     let listed=transfer_listing();
+    if let Some(pinned)=checked.filter(|_|moving){
+        let mut targets=HashSet::new();
+        for row in &rows{
+            let (_,name)=checked_virtual_move_entry(&listed,row,pinned)?;
+            if !targets.insert(name){return Err("Duplicate drag Move destination".into());}
+        }
+    }
     let mut errors = Vec::new();
     for (i,row) in rows.iter().enumerate() {
         // Cancellation retains earlier committed items and errors; a
         // clean stop never consumes an unstarted Trash capability.
         if control.is_some_and(|c| !c.boundary()) {break;}
-        match transfer_item(&listed,row,&dest_fd,moving) {
+        if let Some(pinned)=checked{pinned.check()?;}
+        match transfer_item(&listed,row,&dest_fd,moving,checked) {
             Ok((target, warning)) => {
                 if moving {
                     let _=emit(format_args!("trash-consumed {i}"));
@@ -1740,6 +1788,33 @@ mod checked_trash_restore_tests {
         }).unwrap_err();
         drop(destination);assert!(!original.exists());assert!(!moved.join("deep/target").exists());assert_eq!(fs::read(replacement.join("sentinel")).unwrap(),b"outside unchanged");assert!(replacement.join("deep").is_dir());
         let stages=recovery(&trash);assert_eq!(stages.len(),1);assert_eq!(fs::read(stages[0].join("payload")).unwrap(),b"reviewed payload");assert_eq!(fs::read(stages[0].join("info")).unwrap(),b"reviewed origin");assert!(err.contains("Original directory changed"));
+    }
+    #[test]
+    fn virtual_move_guard_retains_exact_pair_when_destination_renamed_after_detach(){
+        let(fixture,trash,stored,info)=fixture();let dest=fixture.path.join("chosen");fs::create_dir(&dest).unwrap();
+        let stamp=dest.symlink_metadata().unwrap();
+        let record=json!({"kind":"trash","op":"move","destination":{"path":dest,"dev":stamp.dev().to_string(),"ino":stamp.ino().to_string(),"mode":stamp.mode().to_string(),"mount":mount_id(&fs::File::open(&dest).unwrap()).unwrap().to_string()},"sources":[{"stored":stored,"root":"r","relative":"","leaf":"l","name":"owned","info":"i"}]});
+        let line=format!("{record}\n");let drop=crate::drop_ingress::VirtualDrop::read(std::io::Cursor::new(line)).unwrap();let pinned=drop.pin_destination().unwrap();
+        let visible=dest.join("owned");let target=held_path(&pinned.handle).join("owned");let entry=receipt(&stored,&info,&visible);
+        let retired=fixture.path.join("retired");let err=checked_trash_entry_guarded(&entry,Some((&target,&visible)),||{
+            fs::rename(&dest,&retired).unwrap();fs::create_dir(&dest).unwrap();fs::write(dest.join("sentinel"),b"unrelated replacement").unwrap();
+        },||pinned.check()).unwrap_err();
+        assert!(!visible.exists()&&!retired.join("owned").exists());assert_eq!(fs::read(dest.join("sentinel")).unwrap(),b"unrelated replacement");
+        let stages=recovery(&trash);assert_eq!(stages.len(),1);assert_eq!(fs::read(stages[0].join("payload")).unwrap(),b"reviewed payload");assert_eq!(fs::read(stages[0].join("info")).unwrap(),b"reviewed origin");assert!(err.contains("Drop destination changed")&&err.contains("retained for recovery"),"{err}");
+    }
+    #[test]
+    fn virtual_move_late_conflict_retains_second_pair_without_reverting_first(){
+        let(fixture,trash,first,first_info)=fixture();let dest=fixture.path.join("chosen");fs::create_dir(&dest).unwrap();
+        let second=trash.join("files/second");let second_info=trash.join("info/second.trashinfo");fs::write(&second,b"second payload").unwrap();fs::write(&second_info,b"second origin").unwrap();
+        let stamp=dest.symlink_metadata().unwrap();let record=json!({"kind":"trash","op":"move","destination":{"path":dest,"dev":stamp.dev().to_string(),"ino":stamp.ino().to_string(),"mode":stamp.mode().to_string(),"mount":mount_id(&fs::File::open(&dest).unwrap()).unwrap().to_string()},"sources":[{"stored":first,"root":"r","relative":"","leaf":"l","name":"owned","info":"i"}]});
+        let line=format!("{record}\n");let drop=crate::drop_ingress::VirtualDrop::read(std::io::Cursor::new(line)).unwrap();let pinned=drop.pin_destination().unwrap();
+        let first_visible=dest.join("owned");let first_target=held_path(&pinned.handle).join("owned");let first_entry=receipt(&first,&first_info,&first_visible);
+        checked_trash_entry_guarded(&first_entry,Some((&first_target,&first_visible)),||{},||pinned.check()).unwrap();
+        assert_eq!(fs::read(first_visible).unwrap(),b"reviewed payload");assert!(!first.exists()&&!first_info.exists());
+        let second_visible=dest.join("second");let second_target=held_path(&pinned.handle).join("second");let second_entry=receipt(&second,&second_info,&second_visible);
+        let err=checked_trash_entry_guarded(&second_entry,Some((&second_target,&second_visible)),||fs::write(&second_visible,b"independent conflict").unwrap(),||pinned.check()).unwrap_err();
+        assert_eq!(fs::read(&second_visible).unwrap(),b"independent conflict");assert_eq!(fs::read(dest.join("owned")).unwrap(),b"reviewed payload");
+        let stages=recovery(&trash);assert_eq!(stages.len(),1);assert_eq!(fs::read(stages[0].join("payload")).unwrap(),b"second payload");assert_eq!(fs::read(stages[0].join("info")).unwrap(),b"second origin");assert!(err.contains("retained for recovery"));
     }
     #[test]
     fn late_conflict_retains_reviewed_pair_and_does_not_remove_nonempty_created_parent(){

@@ -1290,7 +1290,10 @@ fn archive_copy_cancellation_distinguishes_publication_receipts(){
 /// Copy sibling virtual archive entries in one streaming pass. Only final
 /// destination-filesystem staging is used, not exported temporary copies.
 pub fn transfer_paste(dest: &Path, rows: &[String]) -> Result<(), String> {
-    transfer_group(dest,rows,None).map(|_| ())
+    transfer_group(dest,rows,None,None).map(|_| ())
+}
+pub(super) fn transfer_paste_checked(dest:&crate::drop_ingress::VirtualDestination,rows:&[String])->Result<(),String>{
+    transfer_group(&dest.path,rows,None,Some(dest)).map(|_| ())
 }
 // Fallback external drag exports are one group of siblings into a private
 // pre-pinned directory. The GUI advertises no local paths until this
@@ -1315,7 +1318,7 @@ fn add_export_nodes(nodes:&mut usize,amount:usize,limit:usize)->Result<(),String
     *nodes=nodes.checked_add(amount).filter(|n|*n<=limit).ok_or("Archive export entry limit reached")?;
     Ok(())
 }
-fn transfer_group(dest: &Path, rows: &[String],export:Option<ExportBudget<'_>>) -> Result<(u64,usize), String> {
+fn transfer_group(dest: &Path, rows: &[String],export:Option<ExportBudget<'_>>,checked:Option<&crate::drop_ingress::VirtualDestination>) -> Result<(u64,usize), String> {
     use serde_json::{Value, json};
     let (dest,export_parent)=if let Some(spec)=&export{
         if rows.is_empty()||rows.len()>64||spec.nodes==0||
@@ -1324,8 +1327,9 @@ fn transfer_group(dest: &Path, rows: &[String],export:Option<ExportBudget<'_>>) 
         }
         let (dest,fd)=checked_export_parent(dest,spec.root)?;
         (dest,Some(fd))
-    }else{(dest.canonicalize().map_err(|e|e.to_string())?,None)};
+    }else if let Some(pinned)=checked {pinned.check()?;(pinned.path.clone(),None)}else{(dest.canonicalize().map_err(|e|e.to_string())?,None)};
     if !dest.is_dir() || rows.is_empty() { return Err("Choose a local destination folder".into()); }
+    let target_parent=checked.map(|p|fd_path(&p.handle)).unwrap_or_else(||dest.clone());
     struct Item { dir: bool, seen: bool, handle:Option<File> }
     let mut items: BTreeMap<String, Item> = BTreeMap::new();
     let mut source: Option<(Location, String)> = None;
@@ -1349,7 +1353,7 @@ fn transfer_group(dest: &Path, rows: &[String],export:Option<ExportBudget<'_>>) 
             }
         } else { source = Some((loc, identity.to_owned())); }
         if items.contains_key(&name) { return Err("Duplicate archive clipboard entry".into()); }
-        if dest.join(&name).symlink_metadata().is_ok() {
+        if target_parent.join(&name).symlink_metadata().is_ok() {
             if export.is_some(){return Err(format!("{name}: Destination exists"));}
             errors.push(format!("{name}: Destination exists"));
         } else { items.insert(name, Item {dir, seen:false, handle:None}); }
@@ -1377,7 +1381,7 @@ fn transfer_group(dest: &Path, rows: &[String],export:Option<ExportBudget<'_>>) 
             return Err("Private archive export directory changed or is not empty".into());
         }
         staging_in_pinned(dest.clone(),parent)?
-    }else {staging(&dest.join(items.keys().next().unwrap()))?};
+    }else if let Some(pinned)=checked{pinned.check()?;staging_in_pinned(dest.clone(),pinned.handle.try_clone().map_err(|e|e.to_string())?)?}else {staging(&dest.join(items.keys().next().unwrap()))?};
     let prefix = if loc.member.is_empty() { String::new() } else { format!("{}/", loc.member) };
     let mut explicit_dirs = HashSet::new();
     let mut parent_seen = false;
@@ -1454,7 +1458,8 @@ fn transfer_group(dest: &Path, rows: &[String],export:Option<ExportBudget<'_>>) 
         if let Err(error)=check_cancel(){
             return Err(archive_transfer_cancel_error(published,publication_uncertain,error));
         }
-        if export.is_some(){check_transfer_source(&loc,&identity,&pinned)?;}
+        if export.is_some()||checked.is_some(){check_transfer_source(&loc,&identity,&pinned)?;}
+        if let Some(pinned)=checked{pinned.check()?;}
         let target = dest.join(&name);
         if !item.seen { errors.push(format!("{name}: Archive member not found")); }
         else {
@@ -1491,7 +1496,7 @@ fn transfer_group(dest: &Path, rows: &[String],export:Option<ExportBudget<'_>>) 
 }
 pub fn export_group(dest:&Path,rows:&[String],bytes:u64,nodes:usize,root:&str)->Result<(),String>{
     let (written,count)=transfer_group(dest,rows,Some(ExportBudget{
-        bytes:bytes.min(512*1024*1024),nodes:nodes.min(10_000),root}))?;
+        bytes:bytes.min(512*1024*1024),nodes:nodes.min(10_000),root}),None)?;
     println!("{written} {count}");
     Ok(())
 }

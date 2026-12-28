@@ -1094,6 +1094,16 @@ fn main() -> ExitCode {
             "batch" => batch(arg(2)?, arg(3)?, &a[4..]),
             "batch-progress" => batch_impl(arg(2)?,arg(3)?,&a[4..],true,None),
             "batch-task" => batch_impl(arg(2)?,arg(3)?,&a[4..],true,Some(&task_control::Control::start())),
+            "virtual-drop-task" => {
+                if a.len()!=2{return Err("Unexpected virtual drop arguments".into());}
+                let drop=drop_ingress::VirtualDrop::read_stdin()?;
+                let dest=drop.pin_destination()?;
+                if drop.kind=="archive"{
+                    archive::cancellation();archive::transfer_paste_checked(&dest,&drop.rows)
+                }else{
+                    trash::transfer_paste_checked(&drop.op,&dest,&drop.rows,&task_control::Control::start())
+                }
+            },
             "drop-batch-task" => {
                 if a.len()!=2 {return Err("Unexpected drop arguments".into());}
                 let drop=drop_ingress::Drop::read_stdin()?;

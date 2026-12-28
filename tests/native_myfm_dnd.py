@@ -263,10 +263,33 @@ os.execv(real,[real,*a])
                          ("XDG_CACHE_HOME","cache"),("XDG_STATE_HOME","state"),("TMPDIR","tmp")):
             target=p/name;target.mkdir(mode=0o700);env[key]=str(target)
         return env
-    def launch(case, location, env, sub, kind, names=(), destination="", label="", task_receipt="", task_count=1, clipboard_ready="", clipboard_revoke=False, ordinary_clipboard="", ordinary_proof="",drop_proof=""):
+    def launch(case, location, env, sub, kind, names=(), destination="", label="", task_receipt="", task_count=1, clipboard_ready="", clipboard_revoke=False, ordinary_clipboard="", ordinary_proof="",drop_proof="",choice_ready=""):
         tag=case.name+"-"+sub
         return d.client(exe, str(location), env, dict(ready=str(case/(sub+".json")),kind=kind,
-                           tag=tag,names=list(names),destination=str(destination),label=label,taskReceipt=str(task_receipt),taskReceiptCount=task_count,clipboardReady=str(clipboard_ready),clipboardRevokeTest=clipboard_revoke,ordinaryClipboard=str(ordinary_clipboard),ordinaryClipboardProof=str(ordinary_proof),dropProof=str(drop_proof),clipboardTest=case.name in ("mtp-clipboard-repeat","mtp-clipboard-active-replacement")))
+                           tag=tag,names=list(names),destination=str(destination),label=label,taskReceipt=str(task_receipt),taskReceiptCount=task_count,clipboardReady=str(clipboard_ready),clipboardRevokeTest=clipboard_revoke,ordinaryClipboard=str(ordinary_clipboard),ordinaryClipboardProof=str(ordinary_proof),dropProof=str(drop_proof),choiceReady=str(choice_ready),clipboardTest=case.name in ("mtp-clipboard-repeat","mtp-clipboard-active-replacement")))
+    def choose_virtual(ready,target,choice,preexisting=None,move_unavailable=False):
+        def read():
+            try:return json.loads(ready.read_text())
+            except (FileNotFoundError,json.JSONDecodeError):return {}
+        def selected():
+            state=read()
+            return state if state.get("active") and state.get("focused")=="virtualDropCancel" else None
+        state=wait(selected,"actual virtual choice dialog",4)
+        assert state["default"]=="virtualDropCancel" and state["actualDefaults"]==["virtualDropCancel"],state
+        if preexisting is None:assert not target.exists(),"a virtual Drop mutated before consent"
+        else:assert target.read_bytes()==preexisting,"a virtual Drop overwrote before consent"
+        if move_unavailable:assert "virtualDropMove" not in state["enabled"],state
+        def key(code):
+            d.ipc("key",code=code,pressed=True);d.ipc("key",code=code,pressed=False);time.sleep(.07)
+        name={"copy":"virtualDropCopy","move":"virtualDropMove","cancel":"virtualDropCancel"}[choice]
+        assert name in state["enabled"] and "virtualDropLink" not in state["enabled"],state
+        if choice=="cancel":key(1)
+        else:
+            key(15)
+            wait(lambda:read().get("focused")=="virtualDropCopy","actual Copy focus",3)
+            if choice=="move":key(15);wait(lambda:read().get("focused")=="virtualDropMove","actual Move focus",3)
+            key(57)
+        wait(lambda:read().get("clicked")==name,"actual virtual choice accepted",4)
     def file(path, data):
         path.write_bytes(data);return path
     def contents(path,data):
@@ -348,7 +371,7 @@ os.execv(real,[real,*a])
                 info=trash/"info"/(src.name+".trashinfo")
                 assert info.is_file() and urllib.parse.quote(str(src),safe="/") in info.read_text()
                 d.stop(a)
-            elif name in ("archive-sidebar","archive-sidebar-invalid"):
+            elif name in ("archive-sidebar","archive-sidebar-invalid","archive-sidebar-cancel"):
                 env=client_env(case,"app")
                 env["WAYLAND_DEBUG"]="client"
                 dest=pathlib.Path(env["HOME"])
@@ -357,13 +380,16 @@ os.execv(real,[real,*a])
                 original=archive.read_bytes()
                 loc="archive:/"+urllib.parse.quote(str(archive),safe="")+"!/"
                 invalid=name=="archive-sidebar-invalid"
-                a=launch(case,loc,env,"app","sidebar-invalid" if invalid else "sidebar",[src.name],destination=dest)
+                choice=case/"choice.json"
+                a=launch(case,loc,env,"app","sidebar-invalid" if invalid else "sidebar",[src.name],destination=dest,choice_ready="" if invalid else str(choice))
                 d.drag(a,a,settle=1.2,via_transit=True)
                 if invalid:
                     time.sleep(.6)
                     assert not (dest/src.name).exists(),"invalid final header copied files"
                 else:
-                    wait(lambda:contents(dest/src.name,data),"archive receipt copied after invalid Places header")
+                    choose_virtual(choice,dest/src.name,"cancel" if name=="archive-sidebar-cancel" else "copy")
+                    if name=="archive-sidebar-cancel":time.sleep(.3);assert not (dest/src.name).exists()
+                    else:wait(lambda:contents(dest/src.name,data),"archive receipt copied only after explicit choice")
                 assert archive.read_bytes()==original and src.read_bytes()==data
                 d.stop(a)
                 # Assert truthful native negotiation: a prior legal hover must
@@ -387,13 +413,15 @@ os.execv(real,[real,*a])
                     loc="archive:/"+urllib.parse.quote(str(archive),safe="")+"!/"
                 else:loc=str(local)
                 a=launch(case,loc,env,"source","source",[src.name])
-                b=launch(case,target,recv_env,"receiver-app","blank")
+                choice=case/"choice.json"
+                b=launch(case,target,recv_env,"receiver-app","blank",choice_ready=str(choice) if name=="archive-cross" else "")
                 d.drag(a,b,settle=1.2 if name=="archive-cross" else .6)
+                if name=="archive-cross":choose_virtual(choice,target/src.name,"copy")
                 wait(lambda:contents(target/src.name,data),"actual receiving MyFM grid")
                 assert src.read_bytes()==data
                 if name=="archive-cross":assert archive.is_file()
                 d.stop(a,b)
-            elif name=="trash-out":
+            elif name in ("trash-out","trash-out-move","trash-out-cancel","trash-out-conflict"):
                 env=client_env(case,"app")
                 trash=pathlib.Path(env["XDG_DATA_HOME"])/"Trash"
                 (trash/"files").mkdir(parents=True);(trash/"info").mkdir()
@@ -401,10 +429,20 @@ os.execv(real,[real,*a])
                 file(trash/"info"/(src.name+".trashinfo"),
                      ("[Trash Info]\nPath="+urllib.parse.quote(str(src))+"\nDeletionDate=2026-12-24T00:00:00\n").encode())
                 dest=pathlib.Path(env["HOME"])
-                a=launch(case,"trash:/",env,"app","sidebar",[src.name],destination=dest)
+                conflict=b"independent existing destination" if name=="trash-out-conflict" else None
+                if conflict is not None:file(dest/src.name,conflict)
+                choice=case/"choice.json"
+                a=launch(case,"trash:/",env,"app","sidebar",[src.name],destination=dest,choice_ready=str(choice))
                 d.drag(a,a,settle=1.2)
-                wait(lambda:contents(dest/src.name,data),"Trash receipt drag copy")
-                assert stored.read_bytes()==data and (trash/"info"/(src.name+".trashinfo")).is_file()
+                action="move" if name=="trash-out-move" else "cancel" if name in ("trash-out-cancel","trash-out-conflict") else "copy"
+                choose_virtual(choice,dest/src.name,action,preexisting=conflict,move_unavailable=conflict is not None)
+                if action=="cancel":
+                    time.sleep(.3)
+                    if conflict is None:assert not (dest/src.name).exists()
+                    else:assert (dest/src.name).read_bytes()==conflict
+                else:wait(lambda:contents(dest/src.name,data),"Trash receipt drag "+action)
+                if action=="move":assert not stored.exists() and not (trash/"info"/(src.name+".trashinfo")).exists()
+                else:assert stored.read_bytes()==data and (trash/"info"/(src.name+".trashinfo")).is_file()
                 d.stop(a)
             elif name=="mtp-out":
                 env=client_env(case,"app",mtp=True)
@@ -654,7 +692,7 @@ def main():
     parser.add_argument("--same-process-only",action="store_true")
     parser.add_argument("--cases",nargs="+",default=["local-folder","local-cross","local-sidebar","local-tab",
                                                          "local-move","local-cancel","local-self-copy","local-self-noop","local-blank-feedback","local-descendant","local-special",
-                                                        "local-trash","archive-sidebar","archive-sidebar-invalid","archive-cross","trash-out","mtp-out","mtp-in",
+                                                        "local-trash","archive-sidebar","archive-sidebar-invalid","archive-sidebar-cancel","archive-cross","trash-out","trash-out-move","trash-out-cancel","trash-out-conflict","mtp-out","mtp-in",
                                                         "mtp-cooperative-copy","mtp-cooperative-conflict","mtp-cooperative-cancel","mtp-clipboard-repeat","mtp-clipboard-active-replacement"])
     a=parser.parse_args()
     if a.inside:
