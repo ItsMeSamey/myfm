@@ -16,6 +16,13 @@ void deviceWorker(Work work, Done done) {
  watch->setFuture(QtConcurrent::run(std::move(work)));
 }
 
+template<class Work,class Done>
+void deviceMutationWorker(QString op, QString detail, Work work, Done done) {
+ if (shuttingDown) return;
+ DeviceMutationTask::start(this,operationTasks,operationTitle(op),std::move(detail),std::move(work),
+  [this,done=std::move(done)](QString error){if(!shuttingDown)done(std::move(error));});
+}
+
 QTreeWidgetItem *linkedRoot = nullptr;
 void updatePeers(const LinkedDevices::Listing &page) {
  deviceFolders=page.folders;
@@ -129,12 +136,15 @@ void deviceOperation(QString op) {
   const auto dest=path;
   const QPointer<QMimeData> original=const_cast<QMimeData*>(data);
   status->setText(moving ? "Moving…" : "Copying…");
-  deviceWorker([=]{return LinkedDevices::transfer(sources,dest,moving,expected);},[=,this](QString error){
-   if (!error.isEmpty()) showOperationError(error);
-   else if (moving && original && original==clipboard->mimeData()) clipboard->clear();
+  QSet<QString> affected{dest};
+  if(moving)for(const auto&source:sources)affected.insert(LinkedDevices::inside(source)?LinkedDevices::up(source):QFileInfo(source).absolutePath());
+  deviceMutationWorker(moving?"move":"copy",dest,[=]{return LinkedDevices::transfer(sources,dest,moving,expected);},[=,this](QString error){
+   const bool visible=affected.contains(path)&&pending==path;
+   if (!error.isEmpty()&&visible) showOperationError(error);
+   else if (error.isEmpty()&&moving && original && original==clipboard->mimeData()) clipboard->clear();
    deviceFolders.clear();
-   invalidate(dest);
-   if (path==dest || LinkedDevices::inside(path)) refresh();
+   for(const auto&folder:affected)invalidate(folder);
+   if (visible) refresh();
   });
   return;
  }
@@ -156,10 +166,11 @@ void deviceOperation(QString op) {
   const auto target=items.size()==1?items.first():QString("%1 items in %2").arg(items.size()).arg(folder);
   if (op=="delete" && !confirmDestruction(this,"Delete permanently",
       "Permanently delete "+target+"? This cannot be undone.","Delete Permanently")) return;
-  deviceWorker([=]{return LinkedDevices::changeItems(items,op,expected);},[this,folder](QString error){
-   if (!error.isEmpty()) showOperationError(error);
+  deviceMutationWorker(op,folder,[=]{return LinkedDevices::changeItems(items,op,expected);},[this,folder](QString error){
+   const bool visible=path==folder&&pending==path;
+   if (!error.isEmpty()&&visible) showOperationError(error);
    deviceFolders.clear();
-   if (path==folder) refresh();
+   if (visible) refresh();
   });
   return;
  }
@@ -187,9 +198,10 @@ void deviceOperation(QString op) {
  const auto id=create ? devicePage.folder : devicePage.ids.value(LinkedDevices::child(folder,old));
  const auto name=QInputDialog::getText(this,create?"New folder":"Rename","Name",QLineEdit::Normal,old);
  if (name.isEmpty() || name==old) return;
- deviceWorker([=]{return LinkedDevices::change(folder,id,op,name);},[=,this](QString error){
-  if (!error.isEmpty()) showOperationError(error);
+ deviceMutationWorker(op,folder,[=]{return LinkedDevices::change(folder,id,op,name);},[=,this](QString error){
+  const bool visible=path==folder&&pending==path;
+  if (!error.isEmpty()&&visible) showOperationError(error);
   deviceFolders.clear();
-  if (path==folder) refresh();
+  if (visible) refresh();
  });
 }

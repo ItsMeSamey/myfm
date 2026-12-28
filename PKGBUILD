@@ -2,7 +2,7 @@
 pkgname=itsmesamey.myfm
 conflicts=('myfm')
 pkgver=0.1.0
-pkgrel=76
+pkgrel=77
 pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
@@ -48,6 +48,8 @@ check(){
  python3 -B tests/desktop_cli.py || return 1
  c++ -std=c++20 -fPIC tests/linked_devices.cpp -o "$sandbox/linked_devices" $(pkg-config --cflags --libs Qt6Widgets Qt6Concurrent) || return 1
  "$sandbox/linked_devices" || return 1
+ c++ -std=c++20 -fPIC -I"$frontend" tests/device_mutation_task.cpp -o "$sandbox/device_mutation_task" $(pkg-config --cflags --libs Qt6Core Qt6Concurrent) || return 1
+ "$sandbox/device_mutation_task" || return 1
  c++ -std=c++20 -fPIC -I"$frontend" "$frontend/tests/file_icon_theme.cpp" -o "$sandbox/file_icon_theme" $(pkg-config --cflags --libs Qt6Widgets) || return 1
  mkdir -p "$sandbox/icon-theme" || return 1
  "$sandbox/file_icon_theme" "$sandbox/icon-theme" resolver || return 1

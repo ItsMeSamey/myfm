@@ -82,6 +82,82 @@ class Shares(unittest.TestCase):
         self.assertEqual(struct.unpack('>II',png[16:24]),(128,72))
         self.assertLessEqual(len(png),96*1024)
 
+    def test_host_digest_exact_grant_version_and_identity(self):
+        path=self.path/'digest.bin'; path.write_bytes(b'digest fixture')
+        row,=self.query('list',self.root)
+        self.assertNotIn('digestVersion',row)
+        row=self.query('stat',row)
+        version=row['digestVersion']
+        import hashlib
+        self.assertEqual(self.query('digest',row,size=14,version=version),
+            dict(id=row['id'],size=14,version=version,sha256=hashlib.sha256(b'digest fixture').hexdigest()))
+        for args in [dict(size=True,version=version),dict(size=13,version=version),
+                     dict(size=256*1024*1024+1,version=version),dict(size=14,version='0'*64),
+                     dict(size=14,version=version,path='/private')]:
+            with self.assertRaises(PermissionError): self.query('digest',row,**args)
+        # Same-sized rewrite and inode replacement invalidate the advertised version.
+        path.write_bytes(b'changed source')
+        with self.assertRaises(PermissionError): self.query('digest',row,size=14,version=version)
+        current=self.query('stat',row)
+        # Revalidation is performed after the worker, not only before it.
+        def revoke(*args, **kw):
+            self.assertEqual(os.fstat(kw['stdin']).st_ino,path.stat().st_ino)
+            self.grants.clear();self.save()
+            return subprocess.CompletedProcess(args,0,hashlib.sha256(b'changed source').hexdigest().encode()+b'\n')
+        with patch.object(subprocess,'run',side_effect=revoke):
+            with self.assertRaises((KeyError,PermissionError)):
+                self.query('digest',row,size=14,version=current['digestVersion'])
+        with self.assertRaises((KeyError,PermissionError)):
+            self.query('digest',row,size=14,version=current['digestVersion'])
+
+    def test_digest_worker_rejects_growth_and_accepts_empty_file(self):
+        import hashlib
+        empty=self.path/'empty.bin';empty.write_bytes(b'')
+        row,=self.query('list',self.root)
+        row=self.query('stat',row)
+        self.assertEqual(self.query('digest',row,size=0,version=row['digestVersion'])['sha256'],
+            hashlib.sha256(b'').hexdigest())
+        path=self.path/'growing.bin';path.write_bytes(b'one')
+        row=self.query('stat',next(x for x in self.query('list',self.root) if x['name']=='growing.bin'))
+        actual=subprocess.run
+        def grow(*args, **kw):
+            with path.open('ab') as output:output.write(b' more')
+            return actual(*args, **kw)
+        with patch.object(subprocess,'run',side_effect=grow):
+            with self.assertRaises(PermissionError):
+                self.query('digest',row,size=3,version=row['digestVersion'])
+
+    def test_digest_size_limit_and_optional_worker(self):
+        path=self.path/'large.bin'
+        with path.open('wb') as output:output.truncate(256*1024*1024+1)
+        row,=self.query('list',self.root)
+        row=self.query('stat',row)
+        self.assertNotIn('digestVersion',row)
+        with patch.object(subprocess,'run') as worker:
+            with self.assertRaises(PermissionError):
+                self.query('digest',row,size=256*1024*1024+1,version='0'*64)
+            self.assertEqual(worker.call_count,0)
+        path.unlink();path.write_bytes(b'small')
+        with patch.object(os,'access',return_value=False):
+            row,=self.query('list',self.root)
+            self.assertNotIn('digestVersion',self.query('stat',row))
+
+    def test_digest_worker_timeout_and_replacement(self):
+        path=self.path/'one.bin'; path.write_bytes(b'one')
+        row,=self.query('list',self.root)
+        row=self.query('stat',row)
+        version=row['digestVersion']
+        with patch.object(subprocess,'run',side_effect=subprocess.TimeoutExpired('bounded digest',8)):
+            with self.assertRaises(PermissionError): self.query('digest',row,size=3,version=version)
+        import hashlib
+        def replace(*args, **kw):
+            old_inode=os.fstat(kw['stdin']).st_ino
+            moved=self.path/'previous'; path.rename(moved); path.write_bytes(b'one')
+            self.assertNotEqual(path.stat().st_ino,old_inode)
+            return subprocess.CompletedProcess(args,0,hashlib.sha256(b'one').hexdigest().encode()+b'\n')
+        with patch.object(subprocess,'run',side_effect=replace):
+            with self.assertRaises(PermissionError): self.query('digest',row,size=3,version=version)
+
     def test_operations(self):
         self.assertFalse(self.root['delete'])
         folder = self.query('create', self.root, name='Sub', mime=DIR)

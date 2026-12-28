@@ -10,6 +10,17 @@ HOME = Path.home()
 CFG = HOME / '.config/myfm/devices'
 FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 LIMIT = 262144
+DIGEST_MAX = 256 * 1024 * 1024
+# Child is deliberately bounded even if a regular file grows during hashing.
+# It receives only a previously opened descriptor and an admitted byte count.
+DIGEST_WORKER = "import hashlib, os, sys\n" \
+    "left=int(sys.argv[1]); digest=hashlib.sha256()\n" \
+    "while left:\n" \
+    "    data=os.read(0,min(left,131072))\n" \
+    "    if not data: sys.exit(1)\n" \
+    "    digest.update(data); left-=len(data)\n" \
+    "if os.read(0,1): sys.exit(1)\n" \
+    "print(digest.hexdigest())\n"
 THUMBNAIL_MAX = 96 * 1024
 THUMBNAIL_TYPES = {'.png','.jpg','.jpeg','.webp','.gif','.bmp','.avif','.tiff','.tif'}
 THUMBNAIL_VIDEO = {'.mp4':'mov','.mov':'mov','.mkv':'matroska','.webm':'matroska','.avi':'avi'}
@@ -571,7 +582,12 @@ class DeviceHost:
             fd, info, root, parts, grant = state
             directory = stat.S_ISDIR(info.st_mode)
             if op == 'stat':
-                return self.entry(root, parts, info, grant, self.nodes[q['id']][4])
+                item = self.entry(root, parts, info, grant, self.nodes[q['id']][4])
+                # Only the final stat advertises the optional copy verifier.
+                # Browse/list/create rows do not pay for another version field.
+                if not directory and 0 <= info.st_size <= DIGEST_MAX and os.access('/usr/bin/python3', os.X_OK):
+                    item['digestVersion'] = thumb_version(info)
+                return item
             if op == 'list' and directory:
                 result = []
                 with os.scandir(fd) as entries:
@@ -591,6 +607,25 @@ class DeviceHost:
                             continue
                         check(len(result) <= 1024)
                 return result
+            if op == 'digest' and not directory:
+                check(set(q) == {'op','id','size','version'} and type(q['size']) is int and
+                      0 <= q['size'] <= DIGEST_MAX and q['size'] == info.st_size and
+                      q['version'] == thumb_version(info))
+                # The already-authorized descriptor is read by a bounded local
+                # worker. No peer path or whole-file response crosses the wire.
+                os.lseek(fd, 0, os.SEEK_SET)
+                try:
+                    raw = subprocess.run(['/usr/bin/python3','-I','-c',DIGEST_WORKER,str(q['size'])], stdin=fd,
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        timeout=8, check=True).stdout
+                except subprocess.SubprocessError:
+                    raise PermissionError from None
+                check(re.fullmatch(b'[0-9a-f]{64}\n', raw) and
+                      q['version'] == thumb_version(os.fstat(fd)))
+                with self.resolve(q['id'], self.active()) as (_, now, _, _, _):
+                    check(q['version'] == thumb_version(now))
+                return dict(id=q['id'], size=q['size'], version=q['version'],
+                            sha256=raw[:64].decode('ascii'))
             if op == 'thumbnail' and not directory:
                 check(set(q)=={'op','id','edge','version'} and q['edge']==128 and
                       isinstance(q['version'],str) and re.fullmatch('[0-9a-f]{64}',q['version']))

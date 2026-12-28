@@ -12,12 +12,18 @@ int main() {
     assert(localDir.isValid());
     QHash<QString,QByteArray> files;
     QSet<QString> dirs{"Phone","Phone/Docs","Phone/Photos"};
-    bool corrupt=false;
-    int maxWrite=0;
-    auto entry=[&](const QString &id){
+    bool corrupt=false,digestEnabled=false;
+    QString digestFault;
+    int maxWrite=0,digestCalls=0,readCalls=0;
+    auto sha=[](const QByteArray &bytes){return QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex());};
+    auto entry=[&](const QString &id,bool withDigest=false){
         const bool dir=dirs.contains(id);
-        return QJsonObject{{"name",id.section('/',-1)},{"id",id},{"mime",dir?directory:QString("text/plain")},
+        QJsonObject row{{"name",id.section('/',-1)},{"id",id},{"mime",dir?directory:QString("text/plain")},
                            {"writable",id!="Phone"},{"size",dir?0:files.value(id).size()}};
+        if(digestEnabled&&withDigest&&!dir)row["digestVersion"]=sha(files.value(id));
+        if(withDigest&&digestFault=="destination-size"&&id.endsWith("/bad-size.txt")&&!files.value(id).isEmpty())
+            row["size"]=files.value(id).size()+1;
+        return row;
     };
     request=[&](QJsonObject query) -> QByteArray {
         auto op=query["op"].toString(),id=query["id"].toString();
@@ -29,7 +35,7 @@ int main() {
             return QJsonDocument(rows).toJson();
         }
         QJsonObject result;
-        if (op=="stat") result=entry(id);
+        if (op=="stat") result=entry(id,true);
         else if (op=="create") {
             auto path=id+"/"+query["name"].toString();
             require(!files.contains(path)&&!dirs.contains(path),"exists");
@@ -41,7 +47,19 @@ int main() {
             assert(files[id].size()==pos);
             files[id]+=bytes;
             result={{"written",bytes.size()}};
+        } else if (op=="digest") {
+            ++digestCalls;const auto bytes=files.value(id);
+            assert(digestEnabled&&query["size"].toInteger()==bytes.size()&&query["version"]==sha(bytes));
+            if(digestFault=="unavailable")throw QStringLiteral("Device unavailable");
+            result={{"id",id},{"size",bytes.size()},{"version",query["version"]},{"sha256",sha(bytes)}};
+            if(digestFault=="sha")result["sha256"]=QString(64,'b');
+            if(digestFault=="version")result["version"]=QString(64,'b');
+            if(digestFault=="id")result["id"]="other";
+            if(digestFault=="size")result["size"]=bytes.size()+1;
+            if(digestFault=="fields")result["extra"]=true;
+            if(digestFault=="post-change")files[id]=QByteArray(bytes.size(),'!');
         } else if (op=="read") {
+            ++readCalls;
             auto bytes=files.value(id).mid(pos,query["length"].toInteger());
             if (corrupt && !bytes.isEmpty()) bytes[0]='!';
             return bytes;
@@ -73,6 +91,50 @@ int main() {
     assert(!transfer({source},docs,true).isEmpty());
     assert(input.exists() && !dirs.contains("Phone/Docs/nested"));
     assert(!transfer({source},docs,false,{{docs,"other"}}).isEmpty());
+    // Exact copy destination receipt replaces all readback chunks, not the
+    // source SHA or write accounting. An advertised failure never downgrades.
+    corrupt=false;digestEnabled=true;readCalls=0;
+    QFile digest(localDir.filePath("digest.txt"));assert(digest.open(QIODevice::WriteOnly));
+    assert(digest.write("digest fixture")==14);digest.close();
+    assert(transfer({digest.fileName()},docs,false).isEmpty());
+    assert(digestCalls==1&&readCalls==0&&files.value("Phone/Docs/digest.txt")=="digest fixture");
+    for(const auto &fault:{"sha","version","id","size","fields","unavailable","post-change"}){
+        QFile bad(localDir.filePath(QString("bad-")+fault+".txt"));
+        assert(bad.open(QIODevice::WriteOnly));assert(bad.write("bad")==3);bad.close();
+        digestFault=fault;
+        assert(!transfer({bad.fileName()},docs,false).isEmpty());
+        assert(bad.exists()&&!files.contains("Phone/Docs/"+QFileInfo(bad.fileName()).fileName())&&readCalls==0);
+    }
+    assert(digestCalls==8);
+    digestFault="destination-size";
+    QFile wrongSize(localDir.filePath("bad-size.txt"));assert(wrongSize.open(QIODevice::WriteOnly));
+    assert(wrongSize.write("bad")==3);wrongSize.close();
+    assert(!transfer({wrongSize.fileName()},docs,false).isEmpty());
+    assert(wrongSize.exists()&&!files.contains("Phone/Docs/bad-size.txt")&&digestCalls==8&&readCalls==0);
+    digestFault.clear();
+    QFile moved(localDir.filePath("moved-digest.txt"));
+    assert(moved.open(QIODevice::WriteOnly));assert(moved.write("move")==4);moved.close();
+    assert(transfer({moved.fileName()},docs,true).isEmpty());
+    assert(!moved.exists()&&files.value("Phone/Docs/moved-digest.txt")=="move"&&digestCalls==8&&readCalls==1);
+    // Malformed advertisement is neither a digest nor an old peer; reject.
+    assert(!entry("Phone/Docs/digest.txt").contains("digestVersion"));
+    auto badCapability=entry("Phone/Docs/digest.txt",true);
+    for(const auto &f:{"version","size","dir","trash"}){
+        auto row=badCapability;
+        if(QString::fromLatin1(f)=="version")row["digestVersion"]="bad";
+        if(QString::fromLatin1(f)=="size")row["size"]=digestMax+1;
+        if(QString::fromLatin1(f)=="dir")row["mime"]=directory;
+        if(QString::fromLatin1(f)=="trash")row["trashed"]=true;
+        bool refused=false;
+        try{parse(row,docs);}catch(const QString &){refused=true;}
+        assert(refused);
+    }
+    // Absence of capability retains ordinary verified readback.
+    digestEnabled=false;
+    QFile legacy(localDir.filePath("legacy-digest.txt"));assert(legacy.open(QIODevice::WriteOnly));
+    assert(legacy.write("legacy")==6);legacy.close();
+    assert(transfer({legacy.fileName()},docs,false).isEmpty());
+    assert(digestCalls==8&&readCalls==2);
     QString peer="account_device",folder=peer+".docs",last;
     const auto bin=root+"Phone/Trash",item=docs+"/Notes",discarded=bin+"/Notes";
     bool trashed=false,removed=false;

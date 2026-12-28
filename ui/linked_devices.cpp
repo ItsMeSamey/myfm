@@ -12,6 +12,7 @@ static bool thumbnailVersion(const QString &value) {
 }
 static const QString directory = "vnd.android.document/directory";
 static constexpr int block = 256 * 1024;
+static constexpr qint64 digestMax = 256LL * 1024 * 1024;
 
 static void require(bool ok, const QString &why) {
     if (!ok) throw why;
@@ -60,7 +61,7 @@ struct Node {
     bool dir, writable, removable;
     bool trashable=false, trashed=false;
     qint64 trashedAt=0;
-    QString thumbnailVersion;
+    QString thumbnailVersion,digestVersion;
     QString mime;
     bool trash() const { return path.count('/')==2 && id.endsWith(".trash"); }
     bool remote() const {return inside(path);}
@@ -69,11 +70,17 @@ static Node parse(const QJsonObject &obj, const QString &parent) {
     auto name=obj["name"].toString(), id=obj["id"].toString();
     const bool dir=obj["mime"].toString()==directory, write=obj["writable"].toBool();
     require(component(name) && !id.isEmpty() && !obj["mime"].toString().isEmpty(),"Invalid device entry.");
+    if (obj.contains("digestVersion"))
+        require(!dir && !obj["trashed"].toBool() &&
+            thumbnailVersion(obj["digestVersion"].toString()) &&
+            obj["size"].toInteger(-1)>=0 && obj["size"].toInteger(-1)<=digestMax,
+            "Invalid device digest capability.");
     return {child(parent,name),id,name,dir?0:obj["size"].toInteger(-1),dir,write,
             write&&obj["delete"].toBool(true),obj["trash"].toBool(true),obj["trashed"].toBool(),
             obj["trashedAt"].toInteger()/1000,
             !dir&&!obj["trashed"].toBool()&&thumbnailVersion(obj["thumbnailVersion"].toString())
-                ?obj["thumbnailVersion"].toString():QString(),obj["mime"].toString()};
+                ?obj["thumbnailVersion"].toString():QString(),
+            obj["digestVersion"].toString(),obj["mime"].toString()};
 }
 static Node local(const QString &path) {
     struct stat s{};
@@ -244,7 +251,7 @@ static void erase(const Node &node) {
     } else require(node.dir?QDir().rmdir(node.path):QFile::remove(node.path),"Cannot remove "+node.path);
 }
 
-static QByteArray stream(const Node &source,const Node *target=nullptr) {
+static QByteArray stream(const Node &source,const Node *target=nullptr,qint64 *streamed=nullptr) {
     QFile input(source.path),output;
     if (!source.remote()) {
         require(fresh(source).size==source.size && input.open(QIODevice::ReadOnly),"Cannot read "+source.path);
@@ -273,7 +280,25 @@ static QByteArray stream(const Node &source,const Node *target=nullptr) {
     }
     if (output.isOpen()) require(output.flush() && !::fsync(output.handle()),"Failed to save file.");
     require(fresh(source).size==source.size,"Source size changed.");
+    if (streamed) *streamed=offset;
     return hash.result();
+}
+
+static QByteArray copyDestinationHash(const Node &node, qint64 expectedSize) {
+    if (!node.remote() || node.digestVersion.isEmpty()) return stream(node);
+    require(node.size==expectedSize,"Destination size changed.");
+    // The helper validates the authenticated request route and local object
+    // identity. Failure of an advertised digest is a verification error;
+    // only old/unsupported peers use the legacy full-byte readback.
+    const auto reply=call({{"op","digest"},{"id",node.id},{"size",node.size},{"version",node.digestVersion}});
+    const auto hash=reply["sha256"].toString();
+    require(reply.size()==4 && reply["id"].toString()==node.id &&
+        reply["size"].toInteger(-1)==node.size && reply["version"].toString()==node.digestVersion &&
+        thumbnailVersion(hash),"Device verification receipt changed.");
+    const auto now=fresh(node);
+    require(now.size==node.size && now.digestVersion==node.digestVersion,
+            "Destination changed after verification.");
+    return QByteArray::fromHex(hash.toLatin1());
 }
 
 static void copyOne(const Node &source,const Node &target,bool move) {
@@ -295,16 +320,22 @@ static void copyOne(const Node &source,const Node &target,bool move) {
     }
     QList<Node> made;
     QList<QByteArray> hashes;
+    QList<qint64> sizes;
     try {
         for (const auto &task:queue) {
             const auto &entry=task.from;
             auto dest=create(task.parent<0?target:made.at(task.parent),entry.name,entry.dir);
             made.append(dest);
-            hashes.append(entry.dir?QByteArray{}:stream(entry,&dest));
+            qint64 streamed=0;
+            hashes.append(entry.dir?QByteArray{}:stream(entry,&dest,&streamed));
+            sizes.append(streamed);
         }
         for (qsizetype i=0;i<made.size();++i) {
             made[i]=fresh(made.at(i));
-            require(made[i].dir || stream(made[i])==hashes[i],"Copy verification failed.");
+            // Moves retain the existing full-byte verification and source
+            // deletion flow. This optimization is copy-only.
+            require(made[i].dir || (move?stream(made[i]):copyDestinationHash(made[i],sizes[i]))==hashes[i],
+                    "Copy verification failed.");
         }
     } catch (const QString &error) {
         bool partial=false;

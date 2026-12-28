@@ -19,6 +19,7 @@ after('#include "directory_self_watch.hpp"', '''
 #include "admin_review.hpp"
 #include "trash_details.hpp"
 #include "linked_devices.hpp"
+#include "device_mutation_task.hpp"
 #include "remote_thumbnail_grid.hpp"''')
 after('int main(int argc,char**argv){', '''
  if (auto status = DesktopCli::dispatch(argc, argv)) return *status;''')
@@ -179,6 +180,20 @@ replace('// The native toolbar action is only exposed at the Trash root and is',
 text = text.replace('side->topLevelItem(3)', 'side->topLevelItem(4)').replace('side->topLevelItem(2)', 'side->topLevelItem(3)')
 # Project completed scans into a separate read-only model until fresh rows finish.
 replace('#include "usage_panel.hpp"', '#include "myfm-usage-panel.hpp"')
+# Exercise the linked-device task owner in the existing real Window close
+# fixture. The bounded worker only returns a synthetic error, never performs I/O.
+replace('auto next=operationTasks.begin("Synthetic delete");QApplication::processEvents();', """
+  auto deviceGate=std::make_shared<QSemaphore>();
+  struct DeviceReceipt{QString error;int done=0;};auto deviceReceipt=std::make_shared<DeviceReceipt>();
+  deviceMutationWorker("delete","Fixture device",
+    [deviceGate]{deviceGate->tryAcquire(1,3000);return QStringLiteral("Synthetic linked-device failure");},
+    [deviceReceipt](QString error){++deviceReceipt->done;deviceReceipt->error=std::move(error);});
+  QApplication::processEvents();""")
+replace('operationTasks.finish(next,false,"Synthetic terminal failure");\n  QApplication::processEvents();', """
+  deviceGate->release();QElapsedTimer deviceDeadline;deviceDeadline.start();
+  while(isVisible()&&deviceDeadline.elapsed()<3000){QApplication::processEvents();QThread::msleep(1);}
+  if(deviceReceipt->done!=1||deviceReceipt->error!=QStringLiteral("Synthetic linked-device failure"))return 16;
+  QApplication::processEvents();""")
 main = text
 text = source.with_name("usage_panel.hpp").read_text()
 replace("struct Row{quint64 node=0,allocated=0,apparent=0,items=0,errors=0;QString name;bool dir=false,done=false,safe=false,excluded=false;};",
