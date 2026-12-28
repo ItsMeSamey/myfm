@@ -33,8 +33,8 @@ class PreferencesTest {
             val settings = root.getChildAt(1) as ViewGroup
             assertTrue(deck.overview.descendants.any { it.contentDescription == "Expand disk usage" })
             val labels = deck.overview.descendants.filterIsInstance<android.widget.TextView>().map { it.text.toString() }.toList()
-            assertTrue(labels.containsAll(listOf("Internal storage","Devices")))
-            assertTrue(labels.none { it in listOf("Downloads","Root","Mount device","Share folders") })
+            assertTrue(labels.containsAll(listOf("Internal storage","Linked devices")))
+            assertTrue(labels.none { it in listOf("Downloads","Root","Devices","Mount device","Share folders") })
             assertEquals("Settings",settings.accessibilityPaneTitle)
             val rows = settings.descendants.filterIsInstance<NativeToggleRow>().toList()
             assertEquals(4,rows.size)
@@ -49,9 +49,17 @@ class PreferencesTest {
             assertEquals(1,root.childCount)
             assertSame(deck,root.getChildAt(0))
             assertTrue(deck.expanded)
-            var target: android.view.View = deck.overview.descendants.filterIsInstance<android.widget.TextView>().first { it.text.toString() == "Devices" }
-            while (!target.isClickable) target = target.parent as android.view.View
-            assertTrue(target.performClick())
+        } finally { controller.pause().stop().destroy() }
+    }
+
+    @Test fun restoresDevicesPage() {
+        RuntimeEnvironment.getApplication().getSharedPreferences("browser",0).edit().putInt("intro",3).commit()
+        val controller = Robolectric.buildActivity(MainActivity::class.java)
+            .setup(Bundle().apply { putBoolean("devices",true) })
+        try {
+            val activity = controller.get()
+            val root = activity.findViewById<ViewGroup>(android.R.id.content)
+            val deck = root.getChildAt(0)
             settle()
             assertEquals("Devices",root.getChildAt(1).accessibilityPaneTitle)
             activity.onBackPressedDispatcher.onBackPressed()

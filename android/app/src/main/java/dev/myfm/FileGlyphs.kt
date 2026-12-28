@@ -6,6 +6,19 @@ import java.io.File
 import smallthingz.ui.components.NativeColorScheme
 
 
+// Centeral exposes the peer name but no hardware type.
+private val mobile = Regex("android|phone|pixel|galaxy|tablet|oneplus|redmi|xiaomi|poco|samsung")
+private val computer = Regex("desktop|laptop|linux|windows|macbook|thinkpad|workstation|archlinux|ubuntu|debian|fedora|\\bpc\\b")
+
+internal fun peerIcon(name: String): Int {
+    val label = name.lowercase()
+    return when {
+        mobile.containsMatchIn(label) -> R.drawable.mdi_cellphone
+        computer.containsMatchIn(label) -> R.drawable.mdi_monitor
+        else -> R.drawable.mdi_devices
+    }
+}
+
 internal fun folderIcon(name: String) = when (name.lowercase()) {
     "android", "system" -> R.drawable.mdi_folder_cog
     "download", "downloads" -> R.drawable.mdi_folder_download

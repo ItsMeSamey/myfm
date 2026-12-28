@@ -36,7 +36,7 @@ MyFM frontend source. No checked-in duplicate or fallback UI is kept.
 
 ## Devices and the Linux CLI
 
-Open **Devices → Linked devices** to browse Centeral devices. In one tab, copy or cut files and folders. Paste them in another tab with **Ctrl+V**. Double-clicking a remote file opens a temporary local copy. Changes to that copy stay local.
+Open the **Linked devices** sidebar section to browse Centeral devices. In one tab, copy or cut files and folders. Paste them in another tab with **Ctrl+V**. Double-clicking a remote file opens a temporary local copy. Changes to that copy stay local.
 
 Install Centeral with `/usr/bin/centeral-folders` on Linux. The other device controls which folders are available and writable. MyFM contacts it directly without mounting a drive.
 
@@ -55,18 +55,16 @@ Commands go to the running MyFM window under the same Linux user and runtime dir
 
 ### Access from another device
 
-The optional Linux host starts with no approved folders. It requires Python 3, `centeral-passwords` and `centeral-folders`. Only one host can use the Centeral folder service at a time. Stop the previous host before starting this one. Previous approvals are not imported.
-
-To test with an empty, private folder, run these commands as your desktop user.
+Opening MyFM with Centeral linked starts the user service and enables it at login. All devices on the account get read and write access by default to Root, Home and detected user volumes within the Linux user's permissions. Right-click a peer and choose **Device access** to override that default. Existing read-only or disabled volumes stay that way. A manual volume selection uses the filesystem UUID and root inode across restarts.
 
 ```sh
-folder=$(mktemp -d "$HOME/MyFM-test.XXXXXXXX")
-myfm-devices grant-read "$folder"
-myfm-devices list
-systemctl --user start myfm-devices.service
+myfm-devices volumes
+myfm-devices access read "$HOME"
+myfm-devices access write "$HOME/Downloads"   # when Downloads is a separate volume
+myfm-devices access off "$HOME"
 ```
 
-All devices linked to this Centeral account can now read that folder. Use `myfm-devices grant-write "$folder"` only to permit edits and deletion as well. Hidden files, links and nested mounts are excluded. Changes to approvals apply to the next request. After testing, run `myfm-devices revoke "$folder"` and `systemctl --user stop myfm-devices.service`. Revocation leaves existing copies intact.
+Hidden entries, links, protected files and nested mounts are excluded. Each mounted volume has its own access setting. Android exposes mounted shared storage once Centeral has All files access and MyFM has connected. Both devices require Centeral.
 
 ## Standalone disk usage (`ldu`)
 

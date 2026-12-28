@@ -17,6 +17,8 @@
         android:icon="@mipmap/launcher"
         android:theme="@style/MyFm"
         android:requestLegacyExternalStorage="true">
+        <provider android:name=".centeral.RootVolume" android:authorities="${applicationId}.rootvolume"
+            android:permission="com.smallthingz.centeral.permission.SYNC" android:exported="true" />
         <provider android:name=".centeral.RemoteDocuments"
             android:authorities="${applicationId}.centeral" android:exported="false"
             android:grantUriPermissions="true" />

@@ -105,6 +105,48 @@ class Shares(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.share.update('grant-write',str(self.path.parent/'..'))
 
+    def test_volume_survives_remount_but_not_replacement(self):
+        from unittest.mock import patch
+        import io
+        row = dict(target=str(self.path),uuid='test-uuid',id=int(self.grants[0]['binding'].split(':')[-1]))
+        def mounts(*args,**kwargs):
+            return json.dumps(dict(filesystems=[row])).encode()
+        with patch.object(subprocess,'check_output',mounts):
+            with patch.dict(host['volumes'].__globals__,HOME=self.path):
+                volume=host['volumes']()[str(self.path)]
+            volume['binding']='previous-boot'
+            self.grants=[dict(volume,writable=True)]
+            self.save()
+            self.share.watch = io.StringIO()
+            self.share.inventory = {str(self.path):dict(volume,binding=host['describe'](str(self.path))['binding'])}
+            with patch('select.select',return_value=([],[],[])):
+                root, = self.query('roots')
+                self.assertEqual(root['name'],volume['name'])
+                self.assertTrue(root['writable'])
+                self.share.inventory[str(self.path)]['volume']=['other',1]
+                self.assertEqual(self.query('roots'),[])
+                with self.assertRaises(KeyError):
+                    self.query('list',root)
+
+    def test_account_volume_defaults(self):
+        from unittest.mock import patch
+        self.grants.clear()
+        self.save()
+        root = str(self.path)
+        inventory = {root:dict(host['describe'](root),volume=['disk',1],name='Home')}
+        self.share.automatic = True
+        with patch.dict(host['volumes'].__globals__,volumes=lambda:inventory):
+            try:
+                row, = self.query('roots')
+                self.assertEqual(row['name'],'Home')
+                self.assertTrue(row['writable'])
+                self.share.update('revoke',root)
+                self.assertEqual(self.query('roots'),[])
+                with self.assertRaises(KeyError):
+                    self.query('list',row)
+            finally:
+                self.share.watch.close()
+
     def test_permissions_and_replacement(self):
         self.share.config.chmod(0o644)
         with self.assertRaises(PermissionError):
@@ -137,8 +179,12 @@ if roots:
         identity.chmod(0o700)
         peer.chmod(0o700)
         source = Path(__file__).resolve().parents[1]/'scripts/myfm-devices'
+        disks = self.base/'findmnt'
+        disks.write_text("#!/bin/sh\necho '{\"filesystems\":[]}'\n")
+        disks.chmod(0o700)
         cli = self.base/'myfm-devices'
-        cli.write_text(source.read_text().replace('/usr/bin/centeral-passwords',str(identity))
+        cli.write_text(source.read_text().replace('/usr/bin/findmnt',str(disks))
+                       .replace('/usr/bin/centeral-passwords',str(identity))
                        .replace('/usr/bin/centeral-folders',str(peer)))
         cli.chmod(0o700)
         def run(*args):

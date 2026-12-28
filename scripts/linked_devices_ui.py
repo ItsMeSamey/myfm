@@ -33,13 +33,30 @@ private:''')
 after('Window w;themeWindow=&w;', '''
  DesktopCli::listen(&w, [&w](const QString &op, const QString &location) { w.receiveCli(op,location); });''')
 after('deviceRoot->setExpanded(true);', '''
- auto *linked = new QTreeWidgetItem(deviceRoot, {"Linked devices"});
- linked->setData(0, Qt::UserRole, LinkedDevices::root);
- setSidebarIcon(linked, "folder-remote", style()->standardIcon(QStyle::SP_DriveNetIcon));''')
+ deviceRoot->setText(0,"Local storage");
+ auto *linked = new QTreeWidgetItem;
+ side->insertTopLevelItem(2,linked);
+ linked->setFont(0,font);
+ linked->setFlags(Qt::ItemIsEnabled);
+ linked->setText(0,"Linked devices");
+ linkedRoot=linked;
+
+ updatePeers({});
+ linked->setExpanded(true);
+ QTimer::singleShot(0,this,[this]{
+  deviceWorker([]{
+    if(QFileInfo::exists("/usr/bin/myfm-devices") && QFileInfo::exists("/usr/bin/centeral-folders"))
+     accessCommand({"start"});
+    return LinkedDevices::list(LinkedDevices::root);
+   },
+   [this](const LinkedDevices::Listing &page){ if(page.error.isEmpty()) updatePeers(page); });
+ });''')
 after('const auto target=item->data(0,Qt::UserRole).toString();', '''
   if (LinkedDevices::inside(target)) {
-   add("Open Devices", "folder-remote", [this] { navigate(LinkedDevices::root); });
-   add("Open in New Tab", "tab-new", [this] { addTab(LinkedDevices::root); });
+   add("Open", "folder-remote", [this,target] { navigate(target); });
+   add("Open in New Tab", "tab-new", [this,target] { addTab(target); });
+   menu.addSeparator();
+   add("Device access…","preferences-system",[this] { deviceAccess(); });
    menu.exec(side->viewport()->mapToGlobal(point));
    return;
   }''')
@@ -85,6 +102,7 @@ replace('if(trashBrowsePath(path)){if(item&&model.safe(index.row())){','''
    add(&menu,"New Folder","folder-new","Ctrl+Shift+N",[this]{deviceOperation("mkdir");});
    add(&menu,"Paste","edit-paste","Ctrl+V",[this]{deviceOperation("paste");});
   }
+  if(path==LinkedDevices::root) add(&menu,"Device access…","preferences-system","",[this]{deviceAccess();});
   add(&menu,"Refresh","view-refresh","F5",[this]{refresh(true);});
   menu.exec(v->viewport()->mapToGlobal(point));return;
  }
@@ -93,5 +111,7 @@ replace('}if(compatiblePaste(path,QApplication::clipboard()->mimeData()))add(&me
         '}if((local&&ownsDeviceClipboard())||compatiblePaste(path,QApplication::clipboard()->mimeData()))add(&menu,"Paste"')
 replace('QProcess::startDetached(QCoreApplication::applicationFilePath(),{target});',
         'QProcess::startDetached(QCoreApplication::applicationFilePath(),{target,"--new-window"});')
+# The extra top-level section precedes Trash and the local disk group.
+text = text.replace('side->topLevelItem(3)', 'side->topLevelItem(4)').replace('side->topLevelItem(2)', 'side->topLevelItem(3)')
 if not output.exists() or output.read_text() != text:
     output.write_text(text)

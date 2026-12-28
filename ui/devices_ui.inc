@@ -14,6 +14,62 @@ void deviceWorker(Work work, Done done) {
  watch->setFuture(QtConcurrent::run(std::move(work)));
 }
 
+QTreeWidgetItem *linkedRoot = nullptr;
+void updatePeers(const LinkedDevices::Listing &page) {
+ if (!linkedRoot) return;
+ qDeleteAll(linkedRoot->takeChildren());
+ if(page.names.isEmpty()) {
+  auto *all = new QTreeWidgetItem(linkedRoot,{"Devices"});
+  all->setData(0,Qt::UserRole,LinkedDevices::root);
+  setSidebarIcon(all,"folder-remote",style()->standardIcon(QStyle::SP_DriveNetIcon));
+ }
+ for (const auto &name : page.names) {
+  auto *peer = new QTreeWidgetItem(linkedRoot,{name});
+  peer->setData(0,Qt::UserRole,LinkedDevices::child(LinkedDevices::root,name));
+  setSidebarIcon(peer,name.contains("android",Qt::CaseInsensitive)||name.startsWith("CM")?"smartphone":"computer",style()->standardIcon(QStyle::SP_ComputerIcon));
+ }
+ linkedRoot->setExpanded(true);
+}
+
+static QByteArray accessCommand(const QStringList &args) {
+ QProcess process;
+ process.start("/usr/bin/myfm-devices",args);
+ if (!process.waitForFinished(15000) || process.exitStatus()!=QProcess::NormalExit || process.exitCode()) return {};
+ return process.readAllStandardOutput();
+}
+
+void deviceAccess() {
+ deviceWorker([]{ return accessCommand({"volumes"}); },[this](QByteArray raw){
+  const auto volumes=QJsonDocument::fromJson(raw).array();
+  if(volumes.isEmpty()){showOperationError("No local storage available. Check Centeral.");return;}
+  QMenu menu(this);
+  menu.addSection("This PC · linked devices");
+  for(auto value:volumes) {
+   const auto volume=value.toObject();
+   const auto target=volume["path"].toString();
+   auto *options=menu.addMenu(volume["name"].toString());
+   options->setToolTip(target);
+   for(const auto &mode:QStringList{"off","read","write"}) {
+    auto *a=options->addAction(mode=="off"?"Off":mode=="read"?"Read only":"Read and write");
+    a->setCheckable(true);
+    a->setChecked(volume["mode"].toString()==mode);
+    connect(a,&QAction::triggered,this,[this,mode,target]{
+     if(mode!="off" && QMessageBox::question(this,"Device access",
+        QString("Allow linked Centeral devices to %1 files in %2?")
+          .arg(mode=="read"?"read":"read, change and delete",target),
+        QMessageBox::Yes|QMessageBox::Cancel,QMessageBox::Cancel)!=QMessageBox::Yes) return;
+     deviceWorker([mode,target]{return accessCommand({"access",mode,target});},
+       [this](QByteArray result){
+        if(result.trimmed()!="ok") showOperationError("Could not update device access. Check Centeral.");
+        else status->setText("Device access updated");
+       });
+    });
+   }
+  }
+  menu.exec(QCursor::pos());
+ });
+}
+
 void listDevices(QString p, quint64 id, bool record, int cursor) {
  deviceWorker([p]{return LinkedDevices::list(p);},[=,this](LinkedDevices::Listing result){
   if (generation!=id) return;
@@ -21,6 +77,7 @@ void listDevices(QString p, quint64 id, bool record, int cursor) {
   model.load(result.packet,[=,this](bool ok){
    if (generation!=id) return;
    if (!ok) {navigationFailed(id,"Invalid device listing");return;}
+   if(p==LinkedDevices::root) updatePeers(result);
    devicePage = result;
    commitDirectory(p,record,cursor);
    if (!model.rowCount()) status->setText(p==LinkedDevices::root ? "No linked devices" : "No files available");

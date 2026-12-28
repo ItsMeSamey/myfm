@@ -44,10 +44,10 @@ def identity(info):
 
 
 @contextmanager
-def opened(root, parts=(), *, write=False):
+def opened(root, parts=(), *, write=False, volume=False):
     path = Path(root)
     check(path.is_absolute() and path.anchor == '/' and str(path) == root and
-          path != HOME and root not in ('/', '/tmp', '/home','/media','/mnt','/run/media') and
+          (volume or path != HOME) and (volume or root != '/') and root not in ('/tmp', '/home','/media','/mnt','/run/media') and
           not any(root == d or root.startswith(d + '/') for d in SYSTEM)
           and not (root == '/run' or root.startswith('/run/') and not root.startswith('/run/media/'))
           and not (root.startswith('/home/') and not path.is_relative_to(HOME)))
@@ -58,8 +58,10 @@ def opened(root, parts=(), *, write=False):
             os.close(fd)
             fd = child
         info = os.fstat(fd)
-        check(info.st_uid == os.getuid())
+        check(volume or info.st_uid == os.getuid())
         binding = ':'.join(map(str, (*identity(info), mount(fd))))
+        if root == '/' and parts:
+            check(parts[0] not in ('proc','dev','sys','run','root','boot','tmp','home'))
         for name in parts:
             child = os.open(component(name), os.O_PATH | FLAGS, dir_fd=fd)
             os.close(fd)
@@ -83,13 +85,45 @@ def describe(path):
         return dict(path=path, binding=binding, writable=False)
 
 
+def volumes():
+    # The kernel mount ID pins this session. The UUID and root inode survive reboot.
+    raw = subprocess.check_output(['/usr/bin/findmnt','--json','--list','--real',
+                                   '--output','TARGET,UUID,ID'], timeout=5)
+    mounts = json.loads(raw)['filesystems']
+    result = {}
+    for row in mounts:
+        base = Path(row['target'])
+        if not row.get('uuid'):
+            continue
+        if base == Path('/'):
+            with opened('/',volume=True) as (_, info, binding):
+                if binding.split(':')[-1] == str(row['id']):
+                    result['/'] = dict(path='/', name='Root', volume=[row['uuid'],info.st_ino], binding=binding)
+        if HOME.is_relative_to(base):
+            path = HOME
+        elif base.is_relative_to(HOME) or base.is_relative_to('/run/media/' + HOME.name) or base.is_relative_to('/mnt'):
+            path = base
+        else:
+            continue
+        try:
+            with opened(str(path),volume=True) as (_, info, binding):
+                if binding.split(':')[-1] != str(row['id']):
+                    continue
+                result[str(path)] = dict(path=str(path), name='Home' if path == HOME else path.name,
+                    volume=[row['uuid'],info.st_ino], binding=binding)
+        except (OSError,ValueError):
+            continue
+    return result
+
+
 def number(n):
     check(type(n) is int and 0 <= n < 2**63)
     return n
 
 
 class DeviceHost:
-    def __init__(self, account):
+    def __init__(self, account, automatic=False):
+        self.automatic = automatic
         check(re.fullmatch('[0-9a-f]{64}', account))
         self.config = CFG / (account + '.json')
         self.nodes = {}
@@ -97,7 +131,7 @@ class DeviceHost:
     def entry(self, root, parts, info, grant):
         directory = stat.S_ISDIR(info.st_mode)
         check(directory or stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
-        name = parts[-1] if parts else Path(root).name
+        name = parts[-1] if parts else grant.get('name',Path(root).name)
         record = (root, parts, identity(info), grant['binding'])
         key = hashlib.sha256(json.dumps(record).encode()).hexdigest()
         check(len(self.nodes) < 65536 or key in self.nodes)
@@ -113,7 +147,7 @@ class DeviceHost:
         root, parts, expected, binding = self.nodes[key]
         grant = grants[root]
         check(binding == grant['binding'] and (not mutate or grant.get('writable') is True))
-        with opened(root, parts, write=write) as (fd, info, actual):
+        with opened(root, parts, write=write, volume='volume' in grant) as (fd, info, actual):
             check(binding == actual and identity(info) == expected)
             yield fd, info, root, parts, grant
 
@@ -130,7 +164,31 @@ class DeviceHost:
         check(isinstance(raw, list) and len(raw) <= 1024)
         return {g['path']: g for g in raw}
 
-    def update(self, action, path):
+    def active(self):
+        grants = self.grants()
+        selected = [g for g in grants.values() if 'volume' in g]
+        if selected or self.automatic:
+            # Cache the inventory until Linux reports a mount table change.
+            import select
+            if not hasattr(self, 'watch'):
+                self.watch = open('/proc/self/mounts')
+                self.inventory = volumes()
+            if select.select([],[],[self.watch],0)[2]:
+                self.inventory = volumes()
+            if self.automatic:
+                for path,volume in self.inventory.items():
+                    if path not in grants:
+                        grants[path] = dict(volume,writable=True)
+            for grant in selected:
+                path = grant['path']
+                current = self.inventory.get(path)
+                if current and grant['volume'] == current['volume']:
+                    grant.update(current)
+                else:
+                    del grants[path]
+        return {path:grant for path,grant in grants.items() if not grant.get('off')}
+
+    def update(self, action, path, volume=None):
         check(action in ('grant-read', 'grant-write', 'revoke') and Path(path).is_absolute())
         folder = self.config.parent
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -141,9 +199,12 @@ class DeviceHost:
             fcntl.flock(lock, fcntl.LOCK_EX)
             grants = self.grants()
             if action == 'revoke':
-                grants.pop(path, None)
+                if self.automatic:
+                    grants[path] = dict(path=path,off=True)
+                else:
+                    grants.pop(path, None)
             else:
-                grants[path] = dict(describe(path), writable=action == 'grant-write')
+                grants[path] = dict(volume or describe(path), writable=action == 'grant-write')
             raw = json.dumps(list(grants.values())).encode()
             check(len(grants) <= 1024 and len(raw) <= 1048576)
             fd, tmp = tempfile.mkstemp(dir=folder)
@@ -160,14 +221,14 @@ class DeviceHost:
             os.close(lock)
 
     def query(self, q):
-        grants = self.grants()
+        grants = self.active()
         check(isinstance(q, dict))
         op = q['op']
         if op == 'roots':
             result = []
             for root, grant in grants.items():
                 try:
-                    with opened(root) as (_, info, binding):
+                    with opened(root,volume='volume' in grant) as (_, info, binding):
                         if grant['binding'] == binding:
                             result.append(self.entry(root, (), info, grant))
                 except (OSError, ValueError):
@@ -185,7 +246,7 @@ class DeviceHost:
                     for e in entries:
                         try:
                             name = component(e.name)
-                            with opened(root, parts+(name,)) as (_, child, binding):
+                            with opened(root, parts+(name,),volume='volume' in grant) as (_, child, binding):
                                 check(grant['binding'] == binding)
                                 result.append(self.entry(root, parts+(name,), child, grant))
                         except (ValueError, OSError):
@@ -215,7 +276,7 @@ class DeviceHost:
                                      0o600, dir_fd=fd))
                 return self.entry(root, parts+(name,), os.stat(name, dir_fd=fd, follow_symlinks=False), grant)
             if op in ('rename','delete') and parts:
-                with opened(root, parts[:-1]) as (parent, _, binding):
+                with opened(root, parts[:-1],volume='volume' in grant) as (parent, _, binding):
                     check(grant['binding'] == binding)
                     old = parts[-1]
                     check(identity(os.stat(old, dir_fd=parent, follow_symlinks=False)) == identity(info))
@@ -240,6 +301,11 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="Manage MyFM access for linked Centeral devices.")
     commands = parser.add_subparsers(dest='action', required=True)
+    commands.add_parser('start', help='Start the account file service at login')
+    commands.add_parser('volumes', help='List user storage and access modes')
+    access = commands.add_parser('access', help='Configure access to one local volume')
+    access.add_argument('mode',choices=['off','read','write'])
+    access.add_argument('path')
     commands.add_parser('serve', help='Serve only approved locations for this account')
     commands.add_parser('list', help='List approvals for this account')
     for action, help_text in [('grant-read', 'Allow reading files under one folder'),
@@ -248,10 +314,30 @@ def main():
         commands.add_parser(action, help=help_text).add_argument('path', type=Path)
     args = parser.parse_args()
     account = subprocess.check_output(['/usr/bin/centeral-passwords','--identity'],timeout=8).decode().strip()
-    host = DeviceHost(account)
+    host = DeviceHost(account,automatic=True)
+    if args.action == 'start':
+        if not subprocess.run(['/usr/bin/systemctl','--user','is-active','--quiet','myfm-devices.service']).returncode:
+            return
+        subprocess.run(['/usr/bin/systemctl','--user','enable','--now','myfm-devices.service'],check=True,timeout=10)
+        return
+    if args.action == 'volumes':
+        grants = host.active()
+        print(json.dumps([dict(path=path,name=v['name'],mode=(
+            'off' if path not in grants else 'write' if grants[path]['writable'] else 'read'))
+            for path,v in volumes().items()]))
+        return
+    if args.action == 'access':
+        if args.mode == 'off':
+            host.update('revoke',args.path)
+        else:
+            host.update('grant-'+args.mode,args.path,volumes()[args.path])
+            subprocess.run(['/usr/bin/systemctl','--user','enable','--now','myfm-devices.service'],
+                           check=True,timeout=10)
+        print('ok')
+        return
     if args.action == 'list':
         print(json.dumps([dict(path=p, writable=g.get('writable') is True)
-                          for p,g in host.grants().items()]))
+                          for p,g in host.active().items()]))
         return
     if args.action != 'serve':
         host.update(args.action, str(args.path))

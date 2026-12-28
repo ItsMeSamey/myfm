@@ -41,6 +41,12 @@ class IntegrationTest {
         assertThrows(IllegalArgumentException::class.java) { DevicePath.decode(forged) }
     }
 
+    @Test fun deviceIcons() {
+        assertEquals(R.drawable.mdi_monitor,peerIcon("Office Desktop"))
+        assertEquals(R.drawable.mdi_cellphone,peerIcon("Pixel 9"))
+        assertEquals(R.drawable.mdi_devices,peerIcon("Study"))
+    }
+
     @Test fun specialFolders() {
         val app = RuntimeEnvironment.getApplication()
         val colors = app.palette()

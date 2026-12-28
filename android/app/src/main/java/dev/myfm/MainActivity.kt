@@ -195,7 +195,7 @@ class MainActivity : ComponentActivity() {
     private var showThumbnails = true
     private var waiting = false
     private var writing = false
-    private val connected = mutableSetOf(Mode.Local)
+    private val connected = mutableSetOf(Mode.Local).apply { if (dev.myfm.centeral.RootVolume.enabled) add(Mode.Root) }
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
     private fun size(n: Long) = Formatter.formatShortFileSize(this,n)
     private fun toast(s: String) = Toast.makeText(this,s,Toast.LENGTH_SHORT).show()
@@ -269,6 +269,7 @@ class MainActivity : ComponentActivity() {
             search.clearFocus()
             WindowInsetsControllerCompat(window,deck).hide(WindowInsetsCompat.Type.ime())
             dashboard?.refreshIfNeeded()
+            refreshPeers()
         }
         deck.onSwitch = { offset ->
             switch(destination(index,panes.size,offset))
@@ -481,6 +482,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         preferences?.refresh()
         refreshLocations()
+        refreshPeers()
         if (waiting) { waiting = false; reloadAll(); dashboard?.refreshIfNeeded(true) }
         deck.post { intro() }
     }
@@ -793,11 +795,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun removePage(page: Preferences) {
-        page.loading?.cancel()
         preferences = null
         syncBack()
         (page.parent as? ViewGroup)?.removeView(page)
         deck.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        if (deck.expanded) refreshPeers()
     }
 
     private fun setAccess(mode: Mode, enabled: Boolean) {
@@ -805,6 +807,7 @@ class MainActivity : ComponentActivity() {
         fun update(active: Boolean) {
             connecting = null
             if (active) connected.add(mode) else connected.remove(mode)
+            if (mode == Mode.Root) dev.myfm.centeral.RootVolume.enabled = active
             preferences?.refresh()
             refreshLocations()
             for (i in panes.indices) if (panes[i].mode == mode) browsers[i].loadPane(panes[i],false)
@@ -838,46 +841,21 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        var loading: Job? = null
-        private fun showPeers() {
-            loading?.cancel()
-            val group = SettingsSection(context,colors,appearance.groupSurfaces.settingsGroup)
-            fun publish() {
-                body.removeAllViews()
-                body.addView(group.view,-1,-2)
-            }
-            if (body.childCount == 0) body.addView(ProgressBar(context),-1,dp(40))
-            loading = lifecycleScope.launch {
-                val peers = try { withContext(Dispatchers.IO) { catalog.all() } }
-                catch (e: Exception) {
-                    if (e is CancellationException) throw e
-                    if (e is SecurityException) {
-                        group.row("Connect Centeral",icon=glyph(Icon.Devices,colors.primary)) { requestCenteral(false) }
-                    } else {
-                        group.row("Retry",icon=glyph(Icon.RestartAlt,muted)) { refresh() }
-                        toast("Check Centeral")
-                    }
-                    publish()
-                    return@launch
+        fun showPeers(result: Result<List<DevicePath>>) {
+            body.removeAllViews()
+            body.addView(peerRows(result) { device ->
+                transitions.show(deck,this,Direction.BACK) {
+                    removePage(this)
+                    browse(device)
                 }
-                if (peers.isEmpty()) {
-                    group.row("No linked devices",icon=glyph(Icon.Devices,muted)) { refresh() }
-                }
-                for (device in peers) {
-                    val icon = getDrawable(R.drawable.mdi_monitor)!!.mutate().apply { setTint(colors.primary) }
-                    group.row(device.current.name,icon=icon) {
-                        transitions.show(deck,this@Preferences,Direction.BACK) {
-                            removePage(this@Preferences)
-                            browse(device)
-                        }
-                    }
-                }
-                publish()
-            }
+            },-1,-2)
         }
 
         fun refresh() {
-            if (devices) return showPeers()
+            if (devices) {
+                if (body.childCount == 0) body.addView(ProgressBar(context),-1,dp(40))
+                return refreshPeers()
+            }
             permissions.forEach { it() }
             for ((mode,row) in advanced) widgets.bindToggle(row,mode in connected,connecting == null)
         }
@@ -906,7 +884,7 @@ class MainActivity : ComponentActivity() {
             if (!devices) buildSettings(bar)
         }
 
-        fun openDeviceAccess() = deviceAccess(getChildAt(0))
+        fun openDeviceAccess() = deviceAccess(getChildAt(0),prompt=false)
 
         private fun buildSettings(bar: View) {
             val browsing = section("Browsing")
@@ -1069,9 +1047,38 @@ class MainActivity : ComponentActivity() {
         }
         locations.row("Internal storage",icon=icon(R.drawable.mdi_cellphone)) { open(home) }
         if (root) locations.row("Root",icon=icon(R.drawable.mdi_harddisk)) { open(File("/"),Mode.Root) }
-        locations.row("Devices",icon=icon(R.drawable.mdi_devices),onClick=::showDevices)
         locationsHost.removeAllViews()
         locationsHost.addView(locations.view,-1,-2)
+    }
+
+    private val linkedHost by lazy { FrameLayout(this) }
+    private var peerLoad: Job? = null
+
+    private fun refreshPeers() {
+        if (peerLoad?.isActive == true) return
+        peerLoad = lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) { runCatching { catalog.all() } }
+            linkedHost.removeAllViews()
+            linkedHost.addView(peerRows(result,::browse),-1,-2)
+            preferences?.takeIf { it.devices }?.showPeers(result)
+        }
+    }
+
+    private fun peerRows(result: Result<List<DevicePath>>, open: (DevicePath) -> Unit): View {
+        val group = SettingsSection(this,colors,appearance.groupSurfaces.settingsGroup)
+        val peers = result.getOrNull()
+        when {
+            result.exceptionOrNull() is SecurityException ->
+                group.row("Connect Centeral",icon=glyph(Icon.Devices,colors.primary)) { requestCenteral(false) }
+            peers == null -> group.row("Centeral unavailable",icon=glyph(Icon.RestartAlt,muted),onClick=::refreshPeers)
+            peers.isEmpty() -> group.row("No linked devices",icon=glyph(Icon.Devices,muted),onClick=::refreshPeers)
+            else -> for (device in peers) {
+                val name = device.current.name
+                val icon = getDrawable(peerIcon(name))!!.mutate().apply { setTint(colors.primary) }
+                group.row(name,icon=icon) { open(device) }
+            }
+        }
+        return group.view
     }
 
     private fun overview() {
@@ -1095,6 +1102,7 @@ class MainActivity : ComponentActivity() {
         action(Slot.END,getDrawable(R.drawable.more)!!,"More options") { anchor ->
             choose(listOf(
                 Action(Icon.ContentCopy,"Duplicate pane") { addPane(current.copy()) },
+                Action(Icon.Devices,"Devices",::showDevices),
                 Action(Icon.Info,"How to use") { guide() },
                 Action(Icon.Settings,"Settings",::showPreferences)
             ),anchor)
@@ -1106,6 +1114,8 @@ class MainActivity : ComponentActivity() {
         content.addView(storage,-1,-2)
         content.addView(widgets.sectionLabel("Locations",false))
         content.addView(locationsHost,-1,-2)
+        content.addView(widgets.sectionLabel("Linked devices"))
+        content.addView(linkedHost,-1,-2)
         refreshLocations()
         column.fill(object : ScrollView(this) {
             override fun getTopFadingEdgeStrength() = 0f
@@ -1242,7 +1252,9 @@ class MainActivity : ComponentActivity() {
 
     private val centeralAccess = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == RESULT_OK) {
-            preferences?.let { if (it.devices) it.refresh() else it.openDeviceAccess() }
+            peerLoad?.cancel()
+            refreshPeers()
+            preferences?.takeUnless { it.devices }?.openDeviceAccess()
         } else if (result.resultCode != RESULT_CANCELED) toast("Check Centeral")
     }
 
@@ -1256,12 +1268,12 @@ class MainActivity : ComponentActivity() {
         preferences?.refresh()
     }
 
-    private fun deviceAccess(anchor: View) {
+    private fun deviceAccess(anchor: View, prompt: Boolean = true) {
         val bridge = Centeral(this)
         lifecycleScope.launch {
             val local = try { withContext(Dispatchers.IO) { bridge.shares() } }
             catch (_: SecurityException) {
-                if (anchor.isShown) requestCenteral(true)
+                if (prompt && anchor.isShown) requestCenteral(true)
                 return@launch
             }
             catch (e: Exception) {

@@ -50,11 +50,11 @@ Run `./gradlew :app:connectedDebugAndroidTest` on an unlocked ARM64 test phone. 
 
 ## Linked devices
 
-1. Link both devices in Centeral. Choose **Home → Devices → Connect Centeral** and approve MyFM. The Devices page lists the peers in that account. Each device has its own root.
+1. Link both devices in Centeral. Use **Home → Linked devices → Connect Centeral** to approve MyFM. Centeral needs Android All files access to offer mounted storage to your account. All linked devices have read and write access by default within Android storage permissions. The Devices page lists the peers in that account. Each device has its own root.
 2. Open a device and a writable folder. Hold an item, choose **Copy** or **Move**, switch panes and select **Paste**. Local folders and linked devices use the same clipboard. A move requires delete permission at the source.
 3. Android streams in 256 KiB blocks, checks the destination against the source digest, then rechecks each source before deleting it. Keep the app running until the operation finishes. After an interruption, check both sides before retrying.
 
-MyFM talks directly to Centeral. Use Centeral for Android 14+ with per-app folder permissions. **Settings → Device access** manages which local folders other devices can see. Centeral checks the calling app, account and folder permissions. MyFM never uses root or Shizuku to access a provider.
+MyFM talks directly to Centeral. Use Centeral for Android 14+ with per-app folder permissions. **Settings → Device access** manages which local folders other devices can see. Centeral checks the calling app, account and folder permissions. While MyFM has an active Root session, the same-signer Centeral host can also offer **Android (Root)** for the current user’s Android storage folder. Switching off Root or ending the process disables it. This grant does not include a remote shell, app-private storage or system writes.
 
 ## Control MCP on Android
 
