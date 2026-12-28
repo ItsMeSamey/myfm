@@ -320,6 +320,14 @@ impl Directory {
         }
     }
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RetirementIndex { Node, Name, Directory, Key, WideInode }
+fn reserve_retirement_index<T>(entries:&mut Vec<T>, additional:usize)->bool {
+    // Geometric growth normally, exact single-slot growth if headroom is
+    // genuinely too tight. Both are fallible; no artificial entry ceiling.
+    if additional==1 && entries.len()<entries.capacity(){return true;}
+    entries.try_reserve(additional).or_else(|_|entries.try_reserve_exact(additional)).is_ok()
+}
 struct Arena {
     nodes: Vec<Node>,
     free: Vec<Id>,
@@ -340,6 +348,8 @@ struct Arena {
     changed: Vec<u64>,
     batch: Option<Id>,
     retirement_failed: bool,
+    #[cfg(test)]
+    retirement_fail_index: Option<RetirementIndex>,
 }
 impl Arena {
     fn new(budget: Budget) -> Self {
@@ -363,6 +373,8 @@ impl Arena {
             changed: Vec::new(),
             batch: None,
             retirement_failed: false,
+            #[cfg(test)]
+            retirement_fail_index: None,
         }
     }
     fn check_retirement(&self) -> io::Result<()> {
@@ -906,6 +918,27 @@ impl Arena {
         self.put_children(parent, children);
         Ok(removed)
     }
+    fn reserve_retired_node(&mut self,n:Node)->io::Result<()> {
+        #[cfg(test)] let injection=self.retirement_fail_index;
+        let amount=|_index:RetirementIndex|{
+            // In the focused test, request guaranteed capacity overflow at
+            // this exact physical Vec boundary. No massive allocation or
+            // fake success; exercise the real fallible reserve machinery.
+            #[cfg(test)] if injection==Some(_index){return usize::MAX;}
+            1
+        };
+        let reserved=reserve_retirement_index(&mut self.free,amount(RetirementIndex::Node))
+            && reserve_retirement_index(&mut self.free_names[n.name_len as usize],amount(RetirementIndex::Name))
+            && if n.dir(){reserve_retirement_index(&mut self.free_dirs,amount(RetirementIndex::Directory))}
+               else if n.flags&FULL_KEY!=0 {reserve_retirement_index(&mut self.free_keys,amount(RetirementIndex::Key))}
+               else if n.flags&WIDE_INODE!=0 {reserve_retirement_index(&mut self.free_wide_inodes,amount(RetirementIndex::WideInode))}
+               else{true};
+        if !reserved {
+            self.retirement_failed=true;
+            return Err(io::Error::other("Usage retirement index allocation failed; scanner cache retired"));
+        }
+        Ok(())
+    }
     fn free_subtree(&mut self, root: Id) -> io::Result<()> {
         self.check_retirement()?;
         if !self.nodes.get(root as usize).is_some_and(|n|n.live()) { return Err(self.failed_retirement()); }
@@ -934,17 +967,22 @@ impl Arena {
                 let d = self.dirs[n.aux as usize].take().unwrap();
                 self.directory_bytes = self.directory_bytes.saturating_sub(d.heap_bytes());
                 self.directory_slack = self.directory_slack.saturating_sub(d.slack_bytes());
-                self.free_dirs.push(n.aux);
+                drop(d); // reclaim real child/listing storage before index growth
             } else if n.flags & FULL_KEY != 0 {
                 if self.keys.get(n.aux as usize).is_none() { return Err(self.failed_retirement()); }
-                self.free_keys.push(n.aux);
             } else if n.flags & WIDE_INODE != 0 {
                 if self.wide_inodes.get(n.aux as usize).is_none() { return Err(self.failed_retirement()); }
-                self.free_wide_inodes.push(n.aux);
             }
             if n.name_len > 255 || (n.name as usize).checked_add(n.name_len as usize).is_none_or(|end|end>self.names.len()) {
                 return Err(self.failed_retirement());
             }
+            // Reserve every applicable index before committing any of them.
+            // If even exact single-slot growth fails, the cache is poisoned
+            // and retired; no half-committed reusable node/name/aux identity.
+            self.reserve_retired_node(n)?;
+            if n.dir(){self.free_dirs.push(n.aux);}
+            else if n.flags&FULL_KEY!=0{self.free_keys.push(n.aux);}
+            else if n.flags&WIDE_INODE!=0{self.free_wide_inodes.push(n.aux);}
             self.free_names[n.name_len as usize].push(n.name);
             self.nodes[i as usize].flags = DEAD;
             self.free.push(i);
@@ -4192,6 +4230,29 @@ mod tests {
                 errors:0,cursor:None,finished:true,fatal:None,directory_meta:None,opened_membership:None});
         }
         assert_eq!(claimed,initial);
+    }
+    #[test]
+    fn retirement_index_reserve_failure_never_commits_partial_reusable_slots() {
+        for index in [RetirementIndex::Node,RetirementIndex::Name,RetirementIndex::Directory,RetirementIndex::Key,RetirementIndex::WideInode] {
+            let mut e=Engine::new(MAX_CACHE,1);let a=&mut e.arena;
+            let root=a.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();a.root=Some(root);
+            let keep=a.allocate(root,b"keep",fake_meta(1,2,false,false,7)).unwrap();a.add_child(root,keep,false);
+            let meta=match index {
+                RetirementIndex::Directory=>fake_meta(1,3,true,false,1),
+                RetirementIndex::Key=>fake_meta(2,3,false,false,3),
+                RetirementIndex::WideInode=>fake_meta(1,(1u64<<40)+3,false,false,3),
+                _=>fake_meta(1,3,false,false,3),
+            };
+            let target=a.allocate(root,b"target",meta).unwrap();a.add_child(root,target,false);
+            let keep_token=a.token(keep);let old_token=a.token(target);
+            a.retirement_fail_index=Some(index);
+            let error=a.detach(target).unwrap_err();assert!(error.to_string().contains("index allocation failed"),"{index:?}: {error}");
+            assert!(a.retirement_failed);assert_eq!(a.live(keep_token),Some(keep));assert_eq!(a.live(old_token),Some(target));
+            assert!(a.free.is_empty()&&a.free_dirs.is_empty()&&a.free_keys.is_empty()&&a.free_wide_inodes.is_empty());
+            assert!(a.free_names.iter().all(Vec::is_empty));
+            assert!(a.allocate(root,b"must-not-reuse",fake_meta(1,4,false,false,1)).is_err());
+            let mut output=Vec::<u8>::new();assert!(e.publish(&mut output).is_err());assert!(output.is_empty());
+        }
     }
     #[test]
     fn pressure_cached_ensure_reclaims_cold_sibling_and_replaces_exact_directory() {
