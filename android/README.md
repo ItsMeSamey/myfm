@@ -74,13 +74,14 @@ A Linux device lists its partitions by label. Tap an unmounted data partition an
 
 ## Control MCP on Android
 
-The build script checks out the Control Android provider SDK at dfe3dec. Access to SmallThingz/control is required for a fresh checkout. Enable MyFM in Control and approve the displayed scope. Review and revoke clients in **Settings → Connected apps**.
+The build script checks out the Control Android provider SDK at 82ea42f. Access to SmallThingz/control is required for a fresh checkout. Enable MyFM in Control and select only the displayed permissions you want to grant. Copy never grants move/delete access. Existing grants need fresh approval after this scope change. Review and revoke clients in **Settings → Connected apps**.
 
 | Tool | Arguments |
 | --- | --- |
 | `list_mounts` | None. Returns Download and linked devices |
 | `list_files` | `mount`, relative `path`, `offset` starting at 0. Empty path lists the root |
-| `transfer` | Unique `request_id`, `source_mount`, `source_path`, `destination_mount`, `destination_path` (existing folder), `move` (boolean) |
+| `copy_files` | Unique `request_id`, `source_mount`, `source_path`, `destination_mount`, `destination_path` (existing folder). Keeps the source. |
+| `move_files` | Same arguments as `copy_files`. Deletes the source after verification. |
 | `status` | Same `request_id` as the transfer |
 
 Use different locations for the two ends. Transfer admission returns a receipt. Poll status for completion and reuse the same ID only for the same request. A process restart marks unfinished work interrupted. Revocation stops further admitted operations. Already copied data can remain.

@@ -48,7 +48,13 @@ internal fun downloadChild(root: File, path: String): File {
     }
 }
 
-private class MyFmTools(private val context: Context) {
+internal class MyFmTools(private val context: Context) {
+    // Tool names, not caller-controlled flags, own the two different effect scopes.
+    private enum class TransferMode(val move: Boolean) { COPY(false), MOVE(true) }
+
+    private fun transferInputs() = McpInputs.none().string("request_id","Unique ID, reuse only for retries")
+        .string("source_mount","Source ID from list_mounts").string("source_path","Relative file or folder path")
+        .string("destination_mount","Other ID from list_mounts").string("destination_path","Relative destination folder, empty for root")
     private val resolver = context.contentResolver
     private val receipts by lazy { context.getSharedPreferences("mcp_transfers",Context.MODE_PRIVATE) }
     private val provider = MyFmProvider::class.java
@@ -112,21 +118,20 @@ private class MyFmTools(private val context: Context) {
     }
 
     fun tools() = listOf(
-        McpTool.action("list_mounts","List public Download and linked devices.","1",
+        McpTool.action("list_mounts","View available Download and linked device names.","2",
             McpInputs.none()) { call,_ -> listMounts(call) },
-        McpTool.action("list_files","List up to 32 entries in Download or a saved MyFm folder.","1",
+        McpTool.action("list_files","Browse file and folder names and sizes in Download or linked folders.","2",
             McpInputs.none().string("mount","ID from list_mounts").string("path","Relative folder path, empty for root")
                 .integer("offset","Start at zero, then use next_offset")) { call,args ->
             try { listFiles(call,args) }
             catch (_: IllegalArgumentException) { throw McpTool.InvalidArguments() }
             catch (_: IOException) { McpTool.error("Check the folder and its connection.","folder_unavailable") }
         },
-        McpTool.action("transfer","Queue a copy or move between Download and linked devices. Moves delete verified source files. Check status with the same request_id.","1",
-            McpInputs.none().string("request_id","Unique ID, reuse only for retries")
-                .string("source_mount","Source ID from list_mounts").string("source_path","Relative file or folder path")
-                .string("destination_mount","Other ID from list_mounts").string("destination_path","Relative destination folder, empty for root")
-                .bool("move","False to copy, true to delete the source after verification"),::enqueue),
-        McpTool.action("status","Check your transfer by request ID, including after a lost reply.","1",
+        McpTool.action("copy_files","Copy files between Download and linked folders, without deleting the source.","2",
+            transferInputs()) { call,args -> enqueue(call,args,TransferMode.COPY) },
+        McpTool.action("move_files","Move files between Download and linked folders, deleting the verified source.","2",
+            transferInputs()) { call,args -> enqueue(call,args,TransferMode.MOVE) },
+        McpTool.action("status","Check the status of your own queued transfers.","2",
             McpInputs.none().string("request_id","ID supplied to transfer")) { call,args ->
             val id = args.string("request_id")
             val record = receipt(key(call,id))
@@ -176,14 +181,14 @@ private class MyFmTools(private val context: Context) {
         save(key,record)
     }
 
-    private fun enqueue(call: McpCall, args: McpInputs.Values): JSONObject {
+    private fun enqueue(call: McpCall, args: McpInputs.Values, mode: TransferMode): JSONObject {
         val id = args.string("request_id")
         val key = key(call,id)
         val from = args.string("source_mount")
         val source = args.string("source_path")
         val to = args.string("destination_mount")
         val destination = args.string("destination_path")
-        val move = args.bool("move")
+        val move = mode.move
         try {
             require(from != to && relativeParts(source).isNotEmpty())
             relativeParts(destination)

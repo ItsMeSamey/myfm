@@ -1,3 +1,3 @@
 <resources>
-    <string name="mcp_description">List, copy and move files between Downloads and mounted folders.</string>
+    <string name="mcp_description">Browse Download and linked folders; separately permit file copy, move or transfer status.</string>
 </resources>

@@ -30,6 +30,19 @@ class MyFmProviderTest {
         assertThrows(IllegalArgumentException::class.java) { downloadChild(root.resolve("link"),"two") }
     }
 
+    @Test fun copyRetainsSourceAndMoveDeletesOnlyVerifiedSource() {
+        val source = tmp.newFile("payload").apply { writeText("verified payload") }
+        val copy = tmp.newFolder("copy")
+        val move = tmp.newFolder("move")
+        transfer(LocalStore,source,LocalStore,copy,false) {}
+        assertEquals("verified payload",source.readText())
+        assertEquals("verified payload",copy.resolve("payload").readText())
+        transfer(LocalStore,source,LocalStore,move,true) {}
+        assertFalse(source.exists())
+        assertEquals("verified payload",move.resolve("payload").readText())
+        assertEquals("verified payload",copy.resolve("payload").readText())
+    }
+
     @Test fun revokeBetweenBlocksStopsAccessAndLeavesSource() {
         val source = tmp.newFile("large").apply { writeBytes(ByteArray(700000)) }
         val root = tmp.newFolder("Download")
