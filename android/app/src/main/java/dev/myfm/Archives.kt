@@ -58,7 +58,7 @@ object Archives {
     } ?: "Archive"
 
     // The visitor may read the current body. Returning false finishes early.
-    internal fun scan(file: File, password: String?, visit: (Long, Long, String) -> Boolean) {
+    internal fun scan(file: File, password: String?, sourceFd: Int? = null, visit: (Long, Long, String) -> Boolean) {
         val archive = Archive.readNew()
         try {
             Archive.setCharset(archive, "UTF-8".toByteArray())
@@ -66,7 +66,8 @@ object Archives {
             Archive.readSupportFormatAll(archive)
             if (file.extension.lowercase() in streams) Archive.readSupportFormatRaw(archive)
             if (!password.isNullOrEmpty()) Archive.readAddPassphrase(archive, password.toByteArray())
-            Archive.readOpenFileName(archive, file.absolutePath.toByteArray(), 131072)
+            if (sourceFd == null) Archive.readOpenFileName(archive, file.absolutePath.toByteArray(), 131072)
+            else Archive.readOpenFd(archive,sourceFd,131072)
             var entries = 0
             while (true) {
                 val entry = Archive.readNextHeader(archive)
@@ -83,19 +84,18 @@ object Archives {
         } finally { Archive.free(archive) }
     }
 
-    internal class Output(root: File, limit: Long = Long.MAX_VALUE) {
+    internal class Output(root: File, limit: Long = Long.MAX_VALUE, private val extraction: ExtractionDestination? = null) {
         private val buffer = ByteBuffer.allocate(128 * 1024)
         private var left = minOf(limit, (root.usableSpace - 64L * 1024 * 1024).coerceAtLeast(0))
 
         fun write(archive: Long, entry: Long, out: File) {
             require(!Entry.hardlinkIsSet(entry) && Entry.symlink(entry) == null) { "Archive links are unsupported" }
             when (Entry.filetype(entry)) {
-                Entry.AE_IFDIR -> Files.createDirectories(out.toPath())
+                Entry.AE_IFDIR -> if (extraction == null) Files.createDirectories(out.toPath()) else extraction.directory(out)
                 Entry.AE_IFREG -> {
                     val size = if (Entry.sizeIsSet(entry)) Entry.size(entry) else -1L
                     require(size <= left) { "Insufficient archive space" }
-                    Files.createDirectories(out.parentFile!!.toPath())
-                    Files.newOutputStream(out.toPath(), CREATE_NEW).use { stream ->
+                    fun copy(write: (ByteArray,Int)->Unit) {
                         var written = 0L
                         while (true) {
                             buffer.clear()
@@ -104,10 +104,26 @@ object Archives {
                             if (count == 0) break
                             left -= count
                             require(left >= 0) { "Insufficient archive space" }
-                            stream.write(buffer.array(), 0, count)
+                            write(buffer.array(),count)
                             written += count
                         }
                         check(size < 0 || written == size) { "Incomplete archive entry" }
+                    }
+                    if (extraction == null) {
+                        Files.createDirectories(out.parentFile!!.toPath())
+                        Files.newOutputStream(out.toPath(), CREATE_NEW).use { stream -> copy { bytes,count -> stream.write(bytes,0,count) } }
+                    } else {
+                        extraction.directory(requireNotNull(out.parentFile))
+                        openAndroidGroupOutput(out).use { handle ->
+                            extraction.verifyDirectory(requireNotNull(out.parentFile))
+                            copy { bytes,count ->
+                                val data=ByteBuffer.wrap(bytes,0,count)
+                                while(data.hasRemaining()) check(handle.channel.write(data)>0) { "Incomplete extraction output" }
+                            }
+                            handle.channel.force(true)
+                            handle.verifyNamed()
+                        }
+                        extraction.verifyDirectory(requireNotNull(out.parentFile))
                     }
                 }
                 else -> error("Unsupported entry: ${out.name}")
@@ -115,12 +131,90 @@ object Archives {
         }
     }
 
-    fun extract(file: File, password: String?): File = create(file, stem(file), "") { folder ->
-        val root = folder.canonicalFile
-        val output = Output(root)
-        scan(file, password) { archive, entry, name ->
-            output.write(archive, entry, target(root, name))
-            true
+    /** Created directory names are owned only after an exact no-follow receipt; unknown names are never adopted or deleted. */
+    internal class ExtractionDestination(val root: File) {
+        private val owned = linkedMapOf<File,String>()
+        private fun identity(file: File): String {
+            val checked = requireNotNull(LocalFileReceipt.read(file)) { "Extraction directory unavailable" }
+            check(checked.directory && file.canonicalFile == file) { "Extraction directory changed" }
+            return checked.key
+        }
+        init { owned[root] = identity(root) }
+        fun verifyDirectory(folder: File) {
+            require(folder.toPath().startsWith(root.toPath())) { "Extraction path outside destination" }
+            var current=folder
+            while(true) {
+                check(owned[current] == identity(current)) { "Extraction directory changed" }
+                if(current==root)break
+                current=requireNotNull(current.parentFile)
+            }
+        }
+        fun directory(folder: File) {
+            require(folder.toPath().startsWith(root.toPath())) { "Extraction path outside destination" }
+            if(folder in owned) return verifyDirectory(folder)
+            val parent=requireNotNull(folder.parentFile)
+            directory(parent)
+            // CREATE_NEW directory: any foreign existing path fails rather than becoming owned.
+            Files.createDirectory(folder.toPath())
+            val key=identity(folder)
+            verifyDirectory(parent)
+            owned[folder]=key
+            verifyDirectory(folder)
+        }
+    }
+
+    /** Keep a partial owned output or an uncertain/replaced name for inspection; never recursively unlink by path. */
+    internal fun extractionFolder(file: File, verifySource: () -> Unit, write: (ExtractionDestination)->Unit): File {
+        val absolute=file.absoluteFile
+        val parent=requireNotNull(absolute.parentFile)
+        val original=requireNotNull(LocalFileReceipt.read(parent)) { "Destination folder unavailable" }
+        check(original.directory && parent.canonicalFile==parent) { "Destination folder changed" }
+        fun verifyParent() {
+            val observed=LocalFileReceipt.read(parent)
+            check(observed?.directory==true && observed.key==original.key && parent.canonicalFile==parent) { "Destination folder changed" }
+        }
+        var index=0
+        while(true) {
+            val suffix=if(index==0) "" else " ($index)"
+            val root=parent.resolve(stem(absolute)+suffix)
+            verifySource(); verifyParent()
+            try { Files.createDirectory(root.toPath()) } catch (_:FileAlreadyExistsException) { index++; continue }
+            try {
+                val destination=ExtractionDestination(root)
+                verifyParent(); destination.verifyDirectory(root)
+                write(destination)
+                verifySource(); verifyParent(); destination.verifyDirectory(root)
+                return root
+            } catch (e:Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                throw java.io.IOException("Extraction incomplete; inspect ${root.name}",e)
+            }
+        }
+    }
+
+    fun extract(file: File, password: String?, displayed: LocalFileReceipt? = null): File {
+        val expected=displayed ?: requireNotNull(LocalFileReceipt.read(file)) { "Archive unavailable" }
+        check(!expected.directory && LocalFileReceipt.read(file)==expected) { "Archive changed" }
+        val raw=android.system.Os.open(file.path,android.system.OsConstants.O_RDONLY or android.system.OsConstants.O_NOFOLLOW,0)
+        val descriptor=try { android.os.ParcelFileDescriptor.dup(raw) } finally { android.system.Os.close(raw) }
+        descriptor.use { source ->
+            val original=android.system.Os.fstat(source.fileDescriptor)
+            fun verifySource() {
+                val held=android.system.Os.fstat(source.fileDescriptor)
+                val named=android.system.Os.lstat(file.path)
+                check(android.system.OsConstants.S_ISREG(held.st_mode) && android.system.OsConstants.S_ISREG(named.st_mode) &&
+                    held.st_dev==original.st_dev && held.st_ino==original.st_ino && named.st_dev==held.st_dev && named.st_ino==held.st_ino &&
+                    held.st_size==original.st_size && held.st_mtime==original.st_mtime && held.st_ctime==original.st_ctime &&
+                    LocalFileReceipt.read(file)==expected) { "Archive changed" }
+            }
+            verifySource()
+            return extractionFolder(file,::verifySource) { destination ->
+                val output=Output(destination.root,extraction=destination)
+                scan(file,password,source.fd) { archive,entry,name ->
+                    output.write(archive,entry,destination.root.resolve(archivePath(name)))
+                    true
+                }
+            }
         }
     }
 

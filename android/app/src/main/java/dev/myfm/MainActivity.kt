@@ -69,7 +69,7 @@ private data class Pane(var dir: File, var mode: Mode = Mode.Local, var apps: Bo
                         var query: String = "", var scroll: Int = 0, var sort: Int = 0, var offset: Int = 0, var analysis: Boolean = false, val device: DevicePath? = null,
                         val archive: ArchiveLocation? = null, val previous: Pane? = null, val trash: Boolean = false, val trashPath: TrashPath? = null)
 private data class Row(val name: String, val info: String, val bytes: Long, val icon: Icon,
-                       val entry: Entry? = null, val app: AppUsage? = null, val remote: RemoteEntry? = null, val discarded: TrashItem? = null, val folder: Boolean = false, val partial: Boolean = false)
+                       val entry: Entry? = null, val app: AppUsage? = null, val remote: RemoteEntry? = null, val discarded: TrashItem? = null, val folder: Boolean = false, val partial: Boolean = false, val date: String = "", val approximate: Boolean = false)
 private typealias Action = Triple<Icon,String,()->Unit>
 
 class MainActivity : ComponentActivity() {
@@ -107,10 +107,17 @@ class MainActivity : ComponentActivity() {
     private var stopped = false
     private val recent = ListingCache<ViewKey,Row>(SystemClock::elapsedRealtime)
     private val reads = Dispatchers.IO.limitedParallelism(2)
+    private val folderCountReads = Dispatchers.IO.limitedParallelism(2)
 
     private inner class Browser(attach: Boolean = true) {
         val screen = line(true).apply { isClickable = true; background = ReverbDesign.windowBackdrop(colors) }
-        val list = RecyclerView(this@MainActivity)
+        val list = object : RecyclerView(this@MainActivity) {
+            override fun onLayout(changed: Boolean,left: Int,top: Int,right: Int,bottom: Int) {
+                super.onLayout(changed,left,top,right,bottom)
+                // The actual RecyclerView layout has now assigned current holder positions.
+                this@Browser.scheduleFolderCounts()
+            }
+        }
         val layout = LinearLayoutManager(this@MainActivity)
         val adapter = Rows(this)
         val title = label("",19)
@@ -124,6 +131,14 @@ class MainActivity : ComponentActivity() {
         val searchHeader = line()
         val pasteHeader = pasteControl { pasteCurrent() }
         val pasteSearch = pasteControl { pasteCurrent() }
+        val newHeader = headerTextAction("New","New") { create(this@Browser) }
+        val emptyTrashText = label("Empty",14,ink).apply { gravity = Gravity.CENTER }
+        val emptyTrashHeader = headerTextAction("Empty Trash",emptyTrashText) {
+            if (this@Browser === browser && boundPane === current) requestEmptyTrash()
+        }
+        var localCreateReceipt: LocalFileReceipt? = null
+        var localCountRoute = false
+        var countAdmission: Runnable? = null
         lateinit var searchAction: View
         var rows = emptyList<Row>()
         var boundPane: Pane? = null
@@ -174,6 +189,8 @@ class MainActivity : ComponentActivity() {
             top.addView(position,dp(48),dp(48))
             searchAction = top.control(getDrawable(R.drawable.search)!!,"Search") { showSearch(true) }
             top.addView(pasteHeader,dp(48),dp(48))
+            top.addView(newHeader,dp(48),dp(48))
+            top.addView(emptyTrashHeader,dp(48),dp(48))
             top.addOnLayoutChangeListener { _,left,_,right,_,oldLeft,_,oldRight,_ ->
                 if (right-left != oldRight-oldLeft) updatePaste()
             }
@@ -234,10 +251,13 @@ class MainActivity : ComponentActivity() {
             bindAction(density,48f,muted,click)
         }.also { addView(it,side,side) }
     }
-    private fun pasteControl(click: () -> Unit) = NativeToolbarContentAction(this,
-        label("Paste",14,ink).apply { gravity = Gravity.CENTER },"Paste",null,density,48f,ink,true).apply {
-        contentDescription = "Paste"
-        tooltipText = "Paste"
+    private fun pasteControl(click: () -> Unit) = headerTextAction("Paste","Paste",click)
+    private fun headerTextAction(description: String, text: String, click: () -> Unit) =
+        headerTextAction(description,label(text,14,ink).apply { gravity = Gravity.CENTER },click)
+    private fun headerTextAction(description: String, text: TextView, click: () -> Unit) =
+        NativeToolbarContentAction(this,text,description,null,density,48f,ink,true).apply {
+        contentDescription = description
+        tooltipText = description
         bindAction(density,48f,ink,click)
         isVisible = false
     }
@@ -341,6 +361,7 @@ class MainActivity : ComponentActivity() {
             help?.let { if (it.page == 2 || it.page == 3 && kotlin.math.abs(offset)>1) it.advance() }
         }
         deck.onOpened = { syncBack(); browser.list.post { browser.adapter.remoteVisible(browser.list) }; help?.let { if (it.page == 1) it.advance() } }
+        deck.onBrowserSettled = { syncBack(); browser.scheduleFolderCounts(); browser.list.post { browser.adapter.remoteVisible(browser.list) } }
         deck.onFocus = { select(it) }
         overview()
         setContentView(deck)
@@ -566,7 +587,7 @@ class MainActivity : ComponentActivity() {
                 browsers[i].loadPane(panes[i],false)
         }
         stopped = false
-        deck.post { intro(); browser.adapter.remoteVisible(browser.list) }
+        deck.post { intro(); browser.scheduleFolderCounts(); browser.adapter.remoteVisible(browser.list) }
     }
     override fun onDestroy() { transitions.close(); dismissModal(); browsers.forEach { it.close() }; access.close(); super.onDestroy() }
     private fun select(i: Int) {
@@ -575,6 +596,7 @@ class MainActivity : ComponentActivity() {
         browser.adapter.stopRemote(browser.list)
         index = i
         deck.select(i)
+        browser.scheduleFolderCounts()
         browser.list.post { browser.adapter.remoteVisible(browser.list) }
         markSelection()
         save()
@@ -652,6 +674,7 @@ class MainActivity : ComponentActivity() {
         load?.cancel()
         val token = AtomicBoolean()
         cancel = token
+        adapter.clearFolderCounts()
         val i = browsers.indexOf(this)
         if (i >= 0) updateCard(i,p)
         bindFolder(p,scan,token)
@@ -677,6 +700,8 @@ class MainActivity : ComponentActivity() {
         renderHeader()
         rows = emptyList()
         canCreate = false
+        localCreateReceipt = null
+        localCountRoute = false
         hasSizes = false
         adapter.submit(emptyList())
         list.isEnabled = false
@@ -690,6 +715,7 @@ class MainActivity : ComponentActivity() {
         if (p.device == null && !p.apps && p.mode == Mode.Local && !filesAllowed())
             return permission("Allow file access",::requestFiles)
         val scoped = p.androidFolder()
+        localCountRoute = scoped == null && p.mode == Mode.Local && p.device == null && p.archive == null && !p.trash && !p.apps && !p.analysis
         val readers = if (scoped == null) emptySet() else connected.toSet()
         val device = p.device
         val key = device?.let { ViewKey(it.current.uri,p.sort,hidden) }
@@ -727,8 +753,16 @@ class MainActivity : ComponentActivity() {
                 val createAllowed = p.archive == null && (device == null || device.path.size > 1 &&
                     (device.current.flags ?: withContext(Dispatchers.IO) { remote.stat(device.current.uri).flags }) and Doc.FLAG_DIR_SUPPORTS_CREATE != 0)
                 if (cancel !== token || token.get() || boundPane !== p) return@launch
+                val createReceipt = if (createAllowed && device == null && scoped == null &&
+                    p.mode == Mode.Local && !p.trash && !p.apps && p.archive == null) withContext(Dispatchers.IO) {
+                    p.dir.takeIf { it.canWrite() && it.absoluteFile == it.canonicalFile }
+                        ?.let(LocalFileReceipt::read)?.takeIf { it.directory }
+                } else null
+                if (cancel !== token || token.get() || boundPane !== p) return@launch
                 canCreate = createAllowed
+                localCreateReceipt = createReceipt
                 updatePaste()
+                scheduleFolderCounts()
                 if (p === current && !deck.expanded) entryMotion.transitionTo(p.archive ?: p.device?.current?.uri ?: (p.dir to p.apps))
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
@@ -750,18 +784,19 @@ class MainActivity : ComponentActivity() {
         return ordered.map {
             val disk = it.partition
             val info = disk?.let { part -> "${part.device} · ${part.filesystem}" } ?: ""
-            Row(it.name,info,disk?.bytes ?: it.size,if (it.directory) Icon.Folder else Icon.FormatListBulleted,remote=it)
+            Row(it.name,info,disk?.bytes ?: if(it.directory) -1 else it.size,if (it.directory) Icon.Folder else Icon.FormatListBulleted,remote=it)
         }
     }
 
     private suspend fun readRows(p: Pane, scan: Boolean, token: AtomicBoolean, scoped: AndroidFolder?, readers: Set<Mode>,
                                  preview: suspend (List<Row>) -> Unit): List<Row> {
         if (p.trash) {
-            val dates = java.text.DateFormat.getDateTimeInstance(2,3)
+            val dates = java.text.DateFormat.getDateInstance(java.text.DateFormat.SHORT)
             return (p.trashPath?.let { SharedTrash.children(this,it) } ?: SharedTrash.displayed(this)).map {
                 val dir = it.file.isDirectory
-                Row(it.originalName,if(it.receipt == null) "Unavailable" else dates.format(java.util.Date(it.trashedAt)),if (dir) -1 else it.file.length(),
-                    if (dir) Icon.Folder else Icon.Delete,discarded=it,folder=dir)
+                Row(it.originalName,if(it.receipt == null) "Unavailable" else "",if (dir || it.receipt == null) -1 else it.file.length(),
+                    if (dir) Icon.Folder else Icon.Delete,discarded=it,folder=dir,
+                    date=if(it.receipt == null) "" else dates.format(java.util.Date(it.trashedAt)))
             }
         }
         if (p.apps) {
@@ -777,10 +812,10 @@ class MainActivity : ComponentActivity() {
             p.archive != null -> p.archive.source.tree(archiveCache).list(p.archive.folder)
             else -> access.list(p.dir,p.mode)
         }
-        val path = if (p.mode == Mode.Local && scoped == null && p.archive == null) p.dir.canonicalPath else null
+        val path = if (p.analysis && p.mode == Mode.Local && scoped == null && p.archive == null) p.dir.canonicalPath else null
         val saved = path?.let { history.read(it,files) }
-        fun format(sizes: Map<String,Long>, partial: Set<String> = emptySet()): List<Row> {
-            val dates = java.text.DateFormat.getDateTimeInstance(2,3)
+        fun format(sizes: Map<String,Long>, partial: Set<String> = emptySet(), approximate: Boolean = false): List<Row> {
+            val dates = java.text.DateFormat.getDateInstance(java.text.DateFormat.SHORT)
             val data = files.filter { !it.file.name.equals(".MyFM-Trash",true) && (hidden || !it.file.name.startsWith('.')) }.map {
                 val icon = when {
                     it.directory -> Icon.Folder
@@ -792,7 +827,8 @@ class MainActivity : ComponentActivity() {
                         else -> Icon.FormatListBulleted
                     }
                 }
-                Row(it.file.name,if (it.modified <= 0) "" else dates.format(java.util.Date(it.modified)),if (it.directory) sizes[it.file.name] ?: -1 else it.size,icon,it,partial=it.file.name in partial)
+                Row(it.file.name,"",if (it.directory) sizes[it.file.name] ?: -1 else it.size,icon,it,partial=it.file.name in partial,
+                    date=if(it.modified <= 0) "" else dates.format(java.util.Date(it.modified)), approximate=approximate && it.directory && it.file.name in sizes)
             }
             return when {
                 p.analysis || p.sort == 1 -> data.sortedByDescending { it.bytes }
@@ -800,8 +836,9 @@ class MainActivity : ComponentActivity() {
                 else -> data.sortedWith(compareBy<Row> { !it.entry!!.directory }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name })
             }
         }
-        if (path == null || !p.analysis && saved == null) return format(emptyMap())
-        if (saved != null) preview(format(saved.sizes,saved.partial))
+        // Ordinary file browsing never starts the recursive usage scanner, even with old history.
+        if (path == null) return format(emptyMap())
+        if (saved != null) preview(format(saved.sizes,saved.partial,approximate=true))
         currentCoroutineContext().ensureActive()
         scannerUsed.set(true)
         val result = JSONObject(Scanner.scan(path,token))
@@ -830,7 +867,8 @@ class MainActivity : ComponentActivity() {
         adapter.submit(data,chart)
         if (chart) {
             subtitle.isVisible = true
-            subtitle.text = "${data.size} · ${if (data.any { it.partial }) "≥ " else ""}${size(data.sumOf { it.bytes.coerceAtLeast(0) })}"
+            val prefix=if(data.any { it.approximate }) "≈ " else if(data.any { it.partial }) "≥ " else ""
+            subtitle.text = "${data.size} · $prefix${size(data.sumOf { it.bytes.coerceAtLeast(0) })}"
         }
         layout.scrollToPositionWithOffset(p.scroll.coerceIn(0,maxOf(0,data.lastIndex)),p.offset)
         empty.setOnClickListener(null)
@@ -840,6 +878,7 @@ class MainActivity : ComponentActivity() {
         else if (data.isEmpty()) indicate(if (q.isBlank()) Icon.Folder else Icon.VisibilityOff,
             if (q.isBlank()) "Empty" else "No matches",muted)
         else empty.isVisible = false
+        updatePaste()
     }
 
     private val RemoteEntry.bin get() = android.provider.DocumentsContract.getDocumentId(uri).endsWith(".trash")
@@ -909,18 +948,43 @@ class MainActivity : ComponentActivity() {
         return device?.current?.uri ?: p.dir
     }
 
+    private fun Browser.createTarget(): Any? {
+        val p = boundPane ?: return null
+        if (writing || !selectionReady || !list.isEnabled || !canCreate || p.mode != Mode.Local ||
+            p.trash || p.apps || p.archive != null || p.androidFolder() != null) return null
+        return p.device?.current?.uri ?: p.dir.takeIf { localCreateReceipt != null }
+    }
+
     private fun Browser.updatePaste() {
         val eligible = clipboard?.let { pasteTarget(it) } != null
+        val p = boundPane
+        val emptyLocal = p != null && p.query.isBlank() && !searchOpen && rows.isEmpty() && createTarget() is File
+        val emptyTrash = p?.trash == true && selectionReady && list.isEnabled && !writing && !searchOpen
         val width = if (header.width > 0) header.width else dp(resources.configuration.screenWidthDp)
-        val wide = width >= dp(350)
+        val both = width >= dp(410)
         pasteHeader.isVisible = eligible
         pasteSearch.isVisible = eligible
-        searchAction.isVisible = !eligible || wide
+        newHeader.isVisible = emptyLocal && (!eligible || both)
+        emptyTrashHeader.isVisible = emptyTrash
+        val direct = eligible || newHeader.isVisible || emptyTrash
+        searchAction.isVisible = !direct || width >= dp(350)
         val size = dp(if (width >= dp(400)) 64 else 48)
-        for (action in listOf(pasteHeader,pasteSearch)) {
-            if (action.layoutParams?.width != null && action.layoutParams.width != size) {
-                action.layoutParams = action.layoutParams.apply { this.width = size }
-            }
+        for (action in listOf(pasteHeader,pasteSearch)) if (action.layoutParams?.width != null && action.layoutParams.width != size)
+            action.layoutParams = action.layoutParams.apply { this.width = size }
+        val trashWide = width >= dp(430)
+        val trashLabel = if (trashWide) "Empty Trash" else "Empty"
+        if(emptyTrashText.text.toString()!=trashLabel) emptyTrashText.text=trashLabel
+        val trashSize = dp(if (trashWide) 96 else 48)
+        if (emptyTrashHeader.layoutParams?.width != null && emptyTrashHeader.layoutParams.width != trashSize)
+            emptyTrashHeader.layoutParams = emptyTrashHeader.layoutParams.apply { this.width = trashSize }
+        val centerNew = emptyLocal && eligible && !both
+        if (centerNew && empty.contentDescription != "New") {
+            indicate(Icon.Add,"New",ink)
+            empty.tap { if (this === browser && boundPane === current) create(this) }
+        } else if (!centerNew && empty.contentDescription == "New") {
+            empty.setOnClickListener(null); empty.isClickable = false
+            if (p != null && p.query.isBlank() && rows.isEmpty() && list.isEnabled) indicate(Icon.Folder,"Empty",muted)
+            else empty.isVisible = false
         }
     }
 
@@ -1013,7 +1077,63 @@ class MainActivity : ComponentActivity() {
             options += Action(Icon.RestartAlt,"Restore",guarded { write { groupWork(docs) { trashRequest("restore",it) } } })
             options += permanentGroup("Delete permanently?",label) { if (stillCurrent()) write { groupWork(docs) { trashRequest("delete",it) } } }
         }
+        if (selected.size == 1) addSingletonActions(p,selected.single(),options,::stillCurrent)
         if (options.isEmpty()) toast("No common actions") else choose(options,anchor)
+    }
+
+    private fun addSingletonActions(p: Pane,row: Row,options: MutableList<Action>,stillCurrent: () -> Boolean) {
+        fun guarded(action: () -> Unit): () -> Unit = { if (stillCurrent()) action() else toast("Selection changed") }
+        fun checkedRead(verify: () -> Unit, action: () -> Unit) {
+            if (!stillCurrent()) return toast("Selection changed")
+            lifecycleScope.launch {
+                try {
+                    withContext(Dispatchers.IO) { verify() }
+                    if (stillCurrent() && resumed) action() else toast("Selection changed")
+                } catch (e: Exception) { if (e !is CancellationException) toast(e.message ?: "Selection changed") }
+            }
+        }
+        val item = row.discarded
+        if (item != null && item.receipt != null) {
+            val verify = { SharedTrash.readable(item); Unit }
+            if (row.folder) options += Action(Icon.Add,"Open in new pane",guarded { checkedRead(verify) { enterTrash(item,true) } })
+            else options += Action(Icon.Share,"Open with",guarded { openTrash(item,true,stillCurrent) })
+            return
+        }
+        val doc = row.remote
+        if (doc != null && !doc.trashed && !doc.bin && doc.partition == null && p.device != null) {
+            val device = requireNotNull(p.device)
+            val parent = device.current.uri
+            val verify = { check(remote.stat(doc.uri) == doc) { "Document changed" } }
+            if (doc.flags and Doc.FLAG_SUPPORTS_RENAME != 0) options += Action(Icon.Edit,"Rename",guarded {
+                ask("Rename",doc.name) { name -> if (stillCurrent()) write { remote.rename(parent,doc.uri,name,doc) } else toast("Selection changed") }
+            })
+            if (doc.directory) options += Action(Icon.Add,"Open in new pane",guarded { checkedRead(verify) { addPane(Pane(home,device=device.enter(doc))) } })
+            else options += Action(Icon.Share,"Open with",guarded { checkedRead(verify) { openDocument(doc) } })
+            return
+        }
+        val e = row.entry ?: return
+        val archive = p.archive
+        if (archive != null) {
+            val verify = { archive.source.tree(archiveCache).verifyDisplayedMember(archive.folder,e) }
+            if (e.directory || Archives.supports(e.file)) options += Action(Icon.Add,"Open in new pane",guarded { checkedRead(verify) { openMember(e,separate=true) } })
+            if (!e.directory) options += Action(Icon.Share,"Open with",guarded { checkedRead(verify) { openMember(e,external=true) } })
+            return
+        }
+        if (p.mode != Mode.Local || e.reader != Mode.Local || e.document != null || e.localReceipt == null) return
+        val f = e.file
+        val verify = { validateLocal(listOf(e)) }
+        options += Action(Icon.Edit,"Rename",guarded {
+            ask("Rename",f.name) { name -> if (stillCurrent()) write { verify(); FileOps.rename(f,name) } else toast("Selection changed") }
+        })
+        if (!e.directory && f.extension.lowercase() in setOf("apk","apks","apkm","xapk"))
+            options += Action(Icon.Add,"Install",guarded { write { verify(); Archives.install(this,f) } })
+        if (!e.directory && Archives.supports(f)) {
+            options += Action(Icon.Add,"Open in new pane",guarded { checkedRead(verify) { addPane(Pane(p.dir,archive=ArchiveLocation(ArchiveSource(f.path)))) } })
+            options += Action(Icon.Folder,"Extract",guarded { write { Archives.extract(f,null,e.localReceipt) } })
+            options += Action(Icon.GppMaybe,"Extract with password",guarded { password(f,stillCurrent,e.localReceipt) })
+        }
+        if (e.directory) options += Action(Icon.Add,"Open in new pane",guarded { checkedRead(verify) { addPane(Pane(f,p.mode)) } })
+        else options += Action(Icon.Share,"Open with",guarded { checkedRead(verify) { open(f,true,e.reader) } })
     }
 
     private fun validateLocal(items: List<Entry>) {
@@ -1037,6 +1157,9 @@ class MainActivity : ComponentActivity() {
         }
         var remoteRow:Row?=null
         var thumbBound=false
+        var metadataRow: Row? = null
+        var countJob: Job? = null
+        var countRequest: Any? = null
         private fun text(role: NativeTypographyRole, quiet: Boolean = false) =
             widgets.text(secondary=quiet,role=role).apply { isSingleLine = true; ellipsize = TextUtils.TruncateAt.END }
         val name = text(NativeTypographyRole.TITLE_MEDIUM)
@@ -1063,7 +1186,95 @@ class MainActivity : ComponentActivity() {
             group.addView(bytes)
         }
     }
+    /** Coalesce actual listing/layout/pane events into one next-frame admission, never poll. */
+    private fun Browser.scheduleFolderCounts() {
+        if(countAdmission!=null || !localCountRoute || !selectionReady || stopped || browsers.getOrNull(index)!==this || deck.expanded) return
+        val generation=cancel
+        lateinit var admission: Runnable
+        admission=Runnable {
+            if(countAdmission!==admission)return@Runnable
+            countAdmission=null
+            if(cancel===generation && !generation.get() && browsers.getOrNull(index)===this && !deck.expanded && !stopped)
+                adapter.visibleFolderCounts(list)
+        }
+        countAdmission=admission
+        list.postOnAnimation(admission)
+    }
+
+    private data class FolderCountKey(val file: File,val receipt: LocalFileReceipt)
+    private data class FolderCountObservation(val count: DirectFolderCount?)
+
     private inner class Rows(private val owner: Browser) : RecyclerView.Adapter<Cell>() {
+        private val folderCounts=android.util.LruCache<FolderCountKey,FolderCountObservation>(128)
+        private fun clearCount(holder: Cell) {
+            holder.countRequest=null
+            holder.countJob?.cancel();holder.countJob=null
+        }
+        fun clearFolderCounts() {
+            stopCounts(owner.list);folderCounts.evictAll()
+        }
+        private fun stopCounts(list: RecyclerView) {
+            owner.countAdmission?.let(list::removeCallbacks);owner.countAdmission=null
+            for(i in 0 until list.childCount)(list.getChildViewHolder(list.getChildAt(i)) as? Cell)?.let(::clearCount)
+        }
+        private fun knownSize(row: Row): String = if(row.bytes<0) "" else (if(row.approximate) "≈ " else if(row.partial) "≥ " else "")+size(row.bytes)
+        private fun secondary(row: Row): String {
+            if(row.info.isNotEmpty()) return row.info
+            if(row.bytes>=0) return knownSize(row)
+            row.entry?.directItems?.let { return DirectFolderCount(it,true).label() }
+            val entry=row.entry
+            val receipt=entry?.localReceipt
+            if(owner.localCountRoute && entry?.directory==true && receipt!=null)
+                folderCounts.get(FolderCountKey(entry.file,receipt))?.let { return it.count?.label().orEmpty() }
+            val doc=row.remote
+            if(doc?.directory==true && doc.partition==null && !doc.bin && !doc.trashed) {
+                // Reuse only an already observed complete all-items direct listing, never issue a per-row request.
+                val page=recent.peek(ViewKey(doc.uri,0,true)) ?: recent.peek(ViewKey(doc.uri,1,true))
+                if(page!=null)return DirectFolderCount(page.size,true).label()
+            }
+            return ""
+        }
+        private fun trailing(holder: Cell,row: Row,width: Int) {
+            val actual=if(width>0)width else dp(resources.configuration.screenWidthDp)
+            holder.bytes.text=if(row.app!=null || row.remote?.partition!=null) knownSize(row)
+                else if(actual>=dp(350)) row.date else ""
+            holder.bytes.isVisible=holder.bytes.text.isNotEmpty()
+        }
+        private fun showSecondary(holder: Cell,value: String) {
+            if(holder.info.text.toString()!=value) holder.info.text=value
+            holder.info.isVisible=value.isNotEmpty()
+        }
+        private fun updateCount(holder: Cell) {
+            val row=holder.metadataRow ?: return
+            val e=row.entry
+            val receipt=e?.localReceipt
+            // File/known-size/virtual rows never incur visibility or filesystem count work.
+            if(!owner.localCountRoute || row.bytes>=0 || e==null || !e.directory || receipt==null || e.reader!=Mode.Local || e.document!=null)return
+            val rect=android.graphics.Rect()
+            val visible=activeRow(holder,row) && !stopped && preferences==null && help==null && owner.selectionReady &&
+                holder.group.parent===owner.list && holder.group.isAttachedToWindow && holder.group.isShown && holder.group.getGlobalVisibleRect(rect) && !rect.isEmpty
+            if(!visible) { clearCount(holder);return }
+            val key=FolderCountKey(e.file,receipt)
+            val known=folderCounts.get(key)
+            if(known!=null) { showSecondary(holder,known.count?.label().orEmpty());return }
+            if(holder.countRequest!=null)return
+            val generation=owner.cancel
+            val request=Any()
+            holder.countRequest=request
+            holder.countJob=lifecycleScope.launch {
+                try {
+                    val result=withContext(folderCountReads) {
+                        val context=currentCoroutineContext()
+                        DirectFolderCounts.count(e.file,receipt,{!context.isActive || generation.get()})
+                    }
+                    if(holder.countRequest===request && owner.cancel===generation && !generation.get() &&
+                        holder.metadataRow===row && activeRow(holder,row)) {
+                        folderCounts.put(key,FolderCountObservation(result))
+                        showSecondary(holder,result?.label().orEmpty())
+                    }
+                } finally { if(holder.countRequest===request) {holder.countRequest=null;holder.countJob=null} }
+            }
+        }
         private fun activeRow(holder: Cell, row: Row): Boolean {
             val position = holder.bindingAdapterPosition
             return browsers.getOrNull(index) === owner && owner.boundPane != null &&
@@ -1110,9 +1321,11 @@ class MainActivity : ComponentActivity() {
         private var maximum = 0L
         var direct = false
         fun submit(items: List<Row>, chart: Boolean = false) {
+            stopCounts(owner.list)
             maximum = if (chart) (items.maxOfOrNull { it.bytes } ?: 0L).coerceAtLeast(1) else 0L
             data = items
             notifyDataSetChanged()
+            owner.scheduleFolderCounts()
         }
         private fun unbindRemote(holder:Cell) {
             if(holder.thumbBound) {
@@ -1129,25 +1342,35 @@ class MainActivity : ComponentActivity() {
             if(!visible) { unbindRemote(holder);return }
             if(!holder.thumbBound) { holder.thumbBound=true;thumbnails.bind(holder.image,remote=row.remote) }
         }
+        fun visibleFolderCounts(list: RecyclerView) {
+            for(i in 0 until list.childCount)(list.getChildViewHolder(list.getChildAt(i)) as? Cell)?.let(::updateCount)
+        }
         fun remoteVisible(list:RecyclerView) {
-            for(i in 0 until list.childCount)(list.getChildViewHolder(list.getChildAt(i)) as? Cell)?.let(::updateRemote)
+            for(i in 0 until list.childCount)(list.getChildViewHolder(list.getChildAt(i)) as? Cell)?.let { updateRemote(it); updateCount(it) }
         }
         fun stopRemote(list:RecyclerView) {
             for(i in 0 until list.childCount)(list.getChildViewHolder(list.getChildAt(i)) as? Cell)?.let(::unbindRemote)
+            stopCounts(list)
         }
-        override fun onViewAttachedToWindow(holder:Cell) { holder.group.post { updateRemote(holder) } }
-        override fun onViewDetachedFromWindow(holder:Cell) { unbindRemote(holder) }
-        override fun onViewRecycled(holder: Cell) { thumbnails.clear(holder.image);holder.thumbBound=false;holder.remoteRow=null }
+        override fun onViewAttachedToWindow(holder:Cell) { owner.scheduleFolderCounts(); holder.group.post { updateRemote(holder); updateCount(holder) } }
+        override fun onViewDetachedFromWindow(holder:Cell) { unbindRemote(holder);clearCount(holder) }
+        override fun onViewRecycled(holder: Cell) { thumbnails.clear(holder.image);holder.thumbBound=false;holder.remoteRow=null;clearCount(holder);holder.metadataRow=null }
         override fun getItemCount() = data.size
-        override fun onCreateViewHolder(parent: ViewGroup, type: Int) = Cell(line())
+        override fun onCreateViewHolder(parent: ViewGroup, type: Int) = Cell(line()).also { holder ->
+            holder.group.addOnLayoutChangeListener { _,left,_,right,_,oldLeft,_,oldRight,_ ->
+                if(right-left!=oldRight-oldLeft)holder.metadataRow?.let { trailing(holder,it,right-left) }
+            }
+        }
         override fun onBindViewHolder(holder: Cell, i: Int) = with(holder) {
             val r = data[i]
             name.text = r.name
             bar.isVisible = maximum > 0
             if (maximum > 0) bar.share = r.bytes.coerceAtLeast(0).toFloat()/maximum
-            info.isVisible = r.info.isNotEmpty() && (maximum == 0L || r.app != null)
-            info.text = r.info
-            bytes.text = if (r.bytes < 0) "" else (if (r.partial) "≥ " else "") + size(r.bytes)
+            clearCount(holder);metadataRow=r
+            showSecondary(holder,secondary(r))
+            trailing(holder,r,owner.screen.width)
+            if(owner.localCountRoute && r.entry?.directory==true && r.bytes<0 && r.entry.localReceipt!=null)
+                owner.scheduleFolderCounts()
             thumbnails.clear(image);thumbBound=false;remoteRow=r.takeIf { it.remote!=null }
             image.setImageDrawable(r.drawable())
             if(r.remote!=null) holder.group.post { updateRemote(holder) }
@@ -1443,10 +1666,10 @@ class MainActivity : ComponentActivity() {
                     pasteFrom(owner,clips,target)
                 }
             } }
-            if (!owner.searchAction.isVisible) items += Action(Icon.FormatListBulleted,"Search") { showSearch(true) }
-            if (device == null || browser.canCreate) items += Action(Icon.Add,"New") { create() }
+            if (owner.createTarget() != null) items += Action(Icon.Add,"New") { create(owner) }
             if (device == null) items += Action(Icon.GraphicEq,if (current.analysis) "File view" else "Scan sizes") { scan() }
         }
+        if (!browser.searchAction.isVisible) items += Action(Icon.FormatListBulleted,"Search") { showSearch(true) }
         if (clipboard != null) items += Action(Icon.Close,"Clear clipboard") { clipboard = null }
         if (current.trash && browser.selectionReady) items += Action(Icon.Delete,"Empty Trash",::requestEmptyTrash)
         if (!current.trash && !current.apps) {
@@ -1702,7 +1925,7 @@ class MainActivity : ComponentActivity() {
         sheet.show()
     }
 
-    private fun password(file: File) {
+    private fun password(file: File, admitted: () -> Boolean = { true }, displayed: LocalFileReceipt? = null) {
         dismissModal()
         val field = widgets.input().apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -1729,7 +1952,7 @@ class MainActivity : ComponentActivity() {
         fun extract() {
             val key = field.text.toString()
             dismissModal()
-            write { Archives.extract(file,key) }
+            if (admitted()) write { Archives.extract(file,key,displayed) } else toast("Selection changed")
         }
         editor.control(glyph(Icon.Close,muted),"Cancel",::dismissModal)
         editor.fill(field)
@@ -1738,15 +1961,37 @@ class MainActivity : ComponentActivity() {
         field.requestFocus()
         WindowInsetsControllerCompat(window,field).show(WindowInsetsCompat.Type.ime())
     }
-    private fun create() {
-        if (current.mode != Mode.Local || current.apps) return addPane(Pane(home))
-        val parent = current.dir
-        val target = current.device?.current?.uri
-        choose(listOf(
-            Action(Icon.Folder,"Folder") { ask("Folder") { write { if (target != null) remote.create(target,it,true) else FileOps.create(parent,it,true) } } },
-            Action(Icon.Edit,"File") { ask("File") { write { if (target != null) remote.create(target,it,false) else FileOps.create(parent,it,false) } } },
-            Action(Icon.Add,"Pane") { addPane(Pane(home)) }
-        ))
+    private fun create(owner: Browser = browser) {
+        val p = owner.boundPane ?: return
+        val target = owner.createTarget() ?: return
+        val token = owner.cancel
+        val receipt = owner.localCreateReceipt
+        fun currentTarget() = owner === browser && p === current && owner.cancel === token &&
+            owner.createTarget() == target && !deck.expanded
+        fun createObject(directory: Boolean) {
+            if (!currentTarget()) return toast("Destination changed")
+            ask(if (directory) "Folder" else "File") { name ->
+                if (!currentTarget()) toast("Destination changed") else write {
+                    when (target) {
+                        is File -> {
+                            val exact = requireNotNull(receipt)
+                            val observed = requireNotNull(LocalFileReceipt.read(target))
+                            check(exact.key == observed.key && observed.directory && target.canonicalFile == target.absoluteFile) { "Destination changed" }
+                            FileOps.create(target,name,directory)
+                        }
+                        is Uri -> {
+                            val doc = remote.stat(target)
+                            check(doc.directory && doc.flags and Doc.FLAG_DIR_SUPPORTS_CREATE != 0) { "Destination changed" }
+                            remote.create(target,name,directory)
+                        }
+                        else -> error("Destination unavailable")
+                    }
+                }
+            }
+        }
+        if (!currentTarget()) return
+        choose(listOf(Action(Icon.Folder,"Folder") { createObject(true) },Action(Icon.Edit,"File") { createObject(false) },
+            Action(Icon.Add,"Pane") { if (currentTarget()) addPane(Pane(home)) else toast("Destination changed") }))
     }
     private fun browse(device: DevicePath) {
         if (deck.expanded) {
@@ -1945,12 +2190,12 @@ class MainActivity : ComponentActivity() {
         sheet.show()
     }
 
-    private fun openTrash(item: TrashItem, external: Boolean = false) {
+    private fun openTrash(item: TrashItem, external: Boolean = false, admitted: () -> Boolean = { true }) {
         val pane = current
         lifecycleScope.launch {
             try {
                 val file = withContext(Dispatchers.IO) { SharedTrash.readable(item) }
-                if (current === pane && !deck.expanded && resumed) {
+                if (current === pane && !deck.expanded && resumed && admitted()) {
                     if (external) Preview.external(this@MainActivity,file) else Preview.open(this@MainActivity,file)
                 }
             } catch (e: Exception) { if (e !is CancellationException) toast(e.message ?: "Trash item changed") }

@@ -35,15 +35,27 @@ internal class ArchiveIndex {
 
     fun list(path: String): List<Entry> {
         require(path.isEmpty() || get(path).directory) { "Not an archive folder" }
-        return entries.values.filter { it.file.parent.orEmpty() == path }
+        val shown=entries.values.filter { it.file.parent.orEmpty() == path }
+        val direct=HashMap<String,Int>()
+        for(e in shown) if(e.directory)direct[e.file.path]=0
+        if(direct.isEmpty())return shown
+        // The archive index is already materialized. One pass for this shown parent, never one scan per row.
+        for(e in entries.values) {
+            val parent=e.file.parent.orEmpty()
+            direct[parent]?.let { direct[parent]=it+1 }
+        }
+        return shown.map { e -> if(e.directory) e.copy(directItems=direct[e.file.path]) else e }
     }
 }
 
 internal class ArchiveTree(val file: File) {
-    private val length = file.length()
-    private val modified = file.lastModified()
+    private val selectedReceipt = LocalFileReceipt.read(file)
+    private val length = selectedReceipt?.size ?: file.length()
+    private val modified = selectedReceipt?.modified?.toMillis() ?: file.lastModified()
     private fun unchanged() {
-        check(file.isFile && file.length() == length && file.lastModified() == modified) { "Archive changed" }
+        val receipt=selectedReceipt
+        check(if(receipt!=null) !receipt.directory && LocalFileReceipt.read(file)==receipt
+            else file.isFile && file.length()==length && file.lastModified()==modified) { "Archive changed" }
     }
 
     private val index by lazy {
@@ -65,6 +77,13 @@ internal class ArchiveTree(val file: File) {
     fun list(path: String): List<Entry> {
         unchanged()
         return index.list(path)
+    }
+
+    /** New selected-item read/open actions require the same captured archive and listed member. */
+    fun verifyDisplayedMember(folder: String, expected: Entry) {
+        val receipt = requireNotNull(selectedReceipt) { "Archive identity unavailable" }
+        check(LocalFileReceipt.read(file) == receipt && expected.file.parent.orEmpty()==folder &&
+            index[expected.file.path] == expected.copy(directItems=null)) { "Archive changed" }
     }
 
     // The caller owns the temporary parent until the reader or nested archive closes.

@@ -167,4 +167,28 @@ class SelectionModeActivityTest {
         assertNull(action("Paste"))
     }}
 
+    @Test @Config(qualifiers="w240dp-h800dp-mdpi") fun emptyNewAndRowMetadataNarrow()=emptyNewAndMetadata(240)
+    @Test @Config(qualifiers="w620dp-h800dp-mdpi") fun emptyNewAndRowMetadataWide()=emptyNewAndMetadata(620)
+    private fun emptyNewAndMetadata(w:Int){scenario{activity,deck,root->
+        fun action(label:String)=deck.page.descendants.firstOrNull{it.isShown&&it.contentDescription==label}
+        val file=row(deck,"alpha.txt")
+        val filename=file.descendants.filterIsInstance<TextView>().single{it.text.toString()=="alpha.txt"}
+        val expected=android.text.format.Formatter.formatShortFileSize(activity,5L)
+        val amount=file.descendants.filterIsInstance<TextView>().single{it.text.toString()==expected&&it.isShown}
+        val nameRect=android.graphics.Rect();val sizeRect=android.graphics.Rect();assertTrue(filename.getGlobalVisibleRect(nameRect));assertTrue(amount.getGlobalVisibleRect(sizeRect));assertTrue(sizeRect.top>=nameRect.bottom)
+        val date=java.text.DateFormat.getDateInstance(java.text.DateFormat.SHORT).format(java.util.Date(root.resolve("alpha.txt").lastModified()))
+        val dateView=file.descendants.filterIsInstance<TextView>().firstOrNull{it.isShown&&it.text.toString()==date}
+        if(w>=350) {val rect=android.graphics.Rect();assertNotNull(dateView);assertTrue(dateView!!.getGlobalVisibleRect(rect));assertTrue(rect.left>=nameRect.right)} else assertNull(dateView)
+        val folder=row(deck,"Folder")
+        await("direct item count below folder"){folder.descendants.filterIsInstance<TextView>().firstOrNull{it.isShown&&it.text.toString()=="1 item"}}
+        assertNull(action("New"));tap(file,25f);val copy=requireNotNull(action("Copy selected"));tap(copy,copy.width/2f)
+        val clear=requireNotNull(action("Clear selection"));tap(clear,clear.width/2f)
+        tap(row(deck,"Download"),140f)
+        val paste=await("empty destination Paste"){action("Paste")};val create=await("visible New in empty destination"){action("New")}
+        val decor=activity.window.decorView;decor.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(decor.height,View.MeasureSpec.EXACTLY));decor.layout(0,0,w,decor.height)
+        val a=android.graphics.Rect();val b=android.graphics.Rect();assertTrue(paste.getGlobalVisibleRect(a));assertTrue(create.getGlobalVisibleRect(b));assertFalse(android.graphics.Rect.intersects(a,b));assertTrue(a.width()>=48&&b.width()>=48)
+        if(w>=410) assertEquals(a.top,b.top) else assertTrue(b.top>a.bottom)
+        println("metadata and empty primary width=$w name=$nameRect size=$sizeRect paste=$a new=$b")
+    }}
+
 }

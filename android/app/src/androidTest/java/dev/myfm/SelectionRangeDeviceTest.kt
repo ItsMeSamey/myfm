@@ -139,8 +139,8 @@ class SelectionRangeDeviceTest {
             val end=SystemClock.elapsedRealtime()+8000;while((!folder.resolve("alpha.txt").exists()||!folder.resolve("beta.txt").exists())&&SystemClock.elapsedRealtime()<end)settle()
             assertEquals("alpha",folder.resolve("alpha.txt").readText());assertEquals("beta",folder.resolve("beta.txt").readText());assertEquals(2,SharedTrash.displayed(root).size)
             // Still inside Folder: whole-Trash Empty must be explicit and affect other records too.
-            row(activity,"Deep");val beforeCancel=SharedTrash.displayed(root).associate{it.id to it.receipt};hit(toolbar(activity,"More options"));menu("Empty Trash");menu("Cancel");assertEquals(beforeCancel,SharedTrash.displayed(root).associate{it.id to it.receipt});assertEquals(2,SharedTrash.displayed(root).size)
-            hit(toolbar(activity,"More options"));menu("Empty Trash");menu("Empty Trash")
+            row(activity,"Deep");val beforeCancel=SharedTrash.displayed(root).associate{it.id to it.receipt};hit(toolbar(activity,"Empty Trash"));menu("Cancel");assertEquals(beforeCancel,SharedTrash.displayed(root).associate{it.id to it.receipt});assertEquals(2,SharedTrash.displayed(root).size)
+            hit(toolbar(activity,"Empty Trash"));menu("Empty Trash")
             val done=SystemClock.elapsedRealtime()+8000;while(SharedTrash.displayed(root).isNotEmpty()&&SystemClock.elapsedRealtime()<done)settle()
             assertTrue(SharedTrash.displayed(root).isEmpty());assertEquals("retain",unknown.readText());assertEquals("alpha",folder.resolve("alpha.txt").readText())
         }finally{runner.runOnMainSync{activity.finish()};settle();app.getSharedPreferences("owned-fixture",0).edit().clear().commit();root.deleteRecursively()}
@@ -212,6 +212,124 @@ class SelectionRangeDeviceTest {
             hit(toolbar(activity,"Paste"));settle();assertEquals(setOf("alpha.txt"),dest.list()!!.toSet())
             assertTrue(toolbar(activity,"Paste").isShown);hit(toolbar(activity,"More options"));menu("Clear clipboard")
             runner.runOnMainSync{assertFalse(deck(activity).page.descendants.any{it.isShown&&it.contentDescription=="Paste"})}
+        }finally{runner.runOnMainSync{activity.finish()};settle();root.deleteRecursively()}
+    }
+
+    private fun editActualSheet(value:String) {
+        fun field(node:android.view.accessibility.AccessibilityNodeInfo?):android.view.accessibility.AccessibilityNodeInfo? {
+            if(node==null)return null
+            if(node.isVisibleToUser && node.isEditable)return node
+            for(i in 0 until node.childCount) {val result=field(node.getChild(i));if(result!=null)return result}
+            return null
+        }
+        val end=SystemClock.elapsedRealtime()+5000
+        while(SystemClock.elapsedRealtime()<end) {
+            val node=field(runner.uiAutomation.rootInActiveWindow)
+            if(node!=null) {
+                val bounds=Rect();node.getBoundsInScreen(bounds);assertFalse(bounds.isEmpty)
+                touch(bounds.exactCenterX(),bounds.exactCenterY())
+                // The actual merged editable sheet owns standard platform accessibility input.
+                val active=field(runner.uiAutomation.rootInActiveWindow) ?: node
+                assertTrue(active.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT,android.os.Bundle().apply {
+                    putCharSequence(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,value)
+                }));settle();return
+            }
+            settle()
+        }
+        error("Missing actual owned rename/create editable sheet")
+    }
+
+    /** Locate the real separately owned rename Dialog button; never call its action or callback. */
+    private fun sheetButton(label:String) {
+        fun modal():Any?=MainActivity::class.java.getDeclaredField("modal").apply{isAccessible=true}.get(activeActivity)
+        val button=await("actual sheet $label button") {
+            val sheet=modal() as? smallthingz.ui.reverb.ReverbRecordingRenameSheet ?: return@await null
+            fun get(name:String)=sheet.javaClass.getDeclaredField(name).apply{isAccessible=true}.get(sheet)
+            val title=get("title") as String;val cancel=get("cancelLabel") as String
+            assertTrue("Actual sheet label $title / $cancel",label==title||label==cancel)
+            val dialog=get("dialog") as android.app.Dialog
+            val view=get(if(label==cancel)"cancel" else "confirm") as View
+            val bounds=Rect()
+            if(!dialog.isShowing || view.rootView!==dialog.window?.decorView?.rootView || !view.isShown || !view.getGlobalVisibleRect(bounds) || bounds.isEmpty)null
+            else view
+        }
+        android.util.Log.i("MyFMOwnedSelection","Physical rename/create sheet button $label ${button.width}x${button.height}")
+        hit(button)
+        await("actual sheet dismissed") { if(modal() !is smallthingz.ui.reverb.ReverbRecordingRenameSheet) true else null }
+    }
+
+    private fun assertPopupActions(present:Set<String>,absent:Set<String>) {
+        val end=SystemClock.elapsedRealtime()+5000
+        while(SystemClock.elapsedRealtime()<end) {
+            val labels=linkedSetOf<String>()
+            runner.runOnMainSync {
+                val modal=MainActivity::class.java.getDeclaredField("modal").apply{isAccessible=true}.get(activeActivity)
+                if(modal is ViewGroup) for(v in sequenceOf(modal)+modal.descendants) {
+                    val info=v.createAccessibilityNodeInfo();labels.addAll(listOfNotNull(v.contentDescription?.toString(),info?.text?.toString(),info?.contentDescription?.toString()))
+                }
+            }
+            if(labels.containsAll(present)) {assertTrue("Unexpected singleton menu $labels",labels.intersect(absent).isEmpty());return}
+            settle()
+        }
+        error("Expected actual menu labels $present")
+    }
+
+    @Test fun physicalSingleSelectedRenameExtractAndDirectNew() {
+        val root=ownedUiRoot();files(root);val dest=root.resolve("Other").apply{check(mkdir())};root.resolve("owned-test.apk").writeText("not an installable package")
+        val activity=launch(root,dest)
+        fun settledWrite() {await("owned worker settled") {val writing=MainActivity::class.java.getDeclaredField("writing").apply{isAccessible=true}.getBoolean(activity);if(!writing && deck(activity).page.descendants.filterIsInstance<RecyclerView>().any{it.isEnabled}) true else null}}
+        try {
+            val alpha=row(activity,"alpha.txt");val amount=android.text.format.Formatter.formatShortFileSize(activity,5L)
+            await("file size below name"){alpha.descendants.filterIsInstance<TextView>().firstOrNull{it.isShown&&it.text.toString()==amount}}
+            val folder=row(activity,"Folder");await("direct count"){folder.descendants.filterIsInstance<TextView>().firstOrNull{it.isShown&&it.text.toString()=="1 item"}}
+            hit(alpha,true);hit(toolbar(activity,"Selected actions"));assertPopupActions(setOf("Rename","Open with","Copy","Compress"),setOf("Install","Extract"))
+            menu("Rename");editActualSheet("renamed.txt");sheetButton("Rename");row(activity,"renamed.txt");assertEquals("alpha",root.resolve("renamed.txt").readText());assertFalse(root.resolve("alpha.txt").exists())
+            hit(row(activity,"renamed.txt"),true);hit(toolbar(activity,"Selected actions"));menu("Rename");editActualSheet("wrong.txt")
+            root.resolve("renamed.txt").writeText("changed after prompt")
+            sheetButton("Rename");settledWrite();row(activity,"renamed.txt");assertFalse(root.resolve("wrong.txt").exists());assertEquals("changed after prompt",root.resolve("renamed.txt").readText())
+            // Return to a clean selection without forcing a popup action on additional rows.
+            var clear:View?=null;runner.runOnMainSync{clear=deck(activity).page.descendants.firstOrNull{it.isShown&&it.contentDescription=="Clear selection"}};clear?.let{hit(it)}
+            hit(row(activity,"bundle.zip"),true);hit(toolbar(activity,"Selected actions"));assertPopupActions(setOf("Rename","Extract","Extract with password","Open in new pane","Open with"),setOf("Install"));menu("Extract")
+            val limit=SystemClock.elapsedRealtime()+8000;while(!root.resolve("bundle/inside.txt").exists()&&SystemClock.elapsedRealtime()<limit)settle()
+            assertEquals("archive",root.resolve("bundle/inside.txt").readText())
+            row(activity,"bundle"); var selectedClear:View?=null;runner.runOnMainSync{selectedClear=deck(activity).page.descendants.firstOrNull{it.isShown&&it.contentDescription=="Clear selection"}};selectedClear?.let{hit(it)}
+            hit(row(activity,"owned-test.apk"),true);hit(toolbar(activity,"Selected actions"));assertPopupActions(setOf("Install","Rename","Open with"),emptySet());runner.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);settle();hit(toolbar(activity,"Clear selection"))
+            hit(row(activity,"Folder"),true);hit(row(activity,"bundle.zip"));hit(toolbar(activity,"Selected actions"));assertPopupActions(setOf("Copy","Compress"),setOf("Rename","Open with","Extract","Open in new pane"));runner.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);settle();hit(toolbar(activity,"Clear selection"))
+            swipe(activity,1);hit(toolbar(activity,"New"));menu("Folder");editActualSheet("cancelled");sheetButton("Cancel");assertFalse(dest.resolve("cancelled").exists())
+            hit(toolbar(activity,"New"));menu("Folder");editActualSheet("created");sheetButton("Folder");row(activity,"created");assertTrue(dest.resolve("created").isDirectory)
+            hit(row(activity,"created"));hit(toolbar(activity,"New"));menu("File");editActualSheet("new.txt");sheetButton("File");row(activity,"new.txt");assertTrue(dest.resolve("created/new.txt").isFile)
+            dest.resolve("created/new.txt").writeText("keep existing")
+            hit(toolbar(activity,"More options"));menu("New");menu("File");editActualSheet("new.txt");sheetButton("File");settledWrite();assertEquals("keep existing",dest.resolve("created/new.txt").readText())
+        }finally{runner.runOnMainSync{activity.finish()};settle();root.deleteRecursively()}
+    }
+
+    @Test fun physicalOrdinaryRowsNeverRestartExplicitRecursiveScan() {
+        val root=ownedUiRoot();files(root);val other=root.resolve("Other").apply{check(mkdir())}
+        val wide=root.resolve("Wide").apply{check(mkdir())};repeat(128){check(wide.resolve("owned-$it").createNewFile())}
+        val launched=SystemClock.elapsedRealtime();val activity=launch(root,other)
+        // Observe the actual existing scanner-entry flag in the isolated app, not a fake implementation.
+        val observed=Class.forName("dev.myfm.MainActivityKt").getDeclaredField("scannerUsed").apply{isAccessible=true}.get(null) as java.util.concurrent.atomic.AtomicBoolean
+        try {
+            observed.set(false)
+            val folder=row(activity,"Folder");await("initial direct metadata"){folder.descendants.filterIsInstance<TextView>().firstOrNull{it.isShown&&it.text.toString()=="1 item"}}
+            assertFalse(observed.get())
+            val wideRow=row(activity,"Wide");await("wide direct count"){wideRow.descendants.filterIsInstance<TextView>().firstOrNull{it.isShown&&it.text.toString()=="128 items"}}
+            android.util.Log.i("MyFMOwnedSelection","Direct counts available on first mounted page at ${SystemClock.elapsedRealtime()-launched}ms (128 children, no recursion)")
+            val analysisStart=SystemClock.elapsedRealtime();hit(toolbar(activity,"More options"));menu("Scan sizes")
+            val amount=android.text.format.Formatter.formatShortFileSize(activity,6L+root.resolve("Folder").length())
+            await("explicit analysis entered"){if(observed.get()) true else null}
+            val scanned=row(activity,"Folder");await("explicit scanned folder size"){scanned.descendants.filterIsInstance<TextView>().firstOrNull{it.isShown&&it.text.toString()==amount}}
+            android.util.Log.i("MyFMOwnedSelection","Explicit analysis folder size available at ${SystemClock.elapsedRealtime()-analysisStart}ms")
+            observed.set(false)
+            val normalStart=SystemClock.elapsedRealtime();hit(toolbar(activity,"More options"));menu("File view")
+            val normal=row(activity,"Folder");await("normal count after prior analysis"){normal.descendants.filterIsInstance<TextView>().firstOrNull{it.isShown&&it.text.toString()=="1 item"}}
+            assertFalse("Ordinary view must not restart Scanner with history",observed.get())
+            android.util.Log.i("MyFMOwnedSelection","Normal direct count after analysis history at ${SystemClock.elapsedRealtime()-normalStart}ms")
+            val switchStart=SystemClock.elapsedRealtime();swipe(activity,1);swipe(activity,-1);row(activity,"Folder");assertFalse(observed.get())
+            android.util.Log.i("MyFMOwnedSelection","Two physical pane switches and current folder at ${SystemClock.elapsedRealtime()-switchStart}ms")
+            hit(toolbar(activity,"Pane 1 of 2"));SystemClock.sleep(350);settle();runner.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);SystemClock.sleep(350);settle()
+            val returned=row(activity,"Folder");await("count after overview return"){returned.descendants.filterIsInstance<TextView>().firstOrNull{it.isShown&&it.text.toString()=="1 item"}}
+            assertFalse(observed.get())
         }finally{runner.runOnMainSync{activity.finish()};settle();root.deleteRecursively()}
     }
 

@@ -18,6 +18,9 @@ class ArchivesTest {
         assertEquals("a", index.list("").single().file.path)
         assertTrue(index.list("a").single().directory)
         assertEquals(42L, index.list("a/b").single().size)
+        assertEquals(1,index.list("").single().directItems)
+        assertEquals(1,index.list("a").single().directItems)
+        assertNull(index.list("a/b").single().directItems)
         assertThrows(IllegalArgumentException::class.java) { index.add("a/b",false,0,0) }
         assertThrows(IllegalArgumentException::class.java) { index.add("a/b/c/d",false,0,0) }
         assertThrows(IllegalArgumentException::class.java) { index.add("a/b/c",false,0,0) }
@@ -64,4 +67,42 @@ class ArchivesTest {
         val universal = ZipEntry("universal.apk")
         assertEquals(listOf(universal), selectApks(entries + universal, emptyList()))
     }
+    @Test fun checkedExtractionFailureRetainsOwnedAndForeignDirectories() {
+        val parent=tmp.newFolder("owned-extract").canonicalFile
+        val source=parent.resolve("item.zip").apply{writeText("owned")}
+        val existing=parent.resolve("item").apply{check(mkdir());resolve("foreign").writeText("existing")}
+        val held=parent.resolve("held-original")
+        val error=assertThrows(java.io.IOException::class.java) {
+            Archives.extractionFolder(source,{assertEquals("owned",source.readText())}) { destination ->
+                assertEquals("item (1)",destination.root.name)
+                destination.directory(destination.root.resolve("nested"))
+                destination.root.resolve("nested/partial").writeText("preserve")
+                Files.move(destination.root.toPath(),held.toPath())
+                check(destination.root.mkdir());destination.root.resolve("foreign").writeText("replacement")
+                destination.directory(destination.root.resolve("new"))
+            }
+        }
+        assertTrue(error.message!!.contains("Extraction incomplete"))
+        assertEquals("existing",existing.resolve("foreign").readText())
+        assertEquals("preserve",held.resolve("nested/partial").readText())
+        assertEquals("replacement",parent.resolve("item (1)/foreign").readText())
+        assertFalse(parent.resolve("item (1)/new").exists())
+        assertEquals("owned",source.readText())
+    }
+
+    @Test fun checkedExtractionDoesNotAdoptUnknownChildOrDeletePartial() {
+        val parent=tmp.newFolder("owned-child").canonicalFile
+        val source=parent.resolve("test.zip").apply{writeText("input")}
+        assertThrows(java.io.IOException::class.java) {
+            Archives.extractionFolder(source,{}) { destination ->
+                destination.directory(destination.root.resolve("known"))
+                destination.root.resolve("known/partial").writeText("partial")
+                val unknown=destination.root.resolve("unknown").apply{check(mkdir());resolve("keep").writeText("foreign")}
+                destination.directory(unknown)
+            }
+        }
+        assertEquals("partial",parent.resolve("test/known/partial").readText())
+        assertEquals("foreign",parent.resolve("test/unknown/keep").readText())
+    }
+
 }

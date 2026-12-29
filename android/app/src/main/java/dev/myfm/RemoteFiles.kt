@@ -141,11 +141,12 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
         return make(parent, name, if (directory) Doc.MIME_TYPE_DIR else "application/octet-stream").uri
     }
 
-    fun rename(parent: Uri, uri: Uri, name: String): Uri {
+    fun rename(parent: Uri, uri: Uri, name: String, displayed: RemoteEntry? = null): Uri {
         validName(name)
         require(!isRoot(uri)) { "Cannot rename a shared root" }
         val entries = list(parent)
         val old = entries.single { it.uri == uri }
+        if (displayed != null) check(old == displayed && old.flags and Doc.FLAG_SUPPORTS_RENAME != 0) { "Document changed" }
         if (old.name == name) return uri
         require(entries.none { it.name == name }) { "Name already exists" }
         checkAccess()

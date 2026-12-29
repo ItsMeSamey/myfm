@@ -16,7 +16,8 @@ import kotlin.system.exitProcess
 
 enum class Mode { Local, Shizuku, Root }
 data class Entry(val file: File, val directory: Boolean, val size: Long, val modified: Long,
-                 val reader: Mode = Mode.Local, val document: android.net.Uri? = null, val localReceipt: LocalFileReceipt? = null)
+                 val reader: Mode = Mode.Local, val document: android.net.Uri? = null, val localReceipt: LocalFileReceipt? = null,
+                 val directItems: Int? = null)
 
 private const val LIST = 1
 private const val READ = 2

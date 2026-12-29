@@ -215,6 +215,7 @@ class Panes(context: Context) : FrameLayout(context) {
         private set
     var onOverview: () -> Unit = {}
     var onOpened: () -> Unit = {}
+    var onBrowserSettled: () -> Unit = {}
     var onSwitch: (Int) -> Unit = {}
     var onFocus: (Int) -> Unit = {}
     private val ease = PathInterpolator(.2f,.82f,.14f,1f)
@@ -384,6 +385,9 @@ class Panes(context: Context) : FrameLayout(context) {
                         overview.visibility = INVISIBLE
                         pages.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_AUTO
                         recents.center(active)
+                        // Transform-only overview dismissal may not trigger a RecyclerView layout.
+                        // Notify the stable browser surface exactly once, including a canceled predictive return.
+                        onBrowserSettled()
                     }
                 }
             })
