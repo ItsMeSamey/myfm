@@ -124,6 +124,86 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
  def repeat_blank(tag,point):
   for n in range(3):escape(tag,open_at(tag,point,'blank-'+str(n),stationary=n>0))
  try:
+  if 'jitter' in a.cases:
+   # Actual native popup chrome overlaps the original source by a few
+   # logical pixels. A repeat must either re-enter on the same original
+   # target with the new real serial or leave the actual action popup
+   # intact; never destroy without replacement on the same owner.
+   for target_kind in ('folder','blank'):
+    tag='jitter-'+target_kind;route=root/(tag+'-route');route.mkdir()
+    if target_kind=='folder':(route/'folder').mkdir();(route/'other').mkdir()
+    c=client(tag,route,['folder'] if target_kind=='folder' else [])
+    d.ipc('focus',id=c[1]);point=geometry(c,'source' if target_kind=='folder' else 'target')
+    if target_kind=='folder':
+     move(geometry(c,'target'));click(272) # physical clear of initial geometry setup selection
+    # Move away from the constrained bottom-right edge for a real blank.
+    if target_kind=='blank':point=(point[0]-200*a.client_scale,point[1]-200*a.client_scale)
+    def close_chain(role):
+     start=len(log(tag))
+     for _ in range(3):
+      key(1);time.sleep(.12)
+      if destroyed(tag,start,role):return
+     raise AssertionError(('Escape could not remove actual popup chain',role,log(tag)[start:]))
+    for dx,dy in ((1,0),(-1,0),(0,1),(0,-1),(3,0),(0,3),(-3,0),(0,-3),(2,2),(-2,-2),(5,5),(10,10)):
+     role=open_at(tag,point,'original jitter '+str((dx,dy)));start=len(log(tag));move((point[0]+dx*a.client_scale,point[1]+dy*a.client_scale));click();time.sleep(.15)
+     old=bool(destroyed(tag,start,role));wire=log(tag)[start:]
+     new=re.search(r'get_popup\(new id xdg_popup[#@](\d+)',wire)
+     print('JITTER_RESULT',target_kind,dx,dy,'old_destroyed',old,'new_popup',bool(new),flush=True)
+     assert not old or new,('same-target secondary destroyed context without replacement',target_kind,dx,dy,wire)
+     if old:
+      fresh=popup(tag,start,'same-target jitter replacement')
+      press=re.search(r'wl_pointer[#@]\d+\.button\((\d+), [^,]+, 273, 1\)',wire)
+      assert press and re.search(r'xdg_popup[#@]'+fresh+r'\.grab\([^,]+, '+press.group(1)+r'\)',wire),wire
+      role=fresh
+     close_chain(role)
+    # Leave one popup chain active across twelve successive physical
+    # presses instead of resetting Qt state with Escape each time.
+    role=open_at(tag,point,'continuous chain start')
+    for n in range(12):
+     start=len(log(tag));move((point[0]+(n%2)*a.client_scale,point[1]));click();time.sleep(.12)
+     wire=log(tag)[start:];old=bool(destroyed(tag,start,role));new=re.search(r'get_popup\(new id xdg_popup[#@](\d+)',wire)
+     assert not old or new,('same-target chain lost context',n,wire)
+     if old:
+      role=popup(tag,start,'continuous chain '+str(n));wire=log(tag)[start:]
+      press=re.search(r'wl_pointer[#@]\d+\.button\((\d+), [^,]+, 273, 1\)',wire)
+      assert press and re.search(r'xdg_popup[#@]'+role+r'\.grab\([^,]+, '+press.group(1)+r'\)',wire),wire
+     else:print('CONTEXT_NATIVE_RETAINED',tag,'continuous chain',n,role,flush=True)
+    close_chain(role)
+    audit=root/tag/'local-audit.jsonl';events=[json.loads(line) for line in audit.read_text().splitlines()]
+    assert not any(e[0]=='folder-color' or (e[0]=='scan' and e[1]!=str(route)) for e in events),events
+    d.stop(c)
+  if 'outside-stalled-client' in a.cases:
+   import signal
+   tag='outside-stalled-client';route=root/(tag+'-route');route.mkdir();(route/'folder').mkdir();(route/'other').mkdir()
+   c=client(tag,route,['folder']);d.ipc('focus',id=c[1]);point=geometry(c,'source');blank=geometry(c,'target')
+   role=open_at(tag,point,'initial genuine folder');move(blank)
+   # Only this disposable, namespace-isolated fixture process is held.
+   # The compositor still receives genuine second physical press and
+   # release. Simulate delayed Qt event processing without touching host.
+   start=len(log(tag));os.kill(c[0].pid,signal.SIGSTOP)
+   try:
+    click();time.sleep(.15)
+   finally:os.kill(c[0].pid,signal.SIGCONT)
+   wait(lambda:destroyed(tag,start,role),'old popup retired after held fixture client resumes',3)
+   second=popup(tag,start,'same-client real outside while prior Qt popup close pending');escape(tag,second)
+   escape(tag,open_at(tag,point,'third ordinary folder'));d.stop(c)
+  if 'prolonged' in a.cases:
+   tag='prolonged';route=root/(tag+'-route');route.mkdir();(route/'folder').mkdir();(route/'file.txt').write_text('owned')
+   c=client(tag,route,['folder','file.txt']);d.ipc('focus',id=c[1]);point=geometry(c,'source');blank=geometry(c,'target')
+   # Open, dismiss via genuinely different routes, then repeat at the
+   # unmodified original point. All close evidence is from the wire.
+   for i in range(12):
+    hit=point if i%2==0 else blank;outside=blank if i%2==0 else point
+    start=len(log(tag));role=open_at(tag,hit,'long sequence '+str(i))
+    if i%3==0:escape(tag,role)
+    elif i%3==1:
+     start=len(log(tag));move(outside);click(272);wait(lambda:destroyed(tag,start,role),'outside primary closes actual popup',3)
+    else:
+     start=len(log(tag));move(outside);click();wait(lambda:destroyed(tag,start,role),'outside secondary retires actual popup',3)
+     replacement=popup(tag,start,'fresh outside secondary');escape(tag,replacement)
+   audit=root/tag/'local-audit.jsonl';events=[json.loads(line) for line in audit.read_text().splitlines()]
+   assert not any(e[0]=='folder-color' or (e[0]=='scan' and e[1]!=str(route)) for e in events),events
+   d.stop(c)
   if 'right-action' in a.cases:
    tag='right-action';route=root/(tag+'-route');route.mkdir();(route/'folder').mkdir();(route/'other').mkdir()
    c=client(tag,route,['folder']);d.ipc('focus',id=c[1]);point=geometry(c,'source');start=len(log(tag));role=open_at(tag,point,'original folder')
@@ -212,13 +292,15 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
     if second!=point:move(second)
     click();time.sleep(.15)
     wire=log(tag)[start:]
-    assert destroyed(tag,start,original),('old popup not retired',tag,wire)
     if where=='inside-menu':
-     # This second point is on the old popup's actual top edge, NOT the
-     # underlying other folder. Do not manufacture a context under it.
+     # This second point is on the old popup's actual top edge, over a
+     # different underlying folder. Do not manufacture context beneath it
+     # or close the existing real popup in response to its inert chrome.
      assert re.search(r'wl_pointer[#@]\d+\.enter\([^,]+, wl_surface[#@]\d+,',wire),wire
-     assert not re.search(r'get_popup\(new id xdg_popup[#@]\d+',wire),wire
+     assert not destroyed(tag,start,original) and not re.search(r'get_popup\(new id xdg_popup[#@]\d+',wire),wire
+     escape(tag,original)
     else:
+     assert destroyed(tag,start,original),('old popup not retired',tag,wire)
      def fresh(start,label):
       role=popup(tag,start,label);segment=log(tag)[start:]
       press=re.search(r'wl_pointer[#@]\d+\.button\((\d+), [^,]+, 273, 1\)',segment)
@@ -524,4 +606,4 @@ if __name__=='__main__':
  p=argparse.ArgumentParser()
  for name in ('root','gui','core','wm','weston'):p.add_argument('--'+name,type=pathlib.Path,required=True)
  for name in ('pid','mnt','net'):p.add_argument('--parent-'+name,required=True)
- p.add_argument('--client-scale',type=int,choices=(1,2),default=1);p.add_argument('--cases',nargs='+',choices=('after-band','mixed-left-release','keyboard-action','fast-right','held-right-release','right-submenu','right-edge-repeat','right-action','local','empty','trash','mtp','usage','usage-refresh','usage-refresh-scroll','usage-selection','usage-hardlinks','cross','reentry'),default=['local','empty','trash','mtp','usage','cross','reentry','right-action','right-submenu','held-right-release','fast-right','right-edge-repeat','keyboard-action','mixed-left-release','after-band']);run(p.parse_args())
+ p.add_argument('--client-scale',type=int,choices=(1,2),default=1);p.add_argument('--cases',nargs='+',choices=('jitter','outside-stalled-client','prolonged','after-band','mixed-left-release','keyboard-action','fast-right','held-right-release','right-submenu','right-edge-repeat','right-action','local','empty','trash','mtp','usage','usage-refresh','usage-refresh-scroll','usage-selection','usage-hardlinks','cross','reentry'),default=['jitter','prolonged','outside-stalled-client','local','empty','trash','mtp','usage','cross','reentry','right-action','right-submenu','held-right-release','fast-right','right-edge-repeat','keyboard-action','mixed-left-release','after-band']);run(p.parse_args())
