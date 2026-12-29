@@ -1,10 +1,13 @@
 package dev.myfm
 
 import android.os.SystemClock
+import android.os.Looper
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -14,8 +17,12 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Robolectric
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import smallthingz.ui.components.NativePullRefreshArrowView
+import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[35],qualifiers="w360dp-h800dp-mdpi")
@@ -78,6 +85,38 @@ class FilePullRefreshTest {
         assertEquals(listOf(0,1,2),guideLessons(2))
         assertEquals(listOf(0,1,2,3),guideLessons(3))
         assertEquals(listOf(0,1,2,3),guideLessons(25))
+    }
+
+    @Test fun attachedPullCrossesThresholdAndAnimatesWithOrdinaryAndroidLifecycleScope() {
+        val controller=Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val main=shadowOf(Looper.getMainLooper())
+        val activity=controller.get()
+        val owner=Any()
+        var refreshed=0
+        val view=FilePullRefresh(activity,activity.palette(),activity.lifecycleScope,{owner},{true}) { refreshed++;null }
+        val child=View(activity).apply { isClickable=true }
+        view.addView(child,FrameLayout.LayoutParams(-1,-1));view.attachIndicator()
+        try {
+            activity.setContentView(view)
+            val decor=activity.window.decorView
+            decor.measure(View.MeasureSpec.makeMeasureSpec(360,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(800,View.MeasureSpec.EXACTLY));decor.layout(0,0,360,800)
+            main.idleFor(Duration.ofMillis(50))
+            val surface=view.getChildAt(1) as android.view.ViewGroup
+            val arrow=surface.getChildAt(0) as NativePullRefreshArrowView
+            assertTrue("Actual View-attached arrow, unlike detached state tests",arrow.isAttachedToWindow)
+            val ink=arrow.javaClass.getDeclaredField("ink").apply{isAccessible=true}.get(arrow)
+            fun opacity()=ink.javaClass.getMethod("getValue").invoke(ink) as Float
+            val initial=opacity()
+            val down=SystemClock.uptimeMillis()
+            fun send(action:Int,y:Float){val e=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,150f,y,0);e.source=InputDevice.SOURCE_TOUCHSCREEN;try{view.dispatchTouchEvent(e)}finally{e.recycle()}}
+            send(MotionEvent.ACTION_DOWN,80f);send(MotionEvent.ACTION_MOVE,140f);send(MotionEvent.ACTION_MOVE,230f)
+            // The real View host supplies no MonotonicFrameClock. Progress crossing 1 used
+            // to launch the shared opacity animation and crash the physical Android app.
+            repeat(120){if(opacity()==initial)main.runOneTask()}
+            assertTrue("Actual mid-fade opacity, not a snapped/no-op animation",opacity()>initial&&opacity()<1f)
+            send(MotionEvent.ACTION_UP,230f);main.idleFor(Duration.ofMillis(250))
+            assertEquals(1,refreshed)
+        }finally{controller.pause().stop().destroy()}
     }
 
     @Test fun accessibilityRefreshIsAnActionOnExistingContentNotAVisibleButton() {
