@@ -1,6 +1,8 @@
-<vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp" android:height="108dp"
-    android:viewportWidth="108" android:viewportHeight="108">
-    <path android:fillColor="@color/reverb_brand_accent" android:pathData="M26,38Q26,33 31,33H48L55,40H77Q82,40 82,45V68H26Z"/>
-    <path android:fillColor="@color/reverb_brand_main" android:pathData="M26,46H82V70Q82,75 77,75H31Q26,75 26,70Z"/>
+<?xml version="1.0" encoding="utf-8"?>
+<!-- User artwork SHA-256: 5f4399aa40bf76452075c89d40e1f8a200f41ec2166225c795ba3b06084b60a2; 108-unit adaptive foreground. Shared brand plate supplies the exact grain and #0E0E0E base; Android supplies the final mask. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <group android:scaleX="1.035714286" android:scaleY="1.035714286" android:translateX="-1.928571444" android:translateY="-1.928571444">
+        <path android:pathData="M26,38Q26,33 31,33H48L55,40H77Q82,40 82,45V68H26Z" android:fillColor="#FFFFFFFF" />
+        <path android:pathData="M26,46H82V70Q82,75 77,75H31Q26,75 26,70Z" android:fillColor="#FFFFFFFF" />
+    </group>
 </vector>
