@@ -29,7 +29,8 @@ class RemoteDocumentsTest {
     private val peer = account + "_" + "b".repeat(64)
     private val share = "$peer.share"
     private val note = "$peer.note"
-    private val tree = Docs.buildTreeDocumentUri(authority, "devices_$account")
+    private val identity = com.smallthingz.mysync.client.Identity(account,"c".repeat(64),"d".repeat(64))
+    private val tree = Docs.buildTreeDocumentUri(authority, linkedTreeId(identity))
     private val files = RemoteFiles(app.contentResolver,centeralAuthority=authority)
     private val root = files.root(tree)
     private val noteUri = Docs.buildDocumentUriUsingTree(tree, note)
@@ -38,11 +39,16 @@ class RemoteDocumentsTest {
     private var returned = volume
     private var current = account
     private var listed = peer
+    private var deviceLabel="Directory"
     private var name: String? = null
     private var thumbVersion:String?=null
     private var bytes = "old".toByteArray()
     private val backend = object : Folders {
         override fun account() = current
+        override fun bind(uri: android.net.Uri): Folders { exactLinkedIdentity(identity,linkedTreeIdentity(uri));return this }
+        override fun write(id:String,offset:Long,bytes:ByteArray):Int {
+            val pos=offset.toInt();this@RemoteDocumentsTest.bytes=this@RemoteDocumentsTest.bytes.copyOf(maxOf(this@RemoteDocumentsTest.bytes.size,pos+bytes.size));bytes.copyInto(this@RemoteDocumentsTest.bytes,pos);return bytes.size
+        }
         override fun list(id: String?) = when (id) {
             null -> JSONArray().put(stat(listed))
             peer -> JSONArray().put(stat(if (disk?.optBoolean("mounted") == true) volume else share))
@@ -51,7 +57,7 @@ class RemoteDocumentsTest {
         }
         override fun stat(id: String, signal: CancellationSignal?) = JSONObject().apply {
             put("id",id)
-            put("name", if (id == note) requireNotNull(name) else "Directory")
+            put("name", if (id == note) requireNotNull(name) else if(id==listed)deviceLabel else "Directory")
             put("mime", if (id == note) "text/plain" else Doc.MIME_TYPE_DIR)
             put("writable", id == note || id == share)
             put("size",bytes.size)
@@ -98,6 +104,18 @@ class RemoteDocumentsTest {
 
     private fun partition() = JSONObject().put("device","nvme0n1p6").put("filesystem","xfs")
         .put("bytes",123456789012L).put("mounted",false).put("canUnmount",false)
+
+    @Test fun deviceSelectorDisplayNameIsNotAFilePath(){
+        deviceLabel="Phone/Tablet"
+        assertEquals(deviceLabel,DeviceCatalog(app).all(tree).single().current.name)
+    }
+
+    @Test fun successorEpochNeverRetargetsExistingTree() {
+        val stale=Docs.buildTreeDocumentUri(authority,linkedTreeId(identity.copy(epoch="e".repeat(64))))
+        assertThrows(IllegalStateException::class.java) {
+            files.list(files.root(stale))
+        }
+    }
 
     @Test fun thumbnailCapabilityMustBeExplicitAndVersioned() {
         name="sample.png"
@@ -176,6 +194,28 @@ class RemoteDocumentsTest {
                 assertEquals(0,it.getInt(0))
             }
         } finally { ShadowBinder.reset() }
+    }
+
+    @Test fun unknownProxyWriteRetiresExactHandleWithoutReplay(){
+        var writes=0;var changes=0
+        val uncertain=object:Folders by backend {
+            override fun write(id:String,offset:Long,bytes:ByteArray):Int {
+                writes++
+                backend.write(id,offset,bytes) // fixture effect really occurred
+                throw java.io.IOException("Original write outcome unknown")
+            }
+        }
+        val handle=RemoteHandle(uncertain,note,bytes.size.toLong(),"rw",true){changes++}
+        handle.prepare()
+        assertThrows(ErrnoException::class.java){handle.onWrite(0,1,byteArrayOf(9))}
+        assertEquals(9,bytes[0].toInt());assertEquals(1,writes)
+        assertThrows(ErrnoException::class.java){handle.onWrite(0,1,byteArrayOf(8))}
+        assertThrows(ErrnoException::class.java){handle.onFsync()}
+        assertThrows(ErrnoException::class.java){handle.onGetSize()}
+        assertThrows(ErrnoException::class.java){handle.onRead(0,1,ByteArray(1))}
+        assertEquals(1,writes);assertEquals(9,bytes[0].toInt())
+        handle.onRelease()
+        assertEquals(1,changes)
     }
 
     @Test fun proxyTruncatesAppendsAndReadsWithOffsets() {

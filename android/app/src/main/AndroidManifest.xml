@@ -9,6 +9,9 @@
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <uses-permission android:name="com.smallthingz.centeral.permission.OWN_DATA" />
+    <uses-permission android:name="com.smallthingz.centeral.permission.SYNC" />
+
     <queries><package android:name="com.smallthingz.centeral" /></queries>
 
     <application
@@ -18,9 +21,10 @@
         android:icon="@mipmap/launcher"
         android:theme="@style/MyFm"
         android:requestLegacyExternalStorage="true">
+        <service android:name=".centeral.LinkedFolderHostService"
+            android:exported="true"
+            android:permission="com.smallthingz.centeral.permission.SYNC" />
         <service android:name="app.smallthingz.trash.TrashExpiry" android:exported="true" android:permission="android.permission.BIND_JOB_SERVICE" />
-        <provider android:name=".centeral.RootVolume" android:authorities="${applicationId}.rootvolume"
-            android:permission="com.smallthingz.centeral.permission.SYNC" android:exported="true" />
         <provider android:name=".centeral.RemoteDocuments"
             android:authorities="${applicationId}.centeral" android:exported="false"
             android:grantUriPermissions="true" />

@@ -30,15 +30,17 @@ class IntegrationTest {
     }
 
     @Test fun deviceBreadcrumbsAreOpaque() {
-        val tree = Docs.buildTreeDocumentUri("dev.myfm.centeral","peer")
+        val owner = com.smallthingz.mysync.client.Identity("a".repeat(64),"b".repeat(64),"c".repeat(64))
+        val tree = Docs.buildTreeDocumentUri("dev.myfm.centeral",dev.myfm.centeral.linkedTreeId(owner))
         fun location(id: String, name: String) = Location(Docs.buildDocumentUriUsingTree(tree,id),name)
-        val root = DevicePath(tree,listOf(location("peer","Desktop")))
-        val nested = root.copy(path=root.path + location("peer.ab_c-12","Music"))
+        val peer = owner.account + "_" + "d".repeat(64)
+        val root = DevicePath(tree,listOf(location(peer,"Desktop")))
+        val nested = root.copy(path=root.path + location("$peer.ab_c-12","Music"))
         assertEquals(nested,DevicePath.decode(nested.encode()))
         assertEquals(root,nested.parent())
         assertNull(root.parent())
         val forged = nested.encode().apply { getJSONArray(2).put(0,"content://other/tree/peer/document/x") }
-        assertThrows(IllegalArgumentException::class.java) { DevicePath.decode(forged) }
+        assertNull(DevicePath.decode(forged))
     }
 
     @Test fun deviceIcons() {

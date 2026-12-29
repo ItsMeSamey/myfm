@@ -33,10 +33,10 @@ data class Partition(val device: String, val filesystem: String, val bytes: Long
 data class RemoteEntry(val uri: Uri, val name: String, val directory: Boolean, val size: Long,
                        val mime: String, val flags: Int, val partition: Partition? = null,
                        val trashed: Boolean = false, val trashable: Boolean = false,
-                       val thumbnailVersion: String? = null)
+                       val thumbnailVersion: String? = null, val modifiedMillis: Long? = null)
 
 private fun validName(name: String) {
-    require(name.isNotBlank() && name != "." && name != ".." &&
+    require(name.isNotEmpty() && name != "." && name != ".." &&
         name.none { it == '/' || it == '\\' || it.isISOControl() }) { "Invalid file name" }
 }
 
@@ -79,7 +79,8 @@ internal object LocalStore : Store<File> {
 }
 
 class RemoteFiles(private val resolver: ContentResolver, private val checkAccess: () -> Unit = {},
-                  private val centeralAuthority: String? = null) {
+                  private val centeralAuthority: String? = null,
+                  private val queryCancellation: android.os.CancellationSignal? = null) {
     fun root(tree: Uri): Uri = Docs.buildDocumentUriUsingTree(tree, Docs.getTreeDocumentId(tree))
     private fun isRoot(uri: Uri) = Docs.isTreeUri(uri) && uri == root(uri)
 
@@ -90,14 +91,15 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
         // unsolicited values; neither makes them a Centeral capability source.
         val centeralProvider = centeralAuthority != null && uri.authority == centeralAuthority
         val baseColumns = arrayOf(Doc.COLUMN_DOCUMENT_ID, Doc.COLUMN_DISPLAY_NAME, Doc.COLUMN_MIME_TYPE,
-            Doc.COLUMN_SIZE, Doc.COLUMN_FLAGS)
+            Doc.COLUMN_SIZE, Doc.COLUMN_FLAGS, Doc.COLUMN_LAST_MODIFIED)
         val columns = if (centeralProvider) baseColumns + arrayOf(PARTITION, TRASH, THUMBNAIL_VERSION) else baseColumns
-        val cursor = resolver.query(uri, columns, android.os.Bundle.EMPTY, null) ?: throw IOException("Provider unavailable")
+        val cursor = resolver.query(uri, columns, android.os.Bundle.EMPTY, queryCancellation) ?: throw IOException("Provider unavailable")
         return cursor.use {
             val rows = mutableListOf<RemoteEntry>()
             val disk = if (centeralProvider) it.getColumnIndex(PARTITION) else -1
             val trash = if (centeralProvider) it.getColumnIndex(TRASH) else -1
             val thumb = if (centeralProvider) it.getColumnIndex(THUMBNAIL_VERSION) else -1
+            val modified = it.getColumnIndex(Doc.COLUMN_LAST_MODIFIED)
             while (it.moveToNext()) {
                 val id = requireNotNull(it.getString(0))
                 val name = requireNotNull(it.getString(1))
@@ -108,10 +110,13 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
                     if (it.isNull(3)) -1 else it.getLong(3), mime, it.getInt(4),
                     if (disk >= 0 && !it.isNull(disk)) Partition.parse(it.getString(disk)) else null,
                     trash >= 0 && it.getInt(trash) == 2, trash >= 0 && it.getInt(trash) == 1,
-                    if(thumb>=0 && !it.isNull(thumb)) it.getString(thumb).takeIf { v -> v.matches(Regex("[a-f0-9]{64}")) } else null)
+                    if(thumb>=0 && !it.isNull(thumb)) it.getString(thumb).takeIf { v -> v.matches(Regex("[a-f0-9]{64}")) } else null,
+                    if(modified>=0 && !it.isNull(modified)) it.getLong(modified).takeIf { v -> v > 0 } else null)
             }
             it.extras.getString(Docs.EXTRA_ERROR)?.let { message -> throw IOException(message) }
             if (it.extras.getBoolean(Docs.EXTRA_LOADING)) throw IOException("Folder still loading. Try again.")
+            checkAccess()
+            queryCancellation?.throwIfCanceled()
             rows
         }
     }
@@ -120,11 +125,11 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
     fun stat(uri: Uri): RemoteEntry = query(uri).singleOrNull()?.takeIf { it.uri == uri }
         ?: throw IOException("Document unavailable")
 
-    private fun make(parent: Uri, name: String, mime: String): RemoteEntry {
+    private fun make(parent: Uri, name: String, mime: String, previous: Set<Uri> = emptySet()): RemoteEntry {
         checkAccess()
         val uri = Docs.createDocument(resolver, parent, mime, name) ?: throw IOException("Cannot create $name")
         require(uri.authority == parent.authority && Docs.getTreeDocumentId(uri) == Docs.getTreeDocumentId(parent)
-            && uri != parent && !isRoot(uri)) { "Invalid document returned by provider" }
+            && uri != parent && !isRoot(uri) && uri !in previous) { "Invalid document returned by provider" }
         val entry = try { stat(uri) } catch (error: Exception) {
             throw IOException("Could not check new document. Inspect $name before retrying.", error)
         }
@@ -135,10 +140,15 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
         return entry
     }
 
-    fun create(parent: Uri, name: String, directory: Boolean): Uri {
+    fun create(parent: Uri, name: String, directory: Boolean): Uri =
+        createTyped(parent, name, if (directory) Doc.MIME_TYPE_DIR else "application/octet-stream")
+
+    internal fun createTyped(parent: Uri, name: String, mime: String): Uri {
         validName(name)
-        require(list(parent).none { it.name == name }) { "Name already exists" }
-        return make(parent, name, if (directory) Doc.MIME_TYPE_DIR else "application/octet-stream").uri
+        val previous = list(parent)
+        require(previous.none { it.name == name }) { "Name already exists" }
+        checkAccess()
+        return make(parent, name, mime, previous.map { it.uri }.toSet()).uri
     }
 
     fun rename(parent: Uri, uri: Uri, name: String, displayed: RemoteEntry? = null): Uri {
@@ -151,6 +161,8 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
         require(entries.none { it.name == name }) { "Name already exists" }
         checkAccess()
         val result = Docs.renameDocument(resolver, uri, name) ?: throw IOException("Cannot rename ${old.name}")
+        require(result.authority==uri.authority && Docs.getTreeDocumentId(result)==Docs.getTreeDocumentId(uri) &&
+            entries.none { it.uri!=uri && it.uri==result }) { "Provider returned another document" }
         check(stat(result).name == name) { "Provider returned a different name" }
         return result
     }
@@ -163,7 +175,7 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
     }
 
     private fun RemoteEntry.item() = Item(uri, uri.authority to Docs.getDocumentId(uri), name, directory,
-        if (directory) -1 else size, mime, !isRoot(uri) && flags and Doc.FLAG_SUPPORTS_DELETE != 0)
+        if (directory) -1 else size, mime, !isRoot(uri) && flags and Doc.FLAG_SUPPORTS_DELETE != 0, if(directory) null else modifiedMillis)
 
     private val remote = object : Store<Uri> {
         override fun info(ref: Uri) = stat(ref).item()
@@ -175,7 +187,10 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
         override fun remove(ref: Uri) = removeEmpty(stat(ref))
     }
 
-    fun delete(uri: Uri) {
+    fun delete(uri: Uri) = deleteDisplayed(uri, null)
+
+    internal fun deleteDisplayed(uri: Uri, expected: RemoteEntry?) {
+        if (expected != null) check(stat(uri) == expected) { "Document changed" }
         for ((item) in snapshot(remote, uri, true, checkAccess).asReversed()) {
             check(remote.info(item.ref) == item) { "Document changed: ${item.name}" }
             remote.remove(item.ref)

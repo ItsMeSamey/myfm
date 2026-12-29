@@ -76,7 +76,7 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope,
                     val version=remote.thumbnailVersion ?: return
                     if(remote.directory || remote.trashed)return
                     load(view,Key(remote.uri,remote.size,version=version)) { signal ->
-                        val png=linkedFolders.thumbnail(
+                        val png=linkedFolders.bind(remote.uri).thumbnail(
                             DocumentsContract.getDocumentId(remote.uri),version,signal)
                         sampledImage(ImageDecoder.createSource(ByteBuffer.wrap(png)),side)
                     }

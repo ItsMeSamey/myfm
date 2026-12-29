@@ -15,16 +15,18 @@ internal data class DevicePath(val tree: Uri, val path: List<Location>) {
         for (item in path) array.put(JSONArray().put(item.uri.toString()).put(item.name))
     }
     companion object {
-        fun decode(data: JSONArray?): DevicePath? {
-            if (data == null) return null
-            val tree = Uri.parse(data.getString(0))
-            require(tree.scheme == "content" && Docs.isTreeUri(tree) && data.length() > 1)
-            return DevicePath(tree,(1 until data.length()).map {
-                val row = data.getJSONArray(it)
-                val uri = Uri.parse(row.getString(0))
-                require(uri == Docs.buildDocumentUriUsingTree(tree,Docs.getDocumentId(uri)))
-                Location(uri,row.getString(1))
-            })
+        fun decode(data: JSONArray?): DevicePath? = data?.let { saved ->
+            runCatching {
+                val tree = Uri.parse(saved.getString(0))
+                dev.myfm.centeral.linkedTreeIdentity(tree)
+                require(saved.length() > 1)
+                DevicePath(tree,(1 until saved.length()).map {
+                    val row = saved.getJSONArray(it)
+                    val uri = Uri.parse(row.getString(0))
+                    require(uri == Docs.buildDocumentUriUsingTree(tree,Docs.getDocumentId(uri)))
+                    Location(uri,row.getString(1))
+                })
+            }.getOrNull()
         }
     }
 }
@@ -36,7 +38,7 @@ internal class DeviceCatalog(private val context: Context) {
 
     fun all(tree: Uri = dev.myfm.centeral.devicesTree(context)): List<DevicePath> {
         require(tree.authority == context.packageName + ".centeral")
-        val account = Docs.getTreeDocumentId(tree).removePrefix("devices_")
+        val account = dev.myfm.centeral.linkedTreeIdentity(tree).account
         return remote.list(remote.root(tree)).mapNotNull { entry ->
             val key = Docs.getDocumentId(entry.uri)
             if (entry.directory && peer.matches(key) && key.startsWith(account + "_"))

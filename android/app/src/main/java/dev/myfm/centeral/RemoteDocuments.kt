@@ -22,7 +22,7 @@ private val device = Regex("[a-f0-9]{64}_[a-f0-9]{64}")
 private val item = Regex("${device.pattern}\\.[a-zA-Z0-9_-]{1,128}")
 private val io by lazy { Handler(HandlerThread("Centeral files").apply { start() }.looper) }
 
-private fun validName(name: String) = name.isNotBlank() && name != "." && name != ".." &&
+private fun validName(name: String) = name.isNotEmpty() && name != "." && name != ".." &&
     name.none { it == '/' || it == '\\' || it.isISOControl() }
 
 // DocumentsProvider requires exported=true. This private provider uses only the tree
@@ -39,47 +39,51 @@ class RemoteDocuments : ContentProvider() {
         if (Binder.getCallingUid() != Process.myUid()) throw SecurityException("MyFM only")
     }
 
-    private fun id(uri: Uri, children: Boolean = false): String {
+    private fun id(uri: Uri, children: Boolean = false): Pair<String,Folders> {
         val tree = Docs.getTreeDocumentId(uri)
-        val account = tree.removePrefix("devices_")
-        require(tree == "devices_$account" && accountId.matches(account))
+        val identity = linkedTreeIdentity(uri)
+        val account = identity.account
+        val bound = folders.bind(uri)
         val doc = Docs.getDocumentId(uri)
         val base = Docs.buildTreeDocumentUri(app.packageName + ".centeral", tree)
         require(uri == if (children) Docs.buildChildDocumentsUriUsingTree(base, doc)
             else Docs.buildDocumentUriUsingTree(base, doc))
         if (children || doc == tree || !item.matches(doc)) owner()
-        if (doc == tree) require(account == folders.account())
+        if (doc == tree) require(account == bound.account())
         else require(doc.startsWith(account + "_") && (device.matches(doc) || item.matches(doc)))
         // Centeral checks the live account and linked peer on each non-root operation.
-        return doc
+        return doc to bound
     }
 
     override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
                        selectionArgs: Array<out String>?, sortOrder: String?): MatrixCursor {
         val children = uri.lastPathSegment == "children"
-        val doc = id(uri, children)
+        val (doc,folders) = id(uri, children)
         val root = doc == Docs.getTreeDocumentId(uri)
         val cursor = MatrixCursor(projection ?: columns)
-        if (children) {
-            val entries = folders.list(doc.takeUnless { root })
-            for (i in 0 until entries.length()) {
-                val row = entries.getJSONObject(i)
-                val key = row.getString("id")
-                if (root) require(device.matches(key) && key.startsWith(doc.substringAfter('_') + "_"))
-                else require(item.matches(key) && key.substringBefore('.') == doc.substringBefore('.'))
-                cursor.entry(row, device.matches(doc))
-            }
-        } else if (root) {
-            cursor.newRow().add(Doc.COLUMN_DOCUMENT_ID, doc).add(Doc.COLUMN_DISPLAY_NAME, "Devices")
-                .add(Doc.COLUMN_MIME_TYPE, Doc.MIME_TYPE_DIR).add(Doc.COLUMN_FLAGS, 0)
-        } else cursor.entry(folders.stat(doc))
-        return cursor
+        try {
+            if (children) {
+                val entries = folders.list(doc.takeUnless { root })
+                for (i in 0 until entries.length()) {
+                    val row = entries.getJSONObject(i)
+                    val key = row.getString("id")
+                    if (root) require(device.matches(key) && key.startsWith(linkedTreeIdentity(uri).account + "_"))
+                    else require(item.matches(key) && key.substringBefore('.') == doc.substringBefore('.'))
+                    cursor.entry(row, device.matches(doc))
+                }
+            } else if (root) {
+                cursor.newRow().add(Doc.COLUMN_DOCUMENT_ID, doc).add(Doc.COLUMN_DISPLAY_NAME, "Devices")
+                    .add(Doc.COLUMN_MIME_TYPE, Doc.MIME_TYPE_DIR).add(Doc.COLUMN_FLAGS, 0)
+            } else cursor.entry(folders.stat(doc))
+            return cursor
+        } catch (failure: Throwable) { cursor.close(); throw failure }
     }
 
     private fun MatrixCursor.entry(row: JSONObject, deviceRoot: Boolean = false) {
         val key = row.getString("id")
         val name = row.getString("name")
-        require(validName(name))
+        // A linked device selector is a display label, not a path component.
+        require(if(device.matches(key))name.isNotEmpty()&&name.none(Char::isISOControl) else validName(name))
         val mime = row.getString("mime")
         val dir = mime == Doc.MIME_TYPE_DIR
         val disk = if (deviceRoot && dir) row.optJSONObject("partition") else null
@@ -106,7 +110,7 @@ class RemoteDocuments : ContentProvider() {
         owner()
         val args = requireNotNull(extras)
         val uri = requireNotNull(args.getParcelable<Uri>("uri"))
-        val doc = id(uri)
+        val (doc,folders) = id(uri)
         require(item.matches(doc))
         val result = Bundle()
         if (method == "android:deleteDocument") {
@@ -134,19 +138,19 @@ class RemoteDocuments : ContentProvider() {
         if (Binder.getCallingUid() != Process.myUid() &&
             app.checkCallingUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) != PackageManager.PERMISSION_GRANTED)
             return null
-        val doc = id(uri)
+        val (doc,folders) = id(uri)
         return if (item.matches(doc)) folders.stat(doc).getString("mime") else Doc.MIME_TYPE_DIR
     }
 
     override fun openFile(uri: Uri, mode: String) = openFile(uri, mode, null)
     override fun openFile(uri: Uri, mode: String, signal: CancellationSignal?): ParcelFileDescriptor {
         if (mode != "r") owner()
-        val doc = id(uri)
+        val (doc,folders) = id(uri)
         if (!item.matches(doc)) throw FileNotFoundException()
         val row = folders.stat(doc, signal)
         if (row.getString("mime") == Doc.MIME_TYPE_DIR) throw FileNotFoundException()
         val size = row.optLong("size", -1)
-        if (mode == "r" && size < 0) return stream(doc, signal)
+        if (mode == "r" && size < 0) return stream(folders,doc, signal)
         val handle = RemoteHandle(folders, doc, size, mode, row.optBoolean("writable")) {
             app.contentResolver.notifyChange(uri, null, 0)
         }
@@ -155,7 +159,7 @@ class RemoteDocuments : ContentProvider() {
             .also { try { handle.prepare() } catch (e: Exception) { it.close(); throw e } }
     }
 
-    private fun stream(doc: String, signal: CancellationSignal?): ParcelFileDescriptor {
+    private fun stream(folders:Folders,doc: String, signal: CancellationSignal?): ParcelFileDescriptor {
         val pipe = ParcelFileDescriptor.createReliablePipe()
         Thread {
             val out = ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])
@@ -167,8 +171,8 @@ class RemoteDocuments : ContentProvider() {
                     out.write(block)
                     offset += block.size
                 }
-            } catch (_: Exception) {
-                runCatching { pipe[1].closeWithError("Centeral read failed") }
+            } catch (failure: Exception) {
+                runCatching { pipe[1].closeWithError(failure.message ?: "Linked read failed") }
             } finally { out.close() }
         }.start()
         return pipe[0]

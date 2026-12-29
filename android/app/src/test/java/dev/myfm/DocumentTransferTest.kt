@@ -24,7 +24,8 @@ class DocumentTransferTest {
     private val dir = Files.createTempDirectory(app.cacheDir.toPath(),"peer").toFile()
     private val authority = app.packageName + ".centeral"
     private val account = "a".repeat(64)
-    private val namespace = "devices_$account"
+    private val owner = com.smallthingz.mysync.client.Identity(account,"d".repeat(64),"e".repeat(64))
+    private val namespace = dev.myfm.centeral.linkedTreeId(owner)
     private val desktop = account + "_" + "b".repeat(64)
     private val laptop = account + "_" + "c".repeat(64)
     private val provider = object : DocumentsProvider() {

@@ -1,116 +1,139 @@
+// SPDX-License-Identifier: MIT
 package dev.myfm.centeral
 
 import android.content.Context
 import android.net.Uri
-import android.os.Binder
-import android.os.Bundle
 import android.os.CancellationSignal
 import android.provider.DocumentsContract
-import java.io.DataInputStream
-import java.io.DataOutputStream
-import java.io.FileInputStream
-import java.io.FileOutputStream
+import com.smallthingz.mysync.client.Call
+import com.smallthingz.mysync.client.FolderOutcome
+import com.smallthingz.mysync.client.Identity
+import com.smallthingz.mysync.client.LinkedFolderClient
+import com.smallthingz.mysync.client.MySyncClient
+import com.smallthingz.mysync.client.ProviderTrust
+import com.smallthingz.mysync.client.Result
+import com.smallthingz.mysync.client.verifyHostCaller
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.ExecutionException
 
-private const val PACKAGE = "com.smallthingz.centeral"
-internal const val BLOCK = 256 * 1024
-internal val accountId = Regex("[a-f0-9]{64}")
+internal const val BLOCK = 256*1024
+private val trust=ProviderTrust("com.smallthingz.centeral",
+    "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe")
 
-internal fun devicesTree(context: Context): Uri {
-    val account = Centeral(context).account()
-    return DocumentsContract.buildTreeDocumentUri(context.packageName + ".centeral", "devices_$account")
+/** The linked tree is a capability presentation bound to the exact service
+ * account, local installation and provider epoch. Old bare-account tree IDs
+ * never silently retarget to a successor or current login. */
+internal fun linkedTreeId(identity:Identity)="devices_${identity.account}_${identity.local}_${identity.epoch}"
+internal fun linkedTreeIdentity(uri:Uri):Identity {
+    require(uri.scheme=="content" && DocumentsContract.isTreeUri(uri))
+    val tree=DocumentsContract.getTreeDocumentId(uri)
+    val parts=tree.split('_')
+    require(parts.size==4 && parts[0]=="devices") { "Refresh the linked device after updating MySync" }
+    return Identity(parts[1],parts[2],parts[3]).also { require(linkedTreeId(it)==tree) }
+}
+internal fun devicesTree(context:Context):Uri=
+    DocumentsContract.buildTreeDocumentUri(context.packageName+".centeral",linkedTreeId(inspectLinkedIdentity(context)))
+
+internal fun <T> awaitLinked(call:Call<T>,signal:CancellationSignal?=null,discard:((T)->Unit)?=null):T {
+    signal?.setOnCancelListener { call.cancel() }
+    try {
+        val result=try { call.completion.toCompletableFuture().get() }
+        catch(e:InterruptedException){call.cancel();Thread.currentThread().interrupt();throw IOException("Linked operation interrupted",e)}
+        catch(e:ExecutionException){throw IOException("Linked service operation failed",e.cause)}
+        if(signal?.isCanceled==true){
+            if(result is Result.Ok)discard?.invoke(result.value)
+            signal.throwIfCanceled()
+        }
+        return when(result){
+            is Result.Ok->result.value
+            Result.AccountChanged->throw IOException("MySync account or device changed; refresh linked devices")
+            Result.OwnerChanged->throw IOException("MySync provider restarted; refresh linked devices")
+            Result.Unavailable->throw IOException("MySync service unavailable")
+            Result.Rejected->throw IOException("MySync refused the linked operation")
+            Result.Unknown->throw IOException("Linked operation outcome unknown; inspect before retrying")
+            Result.Cancelled->throw IOException("Linked operation cancelled")
+            Result.TimedOut->throw IOException("Linked operation timed out before admission")
+            Result.Absent->throw IOException("Linked operation receipt absent")
+        }
+    } finally { signal?.setOnCancelListener(null) }
+}
+internal fun inspectLinkedIdentity(context:Context,signal:CancellationSignal?=null)=awaitLinked(MySyncClient.inspect(context,trust),signal)
+internal fun verifyLinkedHostCaller(context:Context,uid:Int)=trust.verifyHostCaller(context,uid)
+internal fun openLinkedFolderHost(context:Context,demand:com.smallthingz.mysync.client.LinkedHostBinding.Demand)=
+    com.smallthingz.mysync.client.LinkedFolderHostSession.open(context,trust,demand.owner,demand.token)
+internal fun exactLinkedIdentity(expected:Identity,observed:Identity) {
+    check(expected.account==observed.account && expected.local==observed.local) { "MySync account or device changed; refresh linked devices" }
+    check(expected.epoch==observed.epoch) { "MySync provider restarted; refresh linked devices" }
 }
 
 internal interface Folders {
-    fun account(): String
-    fun list(id: String?): JSONArray
-    fun stat(id: String, signal: CancellationSignal? = null): JSONObject
-    fun read(id: String, offset: Long, length: Int, signal: CancellationSignal?): ByteArray
-    fun thumbnail(id:String, version:String, signal:CancellationSignal?):ByteArray =
+    fun account():String
+    fun bind(uri:Uri):Folders
+    fun list(id:String?):JSONArray
+    fun stat(id:String,signal:CancellationSignal?=null):JSONObject
+    fun read(id:String,offset:Long,length:Int,signal:CancellationSignal?):ByteArray
+    fun write(id:String,offset:Long,bytes:ByteArray):Int
+    fun thumbnail(id:String,version:String,signal:CancellationSignal?):ByteArray =
         throw UnsupportedOperationException("Remote thumbnail unavailable")
-    fun change(op: String, id: String, fields: JSONObject.() -> Unit = {}): JSONObject
+    fun change(op:String,id:String,fields:JSONObject.()->Unit={}):JSONObject
 }
 
-internal class Centeral(private val context: Context) : Folders {
-    private val uri = Uri.parse("content://$PACKAGE.folders")
-    private val resolver = context.contentResolver
-
-    private inline fun <T> connected(block: () -> T): T {
-        val identity = Binder.clearCallingIdentity()
-        try {
-            val pm = context.packageManager
-            check(pm.resolveContentProvider(uri.authority!!, 0)?.packageName == PACKAGE) { "Centeral is required" }
-            return block()
-        } finally { Binder.restoreCallingIdentity(identity) }
+internal class Centeral(private val context:Context,private val identity:Identity?=null):Folders {
+    private fun client()=LinkedFolderClient(context.applicationContext,requireNotNull(identity) {
+        "Refresh linked devices before performing an operation"
+    },trust)
+    override fun bind(uri:Uri):Folders {
+        require(uri.authority==context.packageName+".centeral")
+        return Centeral(context,linkedTreeIdentity(uri))
     }
-
-    fun shares(remove: String? = null, account: String? = null): Bundle = connected {
-        val args = if (remove == null) null else Bundle().apply {
-            require(account != null && accountId.matches(account))
-            putString("account", account)
-        }
-        requireNotNull(resolver.call(uri, if (remove == null) "local" else "remove", remove, args))
+    override fun account():String {
+        val expected=requireNotNull(identity)
+        exactLinkedIdentity(expected,inspectLinkedIdentity(context))
+        return expected.account
     }
-
-    override fun account() = connected {
-        requireNotNull(resolver.call(uri,"identity",null,null)?.getString("account")).also { require(accountId.matches(it)) }
+    private fun outcome(call:Call<FolderOutcome>,signal:CancellationSignal?=null):FolderOutcome {
+        val result=awaitLinked(call,signal)
+        if(result is FolderOutcome.Failed)throw IOException(
+            if(result.uncertain) "Linked operation outcome unknown: ${result.message}. Inspect before retrying." else result.message)
+        return result
     }
-
-    // Centeral accepts one length-prefixed JSON request per socket. Reads return raw bytes.
-    private fun exchange(request: JSONObject, signal: CancellationSignal? = null, limit: Int = 800000,
-        cancelRead:Boolean = false) = connected {
+    override fun list(id:String?):JSONArray =
+        (outcome(if(id==null)client().roots() else client().list(id)) as FolderOutcome.Rows).rows
+    override fun stat(id:String,signal:CancellationSignal?):JSONObject {
         signal?.throwIfCanceled()
-        val payload = request.toString().toByteArray()
-        require(payload.size in 1 until 600000)
-        requireNotNull(resolver.openFileDescriptor(Uri.withAppendedPath(uri, "request"), "rw", signal)).use {
-            if(cancelRead)signal?.setOnCancelListener {
-                runCatching { android.system.Os.shutdown(it.fileDescriptor,android.system.OsConstants.SHUT_RDWR) }
-                runCatching { it.close() }
-            }
-            try {
-            val output = DataOutputStream(FileOutputStream(it.fileDescriptor))
-            output.writeInt(payload.size)
-            output.write(payload)
-            val input = DataInputStream(FileInputStream(it.fileDescriptor))
-            val length = input.readInt()
-            require(length in 0..limit)
-            ByteArray(length).also { bytes ->
-                input.readFully(bytes)
-                signal?.throwIfCanceled()
-            }
-            } finally { if(cancelRead)signal?.setOnCancelListener(null) }
+        return (outcome(client().stat(id),signal) as FolderOutcome.Entry).row
+    }
+    override fun read(id:String,offset:Long,length:Int,signal:CancellationSignal?):ByteArray {
+        signal?.throwIfCanceled()
+        return (outcome(client().read(id,offset,length),signal) as FolderOutcome.Bytes).bytes
+    }
+    override fun write(id:String,offset:Long,bytes:ByteArray):Int=
+        (outcome(client().write(id,offset,bytes)) as FolderOutcome.Written).count
+    override fun thumbnail(id:String,version:String,signal:CancellationSignal?):ByteArray {
+        signal?.throwIfCanceled()
+        return (outcome(client().thumbnail(id,version),signal) as FolderOutcome.Thumbnail).bytes
+    }
+    override fun change(op:String,id:String,fields:JSONObject.()->Unit):JSONObject {
+        val args=JSONObject().apply(fields)
+        val c=client()
+        val call=when(op){
+            "create"->c.create(id,args.getString("name"),args.getString("mime"))
+            "rename"->c.rename(id,args.getString("name"))
+            "truncate"->c.truncate(id,args.getLong("size"))
+            "delete"->c.delete(id)
+            "trash"->c.trash(id)
+            "restore"->c.restore(id)
+            "mount"->c.mount(id)
+            "unmount"->c.unmount(id)
+            else->error("Unsupported linked operation")
+        }
+        return when(val result=outcome(call)){
+            FolderOutcome.Applied->JSONObject().put("ok",true)
+            is FolderOutcome.Entry->result.row
+            is FolderOutcome.Partition->JSONObject().put("ok",true).put("id",result.id)
+            else->throw IOException("Unexpected linked operation receipt")
         }
     }
-
-    private fun request(op: String, id: String) = JSONObject().put("op", op).put("id", id)
-
-    override fun list(id: String?): JSONArray {
-        val query = if (id == null) JSONObject().put("op", "roots") else request("list", id)
-        return JSONArray(exchange(query).decodeToString()).also { require(it.length() <= 1024) }
-    }
-
-    override fun stat(id: String, signal: CancellationSignal?) =
-        JSONObject(exchange(request("stat", id), signal).decodeToString()).also { require(it.getString("id") == id) }
-
-    override fun read(id: String, offset: Long, length: Int, signal: CancellationSignal?): ByteArray {
-        require(offset >= 0 && length in 1..BLOCK)
-        return exchange(request("read", id).put("offset", offset).put("length", length), signal, length)
-    }
-
-    override fun thumbnail(id:String, version:String, signal:CancellationSignal?):ByteArray {
-        require(version.matches(Regex("[a-f0-9]{64}")))
-        val png=exchange(request("thumbnail",id).put("edge",128).put("version",version),signal,96*1024,true)
-        require(png.size>=33 && png.copyOfRange(0,8).contentEquals(byteArrayOf(0x89.toByte(),80,78,71,13,10,26,10)))
-        val header=java.nio.ByteBuffer.wrap(png)
-        require(header.getInt(8)==13 && header.getInt(12)==0x49484452 &&
-            header.getInt(16) in 1..128 && header.getInt(20) in 1..128)
-        return png
-    }
-
-    override fun change(op: String, id: String, fields: JSONObject.() -> Unit) =
-        JSONObject(exchange(request(op, id).apply(fields)).decodeToString()).also {
-            if (it.optString("error") == "desktop_review") error("Review this file on the PC")
-            check(!it.has("error")) { "Device declined the operation" }
-        }
 }

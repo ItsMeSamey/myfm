@@ -34,6 +34,10 @@ import android.net.Uri
 import android.os.*
 import android.provider.Settings
 import dev.myfm.centeral.Centeral
+import dev.myfm.centeral.SafShareRegistry
+import dev.myfm.centeral.SafShareSelection
+import dev.myfm.centeral.inspectLinkedIdentity
+import dev.myfm.centeral.exactLinkedIdentity
 import android.provider.DocumentsContract.Document as Doc
 import androidx.activity.result.contract.ActivityResultContracts
 import app.smallthingz.mcp.provider.McpProviderService
@@ -105,7 +109,10 @@ class MainActivity : ComponentActivity() {
     private val searchHeader get() = browser.searchHeader
     private val progress get() = browser.progress
     private data class ViewKey(val uri: Uri, val sort: Int, val hidden: Boolean)
-    private companion object { val history = SizeHistory() }
+    private companion object {
+        val history = SizeHistory()
+        @Volatile var localRootEnabled = false
+    }
     private var stopped = false
     private val recent = ListingCache<ViewKey,Row>(SystemClock::elapsedRealtime)
     private val reads = Dispatchers.IO.limitedParallelism(2)
@@ -288,7 +295,7 @@ class MainActivity : ComponentActivity() {
     private val operations = FileOperationQueue()
     private var operationDrain: Job? = null
     private val writing get() = operations.busy
-    private val connected = mutableSetOf(Mode.Local).apply { if (dev.myfm.centeral.RootVolume.enabled) add(Mode.Root) }
+    private val connected = mutableSetOf(Mode.Local).apply { if (localRootEnabled) add(Mode.Root) }
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
     private fun size(n: Long) = Formatter.formatShortFileSize(this,n)
     private fun toast(s: String) = Toast.makeText(this,s,Toast.LENGTH_SHORT).show()
@@ -332,6 +339,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingShare=SafShareSelection.restore(savedInstanceState?.getBundle("pendingLinkedShare"))
         WindowInsetsControllerCompat(window,window.decorView).apply {
             isAppearanceLightStatusBars = !isDark()
             isAppearanceLightNavigationBars = !isDark()
@@ -504,6 +512,7 @@ class MainActivity : ComponentActivity() {
     private var fromBrowser = false
     private val resumed get() = lifecycle.currentState == Lifecycle.State.RESUMED
     override fun onSaveInstanceState(outState: Bundle) {
+        pendingShare?.let { outState.putBundle("pendingLinkedShare",it.save()) }
         outState.putBoolean("settings",preferences != null)
         outState.putBoolean("devices",preferences?.devices == true)
         outState.putBoolean("home",deck.expanded)
@@ -1542,7 +1551,7 @@ class MainActivity : ComponentActivity() {
         fun update(active: Boolean) {
             connecting = null
             if (active) connected.add(mode) else connected.remove(mode)
-            if (mode == Mode.Root) dev.myfm.centeral.RootVolume.enabled = active
+            if (mode == Mode.Root) localRootEnabled = active
             preferences?.refresh()
             refreshLocations()
             for (i in panes.indices) if (panes[i].mode == mode || panes[i].androidFolder() != null) browsers[i].loadPane(panes[i],false)
@@ -1677,7 +1686,7 @@ class MainActivity : ComponentActivity() {
                 widgets.bindToggle(confirmDisk,enabled && secure)
             })
             widgets.bindToggle(confirmDisk,prefs.getBoolean("unlockDisks",false))
-            if (packageManager.resolveContentProvider("com.smallthingz.centeral.folders",0) != null)
+            if (packageManager.resolveContentProvider("com.smallthingz.centeral.ipc",0)?.packageName == "com.smallthingz.centeral")
                 connections.row("Device access",icon=glyph(Icon.Devices,muted)) { deviceAccess(bar) }
             connections.row("Connected apps",icon=glyph(Icon.Devices,muted)) { approvals(bar) }
         }
@@ -1900,8 +1909,8 @@ class MainActivity : ComponentActivity() {
         val peers = result.getOrNull()
         when {
             result.exceptionOrNull() is SecurityException ->
-                group.row("Connect Centeral",icon=glyph(Icon.Devices,colors.primary)) { requestCenteral(false) }
-            peers == null -> group.row("Centeral unavailable",icon=glyph(Icon.RestartAlt,muted),onClick=::refreshPeers)
+                group.row("Connect MySync",icon=glyph(Icon.Devices,colors.primary)) { requestCenteral() }
+            peers == null -> group.row(result.exceptionOrNull()?.message ?: "MySync unavailable",icon=glyph(Icon.RestartAlt,muted),onClick=::refreshPeers)
             peers.isEmpty() -> group.row("No linked devices",icon=glyph(Icon.Devices,muted),onClick=::refreshPeers)
             else -> for (device in peers) {
                 val name = device.current.name
@@ -2145,64 +2154,75 @@ class MainActivity : ComponentActivity() {
         })
     }
 
-    private val centeralAccess = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        if (result.resultCode == RESULT_OK) {
-            peerLoad?.cancel()
-            refreshPeers()
-            preferences?.takeUnless { it.devices }?.openDeviceAccess()
-        } else if (result.resultCode != RESULT_CANCELED) toast("Check Centeral")
+    private val centeralAccess = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        peerLoad?.cancel()
+        refreshPeers()
+        preferences?.takeUnless { it.devices }?.openDeviceAccess()
     }
 
-    private fun requestCenteral(manage: Boolean) {
-        val name = "com.smallthingz.centeral"
-        runCatching { centeralAccess.launch(Intent().setClassName(name,"$name.FolderAccess")
-            .putExtra("manage",manage)) }.onFailure { toast("Update Centeral") }
+    private fun requestCenteral() {
+        val target = packageManager.getLaunchIntentForPackage("com.smallthingz.centeral")
+        if (target == null) { toast("Install MySync"); return }
+        runCatching { centeralAccess.launch(target) }.onFailure { toast("Cannot open MySync") }
     }
 
-    private val folderAccess = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        preferences?.refresh()
+    private var pendingShare:SafShareSelection?=null
+    private val shareRegistry by lazy { SafShareRegistry(this) }
+    private val folderAccess = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val pending=pendingShare.also{pendingShare=null} ?: return@registerForActivityResult
+        val selected=result.data ?: return@registerForActivityResult
+        val tree=selected.data ?: return@registerForActivityResult
+        if(result.resultCode!=RESULT_OK)return@registerForActivityResult
+        lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    exactLinkedIdentity(pending.owner,inspectLinkedIdentity(this@MainActivity))
+                    val root=android.provider.DocumentsContract.buildDocumentUriUsingTree(tree,
+                        android.provider.DocumentsContract.getTreeDocumentId(tree))
+                    val label=RemoteFiles(contentResolver).stat(root).name
+                    shareRegistry.add(pending.owner,tree,label,pending.writable,selected.flags)
+                }
+                preferences?.openDeviceAccess()
+            }catch(e:CancellationException){throw e}
+            catch(e:Exception){toast(e.message?:"Cannot share folder")}
+        }
     }
 
     private fun deviceAccess(anchor: View, prompt: Boolean = true) {
-        val bridge = Centeral(this)
         lifecycleScope.launch {
-            val local = try { withContext(Dispatchers.IO) { bridge.shares() } }
-            catch (_: SecurityException) {
-                if (prompt && anchor.isShown) requestCenteral(true)
-                return@launch
+            val loaded=try { withContext(Dispatchers.IO) {
+                val owner=inspectLinkedIdentity(this@MainActivity)
+                owner to shareRegistry.list(owner)
+            }}catch(e:CancellationException){throw e}
+            catch(e:Exception){if(anchor.isShown){if(prompt)requestCenteral()else toast(e.message?:"MySync unavailable")};return@launch}
+            if(!anchor.isShown)return@launch
+            val (owner,shares)=loaded
+            fun request(write:Boolean){
+                if(pendingShare!=null)return
+                pendingShare=SafShareSelection(owner,write)
+                val flags=Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                    if(write)Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0
+                runCatching{folderAccess.launch(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(flags))}
+                    .onFailure{pendingShare=null;toast("Cannot open folder chooser")}
             }
-            catch (e: Exception) {
-                if (e !is CancellationException) toast("Check Centeral")
-                return@launch
-            }
-            if (!anchor.isShown) return@launch
-            val account = local.getString("account") ?: return@launch
-            val folders = JSONArray(local.getString("items") ?: "[]")
-            fun request(write: Boolean) {
-                val name = "com.smallthingz.centeral"
-                runCatching { folderAccess.launch(Intent().setClassName(name,"$name.ChooseFolder")
-                    .putExtra("account",account).putExtra("writable",write)) }
-                    .onFailure { toast("Check Centeral") }
-            }
-            val actions = mutableListOf<Action>(
-                Action(Icon.Visibility,"Read only") { request(false) },
-                Action(Icon.Edit,"Read and write") { request(true) })
-            for (i in 0 until folders.length()) {
-                val item = folders.getJSONObject(i)
-                val name = item.getString("name")
-                actions += Action(Icon.Close,name) {
-                    dismissModal()
-                    val sheet = ReverbConfirmationSheet(deck,environment.theme,"Revoke access?",name,"Cancel","Revoke",true,
-                        ::dismissModal,{
-                            dismissModal()
-                            lifecycleScope.launch {
-                                try { withContext(Dispatchers.IO) { bridge.shares(item.getString("id"),account) } }
-                                catch (e: Exception) { if (e !is CancellationException) toast("Cannot revoke access") }
-                            }
-                        })
-                    modal = sheet
-                    sheet.show()
-                }
+            val actions=mutableListOf(
+                Action(Icon.Visibility,"Read only"){request(false)},
+                Action(Icon.Edit,"Read and write"){request(true)})
+            for(item in shares)actions+=Action(Icon.Close,item.label){
+                dismissModal()
+                val sheet=ReverbConfirmationSheet(deck,environment.theme,"Revoke access?",item.label,"Cancel","Revoke",true,
+                    ::dismissModal,{
+                        dismissModal()
+                        lifecycleScope.launch{
+                            try { withContext(Dispatchers.IO){
+                                exactLinkedIdentity(owner,inspectLinkedIdentity(this@MainActivity))
+                                shareRegistry.remove(owner,item)
+                            };if(anchor.isShown)deviceAccess(anchor,prompt=false)}
+                            catch(e:CancellationException){throw e}
+                            catch(e:Exception){if(anchor.isShown)toast(e.message?:"Cannot revoke folder access")}
+                        }
+                    })
+                modal=sheet;sheet.show()
             }
             choose(actions,anchor)
         }
@@ -2287,7 +2307,7 @@ class MainActivity : ComponentActivity() {
         val device = requireNotNull(source.device)
         var mounted: RemoteEntry? = null
         write({
-            mounted = remote.changePartition(Centeral(this),device,doc)
+            mounted = remote.changePartition(Centeral(this).bind(doc.uri),device,doc)
         }) {
             val target = mounted
             if (target != null && current === source && !deck.expanded)
@@ -2341,7 +2361,7 @@ class MainActivity : ComponentActivity() {
 
     private fun trashRequest(op: String, doc: RemoteEntry) {
         val id = android.provider.DocumentsContract.getDocumentId(doc.uri)
-        check(Centeral(this).change(op,id).optBoolean("ok")) { "Trash unavailable" }
+        check(Centeral(this).bind(doc.uri).change(op,id).optBoolean("ok")) { "Trash unavailable" }
     }
 
     private fun changeTrash(op: String, doc: RemoteEntry) = write { trashRequest(op,doc) }

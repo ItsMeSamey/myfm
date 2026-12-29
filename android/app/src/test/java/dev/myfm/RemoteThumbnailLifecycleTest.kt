@@ -44,6 +44,8 @@ class RemoteThumbnailLifecycleTest {
         val active=AtomicInteger();val maximum=AtomicInteger()
         val linked=object:Folders {
             override fun account()=error("Unexpected account")
+            override fun bind(uri:android.net.Uri):Folders=this
+            override fun write(id:String,offset:Long,bytes:ByteArray):Int=error("Unexpected write")
             override fun list(id:String?):JSONArray=error("Unexpected list")
             override fun stat(id:String,signal:CancellationSignal?):JSONObject=error("Unexpected stat")
             override fun read(id:String,offset:Long,length:Int,signal:CancellationSignal?):ByteArray=error("Unexpected original read")
@@ -103,6 +105,8 @@ class RemoteThumbnailLifecycleTest {
         val finished = CountDownLatch(1)
         val linked = object: Folders {
             override fun account() = error("No account request")
+            override fun bind(uri:android.net.Uri):Folders=this
+            override fun write(id:String,offset:Long,bytes:ByteArray):Int=error("Unexpected write")
             override fun list(id: String?): JSONArray = error("No list request")
             override fun stat(id: String, signal: CancellationSignal?): JSONObject = error("No stat request")
             override fun read(id: String, offset: Long, length: Int, signal: CancellationSignal?): ByteArray {

@@ -26,7 +26,11 @@ android {
         }
     }
 }
+def mysyncClientAar = providers.gradleProperty("mysyncClientAar")
+if (!mysyncClientAar.isPresent() || !file(mysyncClientAar.get()).isFile())
+    throw new GradleException("Provide the verified shared MySync Android client AAR with -PmysyncClientAar")
 dependencies {
+    implementation files(mysyncClientAar.get())
     implementation project(":control")
     implementation project(":native-ui")
     implementation 'me.zhanghai.android.libarchive:library:1.1.6'
@@ -51,5 +55,7 @@ android.testOptions.unitTests {
     includeAndroidResources = true
     all {
         systemProperty "robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2"
+        // JVM-only owned descriptor fixtures inspect the actual host kernel FD.
+        jvmArgs "--add-opens=java.base/java.io=ALL-UNNAMED"
     }
 }
