@@ -172,6 +172,16 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
     audit=root/tag/'local-audit.jsonl';events=[json.loads(line) for line in audit.read_text().splitlines()]
     assert not any(e[0]=='folder-color' or (e[0]=='scan' and e[1]!=str(route)) for e in events),events
     d.stop(c)
+  if 'first-stalled-client' in a.cases:
+   import signal
+   tag='first-stalled-client';route=root/(tag+'-route');route.mkdir();(route/'folder').mkdir()
+   c=client(tag,route,['folder']);d.ipc('focus',id=c[1]);point=geometry(c,'source');move(point)
+   start=len(log(tag));os.kill(c[0].pid,signal.SIGSTOP)
+   try:
+    click();time.sleep(.15)
+   finally:os.kill(c[0].pid,signal.SIGCONT)
+   role=popup(tag,start,'real first press/release queued during delayed Qt dispatch');escape(tag,role)
+   escape(tag,open_at(tag,point,'second ordinary folder'));d.stop(c)
   if 'outside-stalled-client' in a.cases:
    import signal
    tag='outside-stalled-client';route=root/(tag+'-route');route.mkdir();(route/'folder').mkdir();(route/'other').mkdir()
@@ -185,8 +195,17 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
     click();time.sleep(.15)
    finally:os.kill(c[0].pid,signal.SIGCONT)
    wait(lambda:destroyed(tag,start,role),'old popup retired after held fixture client resumes',3)
-   second=popup(tag,start,'same-client real outside while prior Qt popup close pending');escape(tag,second)
-   escape(tag,open_at(tag,point,'third ordinary folder'));d.stop(c)
+   second=popup(tag,start,'same-client real outside while prior Qt popup close pending')
+   def balanced():
+    wire=log(tag)[start:];old=re.search(r'xdg_popup[#@]'+role+r'\.destroy\(',wire)
+    presses=list(re.finditer(r'wl_pointer[#@]\d+\.button\((\d+), [^,]+, 273, 1\)',wire))
+    releases=list(re.finditer(r'wl_pointer[#@]\d+\.button\((\d+), [^,]+, 273, 0\)',wire))
+    if not releases:return None
+    assert old and len(presses)==len(releases)==1 and old.start()<presses[0].start()<releases[0].start(),wire
+    assert re.search(r'xdg_popup[#@]'+second+r'\.grab\([^,]+, '+presses[0].group(1)+r'\)',wire),wire
+    return presses[0].group(1),releases[0].group(1)
+   print('OUTSIDE_STALLED_NATIVE_BALANCED',wait(balanced,'exact old popup retired before genuine second down/up and new grab',3),flush=True)
+   escape(tag,second);escape(tag,open_at(tag,point,'third ordinary folder'));d.stop(c)
   if 'prolonged' in a.cases:
    tag='prolonged';route=root/(tag+'-route');route.mkdir();(route/'folder').mkdir();(route/'file.txt').write_text('owned')
    c=client(tag,route,['folder','file.txt']);d.ipc('focus',id=c[1]);point=geometry(c,'source');blank=geometry(c,'target')
@@ -606,4 +625,4 @@ if __name__=='__main__':
  p=argparse.ArgumentParser()
  for name in ('root','gui','core','wm','weston'):p.add_argument('--'+name,type=pathlib.Path,required=True)
  for name in ('pid','mnt','net'):p.add_argument('--parent-'+name,required=True)
- p.add_argument('--client-scale',type=int,choices=(1,2),default=1);p.add_argument('--cases',nargs='+',choices=('jitter','outside-stalled-client','prolonged','after-band','mixed-left-release','keyboard-action','fast-right','held-right-release','right-submenu','right-edge-repeat','right-action','local','empty','trash','mtp','usage','usage-refresh','usage-refresh-scroll','usage-selection','usage-hardlinks','cross','reentry'),default=['jitter','prolonged','outside-stalled-client','local','empty','trash','mtp','usage','cross','reentry','right-action','right-submenu','held-right-release','fast-right','right-edge-repeat','keyboard-action','mixed-left-release','after-band']);run(p.parse_args())
+ p.add_argument('--client-scale',type=int,choices=(1,2),default=1);p.add_argument('--cases',nargs='+',choices=('jitter','first-stalled-client','outside-stalled-client','prolonged','after-band','mixed-left-release','keyboard-action','fast-right','held-right-release','right-submenu','right-edge-repeat','right-action','local','empty','trash','mtp','usage','usage-refresh','usage-refresh-scroll','usage-selection','usage-hardlinks','cross','reentry'),default=['jitter','prolonged','first-stalled-client','outside-stalled-client','local','empty','trash','mtp','usage','cross','reentry','right-action','right-submenu','held-right-release','fast-right','right-edge-repeat','keyboard-action','mixed-left-release','after-band']);run(p.parse_args())
