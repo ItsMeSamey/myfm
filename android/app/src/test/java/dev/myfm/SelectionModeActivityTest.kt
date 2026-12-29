@@ -72,6 +72,30 @@ class SelectionModeActivityTest {
         val up=MotionEvent.obtain(now,SystemClock.uptimeMillis(),MotionEvent.ACTION_UP,x,y,0);up.source=InputDevice.SOURCE_TOUCHSCREEN
         try{assertTrue(row.dispatchTouchEvent(up))}finally{up.recycle()};main.idleFor(Duration.ofMillis(100))
     }
+    @Test fun retiredRemoteHolderCannotReadmitAfterListingReplacement() { scenario { activity,deck,_ ->
+        row(deck,"alpha.txt")
+        val browser=MainActivity::class.java.getDeclaredMethod("getBrowser").apply { isAccessible=true }.invoke(activity)
+        val adapter=browser.javaClass.getDeclaredField("adapter").apply { isAccessible=true }.get(browser)
+        val list=browser.javaClass.getDeclaredField("list").apply { isAccessible=true }.get(browser) as RecyclerView
+        val entry=RemoteEntry(android.provider.DocumentsContract.buildDocumentUri(activity.packageName+".centeral",
+            "a".repeat(64)+"_"+"b".repeat(64)+".owned"),"owned-remote.png",false,10,"image/png",0)
+        // No thumbnail capability: exercise actual row admission without contacting a peer.
+        val ctor=Class.forName("dev.myfm.Row").declaredConstructors.single { it.parameterCount==12 }.apply { isAccessible=true }
+        val remote=ctor.newInstance(entry.name,"",entry.size,smallthingz.ui.icons.MaterialRoundedIcon.FormatListBulleted,
+            null,null,entry,null,false,false,"",false)
+        val submit=adapter.javaClass.getDeclaredMethod("submit",List::class.java,Boolean::class.javaPrimitiveType).apply { isAccessible=true }
+        submit.invoke(adapter,listOf(remote),false)
+        val visible=row(deck,entry.name)
+        val holder=list.getChildViewHolder(visible)
+        val bound=holder.javaClass.getDeclaredField("thumbBound").apply { isAccessible=true }
+        val update=adapter.javaClass.getDeclaredMethod("updateRemote",holder.javaClass).apply { isAccessible=true }
+        await("visible remote row admitted"){Unit.takeIf { bound.getBoolean(holder) }}
+        submit.invoke(adapter,emptyList<Any>(),false)
+        assertFalse("Replacing data retires owner before RecyclerView rebind",bound.getBoolean(holder))
+        update.invoke(adapter,holder)
+        assertFalse("Late pre-rebind callback cannot re-admit stale row",bound.getBoolean(holder))
+    }}
+
     @Test fun selectedBodyDoesNotNavigateOrOpen(){scenario{activity,deck,root->
         val alpha=row(deck,"alpha.txt");tap(alpha,25f);assertTrue(alpha.isSelected)
         val folder=row(deck,"Folder");tap(folder,140f)

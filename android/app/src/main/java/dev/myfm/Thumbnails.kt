@@ -30,6 +30,9 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope,
     private val side = (40 * context.resources.displayMetrics.density).roundToInt().coerceIn(40,192)
     private val size = Size(side,side)
     private val workers = Dispatchers.IO.limitedParallelism(2)
+    // Linked hosts admit one decoder with no waiting queue. Keep their demand
+    // serial, without occupying either local decode lane or a dedicated thread.
+    private val linkedWorker by lazy(LazyThreadSafetyMode.NONE) { Dispatchers.IO.limitedParallelism(1) }
     private data class Key(val source: Any, val bytes: Long, val modified: Long = 0, val version:String?=null)
     private class Request(val key: Key) {
         val views = mutableSetOf<ImageView>()
@@ -115,7 +118,7 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope,
         if (pending.put(key,request) != null) return
         request.job = scope.launch {
             val bitmap = try {
-                withContext(workers) {
+                withContext(if (key.version != null) linkedWorker else workers) {
                     ensureActive()
                     if (key.source is File && !key.source.isFile) null else decode(request.signal)
                 }

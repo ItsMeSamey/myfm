@@ -1393,7 +1393,9 @@ class MainActivity : ComponentActivity() {
         private var maximum = 0L
         var direct = false
         fun submit(items: List<Row>, chart: Boolean = false) {
-            stopCounts(owner.list)
+            // Retire visible remote owners before changing the adapter snapshot,
+            // not later when RecyclerView eventually rebinds its old holders.
+            stopRemote(owner.list)
             maximum = if (chart) (items.maxOfOrNull { it.bytes } ?: 0L).coerceAtLeast(1) else 0L
             data = items
             notifyDataSetChanged()
@@ -1409,7 +1411,9 @@ class MainActivity : ComponentActivity() {
         private fun updateRemote(holder:Cell) {
             val row=holder.remoteRow ?: return
             val rect=android.graphics.Rect()
-            val visible=showThumbnails && showRemoteThumbnails && !stopped && !deck.expanded && preferences==null && help==null && holder.group.parent===browser.list && holder.group.isAttachedToWindow && holder.group.isShown &&
+            val visible=activeRow(holder,row) && showThumbnails && showRemoteThumbnails && !stopped &&
+                preferences==null && help==null && holder.group.parent===owner.list &&
+                holder.group.isAttachedToWindow && holder.group.isShown &&
                 holder.group.getGlobalVisibleRect(rect) && !rect.isEmpty
             if(!visible) { unbindRemote(holder);return }
             if(!holder.thumbBound) { holder.thumbBound=true;thumbnails.bind(holder.image,remote=row.remote) }

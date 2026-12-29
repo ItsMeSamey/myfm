@@ -29,6 +29,67 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class RemoteThumbnailLifecycleTest {
+    @Test fun linkedDemandDoesNotCompeteWithTheHostOrLocalPreviewAndQueuedRetirement() {
+        val app = RuntimeEnvironment.getApplication()
+        val main = shadowOf(Looper.getMainLooper())
+        val version = "a".repeat(64)
+        fun entry(name:String):RemoteEntry {
+            val id = "b".repeat(64)+"_"+"c".repeat(64)+"."+name
+            return RemoteEntry(Docs.buildDocumentUri(app.packageName+".centeral",id),
+                "$name.png",false,1024,"image/png",0,thumbnailVersion=version)
+        }
+        val first=entry("first");val removed=entry("removed");val last=entry("last")
+        val firstStarted=CountDownLatch(1);val releaseFirst=CountDownLatch(1);val lastStarted=CountDownLatch(1)
+        val calls=java.util.concurrent.CopyOnWriteArrayList<String>()
+        val active=AtomicInteger();val maximum=AtomicInteger()
+        val linked=object:Folders {
+            override fun account()=error("Unexpected account")
+            override fun list(id:String?):JSONArray=error("Unexpected list")
+            override fun stat(id:String,signal:CancellationSignal?):JSONObject=error("Unexpected stat")
+            override fun read(id:String,offset:Long,length:Int,signal:CancellationSignal?):ByteArray=error("Unexpected original read")
+            override fun change(op:String,id:String,fields:JSONObject.()->Unit):JSONObject=error("Unexpected change")
+            override fun thumbnail(id:String,version:String,signal:CancellationSignal?):ByteArray {
+                val name=id.substringAfterLast('.')
+                calls.add(name);maximum.accumulateAndGet(active.incrementAndGet(),::maxOf)
+                try {
+                    if(name=="first") { firstStarted.countDown();check(releaseFirst.await(5,TimeUnit.SECONDS)) }
+                    if(name=="last") lastStarted.countDown()
+                    error("Opaque host response error; no implicit retry")
+                } finally { active.decrementAndGet() }
+            }
+        }
+        val scope=CoroutineScope(SupervisorJob()+Dispatchers.Main)
+        val loader=Thumbnails(app,scope,linked)
+        val view=ImageView(app);val retired=ImageView(app);val other=ImageView(app);val local=ImageView(app)
+        val file=java.io.File.createTempFile("owned-thumb-",".txt",app.cacheDir).apply { writeText("local preview") }
+        try {
+            loader.bind(view,remote=first);main.idle();assertTrue(firstStarted.await(5,TimeUnit.SECONDS))
+            loader.bind(retired,remote=removed);loader.bind(other,remote=last);main.idle()
+            // Both are visible demands, but the host has one decoder. Neither may enter until first retires.
+            assertFalse(lastStarted.await(200,TimeUnit.MILLISECONDS));assertEquals(listOf("first"),calls)
+            // Recycled row loses its capability: ordinary rebind must cancel the queued work.
+            loader.bind(retired,remote=removed.copy(thumbnailVersion=null))
+            loader.bind(local,Entry(file,false,file.length(),file.lastModified()));main.idle()
+            val until=System.nanoTime()+2_000_000_000L
+            while(local.drawable !is android.graphics.drawable.BitmapDrawable && System.nanoTime()<until) {
+                main.idle();Thread.sleep(10)
+            }
+            assertTrue("Local preview must finish while linked decoder is busy",local.drawable is android.graphics.drawable.BitmapDrawable)
+            releaseFirst.countDown();assertTrue(lastStarted.await(5,TimeUnit.SECONDS))
+            assertEquals(listOf("first","last"),calls);assertEquals(1,maximum.get())
+            val drained=System.nanoTime()+2_000_000_000L
+            while(scope.coroutineContext.job.children.any() && System.nanoTime()<drained) {
+                main.idle();Thread.sleep(10)
+            }
+            assertTrue("No idle request jobs remain",scope.coroutineContext.job.children.none())
+            loader.bind(view,remote=first)
+            loader.bind(other,remote=last)
+            main.idle()
+            assertEquals("Opaque failures are not retried implicitly",listOf("first","last"),calls)
+            assertTrue(scope.coroutineContext.job.children.none())
+        }finally{releaseFirst.countDown();loader.invalidate();scope.cancel();file.delete()}
+    }
+
     @Test fun linkedCapabilityAndOwnerCancellationNeverReadOriginal() {
         val app = RuntimeEnvironment.getApplication()
         val version = "a".repeat(64)
