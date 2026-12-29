@@ -72,6 +72,44 @@ replace('tabStates.append({p,h,cursor,settings.value("scroll",0).toInt(),setting
  tabStates.last().linkedHistory=LinkedRouteOwner::restoreHistory(settings.value("linkedHistory").toByteArray(),h);
  if(savedLinked&&savedLinked->path==p){tabStates.last().linkedOwner=*savedLinked;if(cursor>=0)tabStates.last().linkedHistory.insert(cursor,*savedLinked);}""")
 after('const auto closingNav=tabStates[index].mtpNav;', 'retireTypedPane(tabStates[index].identity);')
+# Exact app-side stable linked identity checks in the shared uninstalled fixture.
+after('closedPanes.last().mtpHistoryTokens.value(closedPanes.last().pos)!="old-owned-session")return 718;', '''
+  const QString linkedRootPath="devices:/Owned/Share",nestedPath=linkedRootPath+"/Nested";
+  const QJsonObject ownedDescriptor{{"version",1},{"export_id","owned-export"},{"export_revision",1},{"protocol","centeral.live-folder.v1"},{"host_account",QString(64,'a')},{"host_device",QString(64,'b')},{"resource_public_key",QString(64,'c')},{"root","root"},{"state","active"}};
+  const auto ownedIdentity=LinkedRouteOwner::Identity::parse({{"resource",QJsonObject{{"app_id","centeral.shared-folders"},{"resource_id","owned-folder"}}},{"public_key",QString(64,'c')},{"descriptor",ownedDescriptor}});
+  if(!ownedIdentity)return 730;
+  TabState linked;linked.path=nestedPath;linked.history={linkedRootPath,nestedPath};linked.pos=1;
+  linked.linkedOwner=LinkedRouteOwner::BoundRoute::bind(*ownedIdentity,linkedRootPath,nestedPath);
+  linked.linkedHistory.insert(0,LinkedRouteOwner::BoundRoute::bind(*ownedIdentity,linkedRootPath,linkedRootPath));linked.linkedHistory.insert(1,linked.linkedOwner);
+  rememberClosedPane(linked);
+  if(closedPanes.last().linkedOwner!=linked.linkedOwner||closedPanes.last().linkedHistory!=linked.linkedHistory)return 731;
+  key(Qt::Key_T,Qt::ControlModifier|Qt::ShiftModifier);
+  if(!wait([&]{return path==nestedPath&&unavailableDirectory==nestedPath&&model.rowCount()==0&&status->text().contains("previous directory session ended");})||activeTabIdentity()==linked.identity||typedPanes.contains(activeTabIdentity()))return 732;
+  refresh(true);if(!wait([&]{return path==nestedPath&&unavailableDirectory==nestedPath&&model.rowCount()==0;})||typedPanes.contains(activeTabIdentity()))return 733;
+  TabState denied;denied.path=linkedRootPath;denied.history={linkedRootPath};denied.pos=0;denied.linkedOwner=linked.linkedHistory.value(0);denied.linkedHistory.insert(0,denied.linkedOwner);rememberClosedPane(denied);
+  key(Qt::Key_T,Qt::ControlModifier|Qt::ShiftModifier);
+  // No provider in this isolated fixture: the root may not be replaced by a
+  // same-name export or local folder, and the stable identity remains intact.
+  if(!wait([&]{return path==linkedRootPath&&unavailableDirectory==linkedRootPath&&model.rowCount()==0;})||tabStates[activeTab].linkedOwner!=denied.linkedOwner||!reopeningRoute(linkedRootPath))return 734;
+  TabState unreviewed;unreviewed.path="devices:/Unreviewed";unreviewed.history={unreviewed.path};unreviewed.pos=0;rememberClosedPane(unreviewed);
+  key(Qt::Key_T,Qt::ControlModifier|Qt::ShiftModifier);
+  if(!wait([&]{return path==unreviewed.path&&unavailableDirectory==unreviewed.path&&model.rowCount()==0&&status->text().contains("reviewed device identity is no longer known");})||typedPanes.contains(activeTabIdentity()))return 735;
+  fprintf(stderr,"MYFM_CLOSED_LINKED_PASS reviewed-root identity denied nested-expired inert unreviewed refused\\n");
+''')
+
+# Closed panes preserve reviewed route identity, not a device session, lease,
+# directory handle or operation receipt. A fresh nested root cannot safely
+# reconstruct an opaque descendant from display names.
+after('QHash<int,QString> mtpHistoryTokens;bool usage=false,partitionOnly=false;',
+      'std::optional<LinkedRouteOwner::BoundRoute> linkedOwner;QHash<int,std::optional<LinkedRouteOwner::BoundRoute>> linkedHistory;QHash<int,std::pair<QString,QString>> peerHistory;QString peerAlias,peerId;')
+after('if(state.mtpHistoryTokens.contains(n+first))closed.mtpHistoryTokens.insert(n,state.mtpHistoryTokens.value(n+first));',
+      'if(state.linkedHistory.contains(n+first))closed.linkedHistory.insert(n,state.linkedHistory.value(n+first));if(const auto typed=typedPanes.value(state.identity);typed&&typed->peerHistory.contains(n+first))closed.peerHistory.insert(n,typed->peerHistory.value(n+first));')
+after('closed.scroll=state.scroll;closed.selected=state.selected;closed.selectedReceipt=state.selectedReceipt;',
+      'if(state.linkedOwner&&state.linkedOwner->path==closed.path)closed.linkedOwner=state.linkedOwner;if(const auto typed=typedPanes.value(state.identity);typed&&typed->peerAlias==closed.path){closed.peerAlias=typed->peerAlias;closed.peerId=typed->peerId;}')
+after('if(closedPanes.size()>=20)closedPanes.removeFirst();', 'if(!closed.linkedOwner){if(const auto typed=typedPanes.value(state.identity);typed&&typed->pendingRoot&&typed->pendingRoot->first==closed.path)closed.linkedOwner=LinkedRouteOwner::BoundRoute::bind(typed->pendingRoot->second,closed.path,closed.path);}')
+after('state.historyViews=std::move(closed.historyViews);state.mtpHistoryTokens=std::move(closed.mtpHistoryTokens);',
+      'state.linkedOwner=std::move(closed.linkedOwner);state.linkedHistory=std::move(closed.linkedHistory);if(!closed.peerId.isEmpty()||!closed.peerHistory.isEmpty()){auto typed=typedPane(state.identity);typed->peerAlias=std::move(closed.peerAlias);typed->peerId=std::move(closed.peerId);typed->peerHistory=std::move(closed.peerHistory);}')
+
 # A new pane cannot borrow an opaque child handle from the active session.
 after('void addTab(QString p){', 'bool inheritedLinked=false;if(!typedExplicitRoot&&activeTab>=0&&activeTab<tabStates.size()){const auto owner=tabStates[activeTab].linkedOwner;if(owner&&owner->path==p){p=owner->root;typedExplicitRoot=std::make_pair(p,owner->owner);inheritedLinked=true;}}')
 replace('navigate(p,true,true,-1,inheritedMtpToken);}', 'navigate(p,true,true,-1,inheritedMtpToken);if(inheritedLinked)typedExplicitRoot.reset();}')

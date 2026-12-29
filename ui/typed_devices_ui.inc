@@ -269,6 +269,15 @@ void startTypedNavigation(const std::shared_ptr<TypedPaneState>&state,const Type
  if(!typedCatalog||typedCatalogStale||r.force||!r.peer.isEmpty())refreshTypedCatalog(std::move(browseCatalog));else browseCatalog({});
 }
 void typedListDevices(QString path,quint64 id,bool record,int cursor,bool force){
+ // A closed pane deliberately retired its scoped descendant handles. A
+ // stable reviewed root can be re-admitted but cannot stand in for a nested
+ // original location. Report that exact failure without listing another folder.
+ if(reopeningRoute(path)&&activeTab>=0&&activeTab<tabStates.size()){
+  const auto&saved=tabStates[activeTab].linkedOwner;
+  if(saved&&saved->path==path&&saved->root!=path){navigationFailed(id,"Original linked folder unavailable — the previous directory session ended. Open the reviewed root again to navigate there.");return;}
+  const auto typed=typedPanes.value(activeTabIdentity());
+  if(path!=LinkedDevices::root&&(!saved||saved->path!=path)&&(!typed||typed->peerAlias!=path||typed->peerId.isEmpty())){navigationFailed(id,"Original linked location unavailable — its reviewed device identity is no longer known. Select it again from Linked devices.");return;}
+ }
  const auto tab=activeTabIdentity();auto state=typedPane(tab);std::optional<LinkedRouteOwner::Identity> explicitRoot;
  if(typedExplicitRoot&&typedExplicitRoot->first==path){explicitRoot=typedExplicitRoot->second;state->pendingRoot=typedExplicitRoot;}
  else if(cursor<0&&state->pendingRoot&&state->pendingRoot->first==path)explicitRoot=state->pendingRoot->second;

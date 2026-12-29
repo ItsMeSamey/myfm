@@ -1,7 +1,7 @@
 pkgbase = itsmesamey.myfm
 	pkgdesc = Lightweight Linux file manager with Rust filesystem backend and Qt interface
 	pkgver = 0.1.0
-	pkgrel = 106
+	pkgrel = 107
 	url = https://github.com/ItsMeSamey/myfm
 	arch = x86_64
 	license = MIT
@@ -38,10 +38,10 @@ pkgbase = itsmesamey.myfm
 	optdepends = polkit: optional native administrator deletion authorization
 	optdepends = fuse3: optional archive drag streaming
 	conflicts = myfm
-	noextract = smallthingz-ui-40639151c06e17190a0a3d852c512a4cd5707086.tar.gz
+	noextract = smallthingz-ui-db7559949722f06b06fc5b3ce5b9f47fb49b7f61.tar.gz
 	options = !debug
 	options = !lto
-	source = smallthingz-ui-40639151c06e17190a0a3d852c512a4cd5707086.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/40639151c06e17190a0a3d852c512a4cd5707086
-	sha256sums = 214a2184dc90805af63d0974a75eec83898371f3403850526e591a5b9023f65f
+	source = smallthingz-ui-db7559949722f06b06fc5b3ce5b9f47fb49b7f61.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/db7559949722f06b06fc5b3ce5b9f47fb49b7f61
+	sha256sums = a294abd80f87c4aae2638804529854476a68a253142879e2d9cec8f4ef4a80b9
 
 pkgname = itsmesamey.myfm

@@ -146,3 +146,9 @@ External libraries and system-provided theme icons remain under their
 respective licenses. Statically linked Rust crate notices are collected in
 [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES); packages also include the exact
 build toolchain’s complete compressed Rust standard library copyright notices.
+
+#### Closed-pane regression
+
+`Ctrl+Shift+T` restores the most recently closed tab in the current window. Closed tabs retain bounded in-memory navigation metadata, not listings or disk-usage results. The usual reviewed device identity checks apply on reopen; expired opaque linked-directory sessions remain explicitly unavailable rather than silently opening a different folder.
+
+The offscreen fixture requires an explicitly uninstalled GUI module (`CONFIG+=myfm_native_qa`); run `python3 -B tests/closed_pane_qa.py --exe target/release/myfm --module build/qa/libmyfm_gui.so --root /absolute/empty/private/directory`. `tests/native_reopen_pane.py --help` describes the matching ordinary-release test using real evdev events on a private nested MyWM. It captures the fresh disk usage result after an owned file is added while the old pane is closed.
