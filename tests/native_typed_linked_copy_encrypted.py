@@ -61,8 +61,15 @@ def main():
         mod(29,38);mod(29,30) # Ctrl+L, Ctrl+A
         for code in (32,18,47,23,46,18,31):key(code) # devices
         mod(42,39);key(53);key(28) # :/ Enter
-        roots=obs(lambda o:o['path']=='devices:/' and row(o,0) is not None,'actual linked catalog root')
-        activate(roots,row(roots,0));peer=obs(lambda o:o['path']!='devices:/' and row(o,2) is not None,'actual reviewed export row')
+        expect_wake=os.environ.get('MYFM_UI_EXPECT_WAKE')=='1';peer_kind=1 if expect_wake else 0
+        roots=obs(lambda o:o['path']=='devices:/' and row(o,peer_kind) is not None,'actual linked catalog root')
+        if expect_wake:
+            require(len(roots['rows'])==1 and roots['rows'][0]['kind']==1 and roots['pane']==0,'one connected peer initially without reviewed root catalog lease')
+            place=next((x for x in roots['sidebar'] if x['name']==roots['rows'][0]['name']),None)
+            require(place and place['selectable'] and 'Connected' in place['tip'] and len(place['point'])==2,'connected sleeping peer selectable from native sidebar')
+            click(place['point']) # sole user-selected peer Open: no extra F5
+        else:activate(roots,row(roots,0))
+        peer=obs(lambda o:o['path']!='devices:/' and row(o,2) is not None,'actual reviewed export row')
         activate(peer,row(peer,2));opened=obs(lambda o:len(o['rows'])==70 and o['pane']>0 and row(o,3,'owned-dir') is not None,'actual 70 reviewed root rows')
         original=opened['pane'];catalog=opened['catalog'];root_path=opened['path'];require(operation.is_file(),'actual GUI durable operation state')
         activate(opened,row(opened,3,'owned-dir'));nested=obs(lambda o:o['path']!=root_path and row(o,4,'owned-nested.bin') is not None,'actual retained nested child')
@@ -99,6 +106,6 @@ def main():
         mod(29,38);mod(29,30);mod(29,46);key(1)
         mod(29,16);proc.wait(timeout=10);require(proc.returncode==0,'normal GUI graceful exit')
         require(destination.read_bytes()==expected,'actual local byte identity remains after closure')
-        print('QT_ACTUAL_MYFM_ENCRYPTED_COPY_PASS rows=70 nested/back/stat=yes same_pane=yes bytes=70001 sha256='+hashlib.sha256(expected).hexdigest(),flush=True)
+        print(('QT_ACTUAL_MYFM_ENCRYPTED_WAKE_COPY_PASS' if expect_wake else 'QT_ACTUAL_MYFM_ENCRYPTED_COPY_PASS')+' rows=70 nested/back/stat=yes same_pane=yes bytes=70001 sha256='+hashlib.sha256(expected).hexdigest(),flush=True)
     finally:d.close()
 if __name__=='__main__':main()

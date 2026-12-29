@@ -220,12 +220,18 @@ try:
     def move(p):ipc("pointer",x=p[0],y=p[1])
     def button(pressed):ipc("button",code=272,pressed=pressed)
     def key(code,pressed):ipc("key",code=code,pressed=pressed)
-    def drag(sx,tx,action,transit,rects,specs,source_id,target_id,clear_at=None):
+    def sample_feedback(path,phase):
+        request=Path(str(path)+"."+phase+".request")
+        output=Path(str(path)+"."+phase+".json")
+        request.touch(exist_ok=False)
+        return wait(lambda:readjson(output),"actual blank viewport pixel "+phase)
+    def drag(sx,tx,action,transit,rects,specs,source_id,target_id,clear_at=None,feedback=None):
         # "plain" is the normal user gesture. A source with a fixture-
         # selected row is first clicked on a proved blank point, making
         # the next actual press responsible for selecting the dragged file.
         mod=None if action in ("plain","fm-plain","archive-nested","choose-move","choose-link","choose-cancel") else 29 if action in ("copy","mixed") else 42
         before=stats()["drags"]
+        baseline=sample_feedback(feedback,"baseline") if feedback else None
         def unchanged():
             actual={ident:tuple(w["rect"]) for ident,w in windows().items()}
             assert actual==rects,("fixture geometry drift; do not credit a product drop",rects,actual)
@@ -309,6 +315,10 @@ try:
                 time.sleep(.035)
             time.sleep(.55 if transit is not None else .30)
             unchanged()
+            if feedback:
+                assert stats()["drag_active"],"blank sample occurred after drag retired"
+                active=sample_feedback(feedback,"active")
+                assert active["point"]==baseline["point"] and active["pixel"]==baseline["pixel"],(active,baseline)
             # Re-read the declared local target and hit-test the exact final
             # pointer against the same fresh origin before actual release.
             final=geometry_sample(specs)
@@ -376,11 +386,63 @@ try:
         assert state["clicked"]==name,state
         print(f"NATIVE_DROP_CHOICE {name} actual delivered keys and clicked object exact",flush=True)
 
+    def multi_repeat():
+        src=root/"out-multi-source";dst=root/"out-multi-destination";src.mkdir();dst.mkdir()
+        markers={}
+        for i in range(16):
+            name=f"item-{i:02d}.txt";markers[name]=f"owned synthetic marker {i}\n".encode()
+            (src/name).write_bytes(markers[name])
+        folder="folder";(src/folder).mkdir();(src/folder/"child.txt").write_bytes(b"owned folder marker\n")
+        names=list(markers)+[folder]
+        points=root/"multi-points";points.mkdir(mode=0o700)
+        fmready=points/"fm.json";peerready=root/"multi-peer.json";result=root/"multi-result.json"
+        caseenv=dict(clientenv,WAYLAND_DEBUG="client")
+        plan={"ready":str(fmready),"kind":"source","names":names,"tag":"MYFM_MULTI_REPEAT"}
+        fmproc,fmid=new_client([app,src,"--dnd-points-test"],dict(caseenv,MYFM_PRIVATE_DND_PLAN=json.dumps(plan)),"multi-fm",fmready)
+        extproc,extid=new_client([peer,root,peerready,result,dst,"MULTI_EXTERNAL","multi-receive","copy"],caseenv,"multi-external",peerready)
+        specs=((fmid,fmready,("source",)),(extid,peerready,("point",)))
+        for round in (1,2):
+            ipc("focus",id=fmid)
+            rects,pts=settled_geometry(specs)
+            sx,tx=pts[fmid,"source"],pts[extid,"point"]
+            assert_hit(rects,fmid,sx);assert_hit(rects,extid,tx)
+            before=stats();assert not before["drag_active"]
+            # First motion directly enters the adjacent independent Qt surface.
+            # Hold the original physical press until actual native admission,
+            # target Copy negotiation and a rendered ghost, then release once.
+            move(sx);time.sleep(.12);button(True)
+            try:
+                move(tx)
+                admitted=wait(lambda:v if (v:=stats())["drags"]==before["drags"]+1 and v["drag_active"] and v["drag_icon_frames"]>before["drag_icon_frames"] else None,"actual first-cross drag and rendered ghost")
+                assert admitted["drag_active"]
+                wait(lambda:sum(".action(1)" in line and "wl_data_source" in line for line in (root/"multi-fm.log").read_text(errors="replace").splitlines())>=round,"actual target Copy negotiation")
+                final=geometry_sample(specs)
+                assert final and final[0]==rects and final[1][extid,"point"]==tx
+                button(False)
+                wait(lambda:not stats()["drag_active"],"exact native retirement")
+            finally:
+                if stats()["drag_active"]:
+                    key(1,True);key(1,False)
+                button(False)
+            receipt=wait(lambda:r if (r:=readjson(result)) and r.get("round")==round else None,"independent Qt target exact round receipt")
+            assert receipt["action"]==1 and {row["name"] for row in receipt["files"]}==set(names) and len(receipt["files"])==17,receipt
+            out=dst/f"round-{round}"
+            assert {p.name for p in out.iterdir()}==set(names)
+            for name,b in markers.items():assert (src/name).read_bytes()==(out/name).read_bytes()==b
+            assert (src/folder/"child.txt").read_bytes()==(out/folder/"child.txt").read_bytes()==b"owned folder marker\n"
+            wait(lambda:(root/"multi-fm.log").read_text(errors="replace").count(".dnd_finished()")>=round,"actual finished protocol")
+            print("NATIVE_REAL_PORTAL_MULTI_REPEAT_PASS",round,"17 exact entries, source retained, actual ghost",flush=True)
+        stop(extproc);stop(fmproc)
+        wait(lambda:fmid not in windows() and extid not in windows(),"multi clients retired")
+
     # The guarded native test entry requires the readiness file's parent
     # to be a strict descendant of the fixture root. Keep these receipts
     # outside both visible source and destination trees.
     points=root/"points"
     points.mkdir(mode=0o700)
+    if os.environ.get("MYFM_TEST_EXTERNAL_CASES")=="out-multi-repeat":
+        assert not raw_mode and not no_portal and not first_cross
+        multi_repeat()
     for outgoing in (True,False):
         for action in (("copy","move","move-only","plain","fm-plain","archive-nested") if outgoing else ("copy","move","move-only","mixed","fail-copy","plain","choose-move","choose-link","choose-cancel")):
             tag=("out-" if outgoing else "in-")+action
@@ -450,11 +512,12 @@ try:
                 wire=origin.as_uri()+"\r\n"
                 if action=="mixed":wire+="https://example.invalid/unsupported.txt\r\n"
                 value.write_bytes(wire.encode("ascii"))
+            feedback=points/f"{tag}-blank-feedback" if fm_peer and not first_cross else None
             if fm_peer:
                 peerready=points/f"{tag}-second-fm.json"
                 extproc,extid=new_client([app,dst,"--dnd-points-test"],
                     dict(caseenv,MYFM_PRIVATE_DND_PLAN=json.dumps({"ready":str(peerready),"kind":"blank",
-                        "names":[],"tag":f"EXTERNAL_{tag}","choiceReady":str(choice_ready)})),f"{tag}-external",peerready)
+                        "names":[],"tag":f"EXTERNAL_{tag}","choiceReady":str(choice_ready),"dropProof":str(feedback) if feedback else ""})),f"{tag}-external",peerready)
             else:
                 peer_action="copy" if ordinary or archive_case else "move" if action=="fail-copy" else action
                 extproc,extid=new_client([peer,root,peerready,result,value,
@@ -470,12 +533,18 @@ try:
             transit=mapped_points[fmid,"transit"] if recover else None
             clear_at=mapped_points[fmid,"target"] if outgoing and ordinary else None
             print(f"NATIVE_GEOMETRY {tag} {rects} source={a if outgoing else b} target={b if outgoing else a} transit={transit} clear_at={clear_at}",flush=True)
-            drag(a if outgoing else b,b if outgoing else a,action,transit,rects,specs,source_id,target_id,clear_at=clear_at)
+            drag(a if outgoing else b,b if outgoing else a,action,transit,rects,specs,source_id,target_id,clear_at=clear_at,feedback=feedback)
             if fm_peer:
                 assert not expected.exists() and origin.read_bytes()==body,"no mutation before explicit Copy"
                 choose_drop(choice_ready,"localDropCopy")
                 wait(lambda:expected.is_file() and expected.read_bytes()==body,"second MyFM exact copy",20)
                 assert origin.read_bytes()==body,"ordinary Copy removed or altered source"
+                if feedback:
+                    baseline=readjson(Path(str(feedback)+".baseline.json"))
+                    active=readjson(Path(str(feedback)+".active.json"))
+                    clear=sample_feedback(feedback,"clear")
+                    assert baseline["point"]==active["point"]==clear["point"] and baseline["pixel"]==active["pixel"]==clear["pixel"],(baseline,active,clear)
+                    print("NATIVE_BLANK_DESTINATION_UNTINTED_PASS unchanged blank pixel through actual drag and explicit Copy",flush=True)
                 finished_wire(root/f"{tag}-fm.log",root/f"{tag}-external.log","1",target_finishes=True)
                 verify_held_ghost(tag,origin,expected,body)
                 print("NATIVE_WAYLAND_EXTERNAL QT_PORTAL out-fm-plain PASS unmodified click-to-drag, second MyFM exact copy",flush=True)

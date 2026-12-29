@@ -18,9 +18,15 @@ inline bool visibleLabel(const QString&s){return LinkedRouteOwner::opaque(s,512)
 struct Error{QString message;};
 inline void require(bool good,const QString &why){if(!good)throw Error{why};}
 struct Frame {QJsonObject header;QByteArray raw;};
-struct Peer{QString id,name;bool hasRoots=false;};
+enum class PeerReadiness{Ready,SetupRequired,Starting,Unavailable,Unknown,Unsupported};
+inline PeerReadiness peerReadiness(const QJsonValue&value,bool wake=false){
+    const auto text=value.toString();if(text=="ready")return PeerReadiness::Ready;if(text=="setup_required")return PeerReadiness::SetupRequired;
+    if(text=="starting")return PeerReadiness::Starting;if(text=="unavailable")return PeerReadiness::Unavailable;if(text=="unknown")return PeerReadiness::Unknown;
+    if(wake&&text=="unsupported")return PeerReadiness::Unsupported;throw Error{"Invalid linked peer readiness"};
+}
+struct Peer{QString id,name;bool hasRoots=false;PeerReadiness readiness=PeerReadiness::Unknown;};
 struct Root{QString peerName,displayName;Identity identity;bool uploadHint=false;};
-struct Catalog{QString account,localDevice;QList<Peer> peers;QList<Root> roots;};
+struct Catalog{QString account,localDevice;QList<Peer> peers;QList<Root> roots;int version=1;};
 struct DirectoryReceipt{Identity selection;QString session,handle;QJsonObject guard;};
 struct Entry{QString handle,name;bool directory=false;std::optional<quint64> size;};
 struct Page{quint64 request=0;DirectoryReceipt directory;QList<Entry> entries;QString nextCursor;QString failure;};
@@ -152,7 +158,7 @@ template<class Barrier>QJsonObject allocateOperationForOwnedTest(const QString&s
 class Client final {
     enum class State{Fresh,Catalog,Open,Retired};
     State state=State::Fresh;QProcess process;QThread *owner=QThread::currentThread();
-    Catalog current;std::optional<Identity> selected;QString session;QJsonObject originalOperation,guard;
+    Catalog current;int protocolVersion=1;std::optional<Identity> selected;QString session;QJsonObject originalOperation,guard;
     quint64 next=1,pending=0;QSet<QString> admittedDirectories;QHash<QString,QSet<QString>> admittedCursors,admittedChildren;QHash<QString,QHash<QString,Entry>> admittedEntries;
     std::optional<Page> pendingPage;std::optional<StatReceipt> pendingStat;
     static constexpr int HEADER_MAX=65536,RAW_MAX=262144;
@@ -216,10 +222,26 @@ class Client final {
         require(entry.size()==4&&id(e.handle)&&LinkedRouteOwner::opaque(e.name,255),"Invalid linked entry");
         if(!entry.value("size").isNull()){const auto n=entry.value("size").toInteger(-1);require(!e.directory&&n>=0,"Invalid linked entry size");e.size=quint64(n);}return e;
     }
+    // Cache the capability of the installed executable, not the state of a
+    // remote service. Only an exact positive probe admits the new wire; a
+    // missing/legacy probe can still use the old read-only catalog protocol.
+    static int installedCatalogVersion(const QString&program,const Admission&a){
+        struct Stamp{dev_t dev;ino_t ino;off_t size;time_t sec;long ns;bool operator==(const Stamp&)const=default;};
+        // Static process-local cache; all panes share it, no disk writes. The
+        // helper package identity changes on normal replacement.
+        static QMutex mutex;static std::optional<Stamp> cached;static int version=1;
+        struct stat st{};const auto path=QFile::encodeName(program);if(::stat(path.constData(),&st)!=0||!S_ISREG(st.st_mode))return 1;
+        const Stamp now{st.st_dev,st.st_ino,st.st_size,st.st_mtim.tv_sec,st.st_mtim.tv_nsec};QMutexLocker lock(&mutex);
+        if(cached&&*cached==now)return version;active(a);QProcess probe;probe.setProgram(program);probe.setArguments({"--linked-browse-capabilities"});probe.setStandardErrorFile(QProcess::nullDevice());probe.start();
+        if(!probe.waitForStarted(1000))return 1;
+        QDeadlineTimer timer(2000);while(probe.state()!=QProcess::NotRunning&&!timer.hasExpired()&&live(a))probe.waitForFinished(remaining(timer));
+        if(probe.state()!=QProcess::NotRunning){probe.kill();probe.waitForFinished(1000);return 1;}
+        active(a);version=probe.exitStatus()==QProcess::NormalExit&&probe.exitCode()==0&&probe.readAllStandardOutput()=="linked-browse-v2\n"?2:1;cached=now;return version;
+    }
     Catalog readCatalog(QDeadlineTimer &timer,const Admission&a){
         auto frame=receive(timer,a);empty(frame);auto h=frame.header;
-        require(h.value("kind")=="catalog_begin"&&h.size()==4&&h.value("version").toInteger(-1)==1,"Invalid linked catalog start");
-        Catalog result;result.account=h.value("account").toString();result.localDevice=h.value("local_device").toString();
+        require(h.value("kind")=="catalog_begin"&&h.size()==4&&h.value("version").toInteger(-1)==protocolVersion,"Invalid linked catalog start");
+        Catalog result;result.version=protocolVersion;result.account=h.value("account").toString();result.localDevice=h.value("local_device").toString();
         require(LinkedRouteOwner::hex64(result.account)&&LinkedRouteOwner::hex64(result.localDevice),"Invalid linked catalog owner");
         if(!current.account.isEmpty())require(result.account==current.account&&result.localDevice==current.localDevice,"Linked catalog owner changed");
         QHash<QString,int> peers;QSet<QByteArray> rootKeys;QSet<QString> rootPeers;bool rootPages=false;
@@ -229,8 +251,10 @@ class Client final {
                 require(!rootPages&&h.size()==2&&h.value("peers").isArray(),"Invalid linked connections");const auto rows=h.value("peers").toArray();
                 require(rows.size()>0&&rows.size()<=16&&result.peers.size()+rows.size()<=2048,"Linked connection bound");
                 for(const auto row:rows){const auto r=row.toObject();const auto device=r.value("device_id").toString(),name=r.value("device_name").toString();
-                    require(r.size()==3&&LinkedRouteOwner::hex64(device)&&device!=result.localDevice&&visibleLabel(name)&&!peers.contains(device),"Invalid linked connection");
-                    peers.insert(device,result.peers.size());result.peers.append({device,name,boolean(r,"has_reviewed_roots")});}
+                    require(r.size()==(protocolVersion==2?4:3)&&LinkedRouteOwner::hex64(device)&&device!=result.localDevice&&visibleLabel(name)&&!peers.contains(device),"Invalid linked connection");
+                    const bool roots=boolean(r,"has_reviewed_roots");const auto readiness=protocolVersion==2?peerReadiness(r.value("readiness")):roots?PeerReadiness::Ready:PeerReadiness::Unknown;
+                    require((readiness==PeerReadiness::Ready)==roots,"Invalid linked peer readiness/root agreement");
+                    peers.insert(device,result.peers.size());result.peers.append({device,name,roots,readiness});}
             }else if(kind=="catalog_page"){
                 rootPages=true;require(h.size()==2&&h.value("roots").isArray(),"Invalid linked roots");const auto rows=h.value("roots").toArray();
                 require(rows.size()>0&&rows.size()<=16&&result.roots.size()+rows.size()<=2048,"Linked root bound");
@@ -247,10 +271,25 @@ class Client final {
 public:
     Client()=default;Client(const Client&)=delete;Client&operator=(const Client&)=delete;
     ~Client(){if(owner==QThread::currentThread()&&state!=State::Retired&&process.state()!=QProcess::NotRunning)stopTransport();}
-    Catalog catalog(const Admission&a={},const QString &program=QStringLiteral("/usr/bin/centeral-folders"),const QStringList &arguments={QStringLiteral("--linked-browse-v1")}){
+    Catalog catalog(const Admission&a={},const QString &program=QStringLiteral("/usr/bin/centeral-folders"),const QStringList &arguments={},int requestedVersion=0){
         ownerOnly();require(state==State::Fresh||state==State::Catalog,"Linked catalog requires unopened requester");
-        try{if(state==State::Fresh){process.setProgram(program);process.setArguments(arguments);process.setStandardErrorFile(QProcess::nullDevice());process.start();require(process.waitForStarted(3000),"Linked browse helper unavailable");}
-            QDeadlineTimer timer(20000);send({{"kind","catalog"},{"version",1}},timer,a);current=readCatalog(timer,a);state=State::Catalog;return current;
+        try{if(state==State::Fresh){protocolVersion=requestedVersion?requestedVersion:arguments.isEmpty()&&program==QStringLiteral("/usr/bin/centeral-folders")?installedCatalogVersion(program,a):1;
+            require(protocolVersion==1||protocolVersion==2,"Invalid linked catalog protocol");process.setProgram(program);process.setArguments(arguments.isEmpty()?QStringList{protocolVersion==2?QStringLiteral("--linked-browse-v2"):QStringLiteral("--linked-browse-v1")}:arguments);process.setStandardErrorFile(QProcess::nullDevice());process.start();require(process.waitForStarted(3000),"Linked browse helper unavailable");}
+            QDeadlineTimer timer(20000);send({{"kind","catalog"},{"version",protocolVersion}},timer,a);current=readCatalog(timer,a);state=State::Catalog;return current;
+        }catch(...){stopTransport();throw;}
+    }
+    PeerReadiness wakePeer(const QString&device,const Admission&a={}){
+        ownerOnly();require(state==State::Catalog,"Wake requires current linked catalog");
+        const auto peer=std::find_if(current.peers.cbegin(),current.peers.cend(),[&](const Peer&p){return p.id==device;});
+        require(peer!=current.peers.cend(),"Original linked peer is not currently connected");if(protocolVersion!=2)return peer->hasRoots?PeerReadiness::Ready:PeerReadiness::Unsupported;
+        // A persisted reviewed descriptor is not a live host lease. V2
+        // selected-peer readiness must check even if roots are advertised.
+        // Caller correlation only. Never reuse this request on uncertainty or
+        // fall back to any other API. Root access still requires fresh catalog.
+        const auto request=QUuid::createUuid().toString(QUuid::Id128);
+        try{QDeadlineTimer timer(20000);send({{"kind","wake_device"},{"device_id",device},{"request_id",request}},timer,a);auto f=receive(timer,a);empty(f);
+            require(f.header.size()==4&&f.header.value("kind")=="wake_result"&&f.header.value("device_id")==device&&f.header.value("request_id")==request,"Unexpected linked wake receipt");
+            return peerReadiness(f.header.value("state"),true);
         }catch(...){stopTransport();throw;}
     }
     DirectoryReceipt open(const Identity &previous,const std::function<QJsonObject()> &allocate,const Admission&a={}){

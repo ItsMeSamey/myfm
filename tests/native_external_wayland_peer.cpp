@@ -13,6 +13,7 @@
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QSaveFile>
+#include <QSet>
 #include <QTimer>
 #include <QUrl>
 #include <QWidget>
@@ -21,7 +22,8 @@
 class Peer final : public QWidget {
     QString root, ready, result, source, destination;
     Qt::DropAction wanted;
-    bool sending, moveOnly, mixed, dragging=false;
+    bool sending, moveOnly, mixed, multi, dragging=false;
+    int rounds=0;
     QPoint down;
     bool within(const QString &p) const {
         const auto canonical=QFileInfo(p).canonicalFilePath();
@@ -36,6 +38,18 @@ class Peer final : public QWidget {
         if(sending || moveOnly || !e->possibleActions().testFlag(Qt::CopyAction)
             || !e->mimeData()->hasFormat("text/uri-list"))return false;
         const auto urls=e->mimeData()->urls();
+        if(multi){
+            if(urls.size()!=17)return false;
+            QSet<QString> exact;
+            int dirs=0;
+            for(const auto&url:urls){
+                const QFileInfo info(url.toLocalFile());
+                if(!url.isLocalFile()||!within(info.filePath())||info.isSymLink()||(!info.isFile()&&!info.isDir())
+                   ||exact.contains(info.fileName()))return false;
+                exact.insert(info.fileName());dirs+=info.isDir();
+            }
+            return dirs==1;
+        }
         return urls.size()==1 && urls.front().isLocalFile() && within(urls.front().toLocalFile())
             && QFileInfo(urls.front().toLocalFile()).isFile()
             && !QFileInfo(urls.front().toLocalFile()).isSymLink();
@@ -82,6 +96,29 @@ protected:
     void dragMoveEvent(QDragMoveEvent *e) override {receive(e);}
     void dropEvent(QDropEvent *e) override {
         if(!admissible(e)){e->ignore();return;}
+        if(multi){
+            // This independent fixture consumes the real native selected URLs
+            // twice. Copy only the known owned regular files and fixture folder.
+            const auto dst=QDir(destination).filePath(QString("round-%1").arg(rounds+1));
+            if(!within(destination)||!QDir().mkdir(dst)){e->ignore();return;}
+            QJsonArray files;
+            for(const auto&url:e->mimeData()->urls()){
+                const QFileInfo info(url.toLocalFile());
+                const auto output=QDir(dst).filePath(info.fileName());
+                bool ok=false;
+                if(info.isDir()){
+                    const auto child=QDir(info.filePath()).filePath("child.txt");
+                    ok=within(child)&&QFileInfo(child).isFile()&&!QFileInfo(child).isSymLink()
+                       &&QDir().mkdir(output)&&QFile::copy(child,QDir(output).filePath("child.txt"));
+                }else ok=QFile::copy(info.filePath(),output);
+                if(!ok){e->ignore();return;}
+                files.append(QJsonObject{{"name",info.fileName()},{"directory",info.isDir()}});
+            }
+            ++rounds;
+            e->setDropAction(Qt::CopyAction);e->accept();
+            publish(result,{{"action",int(e->dropAction())},{"round",rounds},{"files",files}});
+            return;
+        }
         const auto path=e->mimeData()->urls().front().toLocalFile();
         const auto dst=QDir(destination).filePath(QFileInfo(path).fileName());
         if(!within(destination)||QFileInfo::exists(dst)){e->ignore();return;}
@@ -95,10 +132,10 @@ protected:
     }
 public:
     Peer(QString r,QString rd,QString res,QString value,QString title,
-         bool send,Qt::DropAction action,bool onlyMove,bool mixedUris)
+         bool send,Qt::DropAction action,bool onlyMove,bool mixedUris,bool multiReceive)
         :root(std::move(r)),ready(std::move(rd)),result(std::move(res)),
          source(send?value:QString{}),destination(send?QString{}:value),
-         wanted(action),sending(send),moveOnly(onlyMove),mixed(mixedUris) {
+         wanted(action),sending(send),moveOnly(onlyMove),mixed(mixedUris),multi(multiReceive) {
         setWindowTitle(title);
         setAcceptDrops(!sending);
         resize(400,400);
@@ -115,11 +152,12 @@ int main(int argc,char **argv) {
     const auto value=QFileInfo(args[4]).canonicalFilePath();
     if(!value.startsWith(root+"/"))return 5;
     const bool sender=args[6]=="send";
-    if(!sender&&args[6]!="receive")return 6;
+    const bool multi=args[6]=="multi-receive";
+    if(!sender&&!multi&&args[6]!="receive")return 6;
     if(args[7]!="copy"&&args[7]!="move"&&args[7]!="move-only"&&args[7]!="mixed")return 7;
     if(args[7]=="mixed"&&!sender)return 7;
     if(sender!=QFileInfo(value).isFile())return 8;
-    Peer peer(root,args[2],args[3],value,args[5],sender,(args[7]=="copy"||args[7]=="mixed")?Qt::CopyAction:Qt::MoveAction,args[7]=="move-only",args[7]=="mixed");
+    Peer peer(root,args[2],args[3],value,args[5],sender,(args[7]=="copy"||args[7]=="mixed")?Qt::CopyAction:Qt::MoveAction,args[7]=="move-only",args[7]=="mixed",multi);
     peer.show();
     QTimer::singleShot(45000,&app,[&]{app.exit(9);});
     return app.exec();

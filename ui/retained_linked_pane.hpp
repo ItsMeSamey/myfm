@@ -64,6 +64,7 @@ private:
         },Qt::QueuedConnection);
     }
 public:
+    void wakePeer(QString device,Done<PeerReadiness> done){submit<PeerReadiness>([device=std::move(device)](Client&c,const Admission&a){return c.wakePeer(device,a);},std::move(done));}
     void catalog(Done<Catalog> done){submit<Catalog>([](Client&c,const Admission&a){return c.catalog(a);},std::move(done));}
 #ifdef MYFM_LINKED_PANE_TEST
     void ownedCatalog(QString program,QStringList args,Done<Catalog> done){submit<Catalog>([program=std::move(program),args=std::move(args)](Client&c,const Admission&a){return c.catalog(a,program,args);},std::move(done));}

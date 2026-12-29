@@ -91,13 +91,17 @@ after('deviceRoot->setExpanded(true);', '''
  typedPeerSidebar();
  linked->setExpanded(true);
  QTimer::singleShot(0,this,[this]{ refreshTypedCatalog(); });''')
+after('const auto place=item->data(0,Qt::UserRole).toString(),device=item->data(0,Qt::UserRole+1).toString();', '''
+  if(LinkedDevices::inside(place)){const auto peer=item->data(0,typedPeerIdentityRole).toString();if(peer.isEmpty())navigate(place);else typedNavigatePeer(place,peer);return;}''')
 after('const auto target=item->data(0,Qt::UserRole).toString();', '''
   if (LinkedDevices::inside(target)) {
-   add("Open", "folder-remote", [this,target] { navigate(target); });
-   add("Open in New Tab", "tab-new", [this,target] { addTab(target); });
+   const auto peer=item->data(0,typedPeerIdentityRole).toString();
+   add("Open", "folder-remote", [this,target,peer] { if(peer.isEmpty())navigate(target);else typedNavigatePeer(target,peer); });
+   add("Open in New Tab", "tab-new", [this,target,peer] { if(peer.isEmpty())addTab(target);else typedNavigatePeer(target,peer,true); });
    execPlacesMenu();
    return;
   }''')
+after('void refresh(bool explicitRetry=false){', 'if(explicitRetry&&visualExposed&&typedRefreshPeer())return;')
 after('void openLocation(const QString&text){','if(LinkedDevices::inside(text)){navigate(text);return;}')
 replace('else if(!archivePath(p)&&!trashBrowsePath(p))p=QDir::cleanPath(p);',
         'else if(LinkedDevices::inside(p)){if(!LinkedDevices::valid(p)){showOperationError("Invalid device path");return;}}else if(!archivePath(p)&&!trashBrowsePath(p))p=QDir::cleanPath(p);')
@@ -144,7 +148,7 @@ replace('if(trashBrowsePath(path)){if(item&&model.safe(index.row())){','''
    const auto label=model.file(index.row());const auto at=typedVisible.byName.constFind(label);
    if(at!=typedVisible.byName.cend()){
     const auto row=typedVisible.rows.value(*at);using K=TypedLinkedListing::Row::Kind;
-    if(row.kind==K::Peer||row.kind==K::Export||row.kind==K::Directory){
+    if(row.kind==K::Peer||row.kind==K::Setup||row.kind==K::Export||row.kind==K::Directory){
      add(&menu,"Open","folder-remote","",[this,label]{typedActivateRow(label);},MenuTransferAccess::Idle);
      if(row.kind!=K::Directory)add(&menu,"Open in New Tab","tab-new","",[this,label]{typedActivateRow(label,true);});
     }

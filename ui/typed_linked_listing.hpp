@@ -11,7 +11,7 @@ struct Row {
     enum class Kind{Peer,Setup,Export,Directory,File};
     Kind kind;QString name,route,peer;std::optional<Identity> selection;
     std::optional<DirectoryReceipt> parent;QString handle;
-    std::optional<quint64> size;bool uploadHint=false;QString actualName;
+    std::optional<quint64> size;bool uploadHint=false;QString actualName;PeerReadiness readiness=PeerReadiness::Unknown;
 };
 struct Listing {QList<Row> rows;QHash<QString,int> byName;QByteArray packet;};
 inline QString shortHash(const QByteArray &id,int count=8){return QString::fromLatin1(QCryptographicHash::hash(id,QCryptographicHash::Sha256).toHex().left(count));}
@@ -32,7 +32,7 @@ inline Listing model(QList<Row> rows){
         // for its label; keep the original provider display name on Row.
         const auto modelName=row.route.section('/',-1);require(!out.byName.contains(modelName),"Duplicate linked model alias");out.byName.insert(modelName,i);
         const auto label=modelName.toUtf8();require(!label.isEmpty()&&label.size()<=255&&quint64(arena.size())+quint64(label.size())<=std::numeric_limits<quint32>::max(),"Invalid linked model label");
-        const bool directory=row.kind==Row::Kind::Peer||row.kind==Row::Kind::Export||row.kind==Row::Kind::Directory;
+        const bool directory=row.kind==Row::Kind::Peer||row.kind==Row::Kind::Setup||row.kind==Row::Kind::Export||row.kind==Row::Kind::Directory;
         data<<quint64(row.size.value_or(0))<<qint64(0)<<quint32(arena.size())<<quint32(label.size())<<quint32(directory)<<quint32(0);arena+=label;
     }out.packet+=arena;return out;
 }
@@ -43,13 +43,24 @@ struct CatalogRoutes {
         QSet<QString> labels,aliases;QList<Row> peers;
         QHash<QString,QList<Root>> byPeer;for(const auto &r:out.catalog.roots)byPeer[r.identity.peer()].append(r);
         for(const auto &p:out.catalog.peers){const auto label=uniqueLabel(p.name,p.id.toUtf8(),labels,counts);auto pathAlias=alias(label);if(aliases.contains(pathAlias))pathAlias=fit(pathAlias," ("+shortHash(p.id.toUtf8())+")");require(!aliases.contains(pathAlias),"Ambiguous linked route alias");aliases.insert(pathAlias);
-            const auto route=child("devices:/",pathAlias);peers.append({p.hasRoots?Row::Kind::Peer:Row::Kind::Setup,label,route,p.id});
-            if(!p.hasRoots)continue;
+            const auto route=child("devices:/",pathAlias);peers.append({p.hasRoots?Row::Kind::Peer:Row::Kind::Setup,label,route,p.id});peers.last().readiness=p.readiness;
+            // Every catalog connection is an authenticated connected peer.
+            // No reviewed root is not an offline peer and must not prevent
+            // browsing/refreshing that device; the empty list grants no access.
+            if(!p.hasRoots){out.exports.insert(route,model({}));continue;}
             const auto roots=byPeer.value(p.id);QHash<QString,int> rootCounts;for(const auto&r:roots)++rootCounts[r.displayName];QSet<QString> rootLabels,rootAliases;QList<Row> exports;
             for(const auto&r:roots){const auto key=identityKey(r.identity);const auto name=uniqueLabel(r.displayName,key,rootLabels,rootCounts);auto part=alias(name);if(rootAliases.contains(part))part=fit(part," ("+shortHash(key)+")");require(!rootAliases.contains(part),"Ambiguous linked export route");rootAliases.insert(part);
                 const auto exportRoute=child(route,part);out.roots.insert(exportRoute,r);exports.append({Row::Kind::Export,name,exportRoute,p.id,r.identity,std::nullopt,{},std::nullopt,r.uploadHint});}
             out.exports.insert(route,model(std::move(exports)));
         }out.peers=model(std::move(peers));return out;
+    }
+    const Row* connectedPeer(const QString&id)const{
+        const auto row=std::find_if(peers.rows.cbegin(),peers.rows.cend(),[&](const Row&r){return r.peer==id;});
+        return row==peers.rows.cend()?nullptr:&*row;
+    }
+    const Row* peerAt(const QString&route)const{
+        const auto row=std::find_if(peers.rows.cbegin(),peers.rows.cend(),[&](const Row&r){return r.route==route;});
+        return row==peers.rows.cend()?nullptr:&*row;
     }
     std::optional<QString> currentAlias(const Identity &owner)const{
         std::optional<QString> result;for(auto i=roots.cbegin();i!=roots.cend();++i)if(i->identity.sameStableRoot(owner)&&i->identity.revision()>=owner.revision()){if(result)return {};result=i.key();}return result;
