@@ -1,0 +1,72 @@
+#pragma once
+#include "retained_linked_browse.hpp"
+#include <atomic>
+#include <memory>
+#include <variant>
+
+namespace RetainedLinkedBrowse {
+// GUI-owned facade for one retained catalog/export in one pane. The worker
+// owns its QProcess for the entire lifetime; retirement never waits on GUI.
+// A list/Stat completion must be accepted into the original matching pane's
+// model or staging cache before the caller queues the exact consumption ACK.
+// Navigation generation is presentation scope, not source handle authority.
+class Pane final {
+    struct Shared {
+        std::atomic_bool alive{true};
+        std::unique_ptr<Client> client; // worker thread only
+    };
+    std::shared_ptr<Shared> state=std::make_shared<Shared>();
+    QThread *thread=new QThread;
+    QObject *worker=new QObject,*relay=new QObject;
+    QThread *gui=QThread::currentThread();
+public:
+    template<class T> using Result=std::variant<T,QString>;
+    template<class T> using Done=std::function<void(Result<T>)>;
+    Pane(){worker->moveToThread(thread);
+        QObject::connect(thread,&QThread::finished,worker,&QObject::deleteLater);
+        QObject::connect(thread,&QThread::finished,relay,&QObject::deleteLater);
+        QObject::connect(thread,&QThread::finished,thread,&QObject::deleteLater);
+        thread->start();
+    }
+    Pane(const Pane&)=delete;Pane&operator=(const Pane&)=delete;
+    ~Pane(){retire();}
+    void retire(){
+        Q_ASSERT(gui==QThread::currentThread());if(!state->alive.exchange(false))return;
+        auto shared=state;auto *ownedThread=thread;
+        QMetaObject::invokeMethod(worker,[shared,ownedThread]{
+            // Client::close reports local closure only; destruction/EOF after
+            // an uncertain in-flight request never claims remote worker join.
+            if(shared->client){shared->client->close();shared->client.reset();}ownedThread->quit();
+        },Qt::QueuedConnection);
+    }
+private:
+    template<class T,class Work>void submit(Work work,Done<T> done){
+        Q_ASSERT(gui==QThread::currentThread());if(!state->alive.load())return;
+        auto shared=state;auto *delivery=relay;
+        QMetaObject::invokeMethod(worker,[shared,delivery,work=std::move(work),done=std::move(done)]()mutable{
+            auto admitted=[shared]{return shared->alive.load(std::memory_order_acquire);};
+            if(!admitted())return;
+            Result<T> result=QStringLiteral("Linked browse failed");
+            try{if(!shared->client)shared->client=std::make_unique<Client>();result=work(*shared->client,admitted);}
+            catch(const Error&e){result=e.message;}catch(...){result=QStringLiteral("Linked browse failed unexpectedly");}
+            // The delivery QObject lives until this worker retires. User UI
+            // receiver checks its own QPointer/tab/generation on the GUI thread.
+            QMetaObject::invokeMethod(delivery,[shared,result=std::move(result),done=std::move(done)]()mutable{
+                if(shared->alive.load(std::memory_order_acquire)&&done)done(std::move(result));
+            },Qt::QueuedConnection);
+        },Qt::QueuedConnection);
+    }
+public:
+    void catalog(Done<Catalog> done){submit<Catalog>([](Client&c,const Admission&a){return c.catalog(a);},std::move(done));}
+#ifdef MYFM_LINKED_PANE_TEST
+    void ownedCatalog(QString program,QStringList args,Done<Catalog> done){submit<Catalog>([program=std::move(program),args=std::move(args)](Client&c,const Admission&a){return c.catalog(a,program,args);},std::move(done));}
+#endif
+
+    void open(Identity identity,QString operationState,Done<DirectoryReceipt> done){submit<DirectoryReceipt>([identity=std::move(identity),operationState=std::move(operationState)](Client&c,const Admission&a){return c.open(identity,[&]{return allocateOperation(operationState);},a);},std::move(done));}
+    void list(DirectoryReceipt directory,QString cursor,Done<Page> done){submit<Page>([directory=std::move(directory),cursor=std::move(cursor)](Client&c,const Admission&a){return c.list(directory,cursor,a);},std::move(done));}
+    void consumePage(quint64 request,Done<bool> done){submit<bool>([request](Client&c,const Admission&a){c.acknowledge(request,a);return true;},std::move(done));}
+    void stat(DirectoryReceipt parent,QString handle,Done<StatReceipt> done){submit<StatReceipt>([parent=std::move(parent),handle=std::move(handle)](Client&c,const Admission&a){return c.stat(parent,handle,a);},std::move(done));}
+    void consumeStat(quint64 request,Done<bool> done){submit<bool>([request](Client&c,const Admission&a){c.acknowledgeStat(request,a);return true;},std::move(done));}
+    void child(DirectoryReceipt parent,QString handle,Done<DirectoryReceipt> done){submit<DirectoryReceipt>([parent=std::move(parent),handle=std::move(handle)](Client&c,const Admission&){return c.child(parent,handle);},std::move(done));}
+};
+}

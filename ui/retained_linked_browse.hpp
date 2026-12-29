@@ -1,0 +1,260 @@
+#pragma once
+#include "linked_route_owner.hpp"
+#include <QtEndian>
+#include <functional>
+#include <algorithm>
+#include <limits>
+
+namespace RetainedLinkedBrowse {
+using LinkedRouteOwner::Identity;
+using Admission=std::function<bool()>;
+inline bool id(const QString&s){return LinkedRouteOwner::exportId(s);}
+inline bool visibleLabel(const QString&s){return LinkedRouteOwner::opaque(s,512);}
+struct Error{QString message;};
+inline void require(bool good,const QString &why){if(!good)throw Error{why};}
+struct Frame {QJsonObject header;QByteArray raw;};
+struct Peer{QString id,name;bool hasRoots=false;};
+struct Root{QString peerName,displayName;Identity identity;bool uploadHint=false;};
+struct Catalog{QString account,localDevice;QList<Peer> peers;QList<Root> roots;};
+struct DirectoryReceipt{Identity selection;QString session,handle;QJsonObject guard;};
+struct Entry{QString handle,name;bool directory=false;std::optional<quint64> size;};
+struct Page{quint64 request=0;DirectoryReceipt directory;QList<Entry> entries;QString nextCursor;QString failure;};
+struct StatReceipt{quint64 request=0;DirectoryReceipt parent;std::optional<Entry> entry;QString failure;};
+struct CopyIdentity{Identity selection;QString session;QJsonObject originalOperation,guard;QString item,token,version;quint64 size=0;};
+struct CopyReceipt{CopyIdentity identity;QString sha256;quint64 bytes=0;};
+// Production consumer must bind an existing durable destination journal to
+// the exact source identity. These callbacks return only after durable stage
+// progress/commit. The wire adapter never treats buffered writes as durable.
+struct CopySink{
+    std::function<bool(const CopyIdentity&)> begin;
+    std::function<std::optional<quint64>(const CopyIdentity&,quint64,const QByteArray&)> append;
+    std::function<bool(const CopyReceipt&)> commit;
+};
+
+// Allocate and durably retain the original namespace/sequence before Open.
+// This is an application-owned state file, not a permission or session token.
+// Never reset or retry the same operation on a lost response.
+inline QJsonObject allocateOperation(const QString &statePath){
+    const QFileInfo target(statePath);require(target.isAbsolute()&&!target.isSymLink(),"Invalid linked operation state");
+    require(QDir().mkpath(target.absolutePath()),"Cannot create linked operation state");
+    QLockFile lock(statePath+".lock");lock.setStaleLockTime(0);require(lock.tryLock(1000),"Linked operation state is busy");
+    QString ns;quint64 previous=0;
+    if(target.exists()){
+        QFile input(statePath);require(!QFileInfo(statePath).isSymLink()&&input.open(QIODevice::ReadOnly)&&input.size()<=256,"Cannot read linked operation state");
+        QJsonParseError err;auto saved=QJsonDocument::fromJson(input.readAll(),&err).object();
+        ns=saved.value("namespace").toString();bool ok=false;previous=saved.value("sequence").toString().toULongLong(&ok);
+        require(err.error==QJsonParseError::NoError&&saved.size()==2&&ok&&previous>0,"Invalid retained linked operation state");
+    }else ns=QUuid::createUuid().toString(QUuid::Id128);
+    require(ns.size()==32&&std::all_of(ns.cbegin(),ns.cend(),[](QChar c){return(c>='0'&&c<='9')||(c>='a'&&c<='f');})&&previous<quint64(std::numeric_limits<qint64>::max()),"Invalid retained linked operation identity");
+    const auto next=previous+1;QSaveFile output(statePath);output.setDirectWriteFallback(false);
+    require(output.open(QIODevice::WriteOnly),"Cannot retain linked operation identity");
+    require(output.setPermissions(QFileDevice::ReadOwner|QFileDevice::WriteOwner),"Cannot protect linked operation identity");
+    const auto data=QJsonDocument(QJsonObject{{"namespace",ns},{"sequence",QString::number(next)}}).toJson(QJsonDocument::Compact);
+    require(output.write(data)==data.size()&&output.commit(),"Cannot retain linked operation identity");
+    return {{"namespace",ns},{"sequence",qint64(next)}};
+}
+
+// Single owner-thread retained subprocess. Construct, use and retire on one
+// dedicated pane worker thread; never share QProcess across QtConcurrent jobs.
+// One in-flight result at a time; model or file staging ACKs only after actual
+// consumption. On cancellation/uncertainty retire, never replay on another
+// helper. A retained successful listing does not re-open or query catalog.
+class Client final {
+    enum class State{Fresh,Catalog,Open,Retired};
+    State state=State::Fresh;QProcess process;QThread *owner=QThread::currentThread();
+    Catalog current;std::optional<Identity> selected;QString session;QJsonObject originalOperation,guard;
+    quint64 next=1,pending=0;QSet<QString> admittedDirectories;QHash<QString,QSet<QString>> admittedCursors,admittedChildren;QHash<QString,QHash<QString,Entry>> admittedEntries;
+    std::optional<Page> pendingPage;std::optional<StatReceipt> pendingStat;
+    static constexpr int HEADER_MAX=65536,RAW_MAX=262144;
+    void ownerOnly()const{require(owner==QThread::currentThread(),"Wrong linked browse worker");}
+    static bool live(const Admission&a){return !a||a();}
+    static void active(const Admission&a){require(live(a),"Linked browse cancelled");}
+    static int remaining(const QDeadlineTimer &timer){return int(qBound(qint64(0),timer.remainingTime(),qint64(100)));}
+    void stopTransport(){
+        process.closeWriteChannel();if(process.state()!=QProcess::NotRunning&&!process.waitForFinished(1000)){process.terminate();if(!process.waitForFinished(1000)){process.kill();process.waitForFinished(1000);}}
+        state=State::Retired;selected.reset();session.clear();originalOperation={};guard={};pending=0;pendingPage.reset();pendingStat.reset();admittedDirectories.clear();admittedCursors.clear();admittedChildren.clear();admittedEntries.clear();
+    }
+    QByteArray exact(int size,QDeadlineTimer &timer,const Admission&a){
+        QByteArray result;result.reserve(size);
+        while(result.size()<size){active(a);require(!timer.hasExpired(),"Linked browse reply timed out");
+            if(process.bytesAvailable()){auto bytes=process.read(size-result.size());require(!bytes.isEmpty(),"Linked browse reply truncated");result+=bytes;continue;}
+            if(process.state()==QProcess::NotRunning)throw Error{"Linked browse reply truncated"};
+            process.waitForReadyRead(remaining(timer));
+        }return result;
+    }
+    Frame receive(QDeadlineTimer &timer,const Admission&a){
+        const auto prefix=exact(4,timer,a);const auto n=qFromBigEndian<quint32>(prefix.constData());require(n>0&&n<=HEADER_MAX,"Invalid linked browse header length");
+        QJsonParseError error;const auto json=QJsonDocument::fromJson(exact(int(n),timer,a),&error);
+        require(error.error==QJsonParseError::NoError&&json.isObject(),"Invalid linked browse frame");
+        const auto rawLength=exact(4,timer,a);const auto raw=qFromBigEndian<quint32>(rawLength.constData());require(raw<=RAW_MAX,"Invalid linked browse payload length");
+        auto frame=Frame{json.object(),exact(int(raw),timer,a)};
+        if(frame.header.value("kind")=="error")throw Error{"Linked browse helper refused or lost the request"};
+        return frame;
+    }
+    void send(const QJsonObject &header,QDeadlineTimer &timer,const Admission&a){
+        active(a);const auto data=QJsonDocument(header).toJson(QJsonDocument::Compact);require(!data.isEmpty()&&data.size()<=HEADER_MAX,"Invalid linked browse request");
+        QByteArray frame(4,Qt::Uninitialized);qToBigEndian<quint32>(quint32(data.size()),frame.data());frame+=data;frame+=QByteArray(4,'\0');
+        require(process.write(frame)==frame.size(),"Linked browse write uncertain");
+        while(process.bytesToWrite()){active(a);require(!timer.hasExpired()&&process.state()!=QProcess::NotRunning,"Linked browse write uncertain");process.waitForBytesWritten(remaining(timer));}
+    }
+    static void empty(const Frame &f){require(f.raw.isEmpty(),"Unexpected linked browse payload");}
+    std::pair<quint64,Frame> copyRequest(const QJsonObject &operation,const Admission&a){
+        require(state==State::Open&&!pending&&next<=quint64(std::numeric_limits<qint64>::max()),"Linked copy requester busy or retired");
+        QDeadlineTimer timer(20000);const auto request=next++;pending=request;
+        send({{"kind","request"},{"request_id",qint64(request)},{"operation",operation}},timer,a);
+        auto f=receive(timer,a);require(f.header.size()==3&&f.header.value("kind")=="reply"&&f.header.value("request_id").toInteger(-1)==qint64(request)&&f.header.value("results").isArray(),"Linked copy receipt changed");
+        return {request,std::move(f)};
+    }
+    void consumedCopy(quint64 request,const Admission&a){
+        require(state==State::Open&&pending==request&&!pendingPage&&request!=0,"Linked copy ACK owner changed");
+        QDeadlineTimer timer(20000);send({{"kind","ack"},{"request_id",qint64(request)}},timer,a);auto f=receive(timer,a);empty(f);
+        require(f.header.size()==2&&f.header.value("kind")=="acknowledged"&&f.header.value("request_id").toInteger(-1)==qint64(request),"Linked copy ACK uncertain");pending=0;
+    }
+    static QJsonObject one(const Frame &f,const QString&kind){empty(f);const auto rows=f.header.value("results").toArray();require(rows.size()==1&&rows.first().toObject().value("kind")==kind,"Linked copy result changed");return rows.first().toObject();}
+    static bool boolean(const QJsonObject&o,const QString&k){require(o.value(k).isBool(),"Invalid linked browse boolean");return o.value(k).toBool();}
+    static bool hex32(const QString &value){return value.size()==32&&std::all_of(value.cbegin(),value.cend(),[](QChar c){return(c>='0'&&c<='9')||(c>='a'&&c<='f');});}
+    static bool exactGuard(const QJsonObject&g,const Identity&owner,const Catalog&catalog,const QString&session,const QJsonObject&operation){
+        if(g.size()!=3||g.value("operation").toObject()!=operation||!g.value("write").isObject()||!g.value("registration").isObject())return false;
+        const auto w=g.value("write").toObject(),r=g.value("registration").toObject(),app=r.value("app").toObject();
+        if(w.size()!=10||!hex32(w.value("provider_generation").toString())||!w.value("local_policy_revision").isNull()||w.value("expected_account")!=catalog.account||w.value("expected_local_device")!=catalog.localDevice||w.value("session_id")!=session||w.value("session_created_at").toInteger(0)<=0||w.value("expected_peer_device")!=owner.peer()||w.value("expected_protocol")!="centeral.live-folder.v1"||w.value("expected_initiated_by_local")!=true||w.value("peer_transport_generation").toInteger(0)<=0)return false;
+        if(r.size()!=4||r.value("account_public_key")!=catalog.account||!hex32(r.value("provider_instance").toString())||!LinkedRouteOwner::opaque(r.value("registration_revision").toString(),256)||app.size()!=3||app.value("id")!="centeral.shared-folders"||!LinkedRouteOwner::opaque(app.value("display_name").toString(),256)||!app.value("protocols").isArray())return false;
+        const auto protocols=app.value("protocols").toArray();if(protocols.size()>64||!protocols.contains(QJsonValue("centeral.live-folder.v1")))return false;
+        for(const auto p:protocols)if(!LinkedRouteOwner::opaque(p.toString(),255))return false;
+        return true;
+    }
+    static Entry entryValue(const QJsonObject &entry){Entry e;e.handle=entry.value("handle").toString();e.name=entry.value("name").toString();e.directory=boolean(entry,"directory");
+        require(entry.size()==4&&id(e.handle)&&LinkedRouteOwner::opaque(e.name,255),"Invalid linked entry");
+        if(!entry.value("size").isNull()){const auto n=entry.value("size").toInteger(-1);require(!e.directory&&n>=0,"Invalid linked entry size");e.size=quint64(n);}return e;
+    }
+    Catalog readCatalog(QDeadlineTimer &timer,const Admission&a){
+        auto frame=receive(timer,a);empty(frame);auto h=frame.header;
+        require(h.value("kind")=="catalog_begin"&&h.size()==4&&h.value("version").toInteger(-1)==1,"Invalid linked catalog start");
+        Catalog result;result.account=h.value("account").toString();result.localDevice=h.value("local_device").toString();
+        require(LinkedRouteOwner::hex64(result.account)&&LinkedRouteOwner::hex64(result.localDevice),"Invalid linked catalog owner");
+        if(!current.account.isEmpty())require(result.account==current.account&&result.localDevice==current.localDevice,"Linked catalog owner changed");
+        QHash<QString,int> peers;QSet<QByteArray> rootKeys;QSet<QString> rootPeers;bool rootPages=false;
+        for(;;){frame=receive(timer,a);empty(frame);h=frame.header;const auto kind=h.value("kind").toString();
+            if(kind=="catalog_end"){require(h.size()==1,"Invalid linked catalog end");break;}
+            if(kind=="catalog_connections"){
+                require(!rootPages&&h.size()==2&&h.value("peers").isArray(),"Invalid linked connections");const auto rows=h.value("peers").toArray();
+                require(rows.size()>0&&rows.size()<=16&&result.peers.size()+rows.size()<=2048,"Linked connection bound");
+                for(const auto row:rows){const auto r=row.toObject();const auto device=r.value("device_id").toString(),name=r.value("device_name").toString();
+                    require(r.size()==3&&LinkedRouteOwner::hex64(device)&&device!=result.localDevice&&visibleLabel(name)&&!peers.contains(device),"Invalid linked connection");
+                    peers.insert(device,result.peers.size());result.peers.append({device,name,boolean(r,"has_reviewed_roots")});}
+            }else if(kind=="catalog_page"){
+                rootPages=true;require(h.size()==2&&h.value("roots").isArray(),"Invalid linked roots");const auto rows=h.value("roots").toArray();
+                require(rows.size()>0&&rows.size()<=16&&result.roots.size()+rows.size()<=2048,"Linked root bound");
+                for(const auto row:rows){const auto r=row.toObject();const auto device=r.value("device_id").toString(),name=r.value("device_name").toString(),label=r.value("display_name").toString();
+                    auto identity=Identity::fromCatalog(r,result.account);require(r.size()==6&&identity&&peers.contains(device)&&result.peers[peers.value(device)].name==name&&visibleLabel(label),"Invalid reviewed linked root");
+                    auto stable=identity->selection;auto d=stable.value("descriptor").toObject();d.remove("export_revision");stable["descriptor"]=d;
+                    const auto key=QJsonDocument(stable).toJson(QJsonDocument::Compact);require(!rootKeys.contains(key),"Ambiguous linked export");rootKeys.insert(key);rootPeers.insert(device);
+                    result.roots.append({name,label,*identity,boolean(r,"new_file_upload_hint")});}
+            }else throw Error{"Unexpected linked catalog frame"};
+        }
+        for(const auto &peer:result.peers)require(peer.hasRoots==rootPeers.contains(peer.id),"Linked root readiness changed");
+        return result;
+    }
+public:
+    Client()=default;Client(const Client&)=delete;Client&operator=(const Client&)=delete;
+    ~Client(){if(owner==QThread::currentThread()&&state!=State::Retired&&process.state()!=QProcess::NotRunning)stopTransport();}
+    Catalog catalog(const Admission&a={},const QString &program=QStringLiteral("/usr/bin/centeral-folders"),const QStringList &arguments={QStringLiteral("--linked-browse-v1")}){
+        ownerOnly();require(state==State::Fresh||state==State::Catalog,"Linked catalog requires unopened requester");
+        try{if(state==State::Fresh){process.setProgram(program);process.setArguments(arguments);process.setStandardErrorFile(QProcess::nullDevice());process.start();require(process.waitForStarted(3000),"Linked browse helper unavailable");}
+            QDeadlineTimer timer(20000);send({{"kind","catalog"},{"version",1}},timer,a);current=readCatalog(timer,a);state=State::Catalog;return current;
+        }catch(...){stopTransport();throw;}
+    }
+    DirectoryReceipt open(const Identity &previous,const std::function<QJsonObject()> &allocate,const Admission&a={}){
+        ownerOnly();require(state==State::Catalog&&Identity::parse(previous.selection),"Linked root must be selected from a catalog");
+        try{const auto at=std::find_if(current.roots.cbegin(),current.roots.cend(),[&](const Root&r){return r.identity.sameStableRoot(previous)&&r.identity.revision()>=previous.revision();});
+            require(at!=current.roots.cend(),"Reviewed linked root changed");active(a);const auto operation=allocate();
+            const auto ns=operation.value("namespace").toString();require(operation.size()==2&&ns.size()==32&&std::all_of(ns.cbegin(),ns.cend(),[](QChar c){return(c>='0'&&c<='9')||(c>='a'&&c<='f');})&&operation.value("sequence").toInteger(0)>0,"Invalid retained linked operation identity");
+            QDeadlineTimer timer(20000);send({{"kind","open"},{"selection",at->identity.selection},{"operation",operation}},timer,a);
+            auto f=receive(timer,a);empty(f);require(f.header.size()==5&&f.header.value("kind")=="opened"&&f.header.value("selection").toObject()==at->identity.selection&&f.header.value("operation").toObject()==operation,"Linked open receipt changed");
+            session=f.header.value("session").toString();guard=f.header.value("guard").toObject();require(id(session)&&exactGuard(guard,at->identity,current,session,operation),"Invalid original linked session guard");selected=at->identity;originalOperation=operation;admittedDirectories.insert("root");state=State::Open;
+            return {*selected,session,"root",guard};
+        }catch(...){stopTransport();throw;}
+    }
+    Page list(const DirectoryReceipt &directory,const QString &cursor={},const Admission&a={}){
+        ownerOnly();require(state==State::Open&&selected&&directory.selection==*selected&&directory.session==session&&directory.guard==guard&&admittedDirectories.contains(directory.handle)&&!pending&&next<=quint64(std::numeric_limits<qint64>::max()),"Linked listing owner changed");
+        require(cursor.isEmpty()||admittedCursors.value(directory.handle).contains(cursor),"Linked page cursor changed");
+        try{QDeadlineTimer timer(20000);const auto request=next++;pending=request;
+            if(cursor.isEmpty()){admittedCursors.remove(directory.handle);admittedChildren.remove(directory.handle);admittedEntries.remove(directory.handle);}else admittedCursors[directory.handle].remove(cursor);
+            QJsonValue c=cursor.isEmpty()?QJsonValue(QJsonValue::Null):QJsonValue(cursor);
+            send({{"kind","request"},{"request_id",qint64(request)},{"operation",QJsonObject{{"kind","browse"},{"operation",QJsonObject{{"kind","list"},{"directory",directory.handle},{"cursor",c}}}}}},timer,a);
+            auto f=receive(timer,a);empty(f);require(f.header.size()==3&&f.header.value("kind")=="reply"&&f.header.value("request_id").toInteger(-1)==qint64(request)&&f.header.value("results").isArray(),"Linked list receipt changed");
+            const auto results=f.header.value("results").toArray();require(results.size()==1,"Invalid linked list result");const auto r=results.first().toObject();
+            Page page;page.request=request;page.directory=directory;
+            if(r.value("kind")=="failed"){require(r.size()==2&&visibleLabel(r.value("code").toString()),"Invalid linked list failure");page.failure=r.value("code").toString();}
+            else{require(r.size()==3&&r.value("kind")=="entries"&&r.value("entries").isArray(),"Invalid linked entries");const auto entries=r.value("entries").toArray();require(entries.size()<=32,"Linked entries bound");QSet<QString> handles;
+                for(const auto value:entries){const auto e=entryValue(value.toObject());require(!handles.contains(e.handle),"Duplicate linked entry");handles.insert(e.handle);page.entries.append(e);}
+                if(!r.value("next_cursor").isNull()){page.nextCursor=r.value("next_cursor").toString();require(id(page.nextCursor),"Invalid linked page cursor");}}
+            pendingPage=page;return page;
+        }catch(...){stopTransport();throw;}
+    }
+    // Call only after exact accepted model/page consumption in matching tab
+    // generation. A stale UI result retires the requester without ACK.
+    void acknowledge(quint64 request,const Admission&a={}){
+        ownerOnly();require(state==State::Open&&pending==request&&pendingPage&&request!=0,"Linked ACK owner changed");
+        try{QDeadlineTimer timer(20000);send({{"kind","ack"},{"request_id",qint64(request)}},timer,a);auto f=receive(timer,a);empty(f);require(f.header.size()==2&&f.header.value("kind")=="acknowledged"&&f.header.value("request_id").toInteger(-1)==qint64(request),"Linked ACK uncertain");
+            for(const auto &entry:pendingPage->entries){admittedEntries[pendingPage->directory.handle].insert(entry.handle,entry);if(entry.directory){admittedDirectories.insert(entry.handle);admittedChildren[pendingPage->directory.handle].insert(entry.handle);}}
+            if(!pendingPage->nextCursor.isEmpty())admittedCursors[pendingPage->directory.handle].insert(pendingPage->nextCursor);
+            pending=0;pendingPage.reset();
+        }catch(...){stopTransport();throw;}
+    }
+    StatReceipt stat(const DirectoryReceipt &parent,const QString &handle,const Admission&a={}){
+        ownerOnly();require(state==State::Open&&selected&&parent.selection==*selected&&parent.session==session&&parent.guard==guard&&admittedDirectories.contains(parent.handle)&&!pending&&(handle==parent.handle||admittedEntries.value(parent.handle).contains(handle)),"Linked stat owner changed");
+        try{auto [request,f]=copyRequest({{"kind","browse"},{"operation",QJsonObject{{"kind","stat"},{"item",handle}}}},a);empty(f);
+            const auto rows=f.header.value("results").toArray();require(rows.size()==1,"Invalid linked stat result");const auto r=rows.first().toObject();StatReceipt result;result.request=request;result.parent=parent;
+            if(r.value("kind")=="failed"){require(r.size()==2&&visibleLabel(r.value("code").toString()),"Invalid linked stat failure");result.failure=r.value("code").toString();}
+            else{require(r.size()==2&&r.value("kind")=="stat","Linked stat result changed");auto e=entryValue(r.value("entry").toObject());require(e.handle==handle,"Linked stat item changed");result.entry=e;}
+            pendingStat=result;return result;
+        }catch(...){stopTransport();throw;}
+    }
+    void acknowledgeStat(quint64 request,const Admission&a={}){
+        ownerOnly();require(state==State::Open&&pending==request&&pendingStat&&request==pendingStat->request,"Linked stat ACK owner changed");
+        try{auto observed=std::exchange(pendingStat,std::nullopt);consumedCopy(request,a);
+            if(observed->entry&&observed->entry->handle!=observed->parent.handle)admittedEntries[observed->parent.handle].insert(observed->entry->handle,*observed->entry);
+        }catch(...){stopTransport();throw;}
+    }
+    DirectoryReceipt child(const DirectoryReceipt &parent,const QString &handle)const{ownerOnly();require(state==State::Open&&selected&&parent.selection==*selected&&parent.session==session&&parent.guard==guard&&admittedDirectories.contains(parent.handle)&&admittedChildren.value(parent.handle).contains(handle),"Linked child owner changed");return {*selected,session,handle,guard};}
+    // Source-side retained copy. Only a selected file handle from an ACKed
+    // parent listing may enter this route. CopySink is the durable destination
+    // worker contract; no ordinary QIODevice buffer is treated as committed.
+    // If any request, stage write, ACK or cleanup is uncertain, close/retire
+    // without re-opening or replaying the source operation.
+    CopyReceipt copyFile(const DirectoryReceipt &parent,const QString &handle,const CopySink &sink,const Admission&a={}){
+        ownerOnly();require(state==State::Open&&selected&&parent.selection==*selected&&parent.session==session&&parent.guard==guard&&admittedDirectories.contains(parent.handle)&&!pending&&sink.begin&&sink.append&&sink.commit,"Linked copy owner changed");
+        const auto files=admittedEntries.value(parent.handle);const auto at=files.constFind(handle);require(at!=files.cend()&&!at->directory,"Select a file from the current linked listing");
+        try{
+            auto [openId,opened]=copyRequest({{"kind","open_copy"},{"item",handle}},a);const auto result=one(opened,"copy_opened"),d=result.value("descriptor").toObject();
+            const auto token=d.value("token").toString(),version=d.value("version").toString();const auto size=d.value("size").toInteger(-1);
+            require(result.size()==2&&d.size()==4&&d.value("item")==handle&&id(token)&&id(version)&&size>=0&&(!at->size||*at->size==quint64(size)),"Linked copy descriptor changed");
+            CopyIdentity identity{*selected,session,originalOperation,guard,handle,token,version,quint64(size)};
+            active(a);require(sink.begin(identity),"Linked destination journal uncertain");consumedCopy(openId,a);
+            QCryptographicHash digest(QCryptographicHash::Sha256);quint64 offset=0;
+            while(offset<identity.size){active(a);const auto length=qMin<quint64>(identity.size-offset,RAW_MAX);const auto before=offset;
+                auto [readId,read]=copyRequest({{"kind","read_copy"},{"token",token},{"offset",qint64(offset)},{"length",qint64(length)}},a);
+                auto rows=read.header.value("results").toArray();require(rows.size()>0&&rows.size()<=33,"Invalid linked copy chunk count");qsizetype rawAt=0;
+                for(const auto value:rows){const auto r=value.toObject();const auto count=r.value("length").toInteger(-1),source=r.value("offset").toInteger(-1),raw=r.value("raw_offset").toInteger(-1);
+                    require(r.size()==5&&r.value("kind")=="chunk"&&r.value("eof").isBool()&&count>0&&count<=8192&&source>=0&&quint64(source)==offset&&raw==rawAt&&count<=read.raw.size()-rawAt&&quint64(count)<=identity.size-offset&&(!r.value("eof").toBool()||offset+quint64(count)==identity.size),"Linked copy range changed");
+                    const auto bytes=read.raw.mid(rawAt,count);active(a);auto stored=sink.append(identity,offset,bytes);require(stored&&*stored==offset+quint64(count),"Linked destination durable progress changed");digest.addData(bytes);offset=*stored;rawAt+=count;
+                }
+                require(rawAt==read.raw.size()&&offset-before==length,"Linked copy range incomplete");consumedCopy(readId,a);
+            }
+            auto [finishId,finished]=copyRequest({{"kind","finish_copy"},{"token",token}},a);const auto resultFinish=one(finished,"copy_complete"),completion=resultFinish.value("completion").toObject();
+            const auto sha=QString::fromLatin1(digest.result().toHex());require(resultFinish.size()==2&&completion.size()==5&&completion.value("token")==token&&completion.value("version")==version&&completion.value("size").toInteger(-1)==size&&completion.value("sha256")==sha&&completion.value("eof")==true,"Linked source completion changed");
+            CopyReceipt receipt{identity,sha,offset};active(a);require(sink.commit(receipt),"Linked destination commit uncertain");consumedCopy(finishId,a);
+            auto [closeId,closed]=copyRequest({{"kind","close_copy"},{"token",token}},a);const auto close=one(closed,"copy_closed");require(close.size()==2&&close.value("token")==token,"Linked original source cleanup uncertain");consumedCopy(closeId,a);return receipt;
+        }catch(...){stopTransport();throw;}
+    }
+    bool close(const Admission&a={}){
+        ownerOnly();if(state==State::Retired)return false;if(state==State::Fresh){state=State::Retired;return true;}
+        try{QDeadlineTimer timer(20000);send({{"kind","close"}},timer,a);bool settled=false;
+            if(state==State::Open){auto f=receive(timer,a);empty(f);require(f.header.size()==3&&f.header.value("kind")=="closed"&&f.header.value("remote_settlement")=="unobserved","Linked close uncertain");settled=boolean(f.header,"local_closed");}
+            else settled=true;
+            process.closeWriteChannel();const bool exited=process.waitForFinished(1000)||process.state()==QProcess::NotRunning;
+            const bool ok=settled&&exited&&process.exitStatus()==QProcess::NormalExit&&process.exitCode()==0;stopTransport();return ok;
+        }catch(...){stopTransport();return false;}
+    }
+};
+}

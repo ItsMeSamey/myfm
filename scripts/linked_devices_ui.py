@@ -20,7 +20,10 @@ after('#include "directory_self_watch.hpp"', '''
 #include "trash_details.hpp"
 #include "linked_devices.hpp"
 #include "device_mutation_task.hpp"
-#include "remote_thumbnail_grid.hpp"''')
+#include "remote_thumbnail_grid.hpp"
+#include "linked_route_owner.hpp"
+#include "retained_linked_pane.hpp"
+#include "typed_linked_listing.hpp"''')
 after('int main(int argc,char**argv){', '''
  if (auto status = DesktopCli::dispatch(argc, argv)) return *status;''')
 after(' mutable QCache<QString,QPixmap> thumbnails{16384};', '\n RemoteThumbnailGrid *remoteThumbnails=nullptr;')
@@ -39,9 +42,10 @@ after('menu->setObjectName("mainMenu");',"""
  connect(remotePreview,&QAction::toggled,this,[remotePreview](bool yes){auto&preference=RemoteThumbnailPreference::instance();preference.setEnabled(yes);const QSignalBlocker blocked(remotePreview);remotePreview->setChecked(preference.isEnabled());});
  """)
 replace(' void cancelScan(){retireReadWorker(std::exchange(scan,nullptr),this);}', ' void cancelScan(){cancelDeviceListing();retireReadWorker(std::exchange(scan,nullptr),this);}')
-after('if(shuttingDown)return;setCloseAfterOperations(false);nativeDestinationGesture=false;clearDestinationDropFeedback();shuttingDown=true;', 'cancelDeviceListing();')
+after('if(shuttingDown)return;setCloseAfterOperations(false);nativeDestinationGesture=false;clearDestinationDropFeedback();shuttingDown=true;', 'cancelDeviceListing();retireTypedPanes();')
 after('class Window:public QMainWindow{', '''
 #include "devices_ui.inc"
+#include "typed_devices_ui.inc"
  QPointer<TrashDetails> trashReport;
  void showTrashDetails(){
   if (!trashReport) trashReport=new TrashDetails(this,core);
@@ -56,8 +60,25 @@ public:
   raise(); activateWindow();
  }
 private:''')
+# Stable reviewed linked identity is separate from display-path history.
+after('QHash<int,HistoryViewState> historyViews;QHash<int,QString> mtpHistoryTokens;HistorySelection selectedReceipt;', 'std::optional<LinkedRouteOwner::BoundRoute> linkedOwner;QHash<int,std::optional<LinkedRouteOwner::BoundRoute>> linkedHistory;')
+replace('struct StoredTab{QString path;QStringList history;int pos,scroll;QString selected;friend bool operator==', 'struct StoredTab{QString path;QStringList history;int pos,scroll;QString selected;QByteArray linkedRoute,linkedHistory;friend bool operator==')
+replace('settings.value("selected").toString()});}\n  settings.endArray();if(settings.status()', 'settings.value("selected").toString(),settings.value("linkedRoute").toByteArray(),settings.value("linkedHistory").toByteArray()});}\n  settings.endArray();if(settings.status()')
+replace("value.tabs.append({sessionPath(t.path),std::move(history),t.pos,t.scroll,t.path.startsWith('/')?t.selected:QString()});", "value.tabs.append({sessionPath(t.path),std::move(history),t.pos,t.scroll,t.path.startsWith('/')?t.selected:QString(),t.linkedOwner&&t.linkedOwner->path==t.path?QJsonDocument(t.linkedOwner->persist()).toJson(QJsonDocument::Compact):QByteArray(),LinkedRouteOwner::persistHistory(t.linkedHistory,t.history)});")
+replace('settings.setValue("selected",t.selected);}', 'settings.setValue("selected",t.selected);if(t.linkedRoute.isEmpty())settings.remove("linkedRoute");else settings.setValue("linkedRoute",t.linkedRoute);if(t.linkedHistory.isEmpty())settings.remove("linkedHistory");else settings.setValue("linkedHistory",t.linkedHistory);}')
+replace('tabStates.append({p,h,cursor,settings.value("scroll",0).toInt(),settings.value("selected").toString()});', """const auto savedLinked=LinkedRouteOwner::BoundRoute::restore(QJsonDocument::fromJson(settings.value("linkedRoute").toByteArray()).object());
+ if(LinkedDevices::inside(p)&&p!=LinkedDevices::root&&(!savedLinked||savedLinked->path!=p)){if(cursor>=0&&cursor<h.size()&&h[cursor]==p)h[cursor]=LinkedDevices::root;p=LinkedDevices::root;}
+ tabStates.append({p,h,cursor,settings.value("scroll",0).toInt(),settings.value("selected").toString()});
+ tabStates.last().linkedHistory=LinkedRouteOwner::restoreHistory(settings.value("linkedHistory").toByteArray(),h);
+ if(savedLinked&&savedLinked->path==p){tabStates.last().linkedOwner=*savedLinked;if(cursor>=0)tabStates.last().linkedHistory.insert(cursor,*savedLinked);}""")
+after('const auto closingNav=tabStates[index].mtpNav;', 'retireTypedPane(tabStates[index].identity);')
+# A new pane cannot borrow an opaque child handle from the active session.
+after('void addTab(QString p){', 'bool inheritedLinked=false;if(!typedExplicitRoot&&activeTab>=0&&activeTab<tabStates.size()){const auto owner=tabStates[activeTab].linkedOwner;if(owner&&owner->path==p){p=owner->root;typedExplicitRoot=std::make_pair(p,owner->owner);inheritedLinked=true;}}')
+replace('navigate(p,true,true,-1,inheritedMtpToken);}', 'navigate(p,true,true,-1,inheritedMtpToken);if(inheritedLinked)typedExplicitRoot.reset();}')
+after('if(activeTab>=0&&activeTab<tabStates.size()){auto&tokens=tabStates[activeTab].mtpHistoryTokens;for(auto i=tokens.begin();i!=tokens.end();)if(i.key()>pos)i=tokens.erase(i);else ++i;}', 'if(activeTab>=0&&activeTab<tabStates.size()){auto&owners=tabStates[activeTab].linkedHistory;for(auto i=owners.begin();i!=owners.end();)if(i.key()>pos)i=owners.erase(i);else ++i;}')
 after('Window w;themeWindow=&w;', '''
- DesktopCli::listen(&w, [&w](const QString &op, const QString &location) { w.receiveCli(op,location); });''')
+ DesktopCli::listen(&w, [&w](const QString &op, const QString &location) { w.receiveCli(op,location); });
+ if(app.arguments().contains("--linked-typed-observe"))w.linkedBrowseObservationFixture();''')
 after('deviceRoot->setExpanded(true);', '''
  deviceRoot->setText(0,"Local storage");
  auto *linked = new QTreeWidgetItem;
@@ -67,22 +88,13 @@ after('deviceRoot->setExpanded(true);', '''
  linked->setText(0,"Linked devices");
  linkedRoot=linked;
 
- updatePeers({});
+ typedPeerSidebar();
  linked->setExpanded(true);
- QTimer::singleShot(0,this,[this]{
-  deviceWorker([]{
-    if(QFileInfo::exists("/usr/bin/myfm-devices") && QFileInfo::exists("/usr/bin/centeral-folders"))
-     accessCommand({"start"});
-    return LinkedDevices::list(LinkedDevices::root);
-   },
-   [this](const LinkedDevices::Listing &page){ if(page.error.isEmpty()) updatePeers(page); });
- });''')
+ QTimer::singleShot(0,this,[this]{ refreshTypedCatalog(); });''')
 after('const auto target=item->data(0,Qt::UserRole).toString();', '''
   if (LinkedDevices::inside(target)) {
    add("Open", "folder-remote", [this,target] { navigate(target); });
    add("Open in New Tab", "tab-new", [this,target] { addTab(target); });
-   menu.addSeparator();
-   add("Device access…","preferences-system",[this] { deviceAccess(); });
    execPlacesMenu();
    return;
   }''')
@@ -90,7 +102,7 @@ after('void openLocation(const QString&text){','if(LinkedDevices::inside(text)){
 replace('else if(!archivePath(p)&&!trashBrowsePath(p))p=QDir::cleanPath(p);',
         'else if(LinkedDevices::inside(p)){if(!LinkedDevices::valid(p)){showOperationError("Invalid device path");return;}}else if(!archivePath(p)&&!trashBrowsePath(p))p=QDir::cleanPath(p);')
 replace('&&p!=trashPath)p=QDir(path).absoluteFilePath(p);','&&p!=trashPath&&!LinkedDevices::inside(p))p=QDir(path).absoluteFilePath(p);')
-after('status->setText(p==path?"Refreshing…":"Loading…");','if(LinkedDevices::inside(p)){listDevices(p,id,record,cursor);return;}')
+after('status->setText(p==path?"Refreshing…":"Loading…");','if(LinkedDevices::inside(p)){listDevices(p,id,record,cursor,force);return;}')
 replace('auto label=p==trashPath?', 'auto label=p==LinkedDevices::root?QStringLiteral("Devices"):p==trashPath?')
 replace('}else if(p.startsWith("mtp:/")){bool first=true;', '''}else if(LinkedDevices::inside(p)){
   auto route=LinkedDevices::root;
@@ -104,7 +116,7 @@ after('if(activeUsage()&&path.isEmpty())return;if(path==trashPath)navigate(QDir:
 after('void activate(QModelIndex i){if(!stableRows()||!i.isValid())return;',
       'if(LinkedDevices::inside(path)){activateDevice(i);return;}')
 after('void operation(QString op){if(!stableRows())return;if(!operationAvailableDuringMtp(op)){showOperationError("Finish the device transfer before changing files");return;}', '''
- if(LinkedDevices::inside(path)||(op=="paste"&&path.startsWith('/')&&!activeUsage()&&ownsDeviceClipboard())){
+ if(LinkedDevices::inside(path)){
   deviceOperation(op);return;
  }''')
 # Let the installed UI run its existing identity probe and explicit permanent
@@ -121,36 +133,20 @@ replace('path.startsWith("mtp:/")))operation("delete");',
 replace('if(trashBrowsePath(path)){if(item&&model.safe(index.row())){','''
  if(LinkedDevices::inside(path)){
   if(item&&model.safe(index.row())){
-   const auto child=LinkedDevices::child(path,model.file(index.row()));
-   if(devicePage.trash) {
-    add(&menu,"Restore","edit-undo","",[this]{deviceOperation("restore");},MenuTransferAccess::Idle);
-   } else {
-    if(model.dir(index.row()))add(&menu,"Open in New Tab","tab-new","",[this,child]{addTab(child);});
-    else add(&menu,"Open Local Copy","document-open","",[this,index]{activateDevice(index);},MenuTransferAccess::Idle);
-    if(path!=LinkedDevices::root && !devicePage.ids.value(child).endsWith(".trash")){
-     add(&menu,"Copy","edit-copy","Ctrl+C",[this]{deviceOperation("copy");});
-     if(devicePage.writable){
-      add(&menu,"Cut","edit-cut","Ctrl+X",[this]{deviceOperation("cut");});
-      add(&menu,"Rename","edit-rename","F2",[this]{deviceOperation("rename");},MenuTransferAccess::Idle);
-      if(devicePage.trashable.contains(child))
-       add(&menu,"Move to Trash","user-trash","Delete",[this]{deviceOperation("trash");},MenuTransferAccess::Idle);
-     }
+   const auto label=model.file(index.row());const auto at=typedVisible.byName.constFind(label);
+   if(at!=typedVisible.byName.cend()){
+    const auto row=typedVisible.rows.value(*at);using K=TypedLinkedListing::Row::Kind;
+    if(row.kind==K::Peer||row.kind==K::Export||row.kind==K::Directory){
+     add(&menu,"Open","folder-remote","",[this,label]{typedActivateRow(label);},MenuTransferAccess::Idle);
+     if(row.kind!=K::Directory)add(&menu,"Open in New Tab","tab-new","",[this,label]{typedActivateRow(label,true);});
     }
+    if(row.parent)add(&menu,"Properties","document-properties","",[this,label]{typedStatRow(label);},MenuTransferAccess::Idle);
    }
-   if(devicePage.removable.contains(child))
-    add(&menu,"Delete permanently…","edit-delete",devicePage.trash?"Delete":"Shift+Delete",[this]{deviceOperation("delete");},MenuTransferAccess::Idle);
   }
-  if(devicePage.writable){
-   add(&menu,"New Folder","folder-new","Ctrl+Shift+N",[this]{deviceOperation("mkdir");},MenuTransferAccess::Idle);
-   add(&menu,"Paste","edit-paste","Ctrl+V",[this]{deviceOperation("paste");},MenuTransferAccess::Idle);
-  }
-  if(path==LinkedDevices::root) add(&menu,"Device access…","preferences-system","",[this]{deviceAccess();});
   add(&menu,"Refresh","view-refresh","F5",[this]{refresh(true);});
   execFileMenu();return;
  }
  if(trashBrowsePath(path)){if(item&&model.safe(index.row())){''')
-replace('}if(contextPasteAvailable(path,QApplication::clipboard()->mimeData()))add(&menu,"Paste"',
-        '}if((local&&ownsDeviceClipboard())||contextPasteAvailable(path,QApplication::clipboard()->mimeData()))add(&menu,"Paste"')
 replace('QProcess::startDetached(QCoreApplication::applicationFilePath(),{target});',
         'QProcess::startDetached(QCoreApplication::applicationFilePath(),{target,"--new-window"});')
 replace('menu.addSeparator();auto*a=add("Empty Trash",trashIconName(trashFull)', '''

@@ -1,0 +1,218 @@
+// Build-local Window members for the existing linked route. The standard
+// reviewed retained helper is the only typed browser transport; no fallback
+// to the legacy per-operation / generic volume protocol.
+struct TypedNavigation{QString path;quint64 tab,generation;bool record,force;int cursor;std::optional<LinkedRouteOwner::Identity> explicitRoot;};
+struct TypedPaneState{
+ std::shared_ptr<RetainedLinkedBrowse::Pane> pane;
+ std::optional<RetainedLinkedBrowse::Identity> owner;
+ QString rootAlias;
+ QHash<QString,RetainedLinkedBrowse::DirectoryReceipt> directories;
+ QHash<int,RetainedLinkedBrowse::DirectoryReceipt> history;
+ std::optional<TypedNavigation> queued;
+ std::optional<std::pair<QString,LinkedRouteOwner::Identity>> pendingRoot;
+ bool busy=false;quint64 openedSerial=0;
+};
+QHash<quint64,std::shared_ptr<TypedPaneState>> typedPanes;
+std::optional<TypedLinkedListing::CatalogRoutes> typedCatalog;
+TypedLinkedListing::Listing typedVisible;
+std::optional<std::pair<QString,LinkedRouteOwner::Identity>> typedExplicitRoot;
+std::shared_ptr<RetainedLinkedBrowse::Pane> catalogPane;
+quint64 typedCatalogEpoch=0,typedCatalogAccepted=0,typedOpenSerial=0;
+bool typedCatalogBusy=false;QList<std::function<void(QString)>> typedCatalogWaiters;
+
+bool typedCurrent(const TypedNavigation&r)const{return !shuttingDown&&activeTabIdentity()==r.tab&&generation==r.generation;}
+QString typedOperationState()const{auto location=QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);return location.isEmpty()?QString():location+"/linked-browse-operation.json";}
+std::shared_ptr<TypedPaneState> typedPane(quint64 tab){auto &entry=typedPanes[tab];if(!entry)entry=std::make_shared<TypedPaneState>();return entry;}
+void retireTypedPane(quint64 tab){auto state=typedPanes.take(tab);if(state&&state->pane)state->pane->retire();}
+void retireTypedPanes(){for(auto state:typedPanes)if(state&&state->pane)state->pane->retire();typedPanes.clear();if(catalogPane)catalogPane->retire();catalogPane.reset();typedCatalogWaiters.clear();typedCatalogBusy=false;++typedCatalogEpoch;}
+void typedPeerSidebar(){
+ if(!linkedRoot)return;qDeleteAll(linkedRoot->takeChildren());
+ auto *all=new QTreeWidgetItem(linkedRoot,{"Devices"});all->setData(0,Qt::UserRole,LinkedDevices::root);setSidebarIcon(all,"folder-remote",style()->standardIcon(QStyle::SP_DriveNetIcon));
+ if(typedCatalog)for(const auto &row:typedCatalog->peers.rows){
+  auto *peer=new QTreeWidgetItem(linkedRoot,{row.name});
+  if(row.kind==TypedLinkedListing::Row::Kind::Setup){peer->setFlags(Qt::ItemIsEnabled);peer->setToolTip(0,"No reviewed shared folder. Set up Shared folders in Centeral.");setSidebarIcon(peer,"network-offline",style()->standardIcon(QStyle::SP_DriveNetIcon));}
+  else{peer->setData(0,Qt::UserRole,row.route);setSidebarIcon(peer,row.name.contains("android",Qt::CaseInsensitive)||row.name.startsWith("CM")?"smartphone":"computer",style()->standardIcon(QStyle::SP_ComputerIcon));}
+ }
+ linkedRoot->setExpanded(true);
+}
+template<class Done>void typedCatalogRequest(const std::shared_ptr<RetainedLinkedBrowse::Pane>&pane,Done done){pane->catalog(std::move(done));}
+void refreshTypedCatalog(std::function<void(QString)> done={}){
+ if(done)typedCatalogWaiters.append(std::move(done));if(typedCatalogBusy)return;typedCatalogBusy=true;
+ const auto epoch=++typedCatalogEpoch;if(!catalogPane)catalogPane=std::make_shared<RetainedLinkedBrowse::Pane>();
+ QPointer<Window> self(this);typedCatalogRequest(catalogPane,[self,epoch](auto result){
+  if(!self||self->shuttingDown)return;self->typedCatalogBusy=false;QString failure;
+  if(auto error=std::get_if<QString>(&result)){failure=*error;self->catalogPane.reset();if(epoch>=self->typedCatalogAccepted){self->typedCatalog.reset();self->typedPeerSidebar();}}
+  else try{auto catalog=TypedLinkedListing::CatalogRoutes::project(std::get<RetainedLinkedBrowse::Catalog>(std::move(result)));if(epoch>=self->typedCatalogAccepted){self->typedCatalogAccepted=epoch;self->typedCatalog=std::move(catalog);self->typedPeerSidebar();}}
+  catch(const RetainedLinkedBrowse::Error&e){failure=e.message;self->catalogPane.reset();if(epoch>=self->typedCatalogAccepted){self->typedCatalog.reset();self->typedPeerSidebar();}}
+  auto waiters=std::exchange(self->typedCatalogWaiters,{});for(auto &done:waiters)if(done)done(failure);
+ });
+}
+QString typedBrowseError(const QString&error)const{
+ if(error=="permission_lost")return "Shared folder access changed. Select a reviewed folder again.";
+ if(error=="changed")return "Shared folder changed. Refresh or select it again.";
+ if(error=="unavailable")return "Linked folder unavailable.";
+ if(error=="cancelled")return "Linked folder request cancelled.";
+ if(error=="unsupported")return "This shared folder does not support the request.";
+ if(error=="io")return "Could not read the shared folder.";
+ return error;
+}
+void typedFailure(const TypedNavigation&r,const QString&error){if(typedCurrent(r))navigationFailed(r.generation,typedBrowseError(error));}
+void typedComplete(const std::shared_ptr<TypedPaneState>&state){
+ state->busy=false;if(!state->queued)return;auto queued=std::exchange(state->queued,std::nullopt);
+ if(typedCurrent(*queued))startTypedNavigation(state,*queued);
+}
+void typedCommit(const TypedNavigation&r,QString canonical,TypedLinkedListing::Listing listing,const std::shared_ptr<TypedPaneState>&state,
+                 std::optional<RetainedLinkedBrowse::DirectoryReceipt> directory={}){
+ if(!typedCurrent(r)){typedComplete(state);return;}
+ QPointer<Window> self(this);auto receipt=std::make_shared<TypedLinkedListing::Listing>(std::move(listing));
+ model.load(receipt->packet,[self,r,canonical=std::move(canonical),receipt,state,directory](bool ok){
+  if(!self)return;if(!self->typedCurrent(r)){self->typedComplete(state);return;}
+  if(!ok){self->typedFailure(r,"Invalid linked directory model");self->typedComplete(state);return;}
+  // Only an accepted current navigation may rewrite that same historical
+  // slot's presentation alias. Unknown legacy history never binds by name.
+  auto&window=*self;auto &tab=window.tabStates[window.activeTab];
+  if(directory&&state->owner){
+   auto route=LinkedRouteOwner::BoundRoute::bind(*state->owner,state->rootAlias,canonical);
+   if(route){tab.linkedOwner=*route;const int old=r.cursor>=0?r.cursor:window.pos;
+    if(old>=0&&old<window.history.size()&&window.history[old]==r.path&&canonical!=r.path){const auto previous=tab.linkedHistory.value(old);if(previous&&previous->owner.sameStableRoot(route->owner))window.history[old]=canonical;}}
+  }else tab.linkedOwner.reset();
+  window.typedVisible=*receipt;window.commitDirectory(canonical,r.record,r.cursor);window.gridDelegate->setRemoteListing(canonical,{},{});
+  if(directory&&tab.linkedOwner&&window.pos>=0){tab.linkedHistory.insert(window.pos,tab.linkedOwner);state->history.insert(window.pos,*directory);if(state->pendingRoot&&state->pendingRoot->first==r.path&&state->pendingRoot->second.sameStableRoot(tab.linkedOwner->owner))state->pendingRoot.reset();}
+  if(directory&&canonical!=r.path&&canonical==state->rootAlias)window.status->setText("Opened shared folder root");
+  else if(window.model.rowCount()==0)window.status->setText(canonical==LinkedDevices::root?"No reviewed linked folders":"No files available");
+  window.typedComplete(state);
+ });
+}
+void typedListPage(const std::shared_ptr<TypedPaneState>&state,const TypedNavigation&r,const QString&canonical,
+                   const std::shared_ptr<TypedLinkedListing::PageAccumulator>&pages,QString cursor={}){
+ QPointer<Window> self(this);auto pane=state->pane;
+ pane->list(pages->directory,cursor,[self,state,r,canonical,pages,pane](auto result){
+  if(!self||self->shuttingDown||self->typedPanes.value(r.tab)!=state||state->pane!=pane)return;
+  if(auto error=std::get_if<QString>(&result)){self->typedFailure(r,*error);pane->retire();state->pane.reset();state->directories.clear();state->history.clear();self->typedComplete(state);return;}
+  auto page=std::get<RetainedLinkedBrowse::Page>(std::move(result));
+  // The pane-owned accumulator consumes the exact page even if the visible
+  // navigation was superseded; never commit stale rows to another view.
+  const bool failed=!page.failure.isEmpty();if(!failed&&!pages->consume(page)){self->typedFailure(r,"Invalid linked page ownership");pane->retire();state->pane.reset();state->directories.clear();state->history.clear();self->typedComplete(state);return;}
+  pane->consumePage(page.request,[self,state,r,canonical,pages,pane,failed,error=page.failure](auto ack){
+   if(!self||self->shuttingDown||self->typedPanes.value(r.tab)!=state||state->pane!=pane)return;
+   if(auto failure=std::get_if<QString>(&ack)){self->typedFailure(r,*failure);pane->retire();state->pane.reset();state->directories.clear();state->history.clear();self->typedComplete(state);return;}
+   if(failed){self->typedFailure(r,error);if(error=="permission_lost"||error=="changed"||error=="unavailable"){pane->retire();state->pane.reset();state->directories.clear();state->history.clear();}self->typedComplete(state);return;}
+   if(!self->typedCurrent(r)){self->typedComplete(state);return;}
+   if(!pages->nextCursor.isEmpty()){self->typedListPage(state,r,canonical,pages,pages->nextCursor);return;}
+   try{self->typedCommit(r,canonical,TypedLinkedListing::page(canonical,pages->snapshot()),state,pages->directory);}
+   catch(const RetainedLinkedBrowse::Error&e){self->typedFailure(r,e.message);self->typedComplete(state);}
+  });
+ });
+}
+void typedOpenRoot(const std::shared_ptr<TypedPaneState>&state,const TypedNavigation&r,const RetainedLinkedBrowse::Identity&owner){
+ if(state->pane)state->pane->retire();state->pane=std::make_shared<RetainedLinkedBrowse::Pane>();state->directories.clear();state->history.clear();state->owner.reset();state->rootAlias.clear();
+ auto pane=state->pane;QPointer<Window> self(this);const auto epoch=++typedCatalogEpoch;
+ typedCatalogRequest(pane,[self,state,r,owner,pane,epoch](auto result){
+  if(!self||self->shuttingDown||self->typedPanes.value(r.tab)!=state||state->pane!=pane)return;
+  if(auto error=std::get_if<QString>(&result)){self->typedFailure(r,*error);self->typedComplete(state);return;}
+  try{auto catalog=TypedLinkedListing::CatalogRoutes::project(std::get<RetainedLinkedBrowse::Catalog>(std::move(result)));auto alias=catalog.currentAlias(owner);
+   if(!alias){self->typedFailure(r,"Reviewed linked folder changed. Select it again.");self->typedComplete(state);return;}
+   if(epoch>=self->typedCatalogAccepted){self->typedCatalogAccepted=epoch;self->typedCatalog=catalog;self->typedPeerSidebar();}
+   const auto current=catalog.roots.value(*alias).identity;
+   pane->open(current,self->typedOperationState(),[self,state,r,pane,alias=*alias](auto opened){
+    if(!self||self->shuttingDown||self->typedPanes.value(r.tab)!=state||state->pane!=pane)return;
+    if(auto error=std::get_if<QString>(&opened)){self->typedFailure(r,*error);self->typedComplete(state);return;}
+    auto root=std::get<RetainedLinkedBrowse::DirectoryReceipt>(std::move(opened));state->owner=root.selection;state->rootAlias=alias;state->openedSerial=++self->typedOpenSerial;state->directories.insert(alias,root);
+    // New session handles belong only to this export root. Never reconstruct
+    // a saved nested route by its historical display names.
+    self->typedListPage(state,r,alias,std::make_shared<TypedLinkedListing::PageAccumulator>(TypedLinkedListing::PageAccumulator{root}));
+   });
+  }catch(const RetainedLinkedBrowse::Error&e){self->typedFailure(r,e.message);self->typedComplete(state);}
+ });
+}
+void startTypedNavigation(const std::shared_ptr<TypedPaneState>&state,const TypedNavigation&r){
+ if(!typedCurrent(r))return;state->busy=true;
+ auto &tab=tabStates[activeTab];
+ // The previously established active session owns exact directory handles.
+ // Back/forward uses the original history receipt, never another root label.
+ std::optional<RetainedLinkedBrowse::DirectoryReceipt> dir;
+ if(r.cursor>=0){auto historyOwner=tab.linkedHistory.value(r.cursor);if(state->history.contains(r.cursor)&&historyOwner&&historyOwner->path==r.path&&state->owner&&historyOwner->owner.sameStableRoot(*state->owner))dir=state->history.value(r.cursor);}
+ else if(state->directories.contains(r.path)&&state->owner&&(!r.explicitRoot||r.explicitRoot->sameStableRoot(*state->owner)))dir=state->directories.value(r.path);
+ if(dir&&state->pane){typedListPage(state,r,r.path,std::make_shared<TypedLinkedListing::PageAccumulator>(TypedLinkedListing::PageAccumulator{*dir}));return;}
+ std::optional<LinkedRouteOwner::Identity> owner=r.explicitRoot;
+ if(!owner&&r.cursor>=0){auto previous=tab.linkedHistory.value(r.cursor);if(previous&&previous->path==r.path)owner=previous->owner;}
+ if(!owner&&tab.linkedOwner&&tab.linkedOwner->path==r.path)owner=tab.linkedOwner->owner;
+ if(owner){typedOpenRoot(state,r,*owner);return;}
+ auto browseCatalog=[this,state,r](QString error){
+  if(!typedCurrent(r)){typedComplete(state);return;}
+  if(!error.isEmpty()||!typedCatalog){typedFailure(r,error.isEmpty()?"Linked catalog unavailable":error);typedComplete(state);return;}
+  if(r.path==LinkedDevices::root){typedCommit(r,r.path,typedCatalog->peers,state);return;}
+  if(typedCatalog->exports.contains(r.path)){typedCommit(r,r.path,typedCatalog->exports.value(r.path),state);return;}
+  // A display-only saved/typed export path never chooses a same-name peer.
+  typedFailure(r,"Select a reviewed folder from Linked devices.");typedComplete(state);
+ };
+ if(!typedCatalog||r.force)refreshTypedCatalog(std::move(browseCatalog));else browseCatalog({});
+}
+void typedListDevices(QString path,quint64 id,bool record,int cursor,bool force){
+ const auto tab=activeTabIdentity();auto state=typedPane(tab);std::optional<LinkedRouteOwner::Identity> explicitRoot;
+ if(typedExplicitRoot&&typedExplicitRoot->first==path){explicitRoot=typedExplicitRoot->second;state->pendingRoot=typedExplicitRoot;}
+ else if(cursor<0&&state->pendingRoot&&state->pendingRoot->first==path)explicitRoot=state->pendingRoot->second;
+ TypedNavigation r{std::move(path),tab,id,record,force,cursor,explicitRoot};
+ if(state->busy){state->queued=r;return;}startTypedNavigation(state,r);
+}
+void typedNavigateExport(const QString&route,const RetainedLinkedBrowse::Identity&owner,bool newTab=false){
+ typedExplicitRoot=std::make_pair(route,owner);if(newTab)addTab(route);else navigate(route,true,true);typedExplicitRoot.reset();
+}
+void typedActivateRow(const QString &label,bool newTab=false){
+ const auto rowIndex=typedVisible.byName.constFind(label);if(rowIndex==typedVisible.byName.cend())return;const auto row=typedVisible.rows.value(*rowIndex);
+ using K=TypedLinkedListing::Row::Kind;
+ if(row.kind==K::Setup){status->setText("No reviewed shared folder. Set up Shared folders in Centeral.");return;}
+ if(row.kind==K::Peer){if(newTab)addTab(row.route);else navigate(row.route);return;}
+ if(row.kind==K::Export&&row.selection){typedNavigateExport(row.route,*row.selection,newTab);return;}
+ if(row.kind!=K::Directory||!row.parent){status->setText("Use Properties to inspect this file.");return;}
+ auto state=typedPanes.value(activeTabIdentity());if(!state||!state->pane||state->busy)return;const auto tab=activeTabIdentity(),gen=generation;auto pane=state->pane;QPointer<Window> self(this);
+ pane->child(*row.parent,row.handle,[self,state,pane,row,tab,gen,newTab](auto result){
+  if(!self||self->shuttingDown||self->activeTabIdentity()!=tab||self->generation!=gen||state->pane!=pane)return;
+  if(auto error=std::get_if<QString>(&result)){self->showOperationError(*error);return;}
+  auto directory=std::get<RetainedLinkedBrowse::DirectoryReceipt>(std::move(result));state->directories.insert(row.route,directory);
+  // A new pane must open its own export/session; it cannot borrow this
+  // pane's opaque nested item handle. Open the approved root instead.
+  if(newTab)self->typedNavigateExport(state->rootAlias,directory.selection,true);else self->navigate(row.route);
+ });
+}
+void typedStatRow(const QString &label){
+ const auto at=typedVisible.byName.constFind(label);if(at==typedVisible.byName.cend())return;const auto row=typedVisible.rows.value(*at);if(!row.parent)return;
+ auto state=typedPanes.value(activeTabIdentity());if(!state||!state->pane||state->busy)return;state->busy=true;auto pane=state->pane;const auto tab=activeTabIdentity(),gen=generation;QPointer<Window> self(this);
+ pane->stat(*row.parent,row.handle,[self,state,pane,tab,gen](auto result){
+  if(!self||self->shuttingDown||state->pane!=pane)return;
+  if(auto error=std::get_if<QString>(&result)){if(self->activeTabIdentity()==tab&&self->generation==gen)self->showOperationError(*error);self->typedComplete(state);return;}
+  auto receipt=std::get<RetainedLinkedBrowse::StatReceipt>(std::move(result));pane->consumeStat(receipt.request,[self,state,pane,tab,gen,receipt](auto ack){
+   if(!self||self->shuttingDown||state->pane!=pane)return;
+   if(self->activeTabIdentity()==tab&&self->generation==gen){if(auto error=std::get_if<QString>(&ack))self->showOperationError(*error);else if(!receipt.entry)self->showOperationError(receipt.failure);else{const auto &entry=*receipt.entry;self->status->setText(entry.name+(entry.size?QStringLiteral(" · %1 bytes").arg(*entry.size):QString()));}}
+   self->typedComplete(state);
+  });
+ });
+}
+
+
+// Read-only private compositor observation, like the existing native DnD
+// geometry hook. It neither selects rows nor navigates, overrides the helper,
+// reports source handles/guards/accounts, or runs during normal usage.
+public:
+ void linkedBrowseObservationFixture(){
+  const auto args=QCoreApplication::arguments();if(!args.contains("--linked-typed-observe"))return;
+  const auto root=QDir(qEnvironmentVariable("MYFM_PRIVATE_DND_ROOT")).canonicalPath();
+  const auto runtime=QDir(qEnvironmentVariable("XDG_RUNTIME_DIR")).canonicalPath();
+  const auto proof=qEnvironmentVariable("MYFM_LINKED_OBSERVE_PATH");const QFileInfo target(proof),owned(root);
+  struct stat st{};const auto native=QFile::encodeName(root);
+  if(root.isEmpty()||runtime.isEmpty()||!runtime.startsWith(root+"/")||!owned.isDir()||::lstat(native.constData(),&st)!=0||st.st_uid!=::geteuid()||(st.st_mode&077)!=0||!target.isAbsolute()||target.isSymLink()||!target.absolutePath().startsWith(root+"/")||QDir(target.absolutePath()).canonicalPath()!=target.absolutePath()){qApp->exit(93);return;}
+  auto *timer=new QTimer(this);timer->setInterval(50);auto ticks=std::make_shared<int>(0);
+  connect(timer,&QTimer::timeout,this,[this,timer,ticks,proof]{
+   if(shuttingDown||++*ticks>2400){timer->stop();return;}
+   if(!LinkedDevices::inside(path)||!stableRows()||!view||!view->isVisible())return;
+   QJsonArray rows;for(int i=0;i<model.rowCount();++i){const auto name=model.file(i);const auto at=typedVisible.byName.constFind(name);if(at==typedVisible.byName.cend())continue;
+    const auto &row=typedVisible.rows[*at];const auto rect=view->visualRect(model.index(i,0));QJsonArray point;
+    if(rect.isValid()&&view->viewport()->rect().contains(rect.center())){const auto p=view->viewport()->mapTo(this,rect.center());point={p.x(),p.y()};}
+    rows.append(QJsonObject{{"name",name},{"kind",int(row.kind)},{"point",point}});
+   }
+   const auto state=typedPanes.value(activeTabIdentity());const auto serial=state?state->openedSerial:0;
+   const auto data=QJsonDocument(QJsonObject{{"width",width()},{"height",height()},{"path",path},{"rows",rows},{"status",status->text()},{"pane",qint64(serial)},{"catalog",qint64(typedCatalogAccepted)},{"back",backAction->isEnabled()}}).toJson(QJsonDocument::Compact);
+   QFile before(proof);if(before.open(QIODevice::ReadOnly)&&before.readAll()==data)return;before.close();QSaveFile out(proof);if(!out.open(QIODevice::WriteOnly)||out.write(data)!=data.size()||!out.commit()){timer->stop();qApp->exit(93);}
+  });timer->start();
+ }
+private:
