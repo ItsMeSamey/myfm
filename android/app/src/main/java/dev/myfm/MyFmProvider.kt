@@ -24,6 +24,16 @@ class MyFmProvider : McpProviderService() {
     override fun registeredTools() = MyFmTools(applicationContext).tools()
 }
 
+/** Presentation only: recorded history is not a claim that a tool is presently authorized. */
+internal fun recordedMcpScopeLabel(name: String): String = when (name) {
+    "list_mounts" -> "View Download and linked device names"
+    "list_files" -> "Browse names and sizes in Download and linked folders"
+    "copy_files" -> "Copy between Download and linked folders (keep originals)"
+    "move_files" -> "Move between Download and linked folders (delete verified originals)"
+    "status" -> "Check your own transfer status"
+    else -> "Recorded tool: $name"
+}
+
 private const val DOWNLOAD = "download"
 private fun hash(text: String) = MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
     .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }

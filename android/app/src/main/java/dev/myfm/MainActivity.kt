@@ -2200,24 +2200,46 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun approvals(anchor: View) {
+        val owner = preferences ?: return
+        fun visible() = preferences === owner && resumed && !transitions.isOutgoing(owner) &&
+            anchor.isAttachedToWindow && anchor.isShown && modal == null
+        if (!visible()) return
         lifecycleScope.launch {
-            val clients = withContext(Dispatchers.IO) {
-                McpProviderService.approvedClients(this@MainActivity,MyFmProvider::class.java)
+            val clients = try {
+                withContext(Dispatchers.IO) {
+                    McpProviderService.approvedClients(this@MainActivity,MyFmProvider::class.java)
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (visible()) toast("Cannot read connected apps: ${e.message ?: e.javaClass.simpleName}")
+                return@launch
             }
-            if (!anchor.isShown) return@launch
+            if (!visible()) return@launch
             if (clients.isEmpty()) return@launch toast("No connected apps")
             choose(clients.map { client ->
-                Action(Icon.Close,client.packageName) {
+                Action(Icon.Info,client.packageName) {
                     dismissModal()
-                    val sheet = ReverbConfirmationSheet(deck,environment.theme,"Disconnect ${client.packageName}?",
-                        client.scopeNames.joinToString(", "),"Cancel","Disconnect",true,::dismissModal,{
-                            dismissModal()
-                            lifecycleScope.launch(Dispatchers.IO) {
-                                McpProviderService.revokeClient(this@MainActivity,MyFmProvider::class.java,client.installationKey)
-                            }
-                        })
-                    modal = sheet
-                    sheet.show()
+                    if (visible()) {
+                        val scopes = client.scopeNames.joinToString("\n",transform=::recordedMcpScopeLabel)
+                        val sheet = ReverbConfirmationSheet(deck,environment.theme,"Access for ${client.packageName}",
+                            "Recorded permissions:\n$scopes","Close","Disconnect",true,::dismissModal,{
+                                dismissModal()
+                                lifecycleScope.launch {
+                                    try {
+                                        withContext(Dispatchers.IO) {
+                                            McpProviderService.revokeClient(this@MainActivity,MyFmProvider::class.java,client.installationKey)
+                                        }
+                                        // Reload only the same still-visible settings owner after persistence succeeds.
+                                        if (visible()) approvals(anchor)
+                                    } catch (e: CancellationException) { throw e }
+                                    catch (e: Exception) {
+                                        if (visible()) toast("Cannot disconnect ${client.packageName}: ${e.message ?: e.javaClass.simpleName}")
+                                    }
+                                }
+                            })
+                        modal = sheet
+                        sheet.show()
+                    }
                 }
             },anchor)
         }
