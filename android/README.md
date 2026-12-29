@@ -1,6 +1,6 @@
 # MyFM for Android
 
-Android 9 or later, ARM64. The Android and desktop apps share the Rust scanner in [usage-core](../usage-core). The Android UI uses native Views with motion, grain, pane counters and icons from [SmallThingz UI](https://github.com/SmallThingz/ui/tree/f1616d43e2a12febc354d98afd3c63640e0370a2). The `:native-ui` submodule supplies Reverb’s palette, toolbar controls, row indication, transitions and launcher plate; the consumer selects the `reverb` adapter only. Android selects the light or AMOLED host theme.
+Android 9 or later, ARM64. The Android and desktop apps share the Rust scanner in [usage-core](../usage-core). The Android UI uses native Views with motion, grain, pane counters and icons from [SmallThingz UI](https://github.com/SmallThingz/ui/tree/3f3cd702de58c3264836c49875b83516ebc039df). The `:native-ui` submodule supplies Reverb’s palette, toolbar controls, row indication, transitions and launcher plate; the consumer selects the `reverb` adapter only. Android selects the light or AMOLED host theme.
 
 | Gesture | Action |
 | --- | --- |
