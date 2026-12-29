@@ -169,4 +169,50 @@ class SelectionRangeDeviceTest {
             assertEquals("one",destination.resolve("one.txt").readText());assertEquals("two",destination.resolve("two.txt").readText());assertFalse(root.resolve("one.txt").exists());assertFalse(root.resolve("two.txt").exists())
         }finally{runner.runOnMainSync{activity.finish()};settle();root.deleteRecursively()}
     }
+    @Test fun physicalVisiblePasteCopyRepeatCutAndPane() {
+        val root = ownedUiRoot(); files(root)
+        val dest = root.resolve("Other").apply { check(mkdir()) }
+        val nested = dest.resolve("Nested").apply { check(mkdir()) }
+        val activity = launch(root,dest)
+        fun noPaste() { runner.runOnMainSync { assertFalse(deck(activity).page.descendants.any { it.isShown && it.contentDescription == "Paste" }) } }
+        fun fileEquals(file: File, value: String) {
+            val deadline=SystemClock.elapsedRealtime()+8000
+            while(!file.isFile && SystemClock.elapsedRealtime()<deadline) settle()
+            assertEquals(value,file.readText())
+        }
+        try {
+            row(activity,"alpha.txt"); noPaste()
+            hit(row(activity,"alpha.txt"),true); hit(toolbar(activity,"Copy selected"))
+            swipe(activity,1); row(activity,"Nested")
+            runner.runOnMainSync { assertFalse(deck(activity).page.descendants.any { it.isShown && it.contentDescription == "Clear selection" }) }
+            hit(toolbar(activity,"Paste")); fileEquals(dest.resolve("alpha.txt"),"alpha")
+            row(activity,"alpha.txt")
+            var searchAction:View?=null;runner.runOnMainSync{searchAction=deck(activity).page.descendants.firstOrNull{it.isShown&&it.contentDescription=="Search"}}
+            if(searchAction!=null) hit(searchAction!!) else {hit(toolbar(activity,"More options"));menu("Search")}
+            assertTrue(toolbar(activity,"Paste").isShown);hit(toolbar(activity,"Close search"))
+            hit(row(activity,"Nested")); hit(toolbar(activity,"Paste")); fileEquals(nested.resolve("alpha.txt"),"alpha")
+            assertTrue(root.resolve("alpha.txt").isFile)
+            swipe(activity,-1); assertTrue(selected(activity,"alpha.txt")); hit(toolbar(activity,"Clear selection"))
+            hit(row(activity,"bundle.zip"));row(activity,"inside.txt");noPaste()
+            hit(toolbar(activity,"Up"));row(activity,"zeta.txt");assertTrue(toolbar(activity,"Paste").isShown)
+            hit(row(activity,"zeta.txt"),true); hit(toolbar(activity,"Selected actions")); menu("Move")
+            swipe(activity,1); row(activity,"alpha.txt"); hit(toolbar(activity,"Paste")); fileEquals(nested.resolve("zeta.txt"),"zeta")
+            row(activity,"zeta.txt"); assertFalse(root.resolve("zeta.txt").exists()); noPaste()
+        } finally { runner.runOnMainSync { activity.finish() }; settle(); root.deleteRecursively() }
+    }
+
+    @Test fun physicalPartialPasteRetainsOnlyUnconsumedCopy() {
+        val root=ownedUiRoot();files(root);val dest=root.resolve("Other").apply{check(mkdir())};val activity=launch(root,dest)
+        try {
+            hit(row(activity,"alpha.txt"),true);hit(row(activity,"zeta.txt"));hit(toolbar(activity,"Copy selected"))
+            // Deliberate owned source replacement after the exact selection receipt, before Paste.
+            root.resolve("zeta.txt").writeText("changed after Copy")
+            swipe(activity,1);hit(toolbar(activity,"Paste"));row(activity,"alpha.txt")
+            assertEquals("alpha",dest.resolve("alpha.txt").readText());assertFalse(dest.resolve("zeta.txt").exists())
+            hit(toolbar(activity,"Paste"));settle();assertEquals(setOf("alpha.txt"),dest.list()!!.toSet())
+            assertTrue(toolbar(activity,"Paste").isShown);hit(toolbar(activity,"More options"));menu("Clear clipboard")
+            runner.runOnMainSync{assertFalse(deck(activity).page.descendants.any{it.isShown&&it.contentDescription=="Paste"})}
+        }finally{runner.runOnMainSync{activity.finish()};settle();root.deleteRecursively()}
+    }
+
 }

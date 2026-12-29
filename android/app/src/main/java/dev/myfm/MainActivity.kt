@@ -122,6 +122,9 @@ class MainActivity : ComponentActivity() {
         val search = widgets.input()
         val header = line()
         val searchHeader = line()
+        val pasteHeader = pasteControl { pasteCurrent() }
+        val pasteSearch = pasteControl { pasteCurrent() }
+        lateinit var searchAction: View
         var rows = emptyList<Row>()
         var boundPane: Pane? = null
         val selection = PaneSelection<Pane,FileSelectionKey,Row> { p,row -> row.copyKind(p) != null }
@@ -169,7 +172,11 @@ class MainActivity : ComponentActivity() {
             position.contentDescription = "Panes"
             position.tap { deck.show(true) }
             top.addView(position,dp(48),dp(48))
-            top.control(getDrawable(R.drawable.search)!!,"Search") { showSearch(true) }
+            searchAction = top.control(getDrawable(R.drawable.search)!!,"Search") { showSearch(true) }
+            top.addView(pasteHeader,dp(48),dp(48))
+            top.addOnLayoutChangeListener { _,left,_,right,_,oldLeft,_,oldRight,_ ->
+                if (right-left != oldRight-oldLeft) updatePaste()
+            }
             top.addView(Space(this@MainActivity),dp(5),1)
             top.control(getDrawable(R.drawable.more)!!,"More options") { tools() }
             screen.addView(FrameLayout(this@MainActivity).apply {
@@ -197,6 +204,7 @@ class MainActivity : ComponentActivity() {
             searchHeader.apply {
                 setPadding(dp(12),dp(5),dp(12),dp(5))
                 fill(search)
+                addView(pasteSearch,dp(48),dp(48))
                 control(glyph(Icon.Close,muted),"Close search") { closeSearch() }
             }
             progress.isIndeterminate = true
@@ -214,20 +222,31 @@ class MainActivity : ComponentActivity() {
         }
     }
     private val density get() = resources.displayMetrics.density
-    private fun LinearLayout.control(drawable: android.graphics.drawable.Drawable, name: String, click: () -> Unit) {
+    private fun LinearLayout.control(drawable: android.graphics.drawable.Drawable, name: String, click: () -> Unit): View {
         val side = dp(48)
         val image = ImageView(context).apply {
             scaleType = ImageView.ScaleType.CENTER
             setImageDrawable(drawable.mutate().also { it.setTint(muted) })
         }
-        addView(NativeToolbarContentAction(context,image,name,null,density,48f,muted,true).apply {
+        return NativeToolbarContentAction(context,image,name,null,density,48f,muted,true).apply {
             contentDescription = name
             tooltipText = name
             bindAction(density,48f,muted,click)
-        },side,side)
+        }.also { addView(it,side,side) }
+    }
+    private fun pasteControl(click: () -> Unit) = NativeToolbarContentAction(this,
+        label("Paste",14,ink).apply { gravity = Gravity.CENTER },"Paste",null,density,48f,ink,true).apply {
+        contentDescription = "Paste"
+        tooltipText = "Paste"
+        bindAction(density,48f,ink,click)
+        isVisible = false
     }
     private data class Clip(val source: Any, val name: String, val move: Boolean, val receipt: LocalFileReceipt? = null)
     private var clipboard: List<Clip>? = null
+        set(value) {
+            field = value
+            browsers.forEach { it.updatePaste() }
+        }
     private val remote by lazy { RemoteFiles(contentResolver,centeralAuthority=packageName+".centeral") }
     private val catalog by lazy { DeviceCatalog(this) }
     private val thumbnails by lazy { Thumbnails(this,lifecycleScope) }
@@ -705,8 +724,11 @@ class MainActivity : ComponentActivity() {
                 if (!list.isEnabled || rows != entries) display(entries)
                 else if (pruned) adapter.notifyDataSetChanged()
                 updateSelection()
-                canCreate = p.archive == null && (device == null || device.path.size > 1 &&
+                val createAllowed = p.archive == null && (device == null || device.path.size > 1 &&
                     (device.current.flags ?: withContext(Dispatchers.IO) { remote.stat(device.current.uri).flags }) and Doc.FLAG_DIR_SUPPORTS_CREATE != 0)
+                if (cancel !== token || token.get() || boundPane !== p) return@launch
+                canCreate = createAllowed
+                updatePaste()
                 if (p === current && !deck.expanded) entryMotion.transitionTo(p.archive ?: p.device?.current?.uri ?: (p.dir to p.apps))
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
@@ -878,11 +900,48 @@ class MainActivity : ComponentActivity() {
         return selection.mapAvailable(p) { it.copyClip(p) }
     }
 
+    private fun Browser.pasteTarget(clips: List<Clip>): Any? {
+        val p = boundPane ?: return null
+        if (clips.isEmpty() || writing || !selectionReady || !list.isEnabled || !canCreate ||
+            p.trash || p.apps || p.archive != null || p.mode != Mode.Local || p.androidFolder() != null) return null
+        val device = p.device
+        if (device != null && clips.any { it.move && it.source is TrashItem }) return null
+        return device?.current?.uri ?: p.dir
+    }
+
+    private fun Browser.updatePaste() {
+        val eligible = clipboard?.let { pasteTarget(it) } != null
+        val width = if (header.width > 0) header.width else dp(resources.configuration.screenWidthDp)
+        val wide = width >= dp(350)
+        pasteHeader.isVisible = eligible
+        pasteSearch.isVisible = eligible
+        searchAction.isVisible = !eligible || wide
+        val size = dp(if (width >= dp(400)) 64 else 48)
+        for (action in listOf(pasteHeader,pasteSearch)) {
+            if (action.layoutParams?.width != null && action.layoutParams.width != size) {
+                action.layoutParams = action.layoutParams.apply { this.width = size }
+            }
+        }
+    }
+
+    private fun Browser.pasteCurrent() {
+        val clips = clipboard ?: return
+        val target = pasteTarget(clips) ?: return
+        pasteFrom(this,clips,target)
+    }
+
+    private fun pasteFrom(owner: Browser, clips: List<Clip>, target: Any) {
+        if (owner !== browser || owner.boundPane !== current || deck.expanded ||
+            clipboard !== clips || owner.pasteTarget(clips) != target) return toast("Paste destination changed")
+        paste(clips,target)
+    }
+
     private fun Browser.renderHeader() {
         val selected = selection.size > 0
         header.isVisible = !headerEditor && !selected && !searchOpen
         searchHeader.isVisible = !headerEditor && !selected && searchOpen
         selectionBar.isVisible = !headerEditor && selected
+        updatePaste()
         if (selected && search.hasFocus()) {
             search.clearFocus()
             WindowInsetsControllerCompat(window,search).hide(WindowInsetsCompat.Type.ime())
@@ -1377,15 +1436,18 @@ class MainActivity : ComponentActivity() {
         if (folder != null) items += Action(Icon.GppMaybe,"Folder access") { folderOptions(folder,title) }
         if (folder == null && !current.trash && !current.apps && current.mode == Mode.Local && current.archive == null) {
             val device = current.device
-            if (device == null || browser.canCreate) clipboard?.let { clips ->
+            val owner = browser
+            clipboard?.let { clips -> owner.pasteTarget(clips)?.let { target ->
                 val name = if (clips.size == 1) clips.first().name else "${clips.size} items"
-                items += Action(if (clips.singleOrNull()?.move == true) Icon.ContentCut else Icon.ContentCopy,"Paste $name") {
-                    paste(clips,device?.current?.uri ?: current.dir)
+                items += Action(if (clips.all { it.move }) Icon.ContentCut else Icon.ContentCopy,"Paste $name") {
+                    pasteFrom(owner,clips,target)
                 }
-            }
+            } }
+            if (!owner.searchAction.isVisible) items += Action(Icon.FormatListBulleted,"Search") { showSearch(true) }
             if (device == null || browser.canCreate) items += Action(Icon.Add,"New") { create() }
             if (device == null) items += Action(Icon.GraphicEq,if (current.analysis) "File view" else "Scan sizes") { scan() }
         }
+        if (clipboard != null) items += Action(Icon.Close,"Clear clipboard") { clipboard = null }
         if (current.trash && browser.selectionReady) items += Action(Icon.Delete,"Empty Trash",::requestEmptyTrash)
         if (!current.trash && !current.apps) {
             items += Action(Icon.FormatListBulleted,"Sort") {
@@ -1729,7 +1791,8 @@ class MainActivity : ComponentActivity() {
         },{
             failure?.let { toast("${if(clips.all { it.move }) "Moved" else "Copied"} $completed of ${clips.size}: ${it.message ?: "Operation failed"}") }
         },{
-            if (completed > 0 && clipboard === clips) clipboard = clips.drop(completed).takeIf { it.isNotEmpty() }
+            if (completed > 0 && clipboard === clips && (completed != clips.size || clips.any { it.move }))
+                clipboard = clips.drop(completed).takeIf { it.isNotEmpty() }
         })
     }
 
@@ -1999,6 +2062,7 @@ class MainActivity : ComponentActivity() {
     private fun write(work: () -> Unit, done: () -> Unit, settled: () -> Unit) {
         if (writing) return toast("Operation in progress")
         writing = true
+        browsers.forEach { it.updatePaste() }
         progress.visibility = View.VISIBLE
         lifecycleScope.launch {
             try { withContext(Dispatchers.IO) { work() }; done() }

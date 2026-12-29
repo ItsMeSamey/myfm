@@ -146,4 +146,25 @@ class SelectionModeActivityTest {
         println(detail)
         assertTrue(detail,shown.all{it});assertFalse(detail,android.graphics.Rect.intersects(a,b));assertFalse(detail,android.graphics.Rect.intersects(b,c));assertFalse(detail,android.graphics.Rect.intersects(a,c));assertTrue(detail,listOf(a,b,c).all{it.left>=0&&it.right<=w});assertFalse(detail,deck.page.descendants.any{it.contentDescription=="Up"&&it.isShown})
     }}
+    @Test @Config(qualifiers="w240dp-h800dp-mdpi") fun visiblePasteNarrow()=visiblePasteWidth(240)
+    @Test @Config(qualifiers="w620dp-h800dp-mdpi") fun visiblePasteWide()=visiblePasteWidth(620)
+    private fun visiblePasteWidth(w:Int) {scenario{activity,deck,_->
+        fun action(label:String)=deck.page.descendants.firstOrNull{it.isShown&&it.contentDescription==label}
+        row(deck,"alpha.txt");assertNull(action("Paste"));assertNotNull(action("Search"))
+        tap(row(deck,"alpha.txt"),25f); val copy=requireNotNull(action("Copy selected"));tap(copy,copy.width/2f)
+        val clear=requireNotNull(action("Clear selection"));tap(clear,clear.width/2f)
+        val paste=await("visible Paste without selection"){action("Paste")}
+        val decor=activity.window.decorView;decor.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(decor.height,View.MeasureSpec.EXACTLY));decor.layout(0,0,w,decor.height)
+        val controls=listOfNotNull(action("Up"),action("Paste"),action("Search"),action("More options"),deck.page.descendants.firstOrNull{it.isShown&&it.contentDescription?.startsWith("Pane ")==true})
+        val rects=controls.map{android.graphics.Rect().also{r->assertTrue(it.getGlobalVisibleRect(r))}}
+        assertEquals(w,decor.width);assertTrue(paste.width>=48);assertEquals(w>=350,action("Search")!=null)
+        assertTrue(rects.all{it.left>=0&&it.right<=w&&it.width()>=48});for(i in rects.indices)for(j in 0 until i)assertFalse(android.graphics.Rect.intersects(rects[i],rects[j]))
+        println("Paste viewport=$w visible controls=$rects")
+        // The real archive browser route must retire Paste before the native listing completes.
+        // Actual libarchive contents and return to the local Paste route are checked on handset.
+        tap(row(deck,"bundle.zip"),140f)
+        await("archive route header"){deck.page.descendants.filterIsInstance<TextView>().firstOrNull{it.isShown&&it.text.toString()=="bundle.zip"&&it.parent !is RecyclerView}}
+        assertNull(action("Paste"))
+    }}
+
 }
