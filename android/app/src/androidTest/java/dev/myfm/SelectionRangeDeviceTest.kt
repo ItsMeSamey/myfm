@@ -41,9 +41,10 @@ class SelectionRangeDeviceTest {
         error("Owned fixture could not find $label")
     }
     private fun pane(file:File,trash:Boolean=false)=JSONObject().put("dir",file.path).put("mode","Local").put("apps",false).put("q","").put("scroll",0).put("sort",0).put("trash",trash)
-    private fun launch(first:File,second:File,trash:Boolean=false):Activity {
+    private fun launch(first:File,second:File,trash:Boolean=false):Activity = launchPanes(listOf(pane(first,trash),pane(second)))
+    private fun launchPanes(panes:List<JSONObject>):Activity {
         app.getSharedPreferences("browser",0).edit().clear().putInt("intro",3).putBoolean("thumbnails",false)
-            .putBoolean("remoteThumbnails",false).putString("panes",JSONArray().put(pane(first,trash)).put(pane(second)).toString()).putInt("index",0).commit()
+            .putBoolean("remoteThumbnails",false).putString("panes",JSONArray(panes).toString()).putInt("index",0).commit()
         val activity=runner.startActivitySync(Intent().setClassName(app.packageName,"dev.myfm.MainActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
         activeActivity=activity;settle();runner.runOnMainSync{activity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);deck(activity).show(false)};settle();return activity
     }
@@ -59,6 +60,36 @@ class SelectionRangeDeviceTest {
     };settle()}
     private fun hit(view:View,icon:Boolean=false,hold:Long=45){val location=IntArray(2);var x=0f;var y=0f;runner.runOnMainSync{view.getLocationOnScreen(location);x=location[0]+if(icon)25*app.resources.displayMetrics.density else view.width*.55f;y=location[1]+view.height*.5f};touch(x,y,hold)}
     private fun toolbar(activity:Activity,label:String):View=await(label){deck(activity).page.descendants.firstOrNull{it.isShown&&it.contentDescription==label}}
+    private fun modal(activity:Activity):Any?=MainActivity::class.java.getDeclaredField("modal").apply{isAccessible=true}.get(activity)
+    private fun guide(activity:Activity):Guide?=MainActivity::class.java.getDeclaredField("help").apply{isAccessible=true}.get(activity) as? Guide
+    private fun closeMenu(){runner.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);SystemClock.sleep(350);settle()}
+    private fun bounds(view:View):Rect {
+        val result=Rect();runner.runOnMainSync{val p=IntArray(2);view.getLocationOnScreen(p);result.set(p[0],p[1],p[0]+view.width,p[1]+view.height)};return result
+    }
+    private fun pull(view:View, distanceDp:Float=145f){
+        val rect=bounds(view);val d=app.resources.displayMetrics.density;val x=rect.exactCenterX();val y=rect.top+24*d
+        val dy=minOf(distanceDp*d,rect.height()-55*d);check(dy>0)
+        val down=SystemClock.uptimeMillis()
+        fun send(action:Int,t:Float){val event=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,x,y+dy*t,0);event.source=InputDevice.SOURCE_TOUCHSCREEN;try{runner.sendPointerSync(event)}finally{event.recycle()}}
+        send(MotionEvent.ACTION_DOWN,0f)
+        for(i in 1..16){SystemClock.sleep(18);send(MotionEvent.ACTION_MOVE,i/16f)}
+        send(MotionEvent.ACTION_UP,1f);settle()
+    }
+    private fun activeRefresh(activity:Activity):FilePullRefresh=await("active listing refresh") {
+        deck(activity).page.descendants.filterIsInstance<FilePullRefresh>().firstOrNull{it.isShown&&it.width>0}
+    }
+    private fun pinch(activity:Activity){
+        val root=bounds(activity.window.decorView);val down=SystemClock.uptimeMillis()
+        val props=Array(2){i->MotionEvent.PointerProperties().apply{id=i;toolType=MotionEvent.TOOL_TYPE_FINGER}}
+        fun send(action:Int,count:Int,t:Float){
+            val coords=Array(2){i->MotionEvent.PointerCoords().apply{pressure=1f;size=.1f;x=root.exactCenterX()+(2*i-1)*root.width()*(.31f-.22f*t);y=root.top+root.height()*.43f}}
+            val event=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,count,props,coords,0,0,1f,1f,0,0,InputDevice.SOURCE_TOUCHSCREEN,0)
+            try{runner.sendPointerSync(event)}finally{event.recycle()}
+        }
+        send(MotionEvent.ACTION_DOWN,1,0f);send(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),2,0f)
+        for(i in 1..18){SystemClock.sleep(16);send(MotionEvent.ACTION_MOVE,2,i/18f)}
+        send(MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),2,1f);send(MotionEvent.ACTION_UP,1,1f);SystemClock.sleep(400);settle()
+    }
     private fun menu(label:String){
         val end=SystemClock.elapsedRealtime()+5000;var diagnostic="none"
         while(SystemClock.elapsedRealtime()<end){
@@ -94,6 +125,107 @@ class SelectionRangeDeviceTest {
         send(MotionEvent.ACTION_DOWN,0f)
         for(i in 1..24){SystemClock.sleep(10);send(MotionEvent.ACTION_MOVE,i/24f)}
         send(MotionEvent.ACTION_UP,1f);SystemClock.sleep(350);settle()
+    }
+    @Test fun physicalRefreshLocalSearchArchiveAndTrash(){
+        val root=ownedUiRoot();files(root);val empty=root.resolve("Empty").apply{mkdir()};val activity=launch(root,empty)
+        val prefs=app.getSharedPreferences("owned-fixture",0)
+        try {
+            row(activity,"alpha.txt")
+            root.resolve("new-local.txt").writeText("local")
+            pull(activeRefresh(activity));row(activity,"new-local.txt")
+            // Refresh a genuinely empty second pane, not just a RecyclerView row.
+            swipe(activity,1);await("empty mounted list"){deck(activity).page.descendants.filterIsInstance<RecyclerView>().firstOrNull{it.isEnabled&&it.adapter?.itemCount==0}}
+            empty.resolve("first.txt").writeText("empty refreshed")
+            pull(activeRefresh(activity));row(activity,"first.txt")
+            swipe(activity,-1);hit(toolbar(activity,"Search"))
+            val field=await("search field"){deck(activity).page.descendants.filterIsInstance<android.widget.EditText>().firstOrNull{it.isShown}}
+            runner.runOnMainSync{field.setText("new-");field.clearFocus();activity.window.decorView.windowInsetsController?.hide(android.view.WindowInsets.Type.ime())};settle()
+            row(activity,"new-local.txt");root.resolve("new-filtered.txt").writeText("search refreshed")
+            pull(activeRefresh(activity));row(activity,"new-filtered.txt");assertEquals("new-",field.text.toString())
+            hit(toolbar(activity,"Close search"));hit(row(activity,"bundle.zip"));row(activity,"inside.txt")
+            ZipOutputStream(root.resolve("bundle.zip").outputStream()).use{z->z.putNextEntry(ZipEntry("changed.txt"));z.write("archive refreshed".toByteArray());z.closeEntry()}
+            pull(activeRefresh(activity));row(activity,"changed.txt")
+            runner.runOnMainSync{activity.finish()};settle()
+            // A separate owned Trash route exercises true trash metadata reloading.
+            prefs.edit().putString("root",root.path).commit();SharedTrash.put(root,root.resolve("alpha.txt"))
+            val trash=launch(root,empty,true)
+            try{row(trash,"alpha.txt");SharedTrash.put(root,root.resolve("zeta.txt"));pull(activeRefresh(trash));row(trash,"zeta.txt")}
+            finally{runner.runOnMainSync{trash.finish()};settle()}
+        }finally{runner.runOnMainSync{activity.finish()};settle();prefs.edit().clear().commit();root.deleteRecursively()}
+    }
+
+    @Test fun physicalSelectionOverflowAndLongPressShareMenuAndAnchor(){
+        val root=ownedUiRoot();files(root);val activity=launch(root,root.resolve("Other").apply{mkdir()})
+        fun popup():View=await("actual popup"){(modal(activity) as? View)?.takeIf{it.isAttachedToWindow&&it.width>0&&it.height>0}}
+        fun anchor(view:View):View=view.javaClass.getDeclaredField("anchor").apply{isAccessible=true}.get(view) as View
+        fun labels(view:View):Set<String>{var result=emptySet<String>();runner.runOnMainSync{result=(sequenceOf(view)+(view as ViewGroup).descendants).filter{it.isShown}.flatMap{v->val node=v.createAccessibilityNodeInfo();sequenceOf(v.contentDescription?.toString(),node?.text?.toString(),node?.contentDescription?.toString()).filterNotNull()}.toSet()};return result}
+        try {
+            row(activity,"alpha.txt")
+            val count=bounds(toolbar(activity,"Pane 1 of 2"));val search=bounds(toolbar(activity,"Search"));val more=bounds(toolbar(activity,"More options"))
+            assertEquals("Equal icon center distance",search.centerX()-count.centerX(),more.centerX()-search.centerX())
+            hit(toolbar(activity,"More options"));val normal=labels(popup());assertFalse("No obsolete Refresh or Locations action",normal.any{it=="Refresh"||it=="Locations"});closeMenu()
+            hit(row(activity,"alpha.txt"),icon=true);hit(row(activity,"zeta.txt"));assertTrue(selected(activity,"alpha.txt"));assertTrue(selected(activity,"zeta.txt"));assertFalse(selected(activity,"Folder"))
+            val selectedButton=toolbar(activity,"Selected actions");hit(selectedButton);val toolbarMenu=popup()
+            assertSame("Popup anchored to actual overflow button",selectedButton,anchor(toolbarMenu))
+            val menuRect=bounds(toolbarMenu);val buttonRect=bounds(selectedButton);val tolerance=(5*app.resources.displayMetrics.density).toInt()
+            assertTrue("Actual right aligned popup $menuRect vs $buttonRect",kotlin.math.abs(menuRect.right-buttonRect.right)<=tolerance)
+            val expected=labels(toolbarMenu);assertTrue(expected.containsAll(listOf("Copy","Move","Compress")));closeMenu()
+            // Holding an unselected row when multiple items are selected must keep the selected set.
+            val folder=row(activity,"Folder");val rowRect=bounds(folder);val x=rowRect.left+rowRect.width()*.55f;val y=rowRect.exactCenterY();touch(x,y,650)
+            val held=popup();assertSame(folder,anchor(held));assertEquals(expected,labels(held));assertTrue(selected(activity,"alpha.txt"));assertTrue(selected(activity,"zeta.txt"));assertFalse(selected(activity,"Folder"))
+            val origin=held.javaClass.getDeclaredField("origin").apply{isAccessible=true}.get(held) as smallthingz.ui.components.NativeMenuOrigin
+            assertEquals(x-rowRect.left,origin.x,tolerance.toFloat());assertEquals(y-rowRect.top,origin.y,tolerance.toFloat())
+            val heldRect=bounds(held);assertTrue("Actual row menu position differs from header",heldRect!=menuRect)
+            closeMenu()
+        }finally{runner.runOnMainSync{activity.finish()};settle();root.deleteRecursively()}
+    }
+
+    @Test fun physicalOverviewAndDevicesAlsoRefresh(){
+        val root=ownedUiRoot();files(root);val activity=launch(root,root.resolve("Other").apply{mkdir()})
+        fun field(o:Any,name:String)=o.javaClass.getDeclaredField(name).apply{isAccessible=true}.get(o)
+        fun peerJob()=field(activity,"peerLoad") as? kotlinx.coroutines.Job
+        fun dashboardJob()=field(requireNotNull(field(activity,"dashboard")),"work") as? kotlinx.coroutines.Job
+        try{
+            row(activity,"alpha.txt");hit(toolbar(activity,"Pane 1 of 2"));SystemClock.sleep(350);settle()
+            val surface=await("overview refresh surface"){deck(activity).overview.descendants.filterIsInstance<FilePullRefresh>().firstOrNull{it.isShown&&it.height>0}}
+            val oldPeer=await("completed fixture peer query"){peerJob()?.takeUnless{it.isActive}}
+            val oldDisk=await("overview storage query"){dashboardJob()}
+            pull(surface)
+            await("new storage query"){dashboardJob()?.takeIf{it!==oldDisk}}
+            await("new peer query"){peerJob()?.takeIf{it!==oldPeer}}
+            val overviewMore=await("overview more action"){deck(activity).overview.descendants.firstOrNull{it.isShown&&it.contentDescription=="More options"}}
+            hit(overviewMore);menu("Devices");SystemClock.sleep(350);settle()
+            val devicePage=await("devices page"){activity.findViewById<ViewGroup>(android.R.id.content).descendants.filterIsInstance<ViewGroup>().firstOrNull{it.isShown&&it.accessibilityPaneTitle=="Devices"}}
+            val deviceSurface=await("devices refresh surface"){devicePage.descendants.filterIsInstance<FilePullRefresh>().firstOrNull{it.isShown&&it.height>0}}
+            val before=await("completed device query"){peerJob()?.takeUnless{it.isActive}}
+            pull(deviceSurface);await("new device query"){peerJob()?.takeIf{it!==before}}
+            runner.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);SystemClock.sleep(350);settle()
+            hit(overviewMore);menu("Settings");SystemClock.sleep(350);settle()
+            val settingSurface=await("settings refresh surface"){
+                activity.findViewById<ViewGroup>(android.R.id.content).descendants.filterIsInstance<ViewGroup>().firstOrNull{it.isShown&&it.accessibilityPaneTitle=="Settings"}?.descendants?.filterIsInstance<FilePullRefresh>()?.firstOrNull{it.isShown&&it.height>0}
+            }
+            pull(settingSurface);assertTrue(settingSurface.isShown)
+        }finally{runner.runOnMainSync{activity.finish()};settle();root.deleteRecursively()}
+    }
+
+    @Test fun physicalGuideCompletesWithOneAndTwoPanes(){
+        val root=ownedUiRoot();files(root);val other=root.resolve("Other").apply{mkdir()}
+        try{for(n in 1..2){
+            val activity=launchPanes(listOf(pane(root),pane(other)).take(n))
+            try{
+                row(activity,"alpha.txt");hit(toolbar(activity,"More options"));menu("How to use")
+                SystemClock.sleep(350);settle()
+                await("preview lesson"){guide(activity)?.takeIf{it.page==0&&deck(activity).expanded}}
+                assertEquals(n,deck(activity).count)
+                val preview=await("actual selected preview"){deck(activity).overview.descendants.firstOrNull{it.isShown&&it.contentDescription=="Preview 1"&&it.width>0}}
+                hit(preview);SystemClock.sleep(350);settle();await("pinch lesson"){guide(activity)?.takeIf{it.page==1&&!deck(activity).expanded}}
+                pinch(activity)
+                if(n==2){SystemClock.sleep(350);settle();await("swipe lesson"){guide(activity)?.takeIf{it.page==2&&!deck(activity).expanded}};swipe(activity,1)}
+                await("guide completed"){Unit.takeIf{guide(activity)==null}}
+                assertEquals("No fabricated panes",n,deck(activity).count)
+                android.util.Log.i("MyFMOwnedSelection","Guide completed with $n panes")
+            }finally{runner.runOnMainSync{activity.finish()};settle()}
+        }}finally{root.deleteRecursively()}
     }
     @Test fun physicalSelectionRangeSingleHeaderGroupCompressAndPane(){val root=ownedUiRoot();files(root);val second=root.resolve("Other").apply{mkdir()};val activity=launch(root,second)
         try {

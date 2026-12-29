@@ -182,6 +182,7 @@ internal class StorageOverview(
     }
 
     private var access = false
+    fun refresh(): Job? { refreshIfNeeded(true); return work }
     fun refreshIfNeeded(force: Boolean = false) {
         val permitted = AppSizes.allowed(context)
         if (!force && access == permitted && (work?.isActive == true || updated != 0L && SystemClock.elapsedRealtime()-updated < 60000)) return

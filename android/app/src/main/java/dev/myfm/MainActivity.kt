@@ -20,6 +20,7 @@ import smallthingz.ui.graphics.NoiseTexture
 import smallthingz.ui.reverb.ReverbBrowserTabCountDrawable
 import smallthingz.ui.components.NativeMenuAction
 import smallthingz.ui.components.NativeMenuActionRole
+import smallthingz.ui.components.NativeMenuOrigin
 import smallthingz.ui.components.NativePopupMenu
 import smallthingz.ui.platform.AndroidUiFrameClock
 import smallthingz.ui.scroll.NativeVerticalScrollState
@@ -150,7 +151,7 @@ class MainActivity : ComponentActivity() {
         var searchOpen = false
         var headerEditor = false
         val selectionMore = this@MainActivity.iconAction(requireNotNull(getDrawable(R.drawable.more)),"Selected actions",ink) { groupActions(selectionMoreAnchor()) }
-        private fun selectionMoreAnchor(): View = selectionBar
+        private fun selectionMoreAnchor(): View = selectionMore
         val selectionCopy = this@MainActivity.iconAction(Icon.ContentCopy,"Copy selected",ink) {
             copySelection()
         }
@@ -186,18 +187,18 @@ class MainActivity : ComponentActivity() {
             path.addView(subtitle)
             path.tap { locations() }
             top.fill(path)
+            top.addView(pasteHeader,dp(48),dp(48))
+            top.addView(newHeader,dp(48),dp(48))
+            top.addView(emptyTrashHeader,dp(48),dp(48))
             position.setPadding(dp(12))
+            position.scaleType = ImageView.ScaleType.CENTER
             position.contentDescription = "Panes"
             position.tap { deck.show(true) }
             top.addView(position,dp(48),dp(48))
             searchAction = top.control(getDrawable(R.drawable.search)!!,"Search") { showSearch(true) }
-            top.addView(pasteHeader,dp(48),dp(48))
-            top.addView(newHeader,dp(48),dp(48))
-            top.addView(emptyTrashHeader,dp(48),dp(48))
             top.addOnLayoutChangeListener { _,left,_,right,_,oldLeft,_,oldRight,_ ->
                 if (right-left != oldRight-oldLeft) updatePaste()
             }
-            top.addView(Space(this@MainActivity),dp(5),1)
             top.control(getDrawable(R.drawable.more)!!,"More options") { tools() }
             screen.addView(FrameLayout(this@MainActivity).apply {
                 addView(top)
@@ -237,7 +238,14 @@ class MainActivity : ComponentActivity() {
             list.addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> adapter.remoteVisible(list) }
             list.isVerticalScrollBarEnabled = true
             empty.setPadding(dp(15))
-            screen.fill(FrameLayout(this@MainActivity).apply { addView(list); addView(progress,FrameLayout.LayoutParams(-1,dp(2))); addView(empty,FrameLayout.LayoutParams(dp(78),dp(78),Gravity.CENTER)) })
+            screen.fill(FilePullRefresh(this@MainActivity,colors,lifecycleScope,
+                { boundPane?.takeIf { this@Browser === browsers.getOrNull(index) && it === panes.getOrNull(index) && !deck.expanded && preferences == null && help == null && modal == null } },
+                { !list.canScrollVertically(-1) },{ refreshListing(this@Browser) }).apply {
+                addView(list,FrameLayout.LayoutParams(-1,-1))
+                addView(progress,FrameLayout.LayoutParams(-1,dp(2)))
+                addView(empty,FrameLayout.LayoutParams(dp(78),dp(78),Gravity.CENTER))
+                attachIndicator()
+            })
             if (attach) deck.attach(screen)
         }
     }
@@ -363,8 +371,9 @@ class MainActivity : ComponentActivity() {
             switch(destination(index,panes.size,offset))
             help?.let { if (it.page == 2 || it.page == 3 && kotlin.math.abs(offset)>1) it.advance() }
         }
-        deck.onOpened = { syncBack(); browser.list.post { browser.adapter.remoteVisible(browser.list) }; help?.let { if (it.page == 1) it.advance() } }
-        deck.onBrowserSettled = { syncBack(); browser.scheduleFolderCounts(); browser.list.post { browser.adapter.remoteVisible(browser.list) } }
+        deck.onPinchOpened = { help?.let { if (it.page == 1) it.advance() } }
+        deck.onOpened = { syncBack(); browser.list.post { browser.adapter.remoteVisible(browser.list) }; syncGuideSurface() }
+        deck.onBrowserSettled = { syncBack(); browser.scheduleFolderCounts(); browser.list.post { browser.adapter.remoteVisible(browser.list) }; syncGuideSurface() }
         deck.onFocus = { select(it) }
         overview()
         setContentView(deck)
@@ -503,7 +512,8 @@ class MainActivity : ComponentActivity() {
     private var help: Guide? = null
     private fun guide(page: Int = 0) {
         dismissModal()
-        val view = Guide(this,environment,page) {
+        if (help != null) return
+        val view = Guide(this,environment,page,panes.size) {
             (help?.parent as? ViewGroup)?.removeView(help)
             help = null
             syncBack()
@@ -512,11 +522,8 @@ class MainActivity : ComponentActivity() {
         help = view
         syncBack()
         view.previewTarget = { deck.overview.findViewWithTag<View>("guide-preview") }
-        view.onPage = { step ->
-            val homePage = step == 0
-            if (deck.expanded != homePage) deck.show(homePage)
-        }
-        view.onPage(page)
+        view.onPage = { syncGuideSurface() }
+        syncGuideSurface()
         ViewCompat.setOnApplyWindowInsetsListener(view) { v, insets ->
             val b = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
             v.setPadding(b.left+dp(24),b.top,b.right+dp(24),b.bottom+dp(20))
@@ -524,6 +531,13 @@ class MainActivity : ComponentActivity() {
         }
         addContentView(view,ViewGroup.LayoutParams(-1,-1))
         view.requestApplyInsets()
+    }
+
+    // A Next tap can arrive while the preceding pane animation is still settling.
+    private fun syncGuideSurface() {
+        val step = help?.page ?: return
+        val overview = step == 0
+        if (deck.expanded != overview) deck.show(overview)
     }
 
     private fun filesAllowed() = if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager(home)
@@ -660,9 +674,20 @@ class MainActivity : ComponentActivity() {
         for (i in panes.indices) browsers[i].loadPane(panes[i],false)
     }
 
-    private fun reload(scan: Boolean = false) {
+    private fun reload(scan: Boolean = false, refreshArchive: Boolean = false) {
         save()
-        browser.loadPane(current,scan)
+        browser.loadPane(current,scan,refreshArchive)
+    }
+
+    private fun refreshListing(owner: Browser): Job? {
+        val pane = owner.boundPane ?: return null
+        if (owner !== browsers.getOrNull(index) || pane !== panes.getOrNull(index) || deck.expanded) return null
+        expireSizes()
+        recent.clear()
+        thumbnails.invalidate()
+        remember()
+        reload(pane.apps,refreshArchive=true)
+        return owner.load
     }
 
     private fun updateCounters() {
@@ -672,7 +697,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun Browser.loadPane(p: Pane, scan: Boolean) {
+    private fun Browser.loadPane(p: Pane, scan: Boolean, refreshArchive: Boolean = false) {
         cancel.set(true)
         load?.cancel()
         val token = AtomicBoolean()
@@ -680,7 +705,7 @@ class MainActivity : ComponentActivity() {
         adapter.clearFolderCounts()
         val i = browsers.indexOf(this)
         if (i >= 0) updateCard(i,p)
-        bindFolder(p,scan,token)
+        bindFolder(p,scan,token,refreshArchive)
     }
 
     private fun updateCard(i: Int,p: Pane) {
@@ -689,7 +714,7 @@ class MainActivity : ComponentActivity() {
         card.contentDescription = "Open ${p.name()}"
     }
 
-    private fun Browser.bindFolder(p: Pane, scan: Boolean, token: AtomicBoolean) {
+    private fun Browser.bindFolder(p: Pane, scan: Boolean, token: AtomicBoolean, refreshArchive: Boolean) {
         if (boundPane !== p) searchOpen = p.query.isNotEmpty()
         boundPane = p
         selection.bind(p)
@@ -737,6 +762,8 @@ class MainActivity : ComponentActivity() {
         load = lifecycleScope.launch {
             try {
                 val entries = withContext(if (key == null) reads else Dispatchers.IO) {
+                    // Opening nested archives can hold their index monitor; do not wait on UI.
+                    if (refreshArchive) p.archive?.source?.refresh()
                     if (key == null) readRows(p,scan,token,scoped,readers,diagnostic={ status,detail ->
                         withContext(Dispatchers.Main) {
                             if(cancel === token && !token.get() && boundPane === p) { scanStatus=status;scanDetail=detail }
@@ -779,7 +806,7 @@ class MainActivity : ComponentActivity() {
                     rows = emptyList(); adapter.submit(rows); list.isEnabled = false; selectionReady = false
                     updateSelection()
                     if (scoped != null) permission("Allow folder access") { folderOptions(scoped,empty) }
-                    else permission(e.message ?: "Retry") { p.archive?.source?.refresh(); reload() }
+                    else permission(e.message ?: "Retry") { reload(refreshArchive=true) }
                 }
             }
             finally { if (cancel === token) progress.visibility = View.INVISIBLE }
@@ -1054,7 +1081,7 @@ class MainActivity : ComponentActivity() {
         toast(if (clips.size == 1) "Copied ${clips.first().name}" else "Copied ${clips.size} items")
     }
 
-    private fun Browser.groupActions(anchor: View) {
+    private fun Browser.groupActions(anchor: View, origin: NativeMenuOrigin? = null) {
         val p = boundPane ?: return
         if (this !== browser || p !== current || !selectionReady || !list.isEnabled || deck.expanded) return
         val selected = selection.available(p) ?: return toast("Refresh selection")
@@ -1080,7 +1107,7 @@ class MainActivity : ComponentActivity() {
             options += Action(Icon.Save,"Compress",guarded {
                 choose(Archives.writers.map { format -> Action(Icon.Save,format,guarded {
                     write { Archives.compressGroup(local.map { it.file },format,local.map { requireNotNull(it.localReceipt) }) }
-                }) },anchor)
+                }) },anchor,origin)
             })
             options += Action(Icon.Delete,"Move to Trash",guarded { write { validateLocal(local); groupWork(local) { SharedTrash.trash(this@MainActivity,it.file) } } })
             options += permanentGroup("Delete permanently?",label) { if (stillCurrent()) write { validateLocal(local); groupWork(local) { FileOps.delete(it.file) } } }
@@ -1098,7 +1125,7 @@ class MainActivity : ComponentActivity() {
             options += permanentGroup("Delete permanently?",label) { if (stillCurrent()) write { groupWork(docs) { trashRequest("delete",it) } } }
         }
         if (selected.size == 1) addSingletonActions(p,selected.single(),options,::stillCurrent)
-        if (options.isEmpty()) toast("No common actions") else choose(options,anchor)
+        if (options.isEmpty()) toast("No common actions") else choose(options,anchor,origin)
     }
 
     private fun addSingletonActions(p: Pane,row: Row,options: MutableList<Action>,stillCurrent: () -> Boolean) {
@@ -1165,7 +1192,21 @@ class MainActivity : ComponentActivity() {
         catch (e: Exception) { if(e is CancellationException) throw e; throw IllegalStateException("Completed $completed of ${items.size}: ${e.message ?: "Operation failed"}",e) }
     }
 
-    private inner class Cell(val group: LinearLayout) : RecyclerView.ViewHolder(group) {
+    private inner class RowTouchLayout : LinearLayout(this@MainActivity) {
+        var pressOrigin: NativeMenuOrigin? = null
+            private set
+        init { gravity = Gravity.CENTER_VERTICAL }
+        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) pressOrigin = NativeMenuOrigin(event.x,event.y)
+            if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN || event.actionMasked == MotionEvent.ACTION_CANCEL)
+                pressOrigin = null
+            return super.dispatchTouchEvent(event).also {
+                if (event.actionMasked == MotionEvent.ACTION_UP) pressOrigin = null
+            }
+        }
+    }
+
+    private inner class Cell(val group: RowTouchLayout) : RecyclerView.ViewHolder(group) {
         val image = ImageView(this@MainActivity)
         val iconTarget = FrameLayout(this@MainActivity).apply {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -1308,8 +1349,13 @@ class MainActivity : ComponentActivity() {
                 val anchor = holder.group
                 val pane = owner.boundPane ?: return true
                 if (owner.selection.size > 0) {
+                    // One selected item can start a range; a multi-selection is already a group.
+                    if (owner.selection.size > 1) {
+                        owner.groupActions(anchor,anchor.pressOrigin)
+                        return true
+                    }
                     val key = row.selectionKey() ?: return true
-                    if (owner.selection.contains(pane,key)) owner.groupActions(anchor)
+                    if (owner.selection.contains(pane,key)) owner.groupActions(anchor,anchor.pressOrigin)
                     else if (owner.selection.extend(pane,key,data.mapNotNull { r -> r.selectionKey()?.let { it to r } })) {
                         notifyDataSetChanged()
                         owner.updateSelection()
@@ -1377,7 +1423,7 @@ class MainActivity : ComponentActivity() {
         override fun onViewDetachedFromWindow(holder:Cell) { unbindRemote(holder);clearCount(holder) }
         override fun onViewRecycled(holder: Cell) { thumbnails.clear(holder.image);holder.thumbBound=false;holder.remoteRow=null;clearCount(holder);holder.metadataRow=null }
         override fun getItemCount() = data.size
-        override fun onCreateViewHolder(parent: ViewGroup, type: Int) = Cell(line()).also { holder ->
+        override fun onCreateViewHolder(parent: ViewGroup, type: Int) = Cell(RowTouchLayout()).also { holder ->
             holder.group.addOnLayoutChangeListener { _,left,_,right,_,oldLeft,_,oldRight,_ ->
                 if(right-left!=oldRight-oldLeft)holder.metadataRow?.let { trailing(holder,it,right-left) }
             }
@@ -1554,7 +1600,13 @@ class MainActivity : ComponentActivity() {
             })
             addView(bar,-1,ReverbLibraryLayout.headerHeightPx(density))
             body.setPaddingRelative(dp(16),dp(8),dp(16),dp(20))
-            fill(ScrollView(context).apply { addView(body,-1,-2) })
+            val scroll = ScrollView(context).apply { addView(body,-1,-2) }
+            fill(FilePullRefresh(context,colors,lifecycleScope,
+                { this@Preferences.takeIf { preferences === it && modal == null && help == null } },
+                { !scroll.canScrollVertically(-1) },{
+                    refresh()
+                    if (devices) peerLoad else null
+                }).apply { addView(scroll,FrameLayout.LayoutParams(-1,-1)); attachIndicator() })
 
             if (!devices) buildSettings(bar)
         }
@@ -1705,8 +1757,6 @@ class MainActivity : ComponentActivity() {
                 })
             }
         }
-        items += Action(Icon.Folder,"Locations") { locations() }
-        items += Action(Icon.RestartAlt,"Refresh") { expireSizes(); recent.clear(); current.archive?.source?.refresh(); thumbnails.invalidate(); remember(); reload(current.apps) }
         items += Action(Icon.Settings,"Settings",::showPreferences)
         items += Action(Icon.Info,"How to use") { guide() }
         choose(items)
@@ -1789,6 +1839,7 @@ class MainActivity : ComponentActivity() {
         }
         markSelection()
         deck.bind(index,cards,slots)
+        help?.updatePaneCount(panes.size)
     }
 
     private val locationsHost by lazy { FrameLayout(this) }
@@ -1880,7 +1931,7 @@ class MainActivity : ComponentActivity() {
         content.addView(widgets.sectionLabel("Linked devices"))
         content.addView(linkedHost,-1,-2)
         refreshLocations()
-        column.fill(object : ScrollView(this) {
+        val scroll = object : ScrollView(this) {
             override fun getTopFadingEdgeStrength() = 0f
         }.apply {
             isVerticalFadingEdgeEnabled = true
@@ -1888,7 +1939,19 @@ class MainActivity : ComponentActivity() {
             isVerticalScrollBarEnabled = false
             setPadding(dp(16),0,dp(16),0)
             addView(content)
-        })
+        }
+        column.fill(FilePullRefresh(this,colors,lifecycleScope,
+            { deck.overview.takeIf { deck.expanded && preferences == null && help == null && modal == null } },
+            { !scroll.canScrollVertically(-1) },{
+                expireSizes()
+                recent.clear()
+                thumbnails.invalidate()
+                val disk = storage.refresh()
+                refreshLocations()
+                refreshPeers()
+                val jobs = listOfNotNull(disk,peerLoad).filter { it.isActive }
+                if (jobs.isEmpty()) null else lifecycleScope.launch { jobs.joinAll() }
+            }).apply { addView(scroll,FrameLayout.LayoutParams(-1,-1)); attachIndicator() })
         deck.recents.close = ::closePane
         column.addView(deck.recents,-1,-2)
         bindCards()
@@ -1916,17 +1979,18 @@ class MainActivity : ComponentActivity() {
         switch(panes.lastIndex)
     }
 
-    private fun choose(options: List<Action>, anchor: View = header.getChildAt(header.childCount-1)) {
+    private fun choose(options: List<Action>, anchor: View = header.getChildAt(header.childCount-1), origin: NativeMenuOrigin? = null) {
         dismissModal()
         val theme = environment.theme
         lateinit var menu: NativePopupMenu<Icon>
-        val target = if (anchor.isShown) anchor else if (browser.selectionBar.isShown) browser.selectionBar else searchHeader
+        val target = if (anchor.isShown && anchor.isAttachedToWindow) anchor else if (browser.selectionBar.isShown) browser.selectionMore else searchHeader
         menu = NativePopupMenu(target,theme.density,appearance.typography,theme.fontResolver,colors,
             NativeVerticalScrollState(),AndroidUiFrameClock(Choreographer.getInstance()),lifecycleScope,
             MenuIcons,appearance.modals.anchoredPanel,{ menu.expanded(false) },{
                 if (modal === menu) dismissModal()
             })
         modal = menu
+        if (target === anchor) menu.setOrigin(origin)
         menu.bindActions(options.map { (icon,name,action) ->
             val role = if (icon == Icon.Delete) NativeMenuActionRole.DESTRUCTIVE else NativeMenuActionRole.MUTED_ICON
             NativeMenuAction(name,icon,role) { if (menu.acceptAction()) action() }
