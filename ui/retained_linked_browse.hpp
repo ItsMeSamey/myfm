@@ -4,6 +4,11 @@
 #include <functional>
 #include <algorithm>
 #include <limits>
+#include <cerrno>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace RetainedLinkedBrowse {
 using LinkedRouteOwner::Identity;
@@ -20,39 +25,124 @@ struct DirectoryReceipt{Identity selection;QString session,handle;QJsonObject gu
 struct Entry{QString handle,name;bool directory=false;std::optional<quint64> size;};
 struct Page{quint64 request=0;DirectoryReceipt directory;QList<Entry> entries;QString nextCursor;QString failure;};
 struct StatReceipt{quint64 request=0;DirectoryReceipt parent;std::optional<Entry> entry;QString failure;};
-struct CopyIdentity{Identity selection;QString session;QJsonObject originalOperation,guard;QString item,token,version;quint64 size=0;};
-struct CopyReceipt{CopyIdentity identity;QString sha256;quint64 bytes=0;};
+struct CopyIdentity{Identity selection;QString session;QJsonObject originalOperation,guard;QString item,token,version;quint64 size=0;friend bool operator==(const CopyIdentity&,const CopyIdentity&)=default;};
+struct CopyReceipt{CopyIdentity identity;QString sha256;quint64 bytes=0;bool sourceCleanupConfirmed=false,localJournalSettled=false;};
+enum class CommitDisposition{Refused,Committed,Uncertain};
 // Production consumer must bind an existing durable destination journal to
 // the exact source identity. These callbacks return only after durable stage
 // progress/commit. The wire adapter never treats buffered writes as durable.
 struct CopySink{
     std::function<bool(const CopyIdentity&)> begin;
-    std::function<std::optional<quint64>(const CopyIdentity&,quint64,const QByteArray&)> append;
-    std::function<bool(const CopyReceipt&)> commit;
+    std::function<std::optional<quint64>(const CopyIdentity&,quint64,const QByteArray&)> appendBlock;
+    std::function<CommitDisposition(const CopyReceipt&)> commit;
+    std::function<bool(const CopyReceipt&)> settle;
 };
 
 // Allocate and durably retain the original namespace/sequence before Open.
 // This is an application-owned state file, not a permission or session token.
 // Never reset or retry the same operation on a lost response.
-inline QJsonObject allocateOperation(const QString &statePath){
+namespace OperationDurability {
+// The installed Qt QSaveFile commit may ignore file-sync errors. This
+// app-owned state uses one checked file barrier before atomic publication,
+// then the separate containing-directory barrier before issuing Open.
+class Directory {
+    QString path;int fd=-1;struct stat original{};
+    struct OwnedFd {int fd;explicit OwnedFd(int value):fd(value){}~OwnedFd(){if(fd>=0)::close(fd);}OwnedFd(const OwnedFd&)=delete;};
+    static bool node(const struct stat&a,const struct stat&b){return a.st_dev==b.st_dev&&a.st_ino==b.st_ino&&(a.st_mode&S_IFMT)==(b.st_mode&S_IFMT)&&a.st_uid==b.st_uid;}
+    static bool stamp(const struct stat&a,const struct stat&b){return node(a,b)&&a.st_mode==b.st_mode&&a.st_size==b.st_size&&a.st_mtim.tv_sec==b.st_mtim.tv_sec&&a.st_mtim.tv_nsec==b.st_mtim.tv_nsec&&a.st_ctim.tv_sec==b.st_ctim.tv_sec&&a.st_ctim.tv_nsec==b.st_ctim.tv_nsec;}
+    std::optional<struct stat> named(const QByteArray&name)const{
+        struct stat observed{};if(::fstatat(fd,name.constData(),&observed,AT_SYMLINK_NOFOLLOW)==0){
+            require(S_ISREG(observed.st_mode)&&observed.st_uid==::geteuid()&&(observed.st_mode&077)==0,"Invalid retained linked operation state");return observed;}
+        require(errno==ENOENT,"Cannot inspect linked operation state");return {};
+    }
+    bool matches(const QByteArray&name,const std::optional<struct stat>&expected)const{
+        const auto actual=named(name);return actual.has_value()==expected.has_value()&&(!actual||stamp(*actual,*expected));
+    }
+public:
+    struct State {std::optional<struct stat> identity;QByteArray data;};
+    explicit Directory(QString selected):path(std::move(selected)){
+        fd=::open(QFile::encodeName(path).constData(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+        if(fd<0||::fstat(fd,&original)!=0||!S_ISDIR(original.st_mode)){if(fd>=0)::close(fd);fd=-1;throw Error{"Cannot retain linked operation directory"};}
+    }
+    Directory(const Directory&)=delete;Directory&operator=(const Directory&)=delete;
+    ~Directory(){if(fd>=0)::close(fd);}
+    bool current()const{struct stat named{};return ::stat(QFile::encodeName(path).constData(),&named)==0&&S_ISDIR(named.st_mode)&&named.st_dev==original.st_dev&&named.st_ino==original.st_ino;}
+    State read(const QByteArray&name)const{
+        require(current(),"Original linked operation directory changed");State result;result.identity=named(name);if(!result.identity)return result;
+        OwnedFd input(::openat(fd,name.constData(),O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC));struct stat before{};
+        require(input.fd>=0&&::fstat(input.fd,&before)==0&&stamp(before,*result.identity)&&before.st_size>0&&before.st_size<=256,"Cannot read linked operation state");
+        char bytes[257];ssize_t total=0;
+        while(total<ssize_t(sizeof(bytes))){ssize_t n=::read(input.fd,bytes+total,sizeof(bytes)-size_t(total));if(n<0&&errno==EINTR)continue;require(n>=0,"Cannot read linked operation state");if(!n)break;total+=n;}
+        struct stat after{};require(total==before.st_size&&::fstat(input.fd,&after)==0&&stamp(before,after)&&matches(name,result.identity)&&current(),"Original linked operation state changed");
+        result.data=QByteArray(bytes,qsizetype(total));return result;
+    }
+    void replace(const QByteArray&name,const QByteArray&data,const State&previous)const{
+        require(!data.isEmpty()&&data.size()<=256&&current()&&matches(name,previous.identity),"Original linked operation state changed");
+        const QByteArray temporary=".myfm-linked-op-"+QUuid::createUuid().toString(QUuid::Id128).toLatin1();
+        OwnedFd output(::openat(fd,temporary.constData(),O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW|O_CLOEXEC,0600));
+        require(output.fd>=0,"Cannot create linked operation state");struct stat created{};bool haveIdentity=::fstat(output.fd,&created)==0,enteredRename=false;
+        auto cleanup=[&]{struct stat actual{};if(haveIdentity&&::fstatat(fd,temporary.constData(),&actual,AT_SYMLINK_NOFOLLOW)==0&&node(created,actual))::unlinkat(fd,temporary.constData(),0);};
+        try{
+            require(haveIdentity&&S_ISREG(created.st_mode)&&created.st_uid==::geteuid()&&::fchmod(output.fd,0600)==0,"Cannot protect linked operation state");
+            qsizetype offset=0;while(offset<data.size()){const auto n=::write(output.fd,data.constData()+offset,size_t(data.size()-offset));if(n<0&&errno==EINTR)continue;require(n>0,"Cannot write linked operation identity");offset+=n;}
+            int forced;do{forced=::fdatasync(output.fd);}while(forced<0&&errno==EINTR);require(forced==0,"Cannot make linked operation file durable");
+            struct stat complete{};require(::fstat(output.fd,&complete)==0&&node(created,complete)&&complete.st_size==data.size()&&(complete.st_mode&0777)==0600&&matches(temporary,complete)&&current()&&matches(name,previous.identity),"Original linked operation state changed");
+            // Exchange retains the prior state if a non-cooperating name
+            // replacement races the lock. Never remove an unexpected inode.
+            enteredRename=true;
+            require(::renameat2(fd,temporary.constData(),fd,name.constData(),previous.identity?RENAME_EXCHANGE:RENAME_NOREPLACE)==0,"Linked operation state publication uncertain");
+            const auto published=named(name);require(published&&node(*published,complete)&&current(),"Linked operation state publication uncertain");
+            if(previous.identity){const auto replaced=named(temporary);require(replaced&&node(*replaced,*previous.identity),"Previous linked operation state retained; publication uncertain");
+                require(::unlinkat(fd,temporary.constData(),0)==0,"Previous linked operation state cleanup uncertain");}
+        }catch(...){if(!enteredRename)cleanup();throw;}
+    }
+    template<class Barrier>void force(Barrier &barrier)const{
+        require(current()&&barrier(fd)&&current(),"Cannot make linked operation state durable");
+    }
+};
+inline bool sync(int fd){int result;do{result=::fsync(fd);}while(result<0&&errno==EINTR);return result==0;}
+// Only newly created directory entries need the additional ancestor barriers.
+// A normal subsequent operation needs one final directory fsync, not an
+// ancestor scan/sync per row or per block.
+inline QStringList missingParents(QString directory){
+    QStringList result;
+    while(!QFileInfo::exists(directory)){
+        const auto parent=QFileInfo(directory).absolutePath();require(!parent.isEmpty()&&parent!=directory,"Invalid linked operation directory");
+        result.prepend(parent);directory=parent;
+    }return result;
+}
+template<class Barrier>QJsonObject allocate(const QString &statePath,Barrier barrier){
     const QFileInfo target(statePath);require(target.isAbsolute()&&!target.isSymLink(),"Invalid linked operation state");
-    require(QDir().mkpath(target.absolutePath()),"Cannot create linked operation state");
+    const auto directory=target.absolutePath();const auto parents=missingParents(directory);
+    require(QDir().mkpath(directory),"Cannot create linked operation state");
+    for(const auto&parent:parents){Directory createdParent(parent);createdParent.force(barrier);}
+    Directory held(directory);
     QLockFile lock(statePath+".lock");lock.setStaleLockTime(0);require(lock.tryLock(1000),"Linked operation state is busy");
-    QString ns;quint64 previous=0;
-    if(target.exists()){
-        QFile input(statePath);require(!QFileInfo(statePath).isSymLink()&&input.open(QIODevice::ReadOnly)&&input.size()<=256,"Cannot read linked operation state");
-        QJsonParseError err;auto saved=QJsonDocument::fromJson(input.readAll(),&err).object();
-        ns=saved.value("namespace").toString();bool ok=false;previous=saved.value("sequence").toString().toULongLong(&ok);
-        require(err.error==QJsonParseError::NoError&&saved.size()==2&&ok&&previous>0,"Invalid retained linked operation state");
+    require(held.current(),"Original linked operation directory changed");
+    // Read and publish relative to the exact held directory after acquiring
+    // the shared GUI/CLI lock, not an earlier cached QFileInfo.
+    const auto name=QFile::encodeName(target.fileName());require(!name.isEmpty()&&name!="."&&name!="..","Invalid linked operation state");
+    const auto savedState=held.read(name);QString ns;quint64 previous=0;
+    if(savedState.identity){
+        QJsonParseError err;auto saved=QJsonDocument::fromJson(savedState.data,&err).object();
+        ns=saved.value("namespace").toString();bool ok=false;const auto sequence=saved.value("sequence").toString();previous=sequence.toULongLong(&ok);
+        require(err.error==QJsonParseError::NoError&&saved.size()==2&&ok&&previous>0&&QString::number(previous)==sequence,"Invalid retained linked operation state");
     }else ns=QUuid::createUuid().toString(QUuid::Id128);
     require(ns.size()==32&&std::all_of(ns.cbegin(),ns.cend(),[](QChar c){return(c>='0'&&c<='9')||(c>='a'&&c<='f');})&&previous<quint64(std::numeric_limits<qint64>::max()),"Invalid retained linked operation identity");
-    const auto next=previous+1;QSaveFile output(statePath);output.setDirectWriteFallback(false);
-    require(output.open(QIODevice::WriteOnly),"Cannot retain linked operation identity");
-    require(output.setPermissions(QFileDevice::ReadOwner|QFileDevice::WriteOwner),"Cannot protect linked operation identity");
+    const auto next=previous+1;
     const auto data=QJsonDocument(QJsonObject{{"namespace",ns},{"sequence",QString::number(next)}}).toJson(QJsonDocument::Compact);
-    require(output.write(data)==data.size()&&output.commit(),"Cannot retain linked operation identity");
+    held.replace(name,data,savedState);
+    // The new sequence may already be visible if this fails. Do not roll it
+    // back, return it, or dispatch Open. A later explicit command allocates
+    // the next observed sequence under the same lock.
+    held.force(barrier);
     return {{"namespace",ns},{"sequence",qint64(next)}};
 }
+}
+inline QJsonObject allocateOperation(const QString&statePath){return OperationDurability::allocate(statePath,OperationDurability::sync);}
+#ifdef MYFM_LINKED_OPERATION_TEST
+template<class Barrier>QJsonObject allocateOperationForOwnedTest(const QString&statePath,Barrier barrier){return OperationDurability::allocate(statePath,std::move(barrier));}
+#endif
 
 // Single owner-thread retained subprocess. Construct, use and retire on one
 // dedicated pane worker thread; never share QProcess across QtConcurrent jobs.
@@ -217,14 +307,24 @@ public:
         }catch(...){stopTransport();throw;}
     }
     DirectoryReceipt child(const DirectoryReceipt &parent,const QString &handle)const{ownerOnly();require(state==State::Open&&selected&&parent.selection==*selected&&parent.session==session&&parent.guard==guard&&admittedDirectories.contains(parent.handle)&&admittedChildren.value(parent.handle).contains(handle),"Linked child owner changed");return {*selected,session,handle,guard};}
+    // Cheap comparison against the original displayed clipboard receipt,
+    // not an extra remote Stat or re-selection by display name.
+    bool matchesAdmittedFile(const DirectoryReceipt &parent,const Entry &expected)const{
+        ownerOnly();if(state!=State::Open||!selected||parent.selection!=*selected||parent.session!=session||parent.guard!=guard||!admittedDirectories.contains(parent.handle)||pending||expected.directory)return false;
+        const auto folder=admittedEntries.constFind(parent.handle);if(folder==admittedEntries.cend())return false;
+        const auto item=folder->constFind(expected.handle);return item!=folder->cend()&&!item->directory&&item->name==expected.name&&item->size==expected.size;
+    }
     // Source-side retained copy. Only a selected file handle from an ACKed
     // parent listing may enter this route. CopySink is the durable destination
     // worker contract; no ordinary QIODevice buffer is treated as committed.
     // If any request, stage write, ACK or cleanup is uncertain, close/retire
     // without re-opening or replaying the source operation.
     CopyReceipt copyFile(const DirectoryReceipt &parent,const QString &handle,const CopySink &sink,const Admission&a={}){
-        ownerOnly();require(state==State::Open&&selected&&parent.selection==*selected&&parent.session==session&&parent.guard==guard&&admittedDirectories.contains(parent.handle)&&!pending&&sink.begin&&sink.append&&sink.commit,"Linked copy owner changed");
+        ownerOnly();require(state==State::Open&&selected&&parent.selection==*selected&&parent.session==session&&parent.guard==guard&&admittedDirectories.contains(parent.handle)&&!pending&&sink.begin&&sink.appendBlock&&sink.commit&&sink.settle,"Linked copy owner changed");
         const auto files=admittedEntries.value(parent.handle);const auto at=files.constFind(handle);require(at!=files.cend()&&!at->directory,"Select a file from the current linked listing");
+        std::optional<CopyReceipt> committed;bool settlementEntered=false;
+        auto settleOnce=[&]{if(settlementEntered||!committed)return;settlementEntered=true;
+            try{committed->localJournalSettled=sink.settle(*committed);}catch(...){committed->localJournalSettled=false;}};
         try{
             auto [openId,opened]=copyRequest({{"kind","open_copy"},{"item",handle}},a);const auto result=one(opened,"copy_opened"),d=result.value("descriptor").toObject();
             const auto token=d.value("token").toString(),version=d.value("version").toString();const auto size=d.value("size").toInteger(-1);
@@ -234,18 +334,25 @@ public:
             QCryptographicHash digest(QCryptographicHash::Sha256);quint64 offset=0;
             while(offset<identity.size){active(a);const auto length=qMin<quint64>(identity.size-offset,RAW_MAX);const auto before=offset;
                 auto [readId,read]=copyRequest({{"kind","read_copy"},{"token",token},{"offset",qint64(offset)},{"length",qint64(length)}},a);
-                auto rows=read.header.value("results").toArray();require(rows.size()>0&&rows.size()<=33,"Invalid linked copy chunk count");qsizetype rawAt=0;
+                auto rows=read.header.value("results").toArray();require(rows.size()>0&&rows.size()<=33,"Invalid linked copy chunk count");qsizetype rawAt=0;quint64 expected=offset;
                 for(const auto value:rows){const auto r=value.toObject();const auto count=r.value("length").toInteger(-1),source=r.value("offset").toInteger(-1),raw=r.value("raw_offset").toInteger(-1);
-                    require(r.size()==5&&r.value("kind")=="chunk"&&r.value("eof").isBool()&&count>0&&count<=8192&&source>=0&&quint64(source)==offset&&raw==rawAt&&count<=read.raw.size()-rawAt&&quint64(count)<=identity.size-offset&&(!r.value("eof").toBool()||offset+quint64(count)==identity.size),"Linked copy range changed");
-                    const auto bytes=read.raw.mid(rawAt,count);active(a);auto stored=sink.append(identity,offset,bytes);require(stored&&*stored==offset+quint64(count),"Linked destination durable progress changed");digest.addData(bytes);offset=*stored;rawAt+=count;
+                    require(r.size()==5&&r.value("kind")=="chunk"&&r.value("eof").isBool()&&count>0&&count<=8192&&source>=0&&quint64(source)==expected&&raw==rawAt&&count<=read.raw.size()-rawAt&&quint64(count)<=identity.size-expected&&(!r.value("eof").toBool()||expected+quint64(count)==identity.size),"Linked copy range changed");
+                    expected+=quint64(count);rawAt+=count;
                 }
-                require(rawAt==read.raw.size()&&offset-before==length,"Linked copy range incomplete");consumedCopy(readId,a);
+                require(rawAt==read.raw.size()&&expected-before==length,"Linked copy range incomplete");
+                // One verified contiguous raw block, one durable stage sync
+                // and journal update, then ACK. Never fsync each 8KiB chunk.
+                active(a);auto stored=sink.appendBlock(identity,before,read.raw);require(stored&&*stored==expected,"Linked destination durable progress changed");digest.addData(read.raw);offset=*stored;consumedCopy(readId,a);
             }
             auto [finishId,finished]=copyRequest({{"kind","finish_copy"},{"token",token}},a);const auto resultFinish=one(finished,"copy_complete"),completion=resultFinish.value("completion").toObject();
             const auto sha=QString::fromLatin1(digest.result().toHex());require(resultFinish.size()==2&&completion.size()==5&&completion.value("token")==token&&completion.value("version")==version&&completion.value("size").toInteger(-1)==size&&completion.value("sha256")==sha&&completion.value("eof")==true,"Linked source completion changed");
-            CopyReceipt receipt{identity,sha,offset};active(a);require(sink.commit(receipt),"Linked destination commit uncertain");consumedCopy(finishId,a);
-            auto [closeId,closed]=copyRequest({{"kind","close_copy"},{"token",token}},a);const auto close=one(closed,"copy_closed");require(close.size()==2&&close.value("token")==token,"Linked original source cleanup uncertain");consumedCopy(closeId,a);return receipt;
-        }catch(...){stopTransport();throw;}
+            CopyReceipt receipt{identity,sha,offset};active(a);CommitDisposition disposition=CommitDisposition::Uncertain;
+            try{disposition=sink.commit(receipt);}catch(...){throw Error{"Destination publication uncertain; check destination and recovery before retrying"};}
+            require(disposition==CommitDisposition::Committed,disposition==CommitDisposition::Uncertain?"Destination publication uncertain; check destination and recovery before retrying":"Linked destination commit refused");
+            committed=receipt;consumedCopy(finishId,a);
+            auto [closeId,closed]=copyRequest({{"kind","close_copy"},{"token",token}},a);const auto close=one(closed,"copy_closed");require(close.size()==2&&close.value("token")==token,"Linked original source cleanup uncertain");consumedCopy(closeId,a);
+            committed->sourceCleanupConfirmed=true;settleOnce();return *committed;
+        }catch(...){stopTransport();if(committed){settleOnce();return *committed;}throw;}
     }
     bool close(const Admission&a={}){
         ownerOnly();if(state==State::Retired)return false;if(state==State::Fresh){state=State::Retired;return true;}

@@ -11,7 +11,7 @@ struct Row {
     enum class Kind{Peer,Setup,Export,Directory,File};
     Kind kind;QString name,route,peer;std::optional<Identity> selection;
     std::optional<DirectoryReceipt> parent;QString handle;
-    std::optional<quint64> size;bool uploadHint=false;
+    std::optional<quint64> size;bool uploadHint=false;QString actualName;
 };
 struct Listing {QList<Row> rows;QHash<QString,int> byName;QByteArray packet;};
 inline QString shortHash(const QByteArray &id,int count=8){return QString::fromLatin1(QCryptographicHash::hash(id,QCryptographicHash::Sha256).toHex().left(count));}
@@ -68,7 +68,7 @@ struct PageAccumulator {
 inline Listing page(const QString &route,const Page &page){
     require(LinkedRouteOwner::route(route)&&page.failure.isEmpty(),"Unavailable linked directory");QHash<QString,int> counts;for(const auto&e:page.entries)++counts[e.name];QSet<QString> labels,aliases;QList<Row> rows;
     for(const auto&e:page.entries){const auto key=e.handle.toUtf8();const auto name=uniqueLabel(e.name,key,labels,counts);auto part=alias(name);if(aliases.contains(part))part=fit(part," ("+shortHash(key)+")");require(!aliases.contains(part),"Ambiguous linked item route");aliases.insert(part);
-        rows.append({e.directory?Row::Kind::Directory:Row::Kind::File,name,child(route,part),page.directory.selection.peer(),page.directory.selection,page.directory,e.handle,e.size,false});}
+        rows.append({e.directory?Row::Kind::Directory:Row::Kind::File,name,child(route,part),page.directory.selection.peer(),page.directory.selection,page.directory,e.handle,e.size,false,e.name});}
     return model(std::move(rows));
 }
 }

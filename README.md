@@ -36,28 +36,32 @@ MyFM frontend source. No checked-in duplicate or fallback UI is kept.
 
 ## Devices and the Linux CLI
 
-Open the **Linked devices** sidebar section to browse Centeral devices. In one tab, copy or cut files and folders. Paste them in another tab with **Ctrl+V**. Double-clicking a remote file opens a temporary local copy. Changes to that copy stay local.
+Open **Linked devices** in the sidebar and choose an available reviewed folder. A connected device without reviewed shares requires setup in Centeral on that device.
 
-Install Centeral with `/usr/bin/centeral-folders` on Linux. The other device controls which folders are available and writable. MyFM contacts it directly without mounting a drive.
+Install Centeral with `/usr/bin/centeral-folders` on Linux. MyFM uses the retained typed folder connection without mounting a drive.
+
+Select one or more regular files in a reviewed linked folder and choose **Copy** (Ctrl+C). Navigate to an existing local directory and choose **Paste** (Ctrl+V). Closing the source tab does not discard the original clipboard selection while MyFM remains open. The operation retains its original reviewed connection until completion or clipboard replacement; existing destination files are not overwritten.
 
 ```sh
 myfm open devices:/
 myfm list devices:/
-myfm list "devices:/Phone/Photos"
-myfm copy "devices:/Phone/Photos/example.jpg" ~/Pictures
-myfm move ./report.pdf "devices:/Laptop/Documents"
-myfm delete "devices:/Phone/Internal shared storage/notes.txt"
-myfm restore "devices:/Phone/Trash/notes.txt"
+# Use the exact returned peer and folder components, including their identity suffixes.
+myfm list "devices:/<peer route>"
+myfm list "devices:/<peer route>/<folder route>"
+myfm stat "devices:/<peer route>/<folder route>/example.jpg"
+myfm copy "devices:/<peer route>/<folder route>/example.jpg" ~/Pictures
 myfm open ~/Downloads
 ```
 
-On linked devices, `delete` and `trash` move the selection to that device’s Trash. Only `delete --permanent` bypasses Trash. Restore a trashed folder before opening it.
+The linked CLI lists current reviewed folders, reads item metadata, and copies regular files to an existing local directory. Its readable peer/folder route components carry the stable original identity; a reused display name cannot select a different device. Use the components returned by `list` (a JSON array). `stat` returns a JSON object with the name, directory flag and size when known.
 
-Use names returned by `list` (a JSON array). Copy and move take one or more sources and an existing destination directory. MyFM checks copied contents before deleting originals. A disconnected device can leave a partial transfer. Check both locations before retrying.
+Linked upload, move, Trash, restore, deletion and recursive folder copy are not available through this read route. They require a separate supported reviewed capability, not a legacy fallback. Ordinary local copy and move are unchanged. If a disconnection leaves an uncertain transfer, inspect the destination and retained recovery evidence before retrying.
 
-Commands go to the running MyFM window under the same Linux user and runtime directory. When no window is open, file operations run without a display and `open` launches MyFM. The Linux CLI does not start an MCP server.
+Local commands go to the running MyFM window under the same Linux user and runtime directory. Linked CLI operations own their retained connection directly, so an older running window cannot handle them through a retired protocol. When no window is open, file operations run without a display and `open` launches MyFM. The Linux CLI does not start an MCP server.
 
-### Access from another device
+### Legacy device service configuration
+
+The following describes the separate legacy device service, not the reviewed typed linked route above. Its volume settings do not authorize a current typed share or provide a fallback for unavailable actions.
 
 Opening MyFM with Centeral linked starts the user service and enables it at login. All devices on the account get read and write access by default to Root, Home and detected user volumes within the Linux user's permissions. Right-click a peer and choose **Device access** to override that default. Existing read-only or disabled volumes stay that way. A manual volume selection uses the filesystem UUID and root inode across restarts.
 

@@ -42,7 +42,7 @@ after('menu->setObjectName("mainMenu");',"""
  connect(remotePreview,&QAction::toggled,this,[remotePreview](bool yes){auto&preference=RemoteThumbnailPreference::instance();preference.setEnabled(yes);const QSignalBlocker blocked(remotePreview);remotePreview->setChecked(preference.isEnabled());});
  """)
 replace(' void cancelScan(){retireReadWorker(std::exchange(scan,nullptr),this);}', ' void cancelScan(){cancelDeviceListing();retireReadWorker(std::exchange(scan,nullptr),this);}')
-after('if(shuttingDown)return;setCloseAfterOperations(false);nativeDestinationGesture=false;clearDestinationDropFeedback();shuttingDown=true;', 'cancelDeviceListing();retireTypedPanes();')
+after('if(shuttingDown)return;setCloseAfterOperations(false);nativeDestinationGesture=false;clearDestinationDropFeedback();shuttingDown=true;', 'cancelDeviceListing();revokeTypedClipboardOnLastWindow();retireTypedPanes();')
 after('class Window:public QMainWindow{', '''
 #include "devices_ui.inc"
 #include "typed_devices_ui.inc"
@@ -119,6 +119,14 @@ after('void operation(QString op){if(!stableRows())return;if(!operationAvailable
  if(LinkedDevices::inside(path)){
   deviceOperation(op);return;
  }''')
+# A linked clipboard is a live original same-process object, not a local URI.
+replace('void pasteClipboard(){if(!stableRows()||trashBrowsePath(path))return;auto*m=QApplication::clipboard()->mimeData();if(!compatiblePaste(path,m))return;',
+        'void pasteClipboard(){if(!stableRows()||trashBrowsePath(path))return;auto*m=QApplication::clipboard()->mimeData();if(m&&m->hasFormat(typedClipboardMime)){typedPaste(m);return;}if(!compatiblePaste(path,m))return;')
+# Both normal context menu occurrences can offer a linked clipboard only for
+# its exact current local target. No payload reads or external fake URI.
+anchor='if(contextPasteAvailable(path,QApplication::clipboard()->mimeData()))'
+if text.count(anchor)!=2:sys.exit('Review linked Copy context paste hooks')
+text=text.replace(anchor,'if(typedPasteAvailable(path,QApplication::clipboard()->mimeData())||contextPasteAvailable(path,QApplication::clipboard()->mimeData()))')
 # Let the installed UI run its existing identity probe and explicit permanent
 # deletion confirmation. Never turn a batch or a failed Trash job into a retry.
 replace('if(op=="trash")batch("trash","",paths);else confirmPermanentDelete(paths);', """
@@ -140,6 +148,8 @@ replace('if(trashBrowsePath(path)){if(item&&model.safe(index.row())){','''
      add(&menu,"Open","folder-remote","",[this,label]{typedActivateRow(label);},MenuTransferAccess::Idle);
      if(row.kind!=K::Directory)add(&menu,"Open in New Tab","tab-new","",[this,label]{typedActivateRow(label,true);});
     }
+    const auto linkedTab=activeTabIdentity(),linkedGeneration=generation;
+    if(row.kind==K::File&&!typedCopyRows().isEmpty())add(&menu,"Copy","edit-copy","Ctrl+C",[this,linkedTab,linkedGeneration]{if(activeTabIdentity()==linkedTab&&generation==linkedGeneration&&stableRows())typedCopySelection();},MenuTransferAccess::Idle);
     if(row.parent)add(&menu,"Properties","document-properties","",[this,label]{typedStatRow(label);},MenuTransferAccess::Idle);
    }
   }

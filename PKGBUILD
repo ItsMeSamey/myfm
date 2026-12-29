@@ -2,7 +2,7 @@
 pkgname=itsmesamey.myfm
 conflicts=('myfm')
 pkgver=0.1.0
-pkgrel=101
+pkgrel=102
 pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
@@ -52,6 +52,11 @@ check(){
  "$sandbox/linked_typed_route_owner" || return 1
  c++ -std=c++20 -fPIC tests/linked_typed_browse_adapter.cpp -o "$sandbox/linked_typed_browse_adapter" $(pkg-config --cflags --libs Qt6Core) || return 1
  "$sandbox/linked_typed_browse_adapter" "$startdir/tests/fixtures/linked_typed_browse.py" "$sandbox" || return 1
+ c++ -std=c++20 -fPIC tests/linked_operation_durability.cpp -o "$sandbox/linked_operation_durability" $(pkg-config --cflags --libs Qt6Core) || return 1
+ "$sandbox/linked_operation_durability" "$sandbox" || return 1
+ "$sandbox/linked_operation_durability" "$sandbox" --owned-file-sync-fault || return 1
+ c++ -std=c++20 -fPIC tests/linked_typed_copy_adapter.cpp -o "$sandbox/linked_typed_copy_adapter" $(pkg-config --cflags --libs Qt6Core) || return 1
+ "$sandbox/linked_typed_copy_adapter" "$startdir/tests/fixtures/linked_typed_browse.py" "$sandbox" || return 1
  c++ -std=c++20 -fPIC -I"$frontend" tests/device_mutation_task.cpp -o "$sandbox/device_mutation_task" $(pkg-config --cflags --libs Qt6Core Qt6Concurrent) || return 1
  "$sandbox/device_mutation_task" || return 1
  c++ -std=c++20 -fPIC -I"$frontend" "$frontend/tests/file_icon_theme.cpp" -o "$sandbox/file_icon_theme" $(pkg-config --cflags --libs Qt6Widgets) || return 1

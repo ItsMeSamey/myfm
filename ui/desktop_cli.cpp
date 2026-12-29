@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "desktop_cli.hpp"
 #include "linked_devices.hpp"
+#include "typed_linked_cli.hpp"
 #include <QtConcurrent>
 #include <QImageReader>
 #include <QPainter>
@@ -18,8 +19,10 @@ static constexpr int MaxRequest = 128 * 1024;
 static constexpr char usage[] =
     "myfm [open] [PATH] | --usage PATH\n"
     "myfm list DIR | copy SOURCE... DIR | move SOURCE... DIR\n"
-    "myfm trash PATH... | restore PATH... | delete [--permanent] PATH... (linked devices only)\n"
-    "Use devices:/Device/Folder/path for linked devices. List returns a JSON array.\n";
+    "myfm stat LINKED_ITEM\n"
+    "Linked devices: list devices:/, then select the returned peer and folder route names.\n"
+    "List returns a JSON array; stat returns item metadata. Linked file copy to local directories is supported.\n"
+    "Linked upload, move, trash, restore and delete require a supported reviewed write route.\n";
 
 static QString endpoint() {
     // Kernel-owned lifetime, scoped to this user's runtime and home.
@@ -67,10 +70,14 @@ static Result list(const QString &path) {
     return {{}, QJsonDocument(QJsonArray::fromStringList(names)).toJson(QJsonDocument::Compact) + '\n'};
 }
 
+static QString coreExecutable(){
+    const auto base=QCoreApplication::applicationDirPath();auto core=base+"/../lib/myfm/myfm-core";
+    if(!QFileInfo::exists(core))core=base+"/../target/release/myfm-core";return core;
+}
 static Result execute(QString op, QStringList paths) {
     const bool transfer = op == "copy" || op == "move";
     const bool modify = op=="trash" || op=="restore" || op=="delete";
-    if (!(modify ? !paths.isEmpty() : transfer ? paths.size() >= 2 : (op == "list" ? paths.size() == 1 :
+    if (!(modify ? !paths.isEmpty() : transfer ? paths.size() >= 2 : ((op == "list"||op=="stat") ? paths.size() == 1 :
           (op == "open" || op == "usage") && paths.size() <= 1)))
         return QString::fromLatin1(usage);
     bool remote = false;
@@ -83,21 +90,29 @@ static Result execute(QString op, QStringList paths) {
         if (!path.startsWith('/') || path.contains(QChar::Null) || path != QDir::cleanPath(path))
             return QStringLiteral("Invalid path.");
     }
-    if (modify) return LinkedDevices::changeItems(paths,op);
+    if (modify) return remote?QStringLiteral("Linked folder mutation requires a supported reviewed write route."):
+        QStringLiteral("Choose an item inside a shared folder or Trash.");
     if (remote && op=="usage") return QStringLiteral("Disk usage requires a local directory.");
-    if (remote && op=="list") {
-        auto result=LinkedDevices::list(paths.first());
-        result.names.sort();
-        return {result.error,QJsonDocument(QJsonArray::fromStringList(result.names)).toJson(QJsonDocument::Compact)+'\n'};
+    if (op=="stat"&&!remote)return QStringLiteral("Linked stat requires a linked item.");
+    if(remote){
+        try{
+            if(op=="list")return {{},QJsonDocument(QJsonArray::fromStringList(TypedLinkedCli::list(paths.first()))).toJson(QJsonDocument::Compact)+'\n'};
+            if(op=="stat")return {{},QJsonDocument(TypedLinkedCli::stat(paths.first())).toJson(QJsonDocument::Compact)+'\n'};
+            if(transfer){
+                const auto destination=paths.takeLast();
+                if(op=="move"||LinkedDevices::inside(destination))return QStringLiteral("Linked upload or move requires a supported reviewed write route.");
+                if(std::any_of(paths.cbegin(),paths.cend(),[](const QString&p){return !LinkedDevices::inside(p);}))
+                    return QStringLiteral("Copy linked files and local files in separate commands.");
+                TypedLinkedCli::copyToLocal(paths,destination,coreExecutable());return {};
+            }
+        }catch(const RetainedLinkedBrowse::Error&e){return e.message;}
+        catch(...){return QStringLiteral("Original linked operation failed unexpectedly; do not retry an uncertain transfer.");}
     }
     if (op == "list") return list(paths.first());
     if (!transfer) return {};
     const auto destination = paths.takeLast();
-    if (remote) return LinkedDevices::transfer(paths,destination,op=="move");
     if (!QFileInfo(destination).isDir()) return QStringLiteral("Destination must be an existing directory.");
-    const auto base = QCoreApplication::applicationDirPath();
-    auto core = base + "/../lib/myfm/myfm-core";
-    if (!QFileInfo::exists(core)) core = base + "/../target/release/myfm-core";
+    const auto core=coreExecutable();
     QProcess worker;
     worker.setStandardInputFile(QProcess::nullDevice());
     worker.start(core, QStringList{"batch", op, destination} + paths);
@@ -159,7 +174,7 @@ std::optional<int> dispatch(int &argc, char **argv) {
             if (args.value(0)=="--permanent") { args.removeFirst(); op="delete"; }
             else op="trash";
         }
-        else if (QStringList{"list","copy","move","open","trash","restore"}.contains(first))
+        else if (QStringList{"list","stat","copy","move","open","trash","restore"}.contains(first))
             op = args.takeFirst();
         else if (first.startsWith('-')) return {};
     }
@@ -180,6 +195,11 @@ std::optional<int> dispatch(int &argc, char **argv) {
     if (request.size() > MaxRequest) return fail("Command too long.");
     std::unique_ptr<QCoreApplication> app;
     if (!gui) app = std::make_unique<QCoreApplication>(argc,argv);
+    // A previous running GUI may predate the typed route. Do not send a
+    // new linked CLI command to that listener (or retry after acceptance).
+    // Its own retained helper is the exact original operation owner.
+    if(!gui&&(op=="stat"||std::any_of(args.cbegin(),args.cend(),[](const QString&p){return LinkedDevices::inside(p);})))
+        return print(execute(op,args));
     QLocalSocket socket;
     socket.setSocketOptions(QLocalSocket::AbstractNamespaceOption);
     socket.connectToServer(endpoint());

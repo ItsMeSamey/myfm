@@ -207,7 +207,7 @@ pub(super) struct VirtualDestination {
     identity: (u64,u64,u32),
     mount:u64,
 }
-fn virtual_mount_id(file:&fs::File)->Result<u64,String>{
+pub(super) fn virtual_mount_id(file:&fs::File)->Result<u64,String>{
     use std::os::fd::AsRawFd;
     let text=fs::read_to_string(format!("/proc/self/fdinfo/{}",file.as_raw_fd())).map_err(|e|e.to_string())?;
     text.lines().find_map(|l|l.strip_prefix("mnt_id:")).and_then(|v|v.trim().parse().ok()).ok_or("Cannot identify drop mount".into())
@@ -218,6 +218,11 @@ fn open_virtual_directory(path:&Path)->Result<fs::File,String>{
         .open(path).map_err(|e|e.to_string())
 }
 impl VirtualDestination {
+    // Existing held destination identity/mount, selected by the original CLI/UI before any remote request.
+    pub(super) fn pin_linked(path:&Path,identity:(u64,u64,u32),mount:u64)->Result<Self,String>{
+        if !path.is_absolute()||!fs::canonicalize(path).is_ok_and(|p|p.as_os_str()==path.as_os_str()){return Err("Linked copy destination changed".into());}
+        let handle=open_virtual_directory(path)?;let pinned=Self{path:path.to_path_buf(),handle,identity,mount};pinned.check()?;Ok(pinned)
+    }
     pub(super) fn check(&self)->Result<(),String>{
         let matches=|m:fs::Metadata|m.is_dir()&&(m.dev(),m.ino(),m.mode())==self.identity;
         let named=open_virtual_directory(&self.path)?;

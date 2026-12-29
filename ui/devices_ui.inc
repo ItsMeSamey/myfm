@@ -18,4 +18,4 @@ void listDevices(QString p,quint64 id,bool record,int cursor,bool force=false){
  typedListDevices(std::move(p),id,record,cursor,force);
 }
 void activateDevice(QModelIndex i){if(model.safe(i.row()))typedActivateRow(model.file(i.row()));}
-void deviceOperation(QString){status->setText("This reviewed shared folder supports browsing and properties.");}
+void deviceOperation(QString op){if(op=="copy"){typedCopySelection();return;}status->setText("This reviewed shared folder supports reading and Copy to a local folder.");}

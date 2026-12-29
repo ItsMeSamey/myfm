@@ -10,8 +10,36 @@ struct TypedPaneState{
  QHash<int,RetainedLinkedBrowse::DirectoryReceipt> history;
  std::optional<TypedNavigation> queued;
  std::optional<std::pair<QString,LinkedRouteOwner::Identity>> pendingRoot;
- bool busy=false;quint64 openedSerial=0;
+ bool busy=false,attached=true;quint64 openedSerial=0;
+ QHash<const RetainedLinkedBrowse::Pane*,int> retainedClipboard;
 };
+// A native QMimeData object owns actual same-process source authority. The
+// offered MIME marker has no exported URI or serialized remote capability.
+static constexpr const char* typedClipboardMime="application/x-myfm-linked-copy";
+struct TypedClipboardData{
+ QPointer<Window> origin;std::shared_ptr<TypedPaneState> state;std::shared_ptr<RetainedLinkedBrowse::Pane> pane;
+ QList<RetainedLinkedBrowse::LocalCopyItem> files;bool busy=false,valid=true;
+ TypedClipboardData(Window*window,std::shared_ptr<TypedPaneState> source,QList<RetainedLinkedBrowse::LocalCopyItem> selected):origin(window),state(std::move(source)),pane(state->pane),files(std::move(selected)){++state->retainedClipboard[pane.get()];}
+ ~TypedClipboardData(){auto at=state->retainedClipboard.find(pane.get());Q_ASSERT(at!=state->retainedClipboard.end()&&at.value()>0);if(!--at.value())state->retainedClipboard.erase(at);}
+};
+struct TypedClipboard final:QMimeData{
+ std::shared_ptr<TypedClipboardData> owner;
+ explicit TypedClipboard(std::shared_ptr<TypedClipboardData> data):owner(std::move(data)){setData(typedClipboardMime,"1");}
+};
+std::shared_ptr<TypedClipboardData> typedClipboardOwner(const QMimeData*m)const{
+ auto*actual=dynamic_cast<const TypedClipboard*>(m);if(!actual||!actual->owner)return {};auto source=actual->owner;
+ return source->valid&&source->pane->available()&&!source->files.isEmpty()?source:std::shared_ptr<TypedClipboardData>{};
+}
+void revokeTypedClipboardOnLastWindow(){
+ const auto *mime=QApplication::clipboard()->mimeData();auto*typed=dynamic_cast<const TypedClipboard*>(mime);if(!typed||!typed->owner)return;
+ for(auto*w:QApplication::topLevelWidgets())if(auto*other=dynamic_cast<Window*>(w);other&&other!=this&&!other->shuttingDown&&other->isVisible())return;
+ // The application is leaving: the private marker cannot be served by
+ // another process. Stop only its original lease and clear only this object.
+ typed->owner->valid=false;typed->owner->pane->retire();QApplication::clipboard()->clear();
+}
+bool typedPasteAvailable(const QString&dest,const QMimeData*m)const{
+ if(!dest.startsWith('/')||activeUsage()||mtpBusy||archivePath(dest)||trashBrowsePath(dest))return false;auto source=typedClipboardOwner(m);return source&&!source->busy&&(source->state->pane!=source->pane||!source->state->busy);
+}
 QHash<quint64,std::shared_ptr<TypedPaneState>> typedPanes;
 std::optional<TypedLinkedListing::CatalogRoutes> typedCatalog;
 TypedLinkedListing::Listing typedVisible;
@@ -23,8 +51,11 @@ bool typedCatalogBusy=false;QList<std::function<void(QString)>> typedCatalogWait
 bool typedCurrent(const TypedNavigation&r)const{return !shuttingDown&&activeTabIdentity()==r.tab&&generation==r.generation;}
 QString typedOperationState()const{auto location=QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);return location.isEmpty()?QString():location+"/linked-browse-operation.json";}
 std::shared_ptr<TypedPaneState> typedPane(quint64 tab){auto &entry=typedPanes[tab];if(!entry)entry=std::make_shared<TypedPaneState>();return entry;}
-void retireTypedPane(quint64 tab){auto state=typedPanes.take(tab);if(state&&state->pane)state->pane->retire();}
-void retireTypedPanes(){for(auto state:typedPanes)if(state&&state->pane)state->pane->retire();typedPanes.clear();if(catalogPane)catalogPane->retire();catalogPane.reset();typedCatalogWaiters.clear();typedCatalogBusy=false;++typedCatalogEpoch;}
+static void detachTypedState(const std::shared_ptr<TypedPaneState>&state){
+ if(!state)return;state->attached=false;state->queued.reset();if(state->pane&&!state->retainedClipboard.contains(state->pane.get()))state->pane->retire();
+}
+void retireTypedPane(quint64 tab){detachTypedState(typedPanes.take(tab));}
+void retireTypedPanes(){for(auto state:typedPanes)detachTypedState(state);typedPanes.clear();if(catalogPane)catalogPane->retire();catalogPane.reset();typedCatalogWaiters.clear();typedCatalogBusy=false;++typedCatalogEpoch;}
 void typedPeerSidebar(){
  if(!linkedRoot)return;qDeleteAll(linkedRoot->takeChildren());
  auto *all=new QTreeWidgetItem(linkedRoot,{"Devices"});all->setData(0,Qt::UserRole,LinkedDevices::root);setSidebarIcon(all,"folder-remote",style()->standardIcon(QStyle::SP_DriveNetIcon));
@@ -61,6 +92,12 @@ void typedComplete(const std::shared_ptr<TypedPaneState>&state){
  state->busy=false;if(!state->queued)return;auto queued=std::exchange(state->queued,std::nullopt);
  if(typedCurrent(*queued))startTypedNavigation(state,*queued);
 }
+static bool typedReadOwner(const QPointer<Window>&self,const std::shared_ptr<TypedPaneState>&state,const std::shared_ptr<RetainedLinkedBrowse::Pane>&pane){
+ return state->pane==pane&&((self&&!self->shuttingDown&&state->attached)||state->retainedClipboard.contains(pane.get()));
+}
+static void finishTypedRead(const QPointer<Window>&self,const std::shared_ptr<TypedPaneState>&state){
+ if(self&&!self->shuttingDown&&state->attached)self->typedComplete(state);else{state->busy=false;state->queued.reset();}
+}
 void typedCommit(const TypedNavigation&r,QString canonical,TypedLinkedListing::Listing listing,const std::shared_ptr<TypedPaneState>&state,
                  std::optional<RetainedLinkedBrowse::DirectoryReceipt> directory={},bool uncommitted=false){
  if(!typedCurrent(r)){if(uncommitted&&state->pane)retireUncommittedTypedRoot(state,state->pane);else typedComplete(state);return;}
@@ -87,21 +124,21 @@ void typedListPage(const std::shared_ptr<TypedPaneState>&state,const TypedNaviga
                    const std::shared_ptr<TypedLinkedListing::PageAccumulator>&pages,QString cursor={},bool uncommitted=false){
  QPointer<Window> self(this);auto pane=state->pane;
  pane->list(pages->directory,cursor,[self,state,r,canonical,pages,pane,uncommitted](auto result){
-  if(!self||self->shuttingDown||self->typedPanes.value(r.tab)!=state||state->pane!=pane)return;
-  if(auto error=std::get_if<QString>(&result)){self->typedFailure(r,*error);pane->retire();state->pane.reset();state->directories.clear();state->history.clear();self->typedComplete(state);return;}
+  if(!typedReadOwner(self,state,pane))return;
+  if(auto error=std::get_if<QString>(&result)){if(self&&!self->shuttingDown&&state->attached)self->typedFailure(r,*error);pane->retire();state->pane.reset();state->directories.clear();state->history.clear();finishTypedRead(self,state);return;}
   auto page=std::get<RetainedLinkedBrowse::Page>(std::move(result));
   // The pane-owned accumulator consumes the exact page even if the visible
   // navigation was superseded; never commit stale rows to another view.
-  const bool failed=!page.failure.isEmpty();if(!failed&&!pages->consume(page)){self->typedFailure(r,"Invalid linked page ownership");pane->retire();state->pane.reset();state->directories.clear();state->history.clear();self->typedComplete(state);return;}
+  const bool failed=!page.failure.isEmpty();if(!failed&&!pages->consume(page)){if(self&&!self->shuttingDown&&state->attached)self->typedFailure(r,"Invalid linked page ownership");pane->retire();state->pane.reset();state->directories.clear();state->history.clear();finishTypedRead(self,state);return;}
   pane->consumePage(page.request,[self,state,r,canonical,pages,pane,failed,error=page.failure,uncommitted](auto ack){
-   if(!self||self->shuttingDown||self->typedPanes.value(r.tab)!=state||state->pane!=pane)return;
-   if(auto failure=std::get_if<QString>(&ack)){self->typedFailure(r,*failure);pane->retire();state->pane.reset();state->directories.clear();state->history.clear();self->typedComplete(state);return;}
-   if(uncommitted&&!self->typedCurrent(r)){self->retireUncommittedTypedRoot(state,pane);return;}
-   if(failed){self->typedFailure(r,error);if(error=="permission_lost"||error=="changed"||error=="unavailable"){pane->retire();state->pane.reset();state->directories.clear();state->history.clear();}self->typedComplete(state);return;}
-   if(!self->typedCurrent(r)){self->typedComplete(state);return;}
+   if(!typedReadOwner(self,state,pane))return;
+   if(auto failure=std::get_if<QString>(&ack)){if(self&&!self->shuttingDown&&state->attached)self->typedFailure(r,*failure);pane->retire();state->pane.reset();state->directories.clear();state->history.clear();finishTypedRead(self,state);return;}
+   if(uncommitted&&self&&!self->typedCurrent(r)){self->retireUncommittedTypedRoot(state,pane);return;}
+   if(failed){if(self&&!self->shuttingDown&&state->attached)self->typedFailure(r,error);if(error=="permission_lost"||error=="changed"||error=="unavailable"){pane->retire();state->pane.reset();state->directories.clear();state->history.clear();}finishTypedRead(self,state);return;}
+   if(!self||self->shuttingDown||!state->attached||!self->typedCurrent(r)){finishTypedRead(self,state);return;}
    if(!pages->nextCursor.isEmpty()){self->typedListPage(state,r,canonical,pages,pages->nextCursor,uncommitted);return;}
    try{self->typedCommit(r,canonical,TypedLinkedListing::page(canonical,pages->snapshot()),state,pages->directory,uncommitted);}
-   catch(const RetainedLinkedBrowse::Error&e){self->typedFailure(r,e.message);self->typedComplete(state);}
+   catch(const RetainedLinkedBrowse::Error&e){if(self&&!self->shuttingDown&&state->attached)self->typedFailure(r,e.message);finishTypedRead(self,state);}
   });
  });
 }
@@ -111,7 +148,7 @@ void retireUncommittedTypedRoot(const std::shared_ptr<TypedPaneState>&state,std:
  if(state->pane!=pane)return;pane->retire();state->pane.reset();state->owner.reset();state->rootAlias.clear();state->directories.clear();state->history.clear();typedComplete(state);
 }
 void typedOpenRoot(const std::shared_ptr<TypedPaneState>&state,const TypedNavigation&r,const RetainedLinkedBrowse::Identity&owner){
- if(state->pane)state->pane->retire();state->pane=std::make_shared<RetainedLinkedBrowse::Pane>();state->directories.clear();state->history.clear();state->owner.reset();state->rootAlias.clear();
+ if(state->pane&&!state->retainedClipboard.contains(state->pane.get()))state->pane->retire();state->pane=std::make_shared<RetainedLinkedBrowse::Pane>();state->directories.clear();state->history.clear();state->owner.reset();state->rootAlias.clear();
  auto pane=state->pane;QPointer<Window> self(this);const auto epoch=++typedCatalogEpoch;
  typedCatalogRequest(pane,[self,state,r,owner,pane,epoch](auto result){
   if(!self||self->shuttingDown||self->typedPanes.value(r.tab)!=state||state->pane!=pane)return;
@@ -183,16 +220,62 @@ void typedActivateRow(const QString &label,bool newTab=false){
   if(newTab)self->typedNavigateExport(state->rootAlias,directory.selection,true);else self->navigate(row.route);
  });
 }
+QList<RetainedLinkedBrowse::LocalCopyItem> typedCopyRows()const{
+ QList<RetainedLinkedBrowse::LocalCopyItem> result;auto state=typedPanes.value(activeTabIdentity());
+ if(!stableRows()||!view||!state||!state->pane||!state->pane->available()||state->busy||!state->owner)return result;
+ QSet<QString> names;const auto selected=view->selectionModel()->selectedIndexes();
+ for(const auto &index:selected){
+  if(index.column()!=0)continue;
+  if(!model.safe(index.row()))return {};const auto at=typedVisible.byName.constFind(model.file(index.row()));if(at==typedVisible.byName.cend())return {};
+  const auto &row=typedVisible.rows[*at];const auto &name=row.actualName;
+  if(row.kind!=TypedLinkedListing::Row::Kind::File||!row.parent||!LinkedRouteOwner::opaque(name,255)||name=="."||name==".."||name.contains('/')||name.contains('\\')||names.contains(name))return {};
+  names.insert(name);result.append({*row.parent,{row.handle,name,false,row.size}});
+ }
+ return result;
+}
+void typedCopySelection(){
+ auto selected=typedCopyRows();auto state=typedPanes.value(activeTabIdentity());if(selected.isEmpty()||!state){showOperationError("Select regular files with distinct valid names from the reviewed folder");return;}
+ auto payload=std::make_shared<TypedClipboardData>(this,state,std::move(selected));
+ clipboardPaths.clear();copied.clear();cut=false;QApplication::clipboard()->setMimeData(new TypedClipboard(payload));
+ status->setText(QString("Copied %1 linked file(s)").arg(payload->files.size()));
+}
+void typedPaste(const QMimeData*m){
+ auto source=typedClipboardOwner(m);if(!source||!typedPasteAvailable(path,m)){showOperationError("Original linked clipboard source unavailable or busy");return;}
+ auto destination=VirtualDropPin::capture(path);if(!destination){showOperationError("Choose a writable local destination");return;}
+ const auto count=source->files.size();const auto task=operationTasks.begin("Copy files",destination->path,count,"items");if(!task)return;
+ source->busy=true;const bool current=source->state->pane==source->pane;if(current)source->state->busy=true;
+ auto cancelled=std::make_shared<std::atomic_bool>(false);operationTasks.setCancelHandler(task,[cancelled]{return !cancelled->exchange(true);},"Cancel copy");
+ QPointer<Window> target(this);
+ source->pane->copyLocal(source->files,destination->receipt(),core,cancelled,[target,task,count](qsizetype completed,quint64 bytes,quint64 total){
+  if(!target||target->shuttingDown)return;if(count==1&&total)target->operationTasks.progress(task,bytes,total,"bytes");else target->operationTasks.progress(task,completed,count,"items");
+ },[target,source,destination,task,count](auto result){
+  source->busy=false;
+  QString error;qsizetype committed=0;bool usable=true,selectionUsable=true,cancelledKnown=false;
+  if(auto message=std::get_if<QString>(&result)){error=*message;usable=false;}
+  else{const auto &receipt=std::get<RetainedLinkedBrowse::LocalCopyBatchResult>(result);committed=receipt.committed.size();error=receipt.error;usable=receipt.sourceUsable;selectionUsable=receipt.selectionUsable;cancelledKnown=receipt.cancelledKnown;}
+  if(!selectionUsable||!usable)source->valid=false;if(!usable)source->pane->retire();
+  if(source->state->pane==source->pane){if(!usable){source->state->pane.reset();source->state->owner.reset();source->state->directories.clear();source->state->history.clear();}finishTypedRead(source->origin,source->state);}
+  if(!target||target->shuttingDown)return;
+  if(error.isEmpty()&&committed!=count)error="Linked copy outcome unconfirmed";
+  if(committed)target->operationTasks.progress(task,committed,count,"items");
+  const auto detail=error.isEmpty()?QString():QString("%1 of %2 files committed. %3").arg(committed).arg(count).arg(error);
+  if(cancelledKnown)target->operationTasks.acknowledgeCancellation(task);
+  target->operationTasks.finish(task,error.isEmpty(),detail);
+  if(target->path==destination->path&&target->stableRows())target->refresh(true);
+  if(!error.isEmpty()&&!cancelledKnown)target->showOperationError(detail);
+ });
+}
 void typedStatRow(const QString &label){
  const auto at=typedVisible.byName.constFind(label);if(at==typedVisible.byName.cend())return;const auto row=typedVisible.rows.value(*at);if(!row.parent)return;
  auto state=typedPanes.value(activeTabIdentity());if(!state||!state->pane||state->busy)return;state->busy=true;auto pane=state->pane;const auto tab=activeTabIdentity(),gen=generation;QPointer<Window> self(this);
  pane->stat(*row.parent,row.handle,[self,state,pane,tab,gen](auto result){
-  if(!self||self->shuttingDown||state->pane!=pane)return;
-  if(auto error=std::get_if<QString>(&result)){if(self->activeTabIdentity()==tab&&self->generation==gen)self->showOperationError(*error);self->typedComplete(state);return;}
+  if(!typedReadOwner(self,state,pane))return;
+  if(auto error=std::get_if<QString>(&result)){if(self&&!self->shuttingDown&&state->attached&&self->activeTabIdentity()==tab&&self->generation==gen)self->showOperationError(*error);pane->retire();state->pane.reset();state->owner.reset();state->directories.clear();state->history.clear();finishTypedRead(self,state);return;}
   auto receipt=std::get<RetainedLinkedBrowse::StatReceipt>(std::move(result));pane->consumeStat(receipt.request,[self,state,pane,tab,gen,receipt](auto ack){
-   if(!self||self->shuttingDown||state->pane!=pane)return;
-   if(self->activeTabIdentity()==tab&&self->generation==gen){if(auto error=std::get_if<QString>(&ack))self->showOperationError(*error);else if(!receipt.entry)self->showOperationError(receipt.failure);else{const auto &entry=*receipt.entry;self->status->setText(entry.name+(entry.size?QStringLiteral(" · %1 bytes").arg(*entry.size):QString()));}}
-   self->typedComplete(state);
+   if(!typedReadOwner(self,state,pane))return;
+   if(self&&!self->shuttingDown&&state->attached&&self->activeTabIdentity()==tab&&self->generation==gen){if(auto error=std::get_if<QString>(&ack))self->showOperationError(*error);else if(!receipt.entry)self->showOperationError(receipt.failure);else{const auto &entry=*receipt.entry;self->status->setText(entry.name+(entry.size?QStringLiteral(" · %1 bytes").arg(*entry.size):QString()));}}
+   if(std::holds_alternative<QString>(ack)||(!receipt.entry&&(receipt.failure=="permission_lost"||receipt.failure=="changed"||receipt.failure=="unavailable"))){pane->retire();state->pane.reset();state->owner.reset();state->directories.clear();state->history.clear();}
+   finishTypedRead(self,state);
   });
  });
 }
@@ -209,17 +292,29 @@ public:
   const auto proof=qEnvironmentVariable("MYFM_LINKED_OBSERVE_PATH");const QFileInfo target(proof),owned(root);
   struct stat st{};const auto native=QFile::encodeName(root);
   if(root.isEmpty()||runtime.isEmpty()||!runtime.startsWith(root+"/")||!owned.isDir()||::lstat(native.constData(),&st)!=0||st.st_uid!=::geteuid()||(st.st_mode&077)!=0||!target.isAbsolute()||target.isSymLink()||!target.absolutePath().startsWith(root+"/")||QDir(target.absolutePath()).canonicalPath()!=target.absolutePath()){qApp->exit(93);return;}
+  const bool observeTasks=qEnvironmentVariable("MYFM_LINKED_OBSERVE_TASKS")=="1";
   auto *timer=new QTimer(this);timer->setInterval(50);auto ticks=std::make_shared<int>(0);
-  connect(timer,&QTimer::timeout,this,[this,timer,ticks,proof]{
+  connect(timer,&QTimer::timeout,this,[this,timer,ticks,proof,observeTasks]{
    if(shuttingDown||++*ticks>2400){timer->stop();return;}
-   if(!LinkedDevices::inside(path)||!stableRows()||!view||!view->isVisible())return;
-   QJsonArray rows;for(int i=0;i<model.rowCount();++i){const auto name=model.file(i);const auto at=typedVisible.byName.constFind(name);if(at==typedVisible.byName.cend())continue;
+   const bool linked=LinkedDevices::inside(path)&&stableRows()&&view&&view->isVisible();
+   if(!linked&&!observeTasks)return;
+   QJsonArray rows;if(linked)for(int i=0;i<model.rowCount();++i){const auto name=model.file(i);const auto at=typedVisible.byName.constFind(name);if(at==typedVisible.byName.cend())continue;
     const auto &row=typedVisible.rows[*at];const auto rect=view->visualRect(model.index(i,0));QJsonArray point;
     if(rect.isValid()&&view->viewport()->rect().contains(rect.center())){const auto p=view->viewport()->mapTo(this,rect.center());point={p.x(),p.y()};}
     rows.append(QJsonObject{{"name",name},{"kind",int(row.kind)},{"point",point}});
    }
    const auto state=typedPanes.value(activeTabIdentity());const auto serial=state?state->openedSerial:0;
-   const auto data=QJsonDocument(QJsonObject{{"width",width()},{"height",height()},{"path",path},{"rows",rows},{"status",status->text()},{"pane",qint64(serial)},{"catalog",qint64(typedCatalogAccepted)},{"back",backAction->isEnabled()}}).toJson(QJsonDocument::Compact);
+   QJsonObject snapshot{{"width",width()},{"height",height()},{"path",path},{"rows",rows},{"status",status->text()},{"pane",qint64(serial)},{"catalog",qint64(typedCatalogAccepted)},{"back",backAction->isEnabled()}};
+   if(observeTasks){
+    const auto point=[this](QWidget*w){QJsonArray result;if(w&&w->isVisible()&&w->isEnabled()){const auto p=mapFromGlobal(w->mapToGlobal(w->rect().center()));result={p.x(),p.y()};}return result;};
+    auto*button=findChild<QToolButton*>("operationTasksButton");QJsonArray cancel;
+    if(button&&button->menu()&&QApplication::activePopupWidget()==button->menu())
+      for(auto*control:button->menu()->findChildren<QToolButton*>("taskCancel")){auto p=point(control);if(!p.isEmpty()){if(!cancel.isEmpty()){cancel={};break;}cancel=p;}}
+    const auto*t=operationTasks.row(operationTasks.admissionSerial());QJsonObject task{{"active",operationTasks.activeCount()},{"button",point(button)},{"cancel",cancel}};
+    if(t){task.insert("state",int(t->state));task.insert("done",qint64(t->done));task.insert("total",qint64(t->total));}
+    snapshot.insert("task",task);
+   }
+   const auto data=QJsonDocument(snapshot).toJson(QJsonDocument::Compact);
    QFile before(proof);if(before.open(QIODevice::ReadOnly)&&before.readAll()==data)return;before.close();QSaveFile out(proof);if(!out.open(QIODevice::WriteOnly)||out.write(data)!=data.size()||!out.commit()){timer->stop();qApp->exit(93);}
   });timer->start();
  }

@@ -704,6 +704,7 @@ mod copy_child_wait_tests {
 }
 mod local_link;
 mod drop_ingress;
+mod linked_copy_stage;
 fn batch(op: &str, dest: &str, paths: &[String]) -> Result<(), String> {batch_impl(op,dest,paths,false,None)}
 fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_control::Control>)->Result<(),String>{
     batch_impl_admitted(op,dest,paths,bytes,control,None)
@@ -1094,6 +1095,10 @@ fn main() -> ExitCode {
             "batch" => batch(arg(2)?, arg(3)?, &a[4..]),
             "batch-progress" => batch_impl(arg(2)?,arg(3)?,&a[4..],true,None),
             "batch-task" => batch_impl(arg(2)?,arg(3)?,&a[4..],true,Some(&task_control::Control::start())),
+            "linked-copy-stage" => {
+                if a.len()!=2{return Err("Unexpected linked copy stage arguments".into());}
+                linked_copy_stage::run(&mut io::stdin().lock(),&mut io::stdout().lock())
+            },
             "virtual-drop-task" => {
                 if a.len()!=2{return Err("Unexpected virtual drop arguments".into());}
                 let drop=drop_ingress::VirtualDrop::read_stdin()?;
