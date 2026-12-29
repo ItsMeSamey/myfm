@@ -4,6 +4,7 @@ The actual packaged GUI/core handle normal scan. A separate scripted scalar
 worker exercises immediate unsubscribe while the dialog is still calculating.
 Physical MTP discovery/open is refused in both private fixture instances.
 """
+from qa_bundle import install_gui
 import json
 import os
 import pathlib
@@ -12,11 +13,11 @@ import subprocess
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-GUI = pathlib.Path(os.environ.get("MYFM_GUI", ROOT / "build/myfm")).resolve()
-CORE = pathlib.Path(os.environ.get("MYFM_CORE", ROOT / "target/release/myfm-core")).resolve()
+GUI = pathlib.Path(os.environ.get("MYFM_GUI", ROOT / "build/qa/myfm")).resolve()
+CORE = pathlib.Path(os.environ.get("MYFM_CORE", ROOT / "target/qa/myfm")).resolve()
 WRAPPER = r'''
 import json, os, sys
-args = sys.argv[1:]
+assert sys.argv[1]=="--core";args = sys.argv[2:]
 if args == ["mtp-detect"]:
     print("[]")
     sys.exit(0)
@@ -36,7 +37,7 @@ if args == ["usage-session"] and os.environ.get("MYFM_PROPERTIES_CANCEL_TEST") =
                                   allocated="4096",apparent="123",items=1,errors=0)),flush=True)
     sys.exit(0)
 real = os.environ["MYFM_PROPERTIES_REAL_CORE"]
-os.execv(real, [real, *args])
+os.execv(real, [real,"--core", *args])
 '''
 
 
@@ -45,7 +46,7 @@ def run(work, cancel):
     for name in ("home","runtime","config","state","data","cache","build",".tmp"):
         (work/name).mkdir(mode=0o700)
     (work/"target/release").mkdir(parents=True)
-    shutil.copy2(GUI,work/"build/myfm")
+    install_gui(GUI,work/"build/myfm")
     shim=work/"target/release/myfm-core"
     shim.write_text("#!/usr/bin/python3\n"+WRAPPER); shim.chmod(0o700)
     fixture=work/"fixture";fixture.mkdir()

@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-CORE = Path(os.environ.get("MYFM_CORE", ROOT / "target/release/myfm-core")).resolve()
+CORE = Path(os.environ.get("MYFM_CORE", ROOT / "target/qa/myfm")).resolve()
 FAKE = r'''#!/usr/bin/python3
 import os, pathlib, sys
 root = pathlib.Path(os.environ["MYFM_PARTIAL_FIXTURE_ROOT"]).resolve()
@@ -50,7 +50,7 @@ def run(work, mode):
     op = "move" if mode == "move" else "copy"
     if mode == "collision":
         (dest / source.name).mkdir()
-    result = subprocess.run([CORE, "batch-progress", op, dest, source], env=env,
+    result = subprocess.run([CORE,"--core", "batch-progress", op, dest, source], env=env,
                             capture_output=True, text=True, timeout=5)
     failed(result)
     records = changed(result)

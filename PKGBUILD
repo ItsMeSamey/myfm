@@ -2,13 +2,14 @@
 pkgname=itsmesamey.myfm
 conflicts=('myfm')
 pkgver=0.1.0
-pkgrel=105
+pkgrel=106
 pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
 license=('MIT')
-depends=('python' 'qt6-base' 'qt6-svg' 'libmtp' 'libarchive' 'glibc' 'libgcc' 'libstdc++' 'coreutils' 'util-linux' 'glib2' 'xdg-utils' 'udisks2' 'systemd' 'xz' 'gzip' 'bzip2' 'zstd' 'hicolor-icon-theme')
-makedepends=('rust' 'gcc' 'make' 'binutils' 'pkgconf')
+depends=('qt6-base' 'qt6-svg' 'libmtp' 'libarchive' 'glibc' 'libgcc' 'libstdc++' 'coreutils' 'util-linux' 'glib2' 'xdg-utils' 'udisks2' 'systemd' 'xz' 'gzip' 'bzip2' 'zstd' 'hicolor-icon-theme')
+makedepends=('python' 'rust' 'gcc' 'make' 'binutils' 'pkgconf')
+checkdepends=('bubblewrap')
 optdepends=('smallthingz.centeral: linked-device identity and folder transport' 'breeze-icons: KDE Breeze MIME and folder icons' 'ffmpeg: video thumbnails' 'poppler: PDF thumbnails' 'itsmesamey.myterm: default terminal integration' 'polkit: optional native administrator deletion authorization' 'fuse3: optional archive drag streaming')
 options=('!debug' '!lto')
 # Read exactly two validated data lines. Never source/evaluate ui.lock.
@@ -32,7 +33,7 @@ _stage_myfm_ui(){
 build(){
  cd "$startdir" || return 1
  _stage_myfm_ui || return 1
- cargo build --locked --offline --release -p myfm-core -p myfm-ui; mkdir -p build; cd build; qmake6 ../myfm.pro; make; }
+ cargo build --locked --offline --release -p myfm-core -p myfm-ui; mkdir -p build; cd build; qmake6 ../myfm.pro; make; ln -f ../target/release/myfm myfm; }
 check(){
  cd "$startdir" || return 1
  _stage_myfm_ui || return 1
@@ -40,28 +41,33 @@ check(){
  mkdir -p .tmp
  python3 -B tests/stage_ui.py
  cargo test --locked --offline -p myfm-core -p myfm-ui -p myfm-usage
+ # Only check() can prepare the uninstalled worker QA mode. The package
+ # always consumes target/release/myfm and build/libmyfm_gui.so.
+ cargo build --locked --offline --profile qa -p myfm-core --features native-qa || return 1
  local sandbox; sandbox=$(mktemp -d "$startdir/.tmp/pkg-test.XXXXXX")
  # Never inherit host Wayland/GTK theme plugins in the offscreen checks.
  unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET QT_QPA_PLATFORMTHEME GDK_BACKEND QT_STYLE_OVERRIDE MYFM_TEST_PLATFORM
  export MYFM_TEST_TRASH_HOME_ONLY=1 XDG_CONFIG_HOME="$sandbox/config" XDG_STATE_HOME="$sandbox/state" XDG_DATA_HOME="$sandbox/data" XDG_CACHE_HOME="$sandbox/cache" QT_QPA_PLATFORM=offscreen
- python3 -B tests/device_host.py || return 1
+ # Linked host native unit tests are part of the Rust test above.
  python3 -B tests/desktop_cli.py || return 1
- c++ -std=c++20 -fPIC tests/linked_devices.cpp -o "$sandbox/linked_devices" $(pkg-config --cflags --libs Qt6Widgets Qt6Concurrent) || return 1
+ c++ -std=c++20 -fPIC -I"$frontend" tests/linked_devices.cpp -o "$sandbox/linked_devices" $(pkg-config --cflags --libs Qt6Widgets Qt6Concurrent) || return 1
  "$sandbox/linked_devices" || return 1
- c++ -std=c++20 -fPIC tests/linked_typed_route_owner.cpp -o "$sandbox/linked_typed_route_owner" $(pkg-config --cflags --libs Qt6Core) || return 1
+ c++ -std=c++20 -fPIC -I"$frontend" tests/linked_typed_route_owner.cpp -o "$sandbox/linked_typed_route_owner" $(pkg-config --cflags --libs Qt6Core) || return 1
  "$sandbox/linked_typed_route_owner" || return 1
- c++ -std=c++20 -fPIC tests/linked_typed_browse_adapter.cpp -o "$sandbox/linked_typed_browse_adapter" $(pkg-config --cflags --libs Qt6Core) || return 1
+ c++ -std=c++20 -fPIC -I"$frontend" tests/linked_typed_browse_adapter.cpp -o "$sandbox/linked_typed_browse_adapter" $(pkg-config --cflags --libs Qt6Core) || return 1
  "$sandbox/linked_typed_browse_adapter" "$startdir/tests/fixtures/linked_typed_browse.py" "$sandbox" || return 1
- c++ -std=c++20 -fPIC tests/linked_operation_durability.cpp -o "$sandbox/linked_operation_durability" $(pkg-config --cflags --libs Qt6Core) || return 1
+ c++ -std=c++20 -fPIC -I"$frontend" tests/linked_operation_durability.cpp -o "$sandbox/linked_operation_durability" $(pkg-config --cflags --libs Qt6Core) || return 1
  "$sandbox/linked_operation_durability" "$sandbox" || return 1
  "$sandbox/linked_operation_durability" "$sandbox" --owned-file-sync-fault || return 1
- c++ -std=c++20 -fPIC tests/linked_typed_copy_adapter.cpp -o "$sandbox/linked_typed_copy_adapter" $(pkg-config --cflags --libs Qt6Core) || return 1
+ c++ -std=c++20 -fPIC -I"$frontend" tests/linked_typed_copy_adapter.cpp -o "$sandbox/linked_typed_copy_adapter" $(pkg-config --cflags --libs Qt6Core) || return 1
  "$sandbox/linked_typed_copy_adapter" "$startdir/tests/fixtures/linked_typed_browse.py" "$sandbox" || return 1
  c++ -std=c++20 -fPIC -I"$frontend" tests/device_mutation_task.cpp -o "$sandbox/device_mutation_task" $(pkg-config --cflags --libs Qt6Core Qt6Concurrent) || return 1
  "$sandbox/device_mutation_task" || return 1
  c++ -std=c++20 -fPIC -I"$frontend" "$frontend/tests/file_icon_theme.cpp" -o "$sandbox/file_icon_theme" $(pkg-config --cflags --libs Qt6Widgets) || return 1
  mkdir -p "$sandbox/icon-theme" || return 1
  "$sandbox/file_icon_theme" "$sandbox/icon-theme" resolver || return 1
+ c++ -std=c++20 -fPIC "$frontend/tests/file_row_selection.cpp" -o "$sandbox/file-row-selection" $(pkg-config --cflags --libs Qt6Widgets) || return 1
+ "$sandbox/file-row-selection" || return 1
  c++ -std=c++20 -fPIC "$frontend/tests/trash_refresh_selection.cpp" -o "$sandbox/trash-refresh-selection" $(pkg-config --cflags --libs Qt6Widgets) || return 1
  QT_QPA_PLATFORM=offscreen "$sandbox/trash-refresh-selection" || return 1
  c++ -std=c++20 -fPIC "$frontend/tests/trash_transfer_receipt.cpp" -o "$sandbox/trash-transfer-receipt" $(pkg-config --cflags --libs Qt6Core) || return 1
@@ -74,7 +80,7 @@ check(){
  python3 -B tests/nested_trash_move.py || return 1
  python3 -B tests/ui_virtual_drop_choice.py || return 1
  MYFM_TEST_LOCAL_ARCHIVE_UI=1 python3 -B tests/local_archive_receipt.py || return 1
- c++ -std=c++20 -fPIC tests/trash_details.cpp -o "$sandbox/trash_details" $(pkg-config --cflags --libs Qt6Widgets Qt6Test) || return 1
+ c++ -std=c++20 -fPIC -I"$frontend" tests/trash_details.cpp -o "$sandbox/trash_details" $(pkg-config --cflags --libs Qt6Widgets Qt6Test) || return 1
  "$sandbox/trash_details" || return 1
  for t in ui_icon_theme ui_surface_palette ui_system_palette ui_vow_chrome ui_menu_geometry ui_chrome_scale ui_sidebar_narrow ui_sidebar_resize core deletion_access properties properties_contents default_open context_launch local_launch ui_keyboard_actions icons devices device_actions archive archive_clipboard archive_extract_here archive_export_identity archive_export_group search search_session open_with usage usage_session usage_delete rename ui_bulk_preview ui_read_worker rename_record fileops_regression ui_cut_clipboard batch self_copy batch_undo progress progress_dirs undo undo_copy trash trash_browse trash_clipboard trash_state undo_trash mtp_uri mtp_protocol mtp_session mtp_rw mtp_listing_stream mtp_tree mtp_properties ui_layout ui_archive ui_archive_clipboard ui_archive_extract ui_mtp_mock ui_mtp_rw_mock ui_mtp_tree_mock ui_mtp_properties ui_mtp_cooperative_owner ui_mtp_navigation ui_mtp_failed_navigation ui_mtp_clipboard_routing ui_interactions ui_inline_rename ui_tab_identity ui_history_selection ui_usage_toolbar ui_dialog_size ui_usage_tabs ui_usage_navigation ui_clipboard ui_model ui_model_mixed model_navigation ui_session_writes ui_hidden ui_trash ui_trash_activation ui_trash_clipboard ui_places ui_trash_band ui_grid_gesture ui_secondary_dialogs trash_checked ui_trash_delete_identity; do python "tests/$t.py"; done
  python3 -B tests/blank_route_context.py || return 1
@@ -83,7 +89,7 @@ check(){
  python3 -B tests/mtp_put_drop.py || return 1
  cc -O1 tests/mtp_checked_storage.c -lmtp -o "$sandbox/mtp-checked-storage" || return 1
  "$sandbox/mtp-checked-storage" || return 1
- c++ -std=c++20 -fPIC tests/mtp_deferred_drop.cpp -o "$sandbox/mtp-deferred-drop" $(pkg-config --cflags --libs Qt6Core Qt6Network) || return 1
+ c++ -std=c++20 -fPIC -I"$frontend" tests/mtp_deferred_drop.cpp -o "$sandbox/mtp-deferred-drop" $(pkg-config --cflags --libs Qt6Core Qt6Network) || return 1
  "$sandbox/mtp-deferred-drop" --pure || return 1
  "$sandbox/mtp-deferred-drop" --same-process || return 1
  python3 -B tests/mtp_deferred_drop.py "$sandbox/mtp-deferred-drop" || return 1
@@ -91,19 +97,19 @@ check(){
  (cd "$sandbox"; ./mtp-preview-sink) || return 1
  python3 -B tests/ui_local_drop_choice.py
  mkdir -m700 "$sandbox/drop-checked-cli"
- python3 -B tests/drop_checked_cli.py "$startdir/target/release/myfm-core" "$sandbox/drop-checked-cli"
- python tests/operation_tasks.py "$startdir/target/release/myfm-core"
- python tests/unknown_copy_progress.py "$startdir/target/release/myfm-core"
+ python3 -B tests/drop_checked_cli.py "$startdir/target/qa/myfm" "$sandbox/drop-checked-cli"
+ python tests/operation_tasks.py "$startdir/target/qa/myfm"
+ python tests/unknown_copy_progress.py "$startdir/target/qa/myfm"
  python tests/partial_transfer_invalidation.py
- python tests/controlled_regular_copy.py "$startdir/target/release/myfm-core"
- TMPDIR="$sandbox" python tests/controlled_directory.py "$startdir/target/release/myfm-core"
+ python tests/controlled_regular_copy.py "$startdir/target/qa/myfm"
+ TMPDIR="$sandbox" python tests/controlled_directory.py "$startdir/target/qa/myfm"
  c++ -std=c++20 -fPIC "$frontend/tests/task_panel.cpp" -o "$sandbox/task_panel" $(pkg-config --cflags --libs Qt6Widgets Qt6DBus)
  "$sandbox/task_panel"
  c++ -std=c++20 "$frontend/tests/grid_interaction.cpp" -o "$sandbox/grid-interaction"
  "$sandbox/grid-interaction"
  c++ -std=c++20 -fPIC "$frontend/tests/drag_lease_retirement.cpp" -o "$sandbox/drag-lease-retirement" $(pkg-config --cflags --libs Qt6Widgets Qt6Concurrent Qt6Network Qt6DBus)
- TMPDIR="$sandbox" python3 -B tests/drag_lease_retirement.py "$startdir/target/release/myfm-core" "$sandbox/drag-lease-retirement"
- TMPDIR="$sandbox" python3 -B "$frontend/tests/drag_retirement_deadline.py" "$startdir/target/release/myfm-core" "$sandbox/drag-lease-retirement"
+ TMPDIR="$sandbox" python3 -B tests/drag_lease_retirement.py "$startdir/target/qa/myfm" "$sandbox/drag-lease-retirement"
+ TMPDIR="$sandbox" python3 -B "$frontend/tests/drag_retirement_deadline.py" "$startdir/target/qa/myfm" "$sandbox/drag-lease-retirement"
  c++ -std=c++20 -fPIC "$frontend/tests/mtp_pin_preparation.cpp" -o "$sandbox/mtp-pin-preparation" $(pkg-config --cflags --libs Qt6Core)
  "$sandbox/mtp-pin-preparation"
  c++ -std=c++20 -fPIC "$frontend/tests/archive_drag_presentation.cpp" -o "$sandbox/archive-drag-presentation" $(pkg-config --cflags --libs Qt6Core)
@@ -118,11 +124,11 @@ check(){
   env -u DBUS_SESSION_BUS_ADDRESS -u DBUS_STARTER_ADDRESS -u DBUS_STARTER_BUS_TYPE MYFM_PORTAL_SYNTHETIC_TEST=1 MYFM_PORTAL_TEST_ROOT="$portal_tmp" dbus-run-session -- "$sandbox/portal-drag-transfer" || return 1
   rmdir "$portal_tmp" || return 1
  fi
- c++ -std=c++20 -fPIC tests/no_external_picker.cpp -o "$sandbox/no_external_picker" $(pkg-config --cflags --libs Qt6Core gio-2.0)
+ c++ -std=c++20 -fPIC -I"$frontend" tests/no_external_picker.cpp -o "$sandbox/no_external_picker" $(pkg-config --cflags --libs Qt6Core gio-2.0)
  "$sandbox/no_external_picker"
  # Bounded cooperative-copy receipt policy, with explicit opt-in to native
  # abstract sockets when the package build permits that Linux namespace.
- c++ -std=c++20 -fPIC tests/mtp_drag_capability.cpp -o "$sandbox/mtp-drag-capability" $(pkg-config --cflags --libs Qt6Core Qt6Network)
+ c++ -std=c++20 -fPIC -I"$frontend" tests/mtp_drag_capability.cpp -o "$sandbox/mtp-drag-capability" $(pkg-config --cflags --libs Qt6Core Qt6Network)
  if [[ "${MYFM_TEST_MTP_ABSTRACT:-0}" == 1 ]]; then
   python tests/mtp_drag_capability.py "$sandbox/mtp-drag-capability"
  else
@@ -130,7 +136,7 @@ check(){
  fi
  # Separate reusable clipboard Copy capability, with no GUI/device
  # access. Native abstract AF_UNIX is explicit opt-in as above.
- c++ -std=c++20 -fPIC tests/mtp_clipboard_capability.cpp -o "$sandbox/mtp-clipboard-capability" $(pkg-config --cflags --libs Qt6Core Qt6Network)
+ c++ -std=c++20 -fPIC -I"$frontend" tests/mtp_clipboard_capability.cpp -o "$sandbox/mtp-clipboard-capability" $(pkg-config --cflags --libs Qt6Core Qt6Network)
  if [[ "${MYFM_TEST_MTP_ABSTRACT:-0}" == 1 ]]; then
   python tests/mtp_clipboard_capability.py "$sandbox/mtp-clipboard-capability"
  else
@@ -139,18 +145,18 @@ check(){
  # Current-directory thumbnail receipt/event fencing and exact empty
  # stage parent/leaf cleanup, both using only private synthetic files.
  c++ -std=c++20 -fPIC "$frontend/tests/thumbnail_invalidation.cpp" -o "$sandbox/thumbnail-invalidation" $(pkg-config --cflags --libs Qt6Core)
- c++ -std=c++20 -fPIC tests/mtp_stage_cleanup.cpp -o "$sandbox/mtp-stage-cleanup" $(pkg-config --cflags --libs Qt6Core)
+ c++ -std=c++20 -fPIC -I"$frontend" tests/mtp_stage_cleanup.cpp -o "$sandbox/mtp-stage-cleanup" $(pkg-config --cflags --libs Qt6Core)
  TMPDIR="$sandbox" "$sandbox/thumbnail-invalidation"
  TMPDIR="$sandbox" "$sandbox/mtp-stage-cleanup"
  # Optional true cross-process XDND gate uses an explicitly supplied
  # isolated Xvfb and existing libXtst; no new runtime/build dependency.
- if [[ -n "${MYFM_TEST_XVFB:-}" ]]; then MYFM_TEST_STREAM_GUI=0 MYFM_GUI="$startdir/build/myfm" python tests/native_external_drag.py; fi
+ if [[ -n "${MYFM_TEST_XVFB:-}" ]]; then MYFM_BUILD_JOBS=1 ./build-qa.sh || return 1; MYFM_TEST_STREAM_GUI=0 MYFM_GUI="$startdir/build/qa/myfm" MYFM_CORE="$startdir/target/qa/myfm" python tests/native_external_drag.py; fi
  # Explicit opt-in only. Refuse the mount test if an isolated mount namespace
  # cannot be created using existing permissions; ordinary checks never mount.
  if [[ "${MYFM_TEST_STREAM_MOUNT:-0}" == 1 ]]; then
   MYFM_TEST_PARENT_MNT_NS="$(readlink /proc/self/ns/mnt)" MYFM_TEST_PARENT_PID_NS="$(readlink /proc/self/ns/pid)" unshare --user --map-root-user --mount --propagation private --pid --fork --kill-child -- python tests/archive_stream_mount.py
   if [[ "${MYFM_TEST_STREAM_GUI:-0}" == 1 && -n "${MYFM_TEST_XVFB:-}" ]]; then
-   MYFM_TEST_PARENT_MNT_NS="$(readlink /proc/self/ns/mnt)" MYFM_TEST_PARENT_PID_NS="$(readlink /proc/self/ns/pid)" MYFM_GUI="$startdir/build/myfm" unshare --user --map-root-user --mount --propagation private --pid --fork --kill-child -- python tests/native_external_drag.py
+   MYFM_TEST_PARENT_MNT_NS="$(readlink /proc/self/ns/mnt)" MYFM_TEST_PARENT_PID_NS="$(readlink /proc/self/ns/pid)" MYFM_GUI="$startdir/build/qa/myfm" MYFM_CORE="$startdir/target/qa/myfm" unshare --user --map-root-user --mount --propagation private --pid --fork --kill-child -- python tests/native_external_drag.py
   fi
  fi
  rm -rf -- "$sandbox"
@@ -159,10 +165,9 @@ package(){
  cd "$startdir"
  # The exact staged shared UI introduces desktop theme/style MIT notices.
  _stage_myfm_ui || return 1
- install -Dm755 build/myfm "$pkgdir/usr/bin/myfm"
- install -Dm755 scripts/myfm-devices "$pkgdir/usr/bin/myfm-devices"
+ install -Dm755 target/release/myfm "$pkgdir/usr/bin/myfm"
+ install -Dm755 build/libmyfm_gui.so "$pkgdir/usr/lib/myfm/libmyfm_gui.so"
  install -Dm644 packaging/myfm-devices.service "$pkgdir/usr/lib/systemd/user/myfm-devices.service"
- install -Dm755 target/release/myfm-core "$pkgdir/usr/lib/myfm/myfm-core"
  install -Dm644 packaging/myfm.desktop "$pkgdir/usr/share/applications/myfm.desktop"
  install -Dm644 packaging/myfm-usage.desktop "$pkgdir/usr/share/applications/myfm-usage.desktop"
  install -Dm644 packaging/myfm.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myfm.svg"

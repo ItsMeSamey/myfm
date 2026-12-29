@@ -1,3 +1,4 @@
+from qa_bundle import install_gui
 import argparse,os,pathlib,shutil,subprocess,time,sys,re
 sys.path.insert(0,'/source/tests')
 from native_myfm_dnd import Desktop,wait
@@ -9,8 +10,8 @@ assert root.is_absolute() and root.resolve()==root and root.is_dir() and not any
 for kind in ('pid','mnt','net'):assert os.readlink('/proc/self/ns/'+kind)!=getattr(a,'parent_'+kind)
 assert not any(pathlib.Path(p).exists() for p in ('/dev/dri','/dev/nvidiactl','/dev/snd','/dev/bus/usb','/dev/fuse'))
 install=root/'install';(install/'build').mkdir(parents=True);(install/'target/release').mkdir(parents=True)
-exe=install/'build/myfm';shutil.copy2(a.gui,exe)
-worker=install/'target/release/myfm-core';worker.write_text('#!/usr/bin/sh\ncase "$1" in devices|mtp*) printf \'[]\\n\'; exit 0;; esac\nexec /inputs/core "$@"\n');worker.chmod(0o700)
+exe=install/'build/myfm';install_gui(a.gui,exe)
+worker=install/'target/release/myfm-core';worker.write_text('#!/usr/bin/sh\n[ "$1" = --core ] || exit 92; shift\ncase "$1" in devices|mtp*) printf \'[]\\n\'; exit 0;; esac\nexec /inputs/core --core "$@"\n');worker.chmod(0o700)
 d=Desktop(root,a.wm,str(a.weston),a.parent_pid,a.parent_mnt,use_portal=False)
 def key(code):
  d.ipc('key',code=code,pressed=True);time.sleep(.04);d.ipc('key',code=code,pressed=False);time.sleep(.06)

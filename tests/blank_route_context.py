@@ -1,4 +1,5 @@
 """Actual Qt blank viewport context menus on owned empty Trash, MTP and usage routes."""
+from qa_bundle import install_gui
 import json,os,pathlib,shutil,subprocess,tempfile,urllib.parse
 from ui_mtp_rw_mock import prepare, GUI, CORE, ROOT
 (ROOT/'.tmp').mkdir(exist_ok=True)
@@ -12,8 +13,8 @@ with tempfile.TemporaryDirectory(dir=ROOT/'.tmp',prefix='blank-route-menu-') as 
    work.mkdir(mode=0o700)
    for name in ('home','runtime','config','state','data','cache','build'):(work/name).mkdir(mode=0o700)
    (work/'target/release').mkdir(parents=True)
-   shutil.copy2(GUI,work/'build/myfm')
-   worker=work/'target/release/myfm-core';worker.write_text('#!/bin/sh\ncase "$1" in devices|mtp*) printf \'[]\\n\'; exit 0;; esac\nexec '+__import__('shlex').quote(str(CORE))+' "$@"\n');worker.chmod(0o700)
+   install_gui(GUI,work/'build/myfm')
+   worker=work/'target/release/myfm-core';worker.write_text('#!/bin/sh\n[ "$1" = --core ] || exit 92; shift\ncase "$1" in devices|mtp*) printf \'[]\\n\'; exit 0;; esac\nexec '+__import__('shlex').quote(str(CORE))+' --core "$@"\n');worker.chmod(0o700)
    env=dict(os.environ,QT_QPA_PLATFORM='offscreen',HOME=str(work/'home'),XDG_RUNTIME_DIR=str(work/'runtime'),XDG_CONFIG_HOME=str(work/'config'),XDG_DATA_HOME=str(work/'data'),XDG_STATE_HOME=str(work/'state'),XDG_CACHE_HOME=str(work/'cache'),DBUS_SESSION_BUS_ADDRESS='unix:path='+str(work/'runtime/no-bus'),MYFM_TEST_TRASH_HOME_ONLY='1')
    if mode=='trash':
     route='trash:/';folder=work/'data/Trash/files/empty';folder.mkdir(parents=True);info=work/'data/Trash/info';info.mkdir();origin=work/'original/empty';(info/'empty.trashinfo').write_text('[Trash Info]\nPath='+urllib.parse.quote(str(origin))+'\nDeletionDate=2026-12-24T00:00:00\n')

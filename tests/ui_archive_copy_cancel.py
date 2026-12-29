@@ -1,4 +1,5 @@
 """Actual Qt task controls with deterministic synthetic archive worker receipts."""
+from qa_bundle import install_gui
 import os
 import pathlib
 import shutil
@@ -7,20 +8,20 @@ import sys
 import tempfile
 
 root=pathlib.Path(__file__).resolve().parents[1]
-gui=pathlib.Path(os.environ.get("MYFM_GUI",root/"build/myfm")).resolve()
-core=pathlib.Path(os.environ.get("MYFM_CORE",root/"target/release/myfm-core")).resolve()
+gui=pathlib.Path(os.environ.get("MYFM_GUI",root/"build/qa/myfm")).resolve()
+core=pathlib.Path(os.environ.get("MYFM_CORE",root/"target/qa/myfm")).resolve()
 with tempfile.TemporaryDirectory(dir=root/".tmp",prefix="archive-cancel-") as tmp:
     p=pathlib.Path(tmp);work=p/"work";work.mkdir()
     (work/"build").mkdir();(work/"target/release").mkdir(parents=True);(work/".tmp").mkdir()
-    shutil.copy2(gui,work/"build/myfm")
+    install_gui(gui,work/"build/myfm")
     fixture=work/".tmp/fixture";fixture.mkdir();(fixture/"dest").mkdir();(fixture/"other").mkdir()
     fake=work/"target/release/myfm-core"
     fake.write_text("#!"+sys.executable+"\n"+r'''
 import os,sys,pathlib,signal,json,time
-args=sys.argv[1:]
+assert sys.argv[1]=="--core";args=sys.argv[2:]
 if not args or args[0]!="archive-transfer-paste":
     real=os.environ["MYFM_ARCHIVE_CANCEL_REAL_CORE"]
-    os.execv(real,[real,*args])
+    os.execv(real,[real,"--core",*args])
 root=pathlib.Path(os.environ["MYFM_ARCHIVE_CANCEL_FIXTURE"]).resolve()
 mode=os.environ["MYFM_ARCHIVE_CANCEL_MODE"]
 assert mode in ("clean","partial","late") and args==["archive-transfer-paste",str(root/"dest"),"fixture-item"]

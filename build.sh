@@ -8,3 +8,6 @@ mkdir -p build
 cd build
 qmake6 ../myfm.pro
 make -j"$(nproc)"
+
+# Development entry is the same Rust executable, not a worker shim.
+ln -f ../target/release/myfm myfm

@@ -1,7 +1,7 @@
 """Actual Rust worker + libmtp ABI mock: session-scoped handles, no retries or partial files."""
 import json, os, pathlib, struct, subprocess, tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
-core = root/'target/release/myfm-core'
+core = root/'target/qa/myfm'
 with tempfile.TemporaryDirectory(dir=root/'.tmp', prefix='mtp-session-') as tmp:
     p=pathlib.Path(tmp);source=p/'device.c';so=p/'device.so'
     source.write_text(r'''
@@ -49,7 +49,7 @@ int LIBMTP_Get_File_To_File_Descriptor(LIBMTP_mtpdevice_t*d,uint32_t id,int fd,L
 ''')
     subprocess.run(['cc','-shared','-fPIC',source,'-o',so],check=True)
     def start(**extra):
-        proc=subprocess.Popen([core,'mtp-session','mtp:/99/2'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=dict(os.environ,LD_PRELOAD=str(so),**extra))
+        proc=subprocess.Popen([core,"--core",'mtp-session','mtp:/99/2'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=dict(os.environ,LD_PRELOAD=str(so),**extra))
         assert read(proc)==(0,0,b'')
         return proc
     def read(proc):

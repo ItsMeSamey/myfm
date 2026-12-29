@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Synthetic local scan packet and genuine QFileSystemWatcher changes."""
+from qa_bundle import install_gui
 import os
 import pathlib
 import shutil
@@ -8,8 +9,8 @@ import sys
 import tempfile
 
 repo = pathlib.Path(__file__).resolve().parents[1]
-gui = pathlib.Path(os.environ.get("MYFM_GUI", repo / "build/myfm")).resolve()
-core = pathlib.Path(os.environ.get("MYFM_CORE", repo / "target/release/myfm-core")).resolve()
+gui = pathlib.Path(os.environ.get("MYFM_GUI", repo / "build/qa/myfm")).resolve()
+core = pathlib.Path(os.environ.get("MYFM_CORE", repo / "target/qa/myfm")).resolve()
 with tempfile.TemporaryDirectory(dir=repo / ".tmp", prefix="watch-cache-") as scratch:
     root = pathlib.Path(scratch)
     for name in ("home", "runtime", "build", "target/release", "large", "slow", "last"):
@@ -17,11 +18,12 @@ with tempfile.TemporaryDirectory(dir=repo / ".tmp", prefix="watch-cache-") as sc
     for name in ("large", "slow", "last"):
         (root / name / "before.txt").write_text("fixture")
     (root / "runtime").chmod(0o700)
-    shutil.copy2(gui, root / "build/myfm")
-    worker = root / "target/release/myfm-core"
+    install_gui(gui,root / "build/qa/myfm")
+    worker = root / "target/qa/myfm"
     worker.write_text(f"#!{sys.executable}\n" + f'''import pathlib,os,subprocess,sys,time
 root=pathlib.Path({str(root)!r})
 real={str(core)!r}
+assert sys.argv[1]=="--core";sys.argv.pop(1)
 if len(sys.argv)==3 and sys.argv[1]=="scan" and pathlib.Path(sys.argv[2]).parent==root:
  name=pathlib.Path(sys.argv[2]).name
  if name in {{"large","slow","last"}}:
@@ -33,7 +35,7 @@ if len(sys.argv)==3 and sys.argv[1]=="scan" and pathlib.Path(sys.argv[2]).parent
     if time.monotonic()>deadline:sys.exit(2)
     time.sleep(.02)
    sys.stderr.write("Synthetic failed refresh\\n");sys.exit(1)
-  data=subprocess.check_output([real,*sys.argv[1:]])
+  data=subprocess.check_output([real,"--core",*sys.argv[1:]])
   if name=="large":data+=b"\\0"*(8*1024*1024)
   if name=="slow" and (root/"slow"/"identity-hold.txt").exists() and not (root/"identity.captured").exists():
    (root/"identity.captured").touch()
@@ -48,7 +50,7 @@ if len(sys.argv)==3 and sys.argv[1]=="scan" and pathlib.Path(sys.argv[2]).parent
     if time.monotonic()>deadline:sys.exit(2)
     time.sleep(.02)
   sys.stdout.buffer.write(data);sys.exit(0)
-os.execv(real,[real,*sys.argv[1:]])
+os.execv(real,[real,"--core",*sys.argv[1:]])
 ''')
     worker.chmod(0o700)
     env = dict(os.environ, HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "config"),
@@ -64,7 +66,7 @@ os.execv(real,[real,*sys.argv[1:]])
     cmd = ["bwrap", "--ro-bind", "/", "/", "--bind", str(root), str(root), "--dev", "/dev",
            "--tmpfs", "/dev/shm", "--tmpfs", "/tmp", "--tmpfs", "/run/user", "--proc", "/proc",
            "--unshare-pid", "--unshare-ipc", "--unshare-net", "--die-with-parent",
-           str(root / "build/myfm"), str(root / "large"), str(root), "--directory-watch-cache-test"]
+           str(root / "build/qa/myfm"), str(root / "large"), str(root), "--directory-watch-cache-test"]
     result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=22)
     assert result.returncode == 0 and "DIRECTORY_WATCH_CACHE PASS" in result.stderr, (result.returncode, result.stderr)
     print(result.stderr, end="")

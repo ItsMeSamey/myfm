@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
-gui = pathlib.Path(os.environ.get('MYFM_GUI', root / 'build/myfm'))
+gui = pathlib.Path(os.environ.get('MYFM_GUI', root / 'build/qa/myfm'))
 for mode in ('full', 'partial', 'newer'):
     with tempfile.TemporaryDirectory(dir=root / '.tmp', prefix='ui-cut-') as d:
         p = pathlib.Path(d)

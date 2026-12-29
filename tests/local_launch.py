@@ -1,8 +1,9 @@
 """Actual private program launch/terminal argv/desktop trust fixture."""
+from qa_bundle import install_gui
 import os, pathlib, shutil, subprocess, tempfile, shlex
 root = pathlib.Path(__file__).resolve().parents[1]
-gui = pathlib.Path(os.environ.get("MYFM_GUI", root / "build/myfm")).resolve()
-core = pathlib.Path(os.environ.get("MYFM_CORE", root / "target/release/myfm-core")).resolve()
+gui = pathlib.Path(os.environ.get("MYFM_GUI", root / "build/qa/myfm")).resolve()
+core = pathlib.Path(os.environ.get("MYFM_CORE", root / "target/qa/myfm")).resolve()
 with tempfile.TemporaryDirectory(dir=root / ".tmp", prefix="local-launch-") as tmp:
     p = pathlib.Path(tmp)
     apps = p / "data" / "applications"
@@ -18,9 +19,9 @@ with tempfile.TemporaryDirectory(dir=root / ".tmp", prefix="local-launch-") as t
     (p/"build").mkdir()
     (p/"target/release").mkdir(parents=True)
     binary=p/"build/myfm"
-    subprocess.run(["cp","--reflink=auto",gui,binary],check=True)
+    install_gui(gui,binary)
     worker=p/"target/release/myfm-core"
-    worker.write_text('''#!/bin/sh\ncase "$1" in devices|mtp*) printf '[]\\n'; exit 0;; esac\nexec '''+shlex.quote(str(core))+' "$@"\n')
+    worker.write_text('''#!/bin/sh\n[ "$1" = --core ] || exit 92; shift\ncase "$1" in devices|mtp*) printf '[]\\n'; exit 0;; esac\nexec '''+shlex.quote(str(core))+' --core "$@"\n')
     worker.chmod(0o700)
     recorder = '''#!/usr/bin/python3
 import json, os, pathlib, sys

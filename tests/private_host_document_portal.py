@@ -91,7 +91,20 @@ try:
     print("PRIVATE_HOST_DOCUMENT_PORTAL_READY",mount_identity,flush=True)
     env["MYFM_DND_EXPECT_DEVICE"]=mount_identity[1]
     env["MYFM_DND_EXPECT_ROOT"]=mount_identity[2]
-    command=["bwrap","--ro-bind","/","/","--bind",str(root),str(root),
+    # An uninstrumented product may enumerate regular Trash roots. Never
+    # mount the user's host home or any mounted volume into this release
+    # fixture; bind only exact reviewed binaries, shared system libraries,
+    # test code and the freshly owned synthetic portal directory.
+    if env["MYFM_TEST_EXTERNAL_CASES"]=="out-multi-product":
+        assert len(child_args)==8 and child_args[0]=="python3" and pathlib.Path(child_args[1]).name=="native_external_wayland_drag.py"
+        script=pathlib.Path(child_args[1]).resolve();gui,core,wm,peer,weston=map(lambda p:pathlib.Path(p).resolve(),child_args[3:])
+        base=["--ro-bind","/usr","/usr","--ro-bind","/etc","/etc","--symlink","usr/bin","/bin","--symlink","usr/lib","/lib","--symlink","usr/lib","/lib64","--symlink","usr/bin","/sbin","--tmpfs","/sys"]
+        for item in (script.parent,gui,gui.parent/"libmyfm_gui.so",core,wm,peer,weston):
+            assert item.exists(),item;base += ["--ro-bind",str(item),str(item)]
+        for helper in ("/usr/bin/centeral-folders","/usr/bin/myfm-devices"):
+            if pathlib.Path(helper).exists():base += ["--ro-bind","/usr/bin/false",helper]
+    else:base=["--ro-bind","/","/"]
+    command=["bwrap",*base,"--bind",str(root),str(root),
         "--bind",str(doc),str(doc),"--dev","/dev","--tmpfs","/dev/shm","--tmpfs","/tmp",
         "--tmpfs","/run/user","--proc","/proc","--unshare-pid","--unshare-ipc","--unshare-net","--die-with-parent",
         "/bin/sh","-c",'[ ! -e /dev/dri ] && [ ! -e /dev/nvidiactl ] && [ ! -e /dev/snd ] && [ ! -e /dev/fuse ] && [ ! -e /dev/bus/usb ] && exec "$@"',"sh",*child_args]

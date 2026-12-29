@@ -3,7 +3,7 @@ import json, os, subprocess, tempfile
 from pathlib import Path
 
 repo = Path(__file__).resolve().parents[1]
-core = Path(os.environ.get('MYFM_CORE', repo/'target/release/myfm-core'))
+core = Path(os.environ.get('MYFM_CORE', repo/'target/qa/myfm'))
 with tempfile.TemporaryDirectory(dir=repo/'target') as base:
     root = Path(base)
     data = root/'.local/share'
@@ -11,7 +11,7 @@ with tempfile.TemporaryDirectory(dir=repo/'target') as base:
     env = dict(os.environ, HOME=str(root), XDG_DATA_HOME=str(data), MYFM_TEST_TRASH_HOME_ONLY='1')
 
     def run(*args, ok=True):
-        result = subprocess.run([core,*args],env=env,capture_output=True,timeout=20)
+        result = subprocess.run([core,"--core",*args],env=env,capture_output=True,timeout=20)
         assert (result.returncode==0)==ok, result.stderr
         return result.stdout
 

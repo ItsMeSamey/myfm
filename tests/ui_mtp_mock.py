@@ -1,18 +1,19 @@
 """Exercise MTP virtual navigation+archive download without a real phone."""
+from qa_bundle import install_gui
 import pathlib, tempfile, zipfile, io, shutil, os, subprocess, sys
 root=pathlib.Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='mtp-mock-') as tmp:
  p=pathlib.Path(tmp);(p/'build').mkdir();(p/'target/release').mkdir(parents=True);(p/'.tmp').mkdir()
- shutil.copy2(root/'build/myfm',p/'build/myfm')
+ install_gui(root/'build/qa/myfm',p/'build/myfm')
  inner=io.BytesIO()
  with zipfile.ZipFile(inner,'w') as z:z.writestr('deep/nested.txt','hello')
  outer=p/'outer.zip'
  with zipfile.ZipFile(outer,'w') as z:z.writestr('folder/inner.zip',inner.getvalue());z.writestr('readme.txt','hello')
  mock=p/'target/release/myfm-core'
  mock.write_text('#!'+sys.executable+'\n'+'''import pathlib,os,sys,struct,json,shutil,time
-real=pathlib.Path('''+repr(str(root/'target/release/myfm-core'))+''')
+real=pathlib.Path('''+repr(str(root/'target/qa/myfm'))+''')
 outer=pathlib.Path('''+repr(str(outer))+''')
-a=sys.argv[1:]
+assert sys.argv[1]=="--core";a=sys.argv[2:]
 if a==['mtp-detect']:
  time.sleep(.45)
  print(json.dumps([{'label':'Disposable mock MTP','mount':'mtp:/99/1'}]));sys.exit(0)
@@ -36,7 +37,7 @@ if a==['mtp-session','mtp:/99/1']:
  sys.exit(0)
 if a and (a[0].startswith('mtp-') or a[0]=='scan' and len(a)>1 and a[1].startswith('mtp:/')):
  print('stateless MTP path must not be used',file=sys.stderr);sys.exit(91)
-os.execv(real,[str(real),*a])
+os.execv(real,[str(real),"--core",*a])
 ''');mock.chmod(0o700)
  env=dict(os.environ,QT_QPA_PLATFORM=os.environ.get('MYFM_TEST_PLATFORM','offscreen'),XDG_CONFIG_HOME=str(p/'config'),XDG_STATE_HOME=str(p/'state'),XDG_DATA_HOME=str(p/'data'),XDG_CACHE_HOME=str(p/'cache'))
  runs=1 if env['QT_QPA_PLATFORM']=='wayland' else 5

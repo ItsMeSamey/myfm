@@ -28,7 +28,7 @@ def record(path,deadline):
     return dict(path=str(path),identity=f"{s.st_dev}:{s.st_ino}:{s.st_ctime_ns//1_000_000_000}:{s.st_ctime_ns%1_000_000_000}:{s.st_size}:{s.st_mode}",
                 parent=f"{p.st_dev}:{p.st_ino}",deadline=str(deadline))
 def direct(env,rows,expected):
-    proc=subprocess.Popen([CORE,"archive-retire-leases",json.dumps(rows)],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
+    proc=subprocess.Popen([CORE,"--core","archive-retire-leases",json.dumps(rows)],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
     try:
         ready,_,_=select.select([proc.stdout],[],[],5)
         assert ready,"cleanup helper did not report exact admission"
@@ -102,9 +102,9 @@ with tempfile.TemporaryDirectory(dir=ROOT,prefix="retire-leases-") as d:
     stranger=private(root,"stranger");unknown=private(stranger,"myfm-drag-Other1");(unknown/"recipient.txt").write_bytes(b"not a lease")
     proc=direct(env,[record(unknown,clock()+500)],0);finish(proc,False);exact(unknown,b"not a lease")
     sample=record(unknown,clock()+1_810_000)
-    result=subprocess.run([CORE,"archive-retire-leases",json.dumps([sample])],env=env,capture_output=True,text=True,timeout=4)
+    result=subprocess.run([CORE,"--core","archive-retire-leases",json.dumps([sample])],env=env,capture_output=True,text=True,timeout=4)
     assert result.returncode!=0 and "ADMITTED" not in result.stdout
-    result=subprocess.run([CORE,"archive-retire-leases",json.dumps([record(unknown,clock()+500)]*9)],env=env,capture_output=True,text=True,timeout=4)
+    result=subprocess.run([CORE,"--core","archive-retire-leases",json.dumps([record(unknown,clock()+500)]*9)],env=env,capture_output=True,text=True,timeout=4)
     assert result.returncode!=0 and "ADMITTED" not in result.stdout
     exact(unknown,b"not a lease")
     print("ARCHIVE_RETIRE_SCOPE_AND_BOUND_PASS wrong parent, deadline and count refused",flush=True)

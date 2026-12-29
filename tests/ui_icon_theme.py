@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='icon-theme-') as tmp:
   env.update(QT_QPA_PLATFORMTHEME='gtk3',GTK_THEME='Breeze-Dark' if initial=='breeze-dark' else 'Breeze',GDK_BACKEND='wayland',MYFM_TEST_NATIVE_ICON_PALETTE='1')
  else:
   env.pop('QT_QPA_PLATFORMTHEME',None);env.pop('MYFM_TEST_NATIVE_ICON_PALETTE',None)
- binary=pathlib.Path(os.environ.get('MYFM_TEST_BINARY',str(root/'build/myfm')))
+ binary=pathlib.Path(os.environ.get('MYFM_TEST_BINARY',str(root/'build/qa/myfm')))
  r=subprocess.run([binary,fixture,'--icon-theme-test'],env=env,capture_output=True,text=True,timeout=12)
  print(r.stderr)
  assert r.returncode==0 and 'ICON_THEME PASS' in r.stderr,(r.returncode,r.stdout,r.stderr)

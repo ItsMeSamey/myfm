@@ -10,7 +10,7 @@ def tree(path,files):
     for i in range(files):(nested/f'{i:05}').touch()
     return files+2
 def proc(op,payload,env):
-    p=subprocess.Popen([CORE,op],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env,text=True)
+    p=subprocess.Popen([CORE,"--core",op],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env,text=True)
     events=[];q=queue.Queue()
     def read():
         for line in p.stdout:
@@ -57,8 +57,8 @@ with tempfile.TemporaryDirectory(prefix='owned-',dir=ROOT) as temp:
     print('ACTUAL DELAYED STALE DELETE/TRASH RETAINS BOTH IDENTITIES',flush=True)
     for cancel in [False,True]:
         stem='cancel' if cancel else 'resume';large=base/f'{stem}-large';second=base/f'{stem}-second';large_count=tree(large,4800);second.write_text('second')
-        for item in [large,second]:subprocess.run([CORE,'trash',str(item)],env=env,check=True,capture_output=True)
-        listed=json.loads(subprocess.check_output([CORE,'trash-list'],env=env));byname={pathlib.Path(x['file']).name:x for x in listed}
+        for item in [large,second]:subprocess.run([CORE,'--core','trash',str(item)],env=env,check=True,capture_output=True)
+        listed=json.loads(subprocess.check_output([CORE,"--core",'trash-list'],env=env));byname={pathlib.Path(x['file']).name:x for x in listed}
         entries=[byname[large.name],byname[second.name]];receipt=[dict(stored=x['file'],file=x['identity'],info=x['info_identity']) for x in entries]
         p,events,q,t=proc('trash-delete-task',receipt,env)
         try:

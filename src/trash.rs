@@ -82,6 +82,7 @@ fn destination(path:&Path)->Result<(PathBuf,Option<PathBuf>),String>{
         for name in base.strip_prefix(existing).unwrap().iter(){handle=ensure_dir(&handle,name)?;}
         (home,None)
     }else{
+        #[cfg(any(test, feature="native-qa"))]
         if env::var_os("MYFM_TEST_TRASH_HOME_ONLY").is_some(){return Err("No Trash on this mount".into());}
         let top=mounts()?.remove(&id).ok_or("Cannot identify source mount")?;
         let root=volume_root(&top);
@@ -257,6 +258,7 @@ fn roots() -> Vec<(PathBuf, Option<PathBuf>)> {
     let mut out = vec![(home(), None)];
     // Test-only isolation of disposable XDG trash, without inspecting any
     // actual mounted-volume trash or deleting user items.
+    #[cfg(any(test, feature="native-qa"))]
     if env::var_os("MYFM_TEST_TRASH_HOME_ONLY").is_some(){return out;}
     if let Ok(table)=mounts(){
         for mount in table.into_values(){

@@ -6,7 +6,7 @@ import tempfile
 import zipfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
-gui = pathlib.Path(os.environ.get("MYFM_GUI", root/"build/myfm")).resolve()
+gui = pathlib.Path(os.environ.get("MYFM_GUI", root/"build/qa/myfm")).resolve()
 with tempfile.TemporaryDirectory(dir=root/".tmp", prefix="archive-partial-") as tmp:
     p=pathlib.Path(tmp)
     fixture=p/"fixture";fixture.mkdir();(fixture/"other").mkdir()

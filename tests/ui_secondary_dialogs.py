@@ -1,7 +1,7 @@
 """Native secondary dialog layout/validation, isolated paths and no mutations."""
 import os,pathlib,subprocess,tempfile
 root=pathlib.Path(__file__).resolve().parents[1]
-gui=pathlib.Path(os.environ.get('MYFM_GUI',root/'build/myfm'))
+gui=pathlib.Path(os.environ.get('MYFM_GUI',root/'build/qa/myfm'))
 (root/'.tmp').mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='secondary-dialog-') as d:
  p=pathlib.Path(d);(p/'owned.zip').write_bytes(b'keep exactly');home=p/'home';home.mkdir()

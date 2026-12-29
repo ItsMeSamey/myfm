@@ -1,6 +1,6 @@
 """Checked explicit virtual Copy: exact destination/source, no stale publication."""
 import fcntl,json,os,pathlib,signal,subprocess,tempfile,urllib.parse,zipfile
-ROOT=pathlib.Path(__file__).resolve().parents[1];CORE=pathlib.Path(os.environ.get('MYFM_CORE',ROOT/'target/release/myfm-core'))
+ROOT=pathlib.Path(__file__).resolve().parents[1];CORE=pathlib.Path(os.environ.get('MYFM_CORE',ROOT/'target/qa/myfm'))
 (ROOT/'.tmp').mkdir(exist_ok=True)
 def stamp(p):
  s=p.stat();return ':'.join(map(str,(s.st_dev,s.st_ino,s.st_ctime_ns//10**9,s.st_ctime_ns%10**9,s.st_size,s.st_mtime_ns//10**9,s.st_mtime_ns%10**9)))
@@ -17,13 +17,13 @@ with tempfile.TemporaryDirectory(dir=ROOT/'.tmp',prefix='virtual-drop-receipt-')
  stored.write_bytes(b'original Trash bytes');info.write_text('[Trash Info]\nPath='+urllib.parse.quote(str(original/'trash.txt'))+'\nDeletionDate=2026-12-28T00:00:00\n')
  archive_rows=[dict(uri='archive:/'+urllib.parse.quote(str(archive),safe='')+'!/archive.txt',kind='file',identity=stamp(archive))]
  def trash_rows():
-  r=json.loads(subprocess.check_output([CORE,'trash-list'],env=env,timeout=5))[0]
-  return json.loads(subprocess.check_output([CORE,'trash-transfer-describe-checked',r['file'],r['identity'],'',r['identity'],r['info_identity']],env=env,timeout=5))
+  r=json.loads(subprocess.check_output([CORE,"--core",'trash-list'],env=env,timeout=5))[0]
+  return json.loads(subprocess.check_output([CORE,"--core",'trash-transfer-describe-checked',r['file'],r['identity'],'',r['identity'],r['info_identity']],env=env,timeout=5))
  tr=trash_rows()
  def receipt(kind,dest,rows,op='copy'):
   return dict(kind=kind,op=op,destination=dest_receipt(dest),sources=rows)
  def begin(record):
-  child=subprocess.Popen([CORE,'virtual-drop-task'],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+  child=subprocess.Popen([CORE,"--core",'virtual-drop-task'],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
   child.stdin.write(json.dumps(record).encode()+b'\n');child.stdin.flush();return child
  def finish(child,ok):
   try:
@@ -76,11 +76,11 @@ with tempfile.TemporaryDirectory(dir=ROOT/'.tmp',prefix='virtual-drop-receipt-')
  def add_trash(name,data):
   (files/name).write_bytes(data);(infos/(name+'.trashinfo')).write_text('[Trash Info]\nPath='+urllib.parse.quote(str(original/name))+'\nDeletionDate=2026-12-28T00:00:00\n')
  def describe(*names):
-  listed={pathlib.Path(x['file']).name:x for x in json.loads(subprocess.check_output([CORE,'trash-list'],env=env,timeout=5))}
+  listed={pathlib.Path(x['file']).name:x for x in json.loads(subprocess.check_output([CORE,"--core",'trash-list'],env=env,timeout=5))}
   args=[]
   for name in names:
    e=listed[name];args.extend([e['file'],e['identity'],'',e['identity'],e['info_identity']])
-  return json.loads(subprocess.check_output([CORE,'trash-transfer-describe-checked',*args],env=env,timeout=5))
+  return json.loads(subprocess.check_output([CORE,"--core",'trash-transfer-describe-checked',*args],env=env,timeout=5))
  add_trash('move-a',b'move a');add_trash('move-b',b'move b')
  move_dest=p/'move-dest';move_dest.mkdir();mr=describe('move-a','move-b')
  # Entire checked Move selection is prevalidated before any item detaches.
@@ -96,9 +96,9 @@ with tempfile.TemporaryDirectory(dir=ROOT/'.tmp',prefix='virtual-drop-receipt-')
  # actual mount suite. A stale nested receipt still refuses, never copies.
  nested_dir=files/'cross-nested';nested_dir.mkdir();leaf=nested_dir/'child';leaf.write_bytes(b'nested cross')
  (infos/'cross-nested.trashinfo').write_text('[Trash Info]\nPath='+urllib.parse.quote(str(original/'cross-nested'))+'\nDeletionDate=2026-12-28T00:00:00\n')
- e=next(e for e in json.loads(subprocess.check_output([CORE,'trash-list'],env=env,timeout=5)) if e['file']==str(nested_dir))
+ e=next(e for e in json.loads(subprocess.check_output([CORE,"--core",'trash-list'],env=env,timeout=5)) if e['file']==str(nested_dir))
  m=leaf.lstat();leaf_id=':'.join(map(str,(m.st_dev,m.st_ino,m.st_ctime_ns//10**9,m.st_ctime_ns%10**9,m.st_size,m.st_mode)))
- nested=json.loads(subprocess.check_output([CORE,'trash-transfer-describe-checked',e['file'],e['identity'],'child',leaf_id,e['info_identity']],env=env,timeout=5))
+ nested=json.loads(subprocess.check_output([CORE,"--core",'trash-transfer-describe-checked',e['file'],e['identity'],'child',leaf_id,e['info_identity']],env=env,timeout=5))
  leaf.write_bytes(b'new nested bytes')
  with tempfile.TemporaryDirectory(prefix='myfm-virtual-move-cross-',dir='/dev/shm') as other:
   cross=pathlib.Path(other);run(receipt('trash',cross,nested,'move'),False);assert not list(cross.iterdir()) and leaf.read_bytes()==b'new nested bytes'

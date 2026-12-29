@@ -1,8 +1,8 @@
 import pathlib, subprocess, tempfile, struct, time
 root=pathlib.Path(__file__).resolve().parents[1]
-core=root/'target/release/myfm-core'
+core=root/'target/qa/myfm'
 def run(*args, ok=True):
-    p=subprocess.run([core,*map(str,args)],capture_output=True)
+    p=subprocess.run([core,"--core",*map(str,args)],capture_output=True)
     assert (p.returncode==0)==ok, p.stderr
     return p.stdout
 with tempfile.TemporaryDirectory(dir=root/'.tmp') as d:

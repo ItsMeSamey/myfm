@@ -6,6 +6,7 @@ keep the initial real operation active while the subsequent UI actions are made.
 """
 import argparse,json,os,pathlib,signal,subprocess,time,shutil
 from native_myfm_dnd import Desktop,wait
+from qa_bundle import install_gui
 
 def read(path):
     try:return json.loads(path.read_text())
@@ -16,19 +17,19 @@ def main():
     for kind in ('pid','mnt'):assert os.readlink('/proc/self/ns/'+kind)!=os.environ['MYFM_TEST_PARENT_'+kind.upper()+'_NS']
     assert not any(pathlib.Path(x).exists() for x in ['/dev/dri','/dev/nvidiactl','/dev/bus/usb','/dev/fuse'])
     root=a.work;install=root/'install';(install/'build').mkdir(parents=True);(install/'target/release').mkdir(parents=True)
-    exe=install/'build/myfm';subprocess.run(['cp','--reflink=auto',a.gui,str(exe)],check=True)
+    exe=install/'build/myfm';install_gui(a.gui,exe)
     audit=root/'audit';audit.mkdir();observation=audit/'queue.json';marker=audit/'stopped-worker';wire=audit/'worker-wire.jsonl'
     worker=install/'target/release/myfm-core';worker.write_text('''#!/usr/bin/python3
 import json,os,pathlib,signal,subprocess,sys
-args=sys.argv[1:];audit=pathlib.Path(os.environ['MYFM_QUEUE_AUDIT']);wire=audit/'worker-wire.jsonl';marker=audit/'stopped-worker';core=os.environ['MYFM_REAL_CORE']
+assert sys.argv[1]=="--core";args=sys.argv[2:];audit=pathlib.Path(os.environ['MYFM_QUEUE_AUDIT']);wire=audit/'worker-wire.jsonl';marker=audit/'stopped-worker';core=os.environ['MYFM_REAL_CORE']
 def record(v):
  with wire.open('a') as out:out.write(json.dumps(v)+'\\n')
 if args in (['devices'],['mtp-detect']):print('[]');sys.exit(0)
 if not args or args[0] not in ('trash-state','trash-list','scan','trash-watch','trash-delete-task','mutation-batch-task','archive-retire-leases','properties','usage-session'):sys.exit(92)
 mutation=args[0] in ('trash-delete-task','mutation-batch-task')
-if not mutation:sys.exit(subprocess.run([core,*args]).returncode)
+if not mutation:sys.exit(subprocess.run([core,"--core",*args]).returncode)
 record(dict(event='start',op=args[0]))
-p=subprocess.Popen([core,*args],stdin=sys.stdin.buffer,stdout=subprocess.PIPE)
+p=subprocess.Popen([core,"--core",*args],stdin=sys.stdin.buffer,stdout=subprocess.PIPE)
 for line in p.stdout:
  sys.stdout.buffer.write(line);sys.stdout.buffer.flush()
  if args[0]=='trash-delete-task' and line.startswith(b'delete-progress ') and not marker.exists():
@@ -48,7 +49,7 @@ code=p.wait();record(dict(event='end',op=args[0],code=code));sys.exit(code)
         env=dict(d.env,HOME=str(home),XDG_DATA_HOME=str(data),MYFM_TEST_TRASH_HOME_ONLY='1',MYFM_PRIVATE_DRAG_TEST='1',MYFM_PRIVATE_DND_ROOT=str(root),MYFM_REAL_CORE=a.core,MYFM_QUEUE_AUDIT=str(audit))
         for key,label in (('XDG_CONFIG_HOME','config'),('XDG_CACHE_HOME','cache'),('XDG_STATE_HOME','state'),('TMPDIR','scratch')):
             x=owned/label;x.mkdir();env[key]=str(x)
-        subprocess.run([a.core,'trash',str(large)],env=env,check=True,capture_output=True)
+        subprocess.run([a.core,"--core",'trash',str(large)],env=env,check=True,capture_output=True)
         c=d.client(exe,'trash:/',env,dict(ready=str(audit/'points.json'),kind='blank',tag='queue',names=[],queueObservation=str(observation),queueNames=['permanent','trashme','cancelme','stale']))
         def state():return read(observation)
         def ready(predicate,label):return wait(lambda:s if (s:=state()) and predicate(s) else None,label,15)
@@ -93,7 +94,7 @@ code=p.wait();record(dict(event='end',op=args[0],code=code));sys.exit(code)
         assert (int(task(delete_id)['discovered']),int(task(delete_id)['deleted']),int(task(delete_id)['failed']))==(1,1,0)
         assert 'changed since confirmation' in task(stale_id)['error'];assert (local/'old-stale').read_text()=='stale' and (local/'stale').read_text()=='replacement'
         assert not (local/'permanent').exists() and not (local/'trashme').exists() and (local/'cancelme').read_text()=='cancelme'
-        listed=json.loads(subprocess.check_output([a.core,'trash-list'],env=env));assert [pathlib.Path(x['file']).name for x in listed]==['trashme'] and pathlib.Path(listed[0]['file']).read_text()=='trashme',listed
+        listed=json.loads(subprocess.check_output([a.core,"--core",'trash-list'],env=env));assert [pathlib.Path(x['file']).name for x in listed]==['trashme'] and pathlib.Path(listed[0]['file']).read_text()=='trashme',listed
         assert [e['op'] for e in events() if e['event']=='start']==['trash-delete-task','mutation-batch-task','mutation-batch-task','mutation-batch-task'],events()
         assert [e['code'] for e in events() if e['event']=='end']==[0,0,0,1],events()
         print('NATIVE FIFO QUEUE PASS exact IDs, running large Empty Trash, queued permanent Delete and Trash, queued cancel no spawn, stale replacement retained, counts/no progress bar',flush=True)

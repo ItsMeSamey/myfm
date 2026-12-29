@@ -1,7 +1,7 @@
 """Virtual archive copy: single streaming selection, exact source version, no clobber."""
 import io, json, os, pathlib, subprocess, tempfile, urllib.parse, zipfile
 root = pathlib.Path(__file__).resolve().parents[1]
-core = pathlib.Path(os.environ.get("MYFM_CORE", root / "target/release/myfm-core"))
+core = pathlib.Path(os.environ.get("MYFM_CORE", root / "target/qa/myfm"))
 def enc(s):
     return urllib.parse.quote(str(s), safe="")
 def identity(p):
@@ -11,7 +11,7 @@ def row(p, nesting, name, kind):
     uri = "archive:/" + enc(p) + "!/" + "".join(enc(n) + "!/" for n in nesting) + enc(name)
     return json.dumps({"uri": uri, "kind": kind, "identity": identity(p)})
 def paste(dest, *rows, good=True):
-    r = subprocess.run([core, "archive-transfer-paste", dest, *rows], capture_output=True, text=True, timeout=15)
+    r = subprocess.run([core,"--core", "archive-transfer-paste", dest, *rows], capture_output=True, text=True, timeout=15)
     assert (r.returncode == 0) == good, (r.returncode, r.stdout, r.stderr)
     assert not list(dest.glob(".myfm-extract-*")), list(dest.iterdir())
     return r
@@ -41,12 +41,12 @@ with tempfile.TemporaryDirectory(dir=root/".tmp", prefix="archive-copy-") as tmp
     assert (dest2/"second.txt").read_text() == "sentinel"
     assert (dest2/"text 日本語.txt").read_text() == "payload"
     route=json.loads(rows[0])["uri"].rsplit("!/",1)[0]+"!/"+enc("deep")
-    ok_scan=subprocess.run([core,"scan",route,stamp],capture_output=True,timeout=15)
+    ok_scan=subprocess.run([core,"--core","scan",route,stamp],capture_output=True,timeout=15)
     assert ok_scan.returncode==0,ok_scan.stderr
     dest3 = p/"stale"; dest3.mkdir()
     outer.rename(p/"old.zip")
     outer.write_bytes((p/"old.zip").read_bytes())
-    stale_scan=subprocess.run([core,"scan",route,stamp],capture_output=True,timeout=15)
+    stale_scan=subprocess.run([core,"--core","scan",route,stamp],capture_output=True,timeout=15)
     assert stale_scan.returncode!=0 and not stale_scan.stdout
     paste(dest3, *rows, good=False)
     assert not list(dest3.iterdir())

@@ -2,12 +2,12 @@
 import json, os, pathlib, shutil, stat, subprocess, tempfile, time, zipfile
 from urllib.parse import quote
 root=pathlib.Path(__file__).resolve().parents[1]
-core=pathlib.Path(os.environ.get('MYFM_CORE',root/'target/release/myfm-core'))
-gui=pathlib.Path(os.environ.get('MYFM_GUI',root/'build/myfm'))
+core=pathlib.Path(os.environ.get('MYFM_CORE',root/'target/qa/myfm'))
+gui=pathlib.Path(os.environ.get('MYFM_GUI',root/'build/qa/myfm'))
 (root/'.tmp').mkdir(exist_ok=True)
-def info(p):return json.loads(subprocess.check_output([core,'properties',p]))
+def info(p):return json.loads(subprocess.check_output([core,"--core",'properties',p]))
 def change(p,i,field,value,success=True):
-    r=subprocess.run([core,'properties-change',p,*[i[k] if i[k] is not None else '' for k in ('dev','ino','mode','uid','gid','ctime_ns','links','birth_ns')],field,value],capture_output=True,text=True)
+    r=subprocess.run([core,"--core",'properties-change',p,*[i[k] if i[k] is not None else '' for k in ('dev','ino','mode','uid','gid','ctime_ns','links','birth_ns')],field,value],capture_output=True,text=True)
     assert (r.returncode==0)==success,(field,value,r.returncode,r.stderr)
     return json.loads(r.stdout) if success else r.stderr
 with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='properties-') as tmp:
@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='properties-') as tmp:
     assert all(k in i for k in ('owner','group','groups','modified','accessed','changed','created','allocated','links'))
     # A pre-upgrade GUI supplies only five identity fields. The new core
     # must reject its incomplete receipt before changing anything.
-    old=subprocess.run([core,'properties-change',file,*[i[k] for k in ('dev','ino','mode','uid','gid')],'mode','0777'],capture_output=True,text=True)
+    old=subprocess.run([core,"--core",'properties-change',file,*[i[k] for k in ('dev','ino','mode','uid','gid')],'mode','0777'],capture_output=True,text=True)
     assert old.returncode!=0 and stat.S_IMODE(file.stat().st_mode)==0o640,old.stderr
 
     assert any(g['id']==i['gid'] for g in i['groups'])
@@ -62,7 +62,7 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='properties-') as tmp:
     link=p/'link';link.symlink_to(file.name);l=info(link)
     assert l['kind']=='Symbolic link' and l['link']==file.name and not l['editable']
     change(link,l,'mode','0777',False)
-    assert subprocess.run([core,'chmod',link,'0777'],capture_output=True).returncode!=0
+    assert subprocess.run([core,"--core",'chmod',link,'0777'],capture_output=True).returncode!=0
     assert stat.S_IMODE(file.stat().st_mode)==0o640
     folder=p/'folder';folder.mkdir();folder.chmod(0o750)
     f=info(folder);assert f['kind']=='Folder' and f['mode']=='0750'

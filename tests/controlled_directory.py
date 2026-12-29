@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory() as d:
     nested.mkdir(parents=True)
     alias = pathlib.Path(d) / "alias"
     alias.symlink_to(nested)
-    with subprocess.Popen([sys.argv[1], "batch-task", "copy", alias, src],
+    with subprocess.Popen([sys.argv[1], "--core", "batch-task", "copy", alias, src],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
         assert p.wait(timeout=5) != 0 and b"into itself" in p.stderr.read()
         assert not list(nested.iterdir())
@@ -39,7 +39,7 @@ for command in ("cancel", "eof", "resume", "death", "ancestor", "replace", "miss
             f.write(b"x")
             f.flush()
             fcntl.fcntl(f, fcntl.F_SETLEASE, fcntl.F_WRLCK)
-            with subprocess.Popen([sys.argv[1], "batch-task", "copy", dest, src],
+            with subprocess.Popen([sys.argv[1], "--core", "batch-task", "copy", dest, src],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p:
                 assert signal.sigtimedwait({signal.SIGIO}, 5)
                 p.stdin.write("pause 1\n")
@@ -180,7 +180,7 @@ with tempfile.TemporaryDirectory() as name:
         dest.mkdir()
         with payload.open("r+b") as held:
             fcntl.fcntl(held, fcntl.F_SETLEASE, fcntl.F_WRLCK)
-            with subprocess.Popen([sys.argv[1], "batch-task", "copy", dest, src],
+            with subprocess.Popen([sys.argv[1], "--core", "batch-task", "copy", dest, src],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True) as worker:
                 assert signal.sigtimedwait({signal.SIGIO}, 10)

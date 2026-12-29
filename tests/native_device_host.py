@@ -1,0 +1,196 @@
+#!/usr/bin/python3
+"""Actual single native executable, owned private account + provider fixture.
+The helper stubs are bound only in a private namespace; no real account,
+clipboard, device, service or external network is contacted.
+"""
+import base64, hashlib, json, os, pathlib, subprocess, sys, zlib, struct
+ROOT=pathlib.Path('/tmp/myfm-native-host')
+HOME=ROOT/'home'; SHARED=HOME/'Shared'; ACCOUNT='a'*64
+
+def line(value):
+    print(json.dumps(value,separators=(',',':')),flush=True)
+    response=sys.stdin.readline();assert response,('no response',value)
+    return json.loads(response)
+
+def require_denied(value):assert value=={'error':'denied'} or value.get('ok') is False,value
+
+def peer():
+    assert sys.argv[1:]==['--serve',ACCOUNT]
+    # A synthetic provider handshake allows the actual service's parent
+    # driver to inspect its own child metadata without ptrace exceptions.
+    import time
+    stem='hardware' if (ROOT/'hardware-phase').exists() else 'service'
+    (ROOT/(stem+'-ready')).write_text(str(os.getppid()))
+    deadline=time.monotonic()+8
+    while not (ROOT/(stem+'-go')).exists():
+        assert time.monotonic()<deadline;time.sleep(.02)
+    if (ROOT/'hardware-phase').exists():return hardware_peer()
+    roots=line({'op':'roots'});assert len(roots)==2 and roots[1]['id']=='trash',roots
+    root=roots[0]['id'];assert roots[0]['writable']
+    def query(op,id=root,**fields):return line(dict(op=op,id=id,**fields))
+    def rows(id=root):return {row['name']:row for row in query('list',id)}
+    names=rows();optional={name for name in ('video.mp4','page.pdf') if (SHARED/name).is_file()};assert set(names)=={'owned.txt','pic.png','folder','to-trash.txt'}|optional,names
+    original=names['owned.txt']['id'];pic=names['pic.png']['id'];folder=names['folder']['id']
+    assert query('read',original,offset=0,length=8)['hex']==b'original'.hex()
+    stat=query('stat',original);version=stat['digestVersion'];digest=query('digest',original,size=8,version=version)
+    assert digest==dict(id=original,size=8,version=version,sha256=hashlib.sha256(b'original').hexdigest()),digest
+    require_denied(query('digest',original,size=7,version=version))
+    thumb_version=query('stat',pic)['thumbnailVersion'];th=query('thumbnail',pic,edge=128,version=thumb_version)
+    png=base64.b64decode(th['png'],validate=True);assert png.startswith(b'\x89PNG\r\n\x1a\n') and th['version']==thumb_version,th
+    require_denied(query('thumbnail',pic,edge=129,version=thumb_version))
+    for name in sorted(optional):
+        item=names[name];version=query('stat',item['id'])['thumbnailVersion'];thumb=query('thumbnail',item['id'],edge=128,version=version)
+        data=base64.b64decode(thumb['png'],validate=True);assert data.startswith(b'\x89PNG\r\n\x1a\n') and thumb['version']==version
+        print('ACTUAL OPTIONAL HOST THUMBNAIL '+name,file=sys.stderr,flush=True)
+    made=query('create',name='working.txt',mime='text/plain');working=made['id']
+    assert query('write',working,offset=0,hex='61626364')['written']==4
+    assert query('truncate',working,size=3)=={'ok':True}
+    assert query('read',working,offset=1,length=2)['hex']=='6263'
+    require_denied(query('rename',working,name='owned.txt'))
+    moved=query('rename',working,name='nested.txt',parent=folder);assert (SHARED/'folder/nested.txt').read_bytes()==b'abc'
+    require_denied(query('stat',working));assert query('delete',moved['id'])=={'ok':True}
+    assert query('delete',folder)=={'ok':True};assert not (SHARED/'folder').exists()
+    require_denied(query('create',name='.git-credentials',mime='text/plain'))
+    require_denied(query('create',name='../outside.txt',mime='text/plain'))
+    require_denied(query('read',original,offset=0,length=262145))
+    require_denied(query('write',original,offset=-1,hex='61'))
+    # Actual Trash metadata (same private filesystem) and restoration.
+    trashid=names['to-trash.txt']['id'];assert query('trash',trashid)=={'ok':True}
+    assert not (SHARED/'to-trash.txt').exists();trash=query('list','trash');assert len(trash)==1,trash
+    tid=trash[0]['id'];assert query('stat',tid)['originalName']=='to-trash.txt'
+    assert query('restore',tid)=={'ok':True};assert (SHARED/'to-trash.txt').read_bytes()==b'trash-owned'
+    again=rows()['to-trash.txt']['id'];assert query('trash',again)=={'ok':True};trash=query('list','trash');assert len(trash)==1
+    assert query('delete',trash[0]['id'])=={'ok':True};assert query('list','trash')==[]
+    # A stale handle cannot touch the independently replaced entry.
+    (SHARED/'owned.txt').rename(SHARED/'retired.txt');(SHARED/'owned.txt').write_bytes(b'replacement')
+    require_denied(query('delete',original));require_denied(query('read',original,offset=0,length=4))
+    assert (SHARED/'retired.txt').read_bytes()==b'original' and (SHARED/'owned.txt').read_bytes()==b'replacement'
+    require_denied(query('mount',root));require_denied(query('unmount',root));require_denied(query('unknown',root))
+    # Revoke live account grant; owner data remains, only access disappears.
+    cfg=HOME/'.config/myfm/devices'/f'{ACCOUNT}.json';cfg.write_text('[]');cfg.chmod(0o600)
+    require_denied(query('stat',root));assert line({'op':'roots'})==[]
+    (ROOT/'provider-pass').write_text('NATIVE DEVICE HOST PASS actual account grant, roots/list/stat, file read/write/truncate/create/rename/delete, digest, PNG thumbnail, exact trash/restore/delete, denial and stale identities, live revoke\n')
+
+def hardware_peer():
+    def roots():return [r for r in line({'op':'roots'}) if r['id']!='trash']
+    def q(op,row,**fields):return line(dict(op=op,id=row['id'],**fields))
+    home,disk=roots();assert home['name']=='Home' and not disk['partition']['mounted'],(home,disk)
+    require_denied(q('mount',{'id':'untrusted'}));mounted=q('mount',disk);assert mounted['ok'],mounted
+    home,disk=roots();assert disk['partition']['mounted'] and disk['partition']['canUnmount'];assert q('stat',disk)['name']=='My Disk'
+    rows={r['name']:r for r in q('list',home)};assert 'Downloads' in rows and rows['Downloads']['id']!=disk['id'];assert q('stat',rows['Downloads'])['name']=='Downloads'
+    assert q('unmount',disk)['ok'];assert not (ROOT/'disk-mounted').exists()
+    home,disk=roots();assert not disk['partition']['mounted']
+    # The service must reject a stale disk handle after a different UUID is
+    # reported by the synthetic platform inventory, without another action.
+    (ROOT/'disk-replaced').touch();require_denied(q('mount',disk));assert not (ROOT/'disk-mounted').exists()
+    (ROOT/'hardware-pass').write_text('NATIVE DEVICE HARDWARE PASS actual worker mount/unmount route through private platform stub, root alias, managed ownership, stale replacement and refusal\n')
+
+def mount_id(path):
+    fd=os.open(path,os.O_PATH|os.O_DIRECTORY)
+    try:return int(next(l.split()[1] for l in pathlib.Path(f'/proc/self/fdinfo/{fd}').read_text().splitlines() if l.startswith('mnt_id:')))
+    finally:os.close(fd)
+
+def platform_findmnt():
+    rows=[]
+    if (ROOT/'hardware-phase').exists():
+        rows.append(dict(target=str(HOME),uuid='home',id=mount_id(HOME),options='rw'))
+        if (ROOT/'disk-mounted').exists():rows.append(dict(target=str(HOME/'Downloads'),uuid='replacement' if (ROOT/'disk-replaced').exists() else 'tests-disk',id=mount_id(HOME/'Downloads'),label='My Disk',options='rw'))
+    print(json.dumps(dict(filesystems=rows)))
+
+def platform_lsblk():
+    rows=[]
+    if (ROOT/'hardware-phase').exists():
+        mount=str(HOME/'Downloads') if (ROOT/'disk-mounted').exists() else None
+        rows.append(dict(path='/dev/test',type='part',fstype='ext4',label='My Disk',size=4000 if '-blJ' in sys.argv else '4K',mountpoints=[mount],rm=False,tran='usb',rota=False,ro=False,uuid='replacement' if (ROOT/'disk-replaced').exists() else 'tests-disk',partuuid='tests-part',**{'maj:min':'9:2'}))
+    print(json.dumps(dict(blockdevices=rows)))
+
+def platform_udisksctl():
+    assert sys.argv[1:] in (['mount','-b','/dev/test'],['unmount','-b','/dev/test']),sys.argv
+    state=ROOT/'disk-mounted'
+    if sys.argv[1]=='mount':assert not state.exists();state.touch()
+    else:assert state.exists();state.unlink()
+    print('synthetic platform operation')
+
+def platform_systemctl():
+    assert sys.argv[1] =='--user';state=ROOT/'service-active'
+    if sys.argv[2:]==['is-active','--quiet','myfm-devices.service']:sys.exit(0 if state.exists() else 3)
+    assert sys.argv[2:]==['enable','--now','myfm-devices.service'],sys.argv;state.touch()
+
+def pdf_page():
+    # Tiny original silent visual document, exact valid xref offsets.
+    content=b'0 0 1 rg 10 10 80 40 re f\n'
+    objects=[b'<< /Type /Catalog /Pages 2 0 R >>',b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 60] /Contents 4 0 R >>',b'<< /Length '+str(len(content)).encode()+b' >>\nstream\n'+content+b'endstream']
+    pdf=bytearray(b'%PDF-1.4\n');offsets=[]
+    for i,obj in enumerate(objects,1):offsets.append(len(pdf));pdf.extend(f'{i} 0 obj\n'.encode()+obj+b'\nendobj\n')
+    pos=len(pdf);pdf.extend(b'xref\n0 5\n0000000000 65535 f \n');pdf.extend(b''.join(f'{off:010d} 00000 n \n'.encode() for off in offsets));pdf.extend(f'trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{pos}\n%%EOF\n'.encode());return bytes(pdf)
+
+def png_pixel():
+    def chunk(kind,data):return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data)&0xffffffff)
+    return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',1,1,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(b'\x00\xff\x00\x00'))+chunk(b'IEND',b'')
+
+def run():
+    for kind in ('pid','mnt'):assert os.readlink('/proc/self/ns/'+kind)!=os.environ['MYFM_TEST_PARENT_'+kind.upper()+'_NS']
+    assert not any(pathlib.Path(x).exists() for x in ['/dev/dri','/dev/bus/usb','/dev/nvidiactl'])
+    binary=pathlib.Path(sys.argv[1]);assert binary.is_file()
+    HOME.mkdir();SHARED.mkdir();(SHARED/'folder').mkdir();(SHARED/'owned.txt').write_bytes(b'original');(SHARED/'pic.png').write_bytes(png_pixel());(SHARED/'to-trash.txt').write_bytes(b'trash-owned');(HOME/'outside.txt').write_bytes(b'private synthetic');(SHARED/'link.txt').symlink_to(HOME/'outside.txt');os.link(HOME/'outside.txt',SHARED/'hard.txt');(SHARED/'.env').write_text('private synthetic');os.mkfifo(SHARED/'fifo');(SHARED/'denied').mkdir();(SHARED/'denied/owned').write_bytes(b'private owned unreadable');(SHARED/'denied').chmod(0)
+    if os.access('/usr/bin/ffmpeg',os.X_OK):subprocess.run(['/usr/bin/ffmpeg','-v','error','-nostdin','-f','lavfi','-i','color=c=red:s=128x72:d=0.2','-frames:v','1','-threads','1','-c:v','mpeg4',str(SHARED/'video.mp4')],check=True,timeout=8)
+    if os.access('/usr/bin/pdftoppm',os.X_OK):(SHARED/'page.pdf').write_bytes(pdf_page())
+    config=dict(os.environ,HOME=str(HOME),XDG_DATA_HOME=str(ROOT/'data'),XDG_CONFIG_HOME=str(HOME/'.config'),XDG_RUNTIME_DIR=str(ROOT/'runtime'),XDG_STATE_HOME=str(ROOT/'state'),XDG_CACHE_HOME=str(ROOT/'cache'),QT_QPA_PLATFORM='offscreen',DBUS_SESSION_BUS_ADDRESS='unix:path=/tmp/myfm-native-host/no-session',DBUS_SYSTEM_BUS_ADDRESS='unix:path=/tmp/myfm-native-host/no-system')
+    for name in ('data','runtime','state','cache'):(ROOT/name).mkdir(mode=0o700)
+    for key in ('DISPLAY','WAYLAND_DISPLAY','WAYLAND_SOCKET','QT_QPA_PLATFORMTHEME'):config.pop(key,None)
+    worker=subprocess.Popen([str(binary),'--core','usage-session'],env=config,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+    try:
+        import time;time.sleep(.1);assert worker.poll() is None
+        assert pathlib.Path(f'/proc/{worker.pid}/exe').resolve()==binary.resolve()
+        maps=pathlib.Path(f'/proc/{worker.pid}/maps').read_text();assert not any(n in maps for n in ('libQt6','libmyfm_gui','libEGL','libGLX'))
+    finally:worker.stdin.close();worker.wait(timeout=5)
+    for size,data,ok in [(0,b'',True),(3,b'abc',True),(2,b'abc',False),(3,b'ab',False)]:
+        result=subprocess.run([str(binary),'--devices-digest-worker',str(size)],env=config,input=data,capture_output=True,timeout=5)
+        assert (result.returncode==0)==ok
+        if ok:assert result.stdout.strip()==hashlib.sha256(data).hexdigest().encode()
+    def cli(*args):return subprocess.run([str(binary),'devices',*args],env=config,check=True,capture_output=True,text=True,timeout=20).stdout
+    cli('grant-write',str(SHARED));assert json.loads(cli('list'))==[dict(path=str(SHARED),writable=True)]
+    assert json.loads(cli('volumes'))==[]
+    cli('start');assert (ROOT/'service-active').exists();cli('start')
+    def serve(stem):
+        import time
+        service=subprocess.Popen([str(binary),'devices','serve'],env=config)
+        try:
+            deadline=time.monotonic()+8;ready=ROOT/(stem+'-ready')
+            while not ready.exists():assert service.poll() is None and time.monotonic()<deadline;time.sleep(.02)
+            assert int(ready.read_text())==service.pid
+            process=pathlib.Path(f'/proc/{service.pid}');assert (process/'exe').resolve()==binary.resolve()
+            maps=(process/'maps').read_text();assert not any(n in maps for n in ('libQt6','libmyfm_gui','libEGL','libGLX'))
+            keys={'Rss','Pss','Private_Clean','Private_Dirty'};memory={line.split(':',1)[0]:int(line.split()[1]) for line in (process/'smaps_rollup').read_text().splitlines() if line.split(':',1)[0] in keys}
+            (ROOT/(stem+'-memory.json')).write_text(json.dumps(memory));(ROOT/(stem+'-go')).touch()
+            assert service.wait(timeout=120)==0
+        finally:
+            if service.poll() is None:service.kill();service.wait(timeout=5)
+    serve('service')
+    print((ROOT/'provider-pass').read_text(),end='');print('NATIVE SERVICE MEMORY KiB', (ROOT/'service-memory.json').read_text());assert json.loads(cli('list'))==[]
+    assert (HOME/'outside.txt').read_bytes()==b'private synthetic'
+    (HOME/'Downloads').mkdir();(ROOT/'hardware-phase').touch();serve('hardware')
+    print((ROOT/'hardware-pass').read_text(),end='');print('NATIVE HARDWARE SERVICE MEMORY KiB',(ROOT/'hardware-memory.json').read_text())
+    volumes=json.loads(cli('volumes'));assert volumes==[dict(path=str(HOME),name='Home',mode='write')],volumes
+    assert cli('access','read',str(HOME)).strip()=='ok';assert json.loads(cli('volumes'))[0]['mode']=='read'
+    assert cli('access','off',str(HOME)).strip()=='ok';assert json.loads(cli('volumes'))[0]['mode']=='off'
+    # Actual production helper deadline: a controlled private identity peer
+    # stalls, and the same native capture adapter must retire that child.
+    import time; (ROOT/'identity-stall').touch();start=time.monotonic();failed=subprocess.run([str(binary),'devices','list'],env=config,capture_output=True,text=True,timeout=12);elapsed=time.monotonic()-start
+    assert failed.returncode!=0 and 'timed out' in failed.stderr and 7.5<=elapsed<=11, (elapsed,failed.stderr)
+    pid=int((ROOT/'identity-pid').read_text());assert not pathlib.Path(f'/proc/{pid}').exists();print('NATIVE HELPER DEADLINE PASS actual bounded 8s owned helper retired')
+    (SHARED/'denied').chmod(0o700)
+
+if __name__=='__main__':
+    name=pathlib.Path(sys.argv[0]).name
+    if name=='centeral-passwords':
+        assert sys.argv[1:]==['--identity']
+        if (ROOT/'identity-stall').exists():
+            import time;(ROOT/'identity-pid').write_text(str(os.getpid()));time.sleep(30)
+        print(ACCOUNT)
+    elif name=='centeral-folders':peer()
+    elif name=='findmnt':platform_findmnt()
+    elif name=='lsblk':platform_lsblk()
+    elif name=='udisksctl':platform_udisksctl()
+    elif name=='systemctl':platform_systemctl()
+    else:run()

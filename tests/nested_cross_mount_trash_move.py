@@ -27,7 +27,7 @@ def events(out):
   elif line.startswith("undo-trash-nested "):undo.append(json.loads(line[18:]))
  return undo
 def run_move(env,rec,ok):
- child=subprocess.Popen([CORE,"virtual-drop-task"],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+ child=subprocess.Popen([CORE,"--core","virtual-drop-task"],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
  try:
   child.stdin.write(json.dumps(rec).encode()+b"\n");child.stdin.flush()
   code=child.wait(timeout=25);out=child.stdout.read();err=child.stderr.read()
@@ -36,8 +36,8 @@ def run_move(env,rec,ok):
   if child.poll() is None:os.killpg(child.pid,signal.SIGTERM);child.wait(timeout=5)
   child.stdin.close();child.stdout.close();child.stderr.close()
 def run_undo(env,row,ok):
- if row.get("kind")=="nested-cross-trash":q=subprocess.run([CORE,"undo-trash-nested-cross"],input=json.dumps(row).encode()+b"\n",env=env,capture_output=True,timeout=25)
- else:q=subprocess.run([CORE,"undo-trash-nested",json.dumps(row)],env=env,capture_output=True,timeout=10)
+ if row.get("kind")=="nested-cross-trash":q=subprocess.run([CORE,"--core","undo-trash-nested-cross"],input=json.dumps(row).encode()+b"\n",env=env,capture_output=True,timeout=25)
+ else:q=subprocess.run([CORE,"--core","undo-trash-nested",json.dumps(row)],env=env,capture_output=True,timeout=10)
  assert (q.returncode==0)==ok,(q.returncode,q.stdout,q.stderr)
  if not ok:return q
  updates=[json.loads(l[19:]) for l in q.stdout.decode().splitlines() if l.startswith("nested-root-update ")]
@@ -59,10 +59,10 @@ with tempfile.TemporaryDirectory(dir=SOURCE,prefix="nested-cross-src-") as a,tem
   os.setxattr(info,"user.parent-info",b"exact metadata");subprocess.run(["setfacl","-m",f"u:{os.getuid()}:r--",info],check=True)
   return stored,info
  def rows(stored,*rel):
-  e=next(v for v in json.loads(subprocess.check_output([CORE,"trash-list"],env=env,timeout=5)) if v["file"]==str(stored))
+  e=next(v for v in json.loads(subprocess.check_output([CORE,"--core","trash-list"],env=env,timeout=5)) if v["file"]==str(stored))
   args=[]
   for r in rel:args += [e["file"],e["identity"],r,ident(stored/r),e["info_identity"]]
-  return json.loads(subprocess.check_output([CORE,"trash-transfer-describe-checked",*args],env=env,timeout=6))
+  return json.loads(subprocess.check_output([CORE,"--core","trash-transfer-describe-checked",*args],env=env,timeout=6))
  def record(stored,target,*rel):return dict(kind="trash",op="move",destination=receipt(target),sources=rows(stored,*rel))
  stored,info=make("owned");initial=info_snapshot(info)
  rec=record(stored,dest,"a","sub/b","c","sub/d","sub/dir")

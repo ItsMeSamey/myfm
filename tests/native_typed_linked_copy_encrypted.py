@@ -5,6 +5,7 @@ provider. Exact helper is ro-bound at /usr/bin/centeral-folders. The existing
 private MyWM Desktop supplies real Wayland pointer/key events; the app's gated
 read-only linked observer reports geometry and local pane serial only.
 """
+from qa_bundle import install_gui
 import hashlib,json,os,pathlib,re,shutil,stat,subprocess,sys,time
 from pathlib import Path
 
@@ -28,7 +29,7 @@ def main():
     require(sha(gui)==os.environ['MYFM_UI_GUI_SHA'] and sha(core)==os.environ['MYFM_UI_CORE_SHA'] and sha(wm)==os.environ['MYFM_UI_WM_SHA'],'exact fixture binary hash')
     sys.path.insert(0,str(tests));from native_myfm_dnd import Desktop,wait
     root=runtime/'owned-myfm-ui';root.mkdir(mode=0o700);install=root/'install';(install/'build').mkdir(parents=True,mode=0o700);(install/'target/release').mkdir(parents=True,mode=0o700)
-    exe=install/'build/myfm';worker=install/'target/release/myfm-core';shutil.copy2(gui,exe);shutil.copy2(core,worker)
+    exe=install/'build/myfm';worker=install/'target/release/myfm-core';install_gui(gui,exe);shutil.copy2(core,worker)
     require(sha(exe)==sha(gui) and sha(worker)==sha(core),'exact copied application bytes')
     d=Desktop(root,wm,str(weston),os.environ['MYFM_UI_PARENT_PID'],os.environ['MYFM_UI_PARENT_MNT'],use_portal=False)
     try:

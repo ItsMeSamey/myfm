@@ -1,6 +1,6 @@
 """FreeDesktop Trash relative paths, first keys and bounded invalid metadata."""
 import json,os,pathlib,subprocess,tempfile
-ROOT=pathlib.Path(__file__).resolve().parents[1];CORE=pathlib.Path(os.environ.get('MYFM_CORE',ROOT/'target/release/myfm-core'))
+ROOT=pathlib.Path(__file__).resolve().parents[1];CORE=pathlib.Path(os.environ.get('MYFM_CORE',ROOT/'target/qa/myfm'))
 WORK=pathlib.Path(os.environ.get('MYFM_TEST_WORK',ROOT/'.tmp'));WORK.mkdir(exist_ok=True)
 BASELINE=os.environ.get('MYFM_TEST_BASELINE')=='1'
 with tempfile.TemporaryDirectory(dir=WORK,prefix='trash-info-spec-') as d:
@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory(dir=WORK,prefix='trash-info-spec-') as d:
  }
  for name,record in records.items():
   (files/name).write_text(name);(info/(name+'.trashinfo')).write_bytes(record.encode())
- def rows():return {pathlib.Path(x['file']).name:x for x in json.loads(subprocess.check_output([CORE,'trash-list'],env=env,timeout=8))}
+ def rows():return {pathlib.Path(x['file']).name:x for x in json.loads(subprocess.check_output([CORE,"--core",'trash-list'],env=env,timeout=8))}
  listed=rows()
  if BASELINE:
   assert 'relative' not in listed and listed['repeat']['original']==str(p/'second') and listed['repeat']['date']=='second'
@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory(dir=WORK,prefix='trash-info-spec-') as d:
   assert listed['repeat']['original']==str(p/'first') and listed['repeat']['date']=='first'
   # Restore through the actual shared exact lookup, including a relative Path.
   row=listed['relative'];snapshot=[dict(stored=row['file'],file=row['identity'],info=row['info_identity'],original=row['original'])]
-  x=subprocess.Popen([CORE,'trash-restore-task'],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+  x=subprocess.Popen([CORE,"--core",'trash-restore-task'],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
   try:
    x.stdin.write(json.dumps(snapshot).encode()+b'\n');x.stdin.flush();assert x.wait(timeout=15)==0,x.stderr.read()
   finally:

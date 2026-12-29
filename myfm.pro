@@ -1,5 +1,7 @@
-CONFIG += release link_pkgconfig
-TARGET = myfm
+TEMPLATE = lib
+CONFIG += release link_pkgconfig plugin
+TARGET = myfm_gui
+contains(CONFIG, myfm_native_qa): DEFINES += MYFM_NATIVE_QA
 UI_ROOT = "$$(SMALLTHINGZ_UI)"
 isEmpty(UI_ROOT): error(Run build.sh to stage the pinned SmallThingz UI)
 OBJECTS_DIR = .obj/$$basename(UI_ROOT)
@@ -10,6 +12,7 @@ PKGCONFIG += gio-2.0 gio-unix-2.0
 LIBS += $$PWD/target/release/libmyfm_ui.a -ldl -lpthread -lm
 PRE_TARGETDEPS += $$PWD/target/release/libmyfm_ui.a
 QMAKE_LFLAGS += -Wl,--gc-sections
+QMAKE_CXXFLAGS += -fvisibility=hidden
 
 # Leave the verified upstream source cache immutable.
 UI_MAIN = "$$UI_ROOT/native/applications/myfm/main.cpp"

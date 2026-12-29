@@ -12,7 +12,7 @@ import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-CORE = Path(os.environ.get("MYFM_CORE", ROOT / "target/release/myfm-core")).resolve()
+CORE = Path(os.environ.get("MYFM_CORE", ROOT / "target/qa/myfm")).resolve()
 assert os.environ.get("MYFM_ARCHIVE_COMPRESSION_STAGE_FIXTURE") == "1"
 assert CORE.is_file()
 
@@ -37,7 +37,7 @@ with tempfile.TemporaryDirectory(dir=ROOT / ".tmp", prefix="archive-compress-sta
     assert shutil.which("bsdtar") and shutil.which("gzip")
     for suffix in (".zip", ".tar.gz", ".tar.zst"):
         dest = root / ("ordinary" + suffix)
-        subprocess.run([CORE, "archive", dest, source, "one.txt", "two.txt"],
+        subprocess.run([CORE,"--core", "archive", dest, source, "one.txt", "two.txt"],
                        check=True, capture_output=True, timeout=10)
         if suffix == ".zip":
             with zipfile.ZipFile(dest) as archive:
@@ -58,11 +58,11 @@ with tempfile.TemporaryDirectory(dir=ROOT / ".tmp", prefix="archive-compress-sta
                 assert archive.extractfile("one.txt").read() == payload
                 assert archive.extractfile("two.txt").read() == b"two"
     raw = root / "ordinary.gz"
-    subprocess.run([CORE, "archive", raw, source, "one.txt"], check=True, capture_output=True, timeout=10)
+    subprocess.run([CORE,"--core", "archive", raw, source, "one.txt"], check=True, capture_output=True, timeout=10)
     assert gzip.decompress(raw.read_bytes()) == payload
     (source / "-").write_bytes(b"literal dash filename")
     dash = root / "literal-dash.gz"
-    subprocess.run([CORE, "archive", dash, source, "-"], check=True, capture_output=True, timeout=10)
+    subprocess.run([CORE,"--core", "archive", dash, source, "-"], check=True, capture_output=True, timeout=10)
     assert gzip.decompress(dash.read_bytes()) == b"literal dash filename"
     assert not list(root.glob(".myfm-extract-*"))
 
@@ -99,7 +99,7 @@ with open('/proc/self/fd/1', 'wb') as output:
         release = root / (case + ".release")
         env = dict(os.environ, PATH=str(fakebin), MYFM_COMPRESS_READY=str(ready),
                    MYFM_COMPRESS_RELEASE=str(release))
-        proc = subprocess.Popen([CORE, "archive", dest, source, "one.txt"],
+        proc = subprocess.Popen([CORE,"--core", "archive", dest, source, "one.txt"],
                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         pidfd = None
         try:

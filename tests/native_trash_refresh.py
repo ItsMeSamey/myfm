@@ -1,4 +1,5 @@
 """Private real MyWM+MyFM top-level Trash refresh. No real clipboard/user data."""
+from qa_bundle import install_gui
 import argparse,json,os,pathlib,re,stat,subprocess,time,urllib.parse
 from native_myfm_dnd import Desktop,wait
 
@@ -8,10 +9,10 @@ def run(a):
  for kind in ('pid','mnt','net'):assert os.readlink('/proc/self/ns/'+kind)!=getattr(a,'parent_'+kind)
  assert not any(pathlib.Path(p).exists() for p in ('/dev/dri','/dev/nvidiactl','/dev/snd','/dev/bus/usb','/dev/fuse'))
  install=root/'install';(install/'build').mkdir(parents=True);(install/'target/release').mkdir(parents=True)
- exe=install/'build/myfm';subprocess.run(['cp','--reflink=auto',a.gui,exe],check=True)
+ exe=install/'build/myfm';install_gui(a.gui,exe)
  worker=install/'target/release/myfm-core';worker.write_text('''#!/usr/bin/python3
 import json,os,pathlib,subprocess,sys,time
-args=sys.argv[1:]
+assert sys.argv[1]=="--core";args=sys.argv[2:]
 if args==['devices'] or args==['mtp-detect']:print('[]');sys.exit(0)
 if not args or args[0] not in ('trash-list','trash-state','trash-transfer-describe','trash-transfer-describe-checked','trash-browse-preview-checked'):sys.exit(92)
 base=pathlib.Path(os.environ['MYFM_TRASH_AUDIT']).parent
@@ -27,7 +28,7 @@ if args[0] in ('trash-transfer-describe-checked','trash-browse-preview-checked')
   if (base/'release-action').exists():break
   time.sleep(.01)
  else:sys.exit(96)
-res=subprocess.run([os.environ['MYFM_REAL_CORE'],*args],capture_output=True)
+res=subprocess.run([os.environ['MYFM_REAL_CORE'],'--core',*args],capture_output=True)
 sys.stdout.buffer.write(res.stdout);sys.stdout.buffer.flush();sys.stderr.buffer.write(res.stderr);sys.stderr.buffer.flush()
 with open(os.environ['MYFM_TRASH_AUDIT'],'a') as f:f.write(json.dumps({'args':args,'code':res.returncode,'stdout':len(res.stdout)})+'\\n')
 sys.exit(res.returncode)

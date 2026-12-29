@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
-core = pathlib.Path(os.environ.get('MYFM_CORE', root / 'target/release/myfm-core'))
+core = pathlib.Path(os.environ.get('MYFM_CORE', root / 'target/qa/myfm'))
 with tempfile.TemporaryDirectory(dir=root / '.tmp', prefix='fileops-') as d:
     p = pathlib.Path(d).resolve()
     src, dst = p / 'source', p / 'destination'
@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory(dir=root / '.tmp', prefix='fileops-') as d:
     dst.mkdir()
 
     def run(*args, success=True):
-        r = subprocess.run([core, *map(str, args)], capture_output=True, text=True, timeout=20)
+        r = subprocess.run([core,"--core", *map(str, args)], capture_output=True, text=True, timeout=20)
         assert (r.returncode == 0) == success, (args, r.stderr)
         return r.stdout
 

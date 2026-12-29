@@ -1,4 +1,5 @@
 """Exact top-level Trash Properties summary, shared observers and stale metadata."""
+from qa_bundle import install_gui
 import os
 import pathlib
 import shutil
@@ -8,12 +9,12 @@ import tempfile
 from urllib.parse import quote
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-GUI = pathlib.Path(os.environ.get("MYFM_GUI", ROOT / "build/myfm")).resolve()
-CORE = pathlib.Path(os.environ.get("MYFM_CORE", ROOT / "target/release/myfm-core")).resolve()
+GUI = pathlib.Path(os.environ.get("MYFM_GUI", ROOT / "build/qa/myfm")).resolve()
+CORE = pathlib.Path(os.environ.get("MYFM_CORE", ROOT / "target/qa/myfm")).resolve()
 WRAPPER = r"""
 import json, os, sys, time
 from pathlib import Path
-args = sys.argv[1:]
+assert sys.argv[1]=="--core";args = sys.argv[2:]
 if args == ["mtp-detect"]:
     print("[]")
     sys.exit(0)
@@ -64,7 +65,7 @@ if args and args[0] == "trash-folder-summary-progress":
         selected.mkdir()
         (selected / "replacement").write_bytes(b"new object")
 real = os.environ["MYFM_TRASH_REAL_CORE"]
-os.execv(real, [real, *args])
+os.execv(real, [real,"--core", *args])
 """
 
 
@@ -73,7 +74,7 @@ def run(work, mode):
     for name in ("home", "runtime", "config", "state", "data", "cache", "build"):
         (work / name).mkdir(mode=0o700)
     (work / "target/release").mkdir(parents=True)
-    shutil.copy2(GUI, work / "build/myfm")
+    install_gui(GUI,work / "build/myfm")
     shim = work / "target/release/myfm-core"
     shim.write_text("#!/usr/bin/python3\n" + WRAPPER)
     shim.chmod(0o700)
@@ -137,7 +138,7 @@ def run(work, mode):
             m = path.lstat()
             return f"{m.st_dev}:{m.st_ino}:{m.st_ctime_ns // 1000000000}:{m.st_ctime_ns % 1000000000}:{m.st_size}:{m.st_mode}"
         args = [str(folder), identity(folder), "sub", identity(metadata)]
-        output = subprocess.check_output([CORE, "trash-browse-receipts", *args], env=env, timeout=5)
+        output = subprocess.check_output([CORE,"--core", "trash-browse-receipts", *args], env=env, timeout=5)
         assert output[:4] == b"MTR1"
         count = struct.unpack_from("<I", output, 4)[0]
         assert 0 < count <= 8 * 1024 * 1024
@@ -154,7 +155,7 @@ def run(work, mode):
                 n = struct.unpack_from("<H", side, offset-1)[0]
                 receipts[name] = side[offset+1:offset+1+n].decode()
         assert receipts == {"selected": identity(folder / "sub/selected")}
-        legacy = subprocess.check_output([CORE, "trash-browse", *args[:3]], env=env, timeout=5)
+        legacy = subprocess.check_output([CORE,"--core", "trash-browse", *args[:3]], env=env, timeout=5)
         old_rows = struct.unpack_from("<I", legacy)[0]
         old_arena = legacy[4+32*old_rows:]
         old = {}
@@ -167,7 +168,7 @@ def run(work, mode):
         for bad in ([args[0], args[1], "sub/../escape", args[3]],
                     [args[0], args[1], "sub", "stale"],
                     [str(outside), identity(outside), "", args[3]]):
-            rejected = subprocess.run([CORE, "trash-browse-receipts", *bad], env=env,
+            rejected = subprocess.run([CORE,"--core", "trash-browse-receipts", *bad], env=env,
                                       capture_output=True, timeout=5)
             assert rejected.returncode != 0 and not rejected.stdout
         print("TRASH_NESTED_RECEIPT exact header/leaf and escape rejection PASS")

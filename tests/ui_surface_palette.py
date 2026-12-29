@@ -1,7 +1,7 @@
 """Paint distinct surfaces from equal-role light/dark platform palettes."""
 import os,pathlib,subprocess,tempfile
 root=pathlib.Path(__file__).resolve().parents[1]
-gui=pathlib.Path(os.environ.get('MYFM_GUI',root/'build/myfm'))
+gui=pathlib.Path(os.environ.get('MYFM_GUI',root/'build/qa/myfm'))
 with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='surface-palette-') as tmp:
  p=pathlib.Path(tmp);fixture=p/'fixture';fixture.mkdir();(fixture/'example.txt').write_text('fixture')
  env=dict(os.environ,QT_QPA_PLATFORM='offscreen',QT_SCALE_FACTOR='1',XDG_CONFIG_HOME=str(p/'config'),XDG_STATE_HOME=str(p/'state'),XDG_DATA_HOME=str(p/'data'),XDG_CACHE_HOME=str(p/'cache'),MYFM_TEST_TRASH_HOME_ONLY='1')

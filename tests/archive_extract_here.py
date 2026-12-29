@@ -10,7 +10,7 @@ import urllib.parse
 import zipfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
-core = pathlib.Path(os.environ.get('MYFM_CORE', root/'target/release/myfm-core'))
+core = pathlib.Path(os.environ.get('MYFM_CORE', root/'target/qa/myfm'))
 def uri(path, member=''):
     return 'archive:/'+urllib.parse.quote(str(path), safe='')+'!/'+urllib.parse.quote(member, safe='')
 
@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp', prefix='extract-here-') as tmp
         return source
     def extract(source, target=dest, *, trash=False, good=True, expected=None):
         route = source if isinstance(source, str) else uri(source)
-        args=[core, 'archive-extract-here', route, target, 'trash' if trash else 'keep']
+        args=[core,"--core", 'archive-extract-here', route, target, 'trash' if trash else 'keep']
         if expected is not None:args.append(expected)
         r = subprocess.run(args, env=env, capture_output=True, timeout=15)
         assert (r.returncode == 0) == good, (route, r.stdout, r.stderr)

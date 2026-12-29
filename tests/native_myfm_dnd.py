@@ -20,6 +20,7 @@ import time
 import urllib.parse
 import zipfile
 from private_document_portal import PrivateDocumentPortal
+from qa_bundle import install_gui
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKER = ROOT / "tests/fixtures/mtp_rw_ui_worker.py"
@@ -134,6 +135,9 @@ class Desktop:
         return {w["id"]:w for w in self.ipc("windows") if w["rect"]}
 
     def client(self, binary, location, env, plan):
+        fake=pathlib.Path(binary).parent.parent/"target/release/myfm-core"
+        assert fake.is_file()
+        env=dict(env,MYFM_TEST_CORE=str(fake))
         old = set(self.windows())
         ready = pathlib.Path(plan["ready"])
         proc = self.launch([binary, location, "--dnd-points-test"],
@@ -256,23 +260,24 @@ def run_cases(root, gui, core, wm, weston, cases, parent_pid_ns, parent_mnt_ns, 
     (install/"target/release").mkdir(parents=True)
     (install/".tmp").mkdir()
     exe=install/"build/myfm"
-    subprocess.run(["cp","--reflink=auto",gui,exe],check=True)
+    install_gui(gui,exe)
     fake=install/"target/release/myfm-core"
     fake.write_text("#!"+sys.executable+"\n"+'''import os,runpy,sys
+assert sys.argv[1]=="--core";sys.argv.pop(1)
 a=sys.argv[1:]
 if a==["devices"]:print("[]");sys.exit(0)
 real=os.environ["MYFM_MTP_RW_REAL_CORE"]
 if os.environ.get("MYFM_DND_NATIVE_LIBMTP")=="1" and a and a[0] in ("mtp-session","mtp-detect"):
     lib=os.environ["MYFM_TEST_FAKE_MTP_LIBRARY"]
     assert lib=="/inputs/fake-libmtp.so" and os.path.isfile(lib)
-    os.execve(real,[real,*a],dict(os.environ,LD_PRELOAD=lib))
+    os.execve(real,[real,"--core",*a],dict(os.environ,LD_PRELOAD=lib))
 if os.environ.get("MYFM_DND_MTP")=="1":
     runpy.run_path(os.environ["MYFM_DND_MTP_WORKER"],run_name="__main__")
     sys.exit(0)
 if a==["mtp-detect"]:print("[]");sys.exit(0)
 if a and (a[0].startswith("mtp-") or a[0] in ("open","open-with") or (a[0]=="scan" and len(a)>1 and a[1].startswith("mtp:/"))):sys.exit(92)
 real=os.environ["MYFM_MTP_RW_REAL_CORE"]
-os.execv(real,[real,*a])
+os.execv(real,[real,"--core",*a])
 ''')
     fake.chmod(0o700)
     d=Desktop(root,wm,weston,parent_pid_ns,parent_mnt_ns,use_portal=not same_process_only)

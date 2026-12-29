@@ -102,12 +102,12 @@ cargo fetch --locked >"$E/cargo-fetch.log" 2>&1
 gate 4718592 3670016
 cargo build --release --locked --offline -p myfm-core -p myfm-ui >"$E/core-static-build.log" 2>&1
 # Preserve complete compiled outputs before tests; never label them package-qualified.
-for f in myfm-core libmyfm_ui.a;do install -m644 "target/release/$f" "$E/retained-$f";cmp "target/release/$f" "$E/retained-$f";done
-(cd "$E";sha256sum retained-myfm-core retained-libmyfm_ui.a >core-static.sha256)
-cargo test --release --locked --offline -p myfm-core --bin myfm-core --no-run --message-format=json >"$E/core-test.jsonl" 2>"$E/core-test-build.log"
+for f in myfm libmyfm_ui.a;do install -m644 "target/release/$f" "$E/retained-$f";cmp "target/release/$f" "$E/retained-$f";done
+(cd "$E";sha256sum retained-myfm retained-libmyfm_ui.a >core-static.sha256)
+cargo test --release --locked --offline -p myfm-core --bin myfm --no-run --message-format=json >"$E/core-test.jsonl" 2>"$E/core-test-build.log"
 h=$(python3 -I -B - "$E/core-test.jsonl" <<'PY'
 import json,sys,pathlib
-a=[j for l in open(sys.argv[1]) if (j:=json.loads(l)).get('reason')=='compiler-artifact' and j.get('profile',{}).get('test') and j.get('target',{}).get('name')=='myfm-core' and j.get('executable')]
+a=[j for l in open(sys.argv[1]) if (j:=json.loads(l)).get('reason')=='compiler-artifact' and j.get('profile',{}).get('test') and j.get('target',{}).get('name')=='myfm' and j.get('executable')]
 assert len(a)==1
 p=pathlib.Path(a[0]['executable']).resolve()
 assert p.is_relative_to(pathlib.Path('target/release').resolve()) and p.is_file()
@@ -119,10 +119,11 @@ for selector in self_copy::controlled_tests delete::tests copy_child_wait_tests;
  tag=${selector//::/-};run "$tag" "$h" "$selector" --test-threads=1
 done
 grep -Eq '^test result: ok\. 13 passed; 0 failed; 0 ignored;' "$E/self_copy-controlled_tests.log"
-grep -Eq '^test result: ok\. 6 passed; 0 failed; 0 ignored;' "$E/delete-tests.log"
+grep -Eq '^test result: ok\. 7 passed; 0 failed; 0 ignored;' "$E/delete-tests.log"
 grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored;' "$E/copy_child_wait_tests.log"
+cargo build --locked --offline --profile qa -p myfm-core --features native-qa >"$E/core-qa-build.log" 2>&1
 for t in self_copy operation_tasks controlled_regular_copy controlled_directory unknown_copy_progress;do
- run "$t" python3 -B "tests/$t.py" "$W/source/target/release/myfm-core"
+ run "$t" python3 -B "tests/$t.py" "$W/source/target/qa/myfm"
 done
 run partial_transfer_invalidation python3 -B tests/partial_transfer_invalidation.py
 # Exact changed usage-core already separately native tested; include its three
@@ -142,9 +143,10 @@ for t in refresh_reuses_sorted_slots_and_handles_external_entries checked_pause_
  grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$E/$t.log"
 done
 gate 5242880 3145728
-(cd build;qmake6 ../myfm.pro >"$E/qmake.log" 2>&1;make -j1 >"$E/qt-build.log" 2>&1)
-install -m644 build/myfm "$E/retained-myfm";cmp build/myfm "$E/retained-myfm"
-(cd "$E";sha256sum retained-myfm >gui.sha256)
+(cd build;qmake6 ../myfm.pro >"$E/qmake.log" 2>&1;make -j1 >"$E/qt-build.log" 2>&1;ln -f ../target/release/myfm myfm)
+MYFM_BUILD_JOBS=1 ./build-qa.sh >"$E/qa-build.log" 2>&1
+install -m644 build/libmyfm_gui.so "$E/retained-myfm-gui.so";cmp build/libmyfm_gui.so "$E/retained-myfm-gui.so"
+(cd "$E";sha256sum retained-myfm-gui.so >gui.sha256)
 frontend="$SMALLTHINGZ_UI/native/applications/myfm"
 c++ -std=c++20 -fPIC "$frontend/tests/task_panel.cpp" -o "$W/runtime/task_panel" $(pkg-config --cflags --libs Qt6Widgets Qt6DBus) >"$E/task-panel-build.log" 2>&1
 run task-panel "$W/runtime/task_panel"
@@ -152,16 +154,16 @@ grep -Fq 'BATCH_OUTPUT_DRAIN PASS' "$E/task-panel.log"
 c++ -std=c++20 "$frontend/tests/grid_interaction.cpp" -o "$W/runtime/grid-interaction" >"$E/grid-build.log" 2>&1
 run grid-interaction "$W/runtime/grid-interaction"
 c++ -std=c++20 -fPIC "$frontend/tests/drag_lease_retirement.cpp" -o "$W/runtime/drag-lease-retirement" $(pkg-config --cflags --libs Qt6Widgets Qt6Concurrent Qt6Network) >"$E/lease-build.log" 2>&1
-run archive-retirement python3 -B tests/drag_lease_retirement.py target/release/myfm-core "$W/runtime/drag-lease-retirement"
+run archive-retirement python3 -B tests/drag_lease_retirement.py target/qa/myfm "$W/runtime/drag-lease-retirement"
 for t in ui_grid_gesture ui_history_selection ui_mtp_navigation ui_tab_identity ui_chrome_scale ui_vow_chrome ui_menu_geometry ui_sidebar_narrow ui_system_palette ui_surface_palette;do
  run "$t" python3 -B "tests/$t.py"
 done
 # Real offscreen draft controls with fake backend; no chmod/real data.
-run properties-drafts build/myfm --properties-drafts-test
+run properties-drafts build/qa/myfm --properties-drafts-test
 grep -Fq 'PROPERTIES_DRAFTS PASS' "$E/properties-drafts.log"
 # Explicitly no native compositor/physical MTP/portal/FUSE mount tests.
 printf '%s\n' 'UNQUALIFIED: native cross-client Wayland/XDND, real portal, physical MTP, FUSE mount, installed target ABI and live desktop' >"$E/unqualified.txt"
-for f in build/myfm target/release/myfm-core;do
+for f in target/release/myfm build/libmyfm_gui.so;do
  n=$(basename "$f")
  readelf -d "$f" >"$E/$n.dynamic"
  ldd -r "$f" >"$E/$n.ldd" 2>&1

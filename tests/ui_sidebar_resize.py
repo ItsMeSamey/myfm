@@ -8,7 +8,7 @@ import sys
 
 root=Path(__file__).resolve().parents[1]
 (root/'.tmp').mkdir(exist_ok=True)
-binary=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else root/'build/myfm'
+binary=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else root/'build/qa/myfm'
 with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='sidebar-resize-') as temp:
     tmp=Path(temp);fixture=tmp/'fixture';fixture.mkdir()
     for i in range(10000):

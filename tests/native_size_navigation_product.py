@@ -2,6 +2,7 @@
 """Actual complete MyFM binary: native Size view gutter/keys via private MyWM."""
 import argparse,json,os,pathlib,subprocess,time,shutil
 from native_myfm_dnd import Desktop,wait
+from qa_bundle import install_gui
 
 def read(path):
     try:return json.loads(path.read_text())
@@ -12,13 +13,13 @@ def main():
     for kind in ('pid','mnt'):assert os.readlink('/proc/self/ns/'+kind)!=os.environ['MYFM_TEST_PARENT_'+kind.upper()+'_NS']
     assert not any(pathlib.Path(x).exists() for x in ['/dev/dri','/dev/nvidiactl','/dev/bus/usb','/dev/fuse'])
     root=a.work;install=root/'install';(install/'build').mkdir(parents=True);(install/'target/release').mkdir(parents=True)
-    exe=install/'build/myfm';subprocess.run(['cp','--reflink=auto',a.gui,str(exe)],check=True)
+    exe=install/'build/myfm';install_gui(a.gui,exe)
     worker=install/'target/release/myfm-core';worker.write_text('''#!/usr/bin/python3
 import os,subprocess,sys
-args=sys.argv[1:]
+assert sys.argv[1]=="--core";args=sys.argv[2:]
 if args in (['devices'],['mtp-detect']):print('[]');sys.exit(0)
 if not args or args[0] not in ('trash-state','trash-list','scan','trash-watch','archive-retire-leases','usage-session','properties'):sys.exit(92)
-sys.exit(subprocess.run([os.environ['MYFM_REAL_CORE'],*args]).returncode)
+sys.exit(subprocess.run([os.environ['MYFM_REAL_CORE'],'--core',*args]).returncode)
 ''');worker.chmod(0o700)
     owned=pathlib.Path('/tmp/owned-size');owned.mkdir();browse=owned/'browse';browse.mkdir();home=owned/'home';home.mkdir();data=owned/'data';data.mkdir()
     for i in range(90):folder=browse/f'dir-{i:02}';folder.mkdir();(folder/'owned').write_bytes(b'x'*(i+1)*1024)

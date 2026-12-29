@@ -32,7 +32,7 @@ The cache and qmake object directory are keyed by module content, so
 unrelated shared-repository changes do not rewrite or rebuild identical
 MyFM frontend source. No checked-in duplicate or fallback UI is kept.
 
-`target/release/myfm-core` is the Rust worker used by the Qt executable.
+`target/release/myfm` is the only application executable. The file-system worker is `myfm --core …`; linked-device hosting is `myfm devices …`. The desktop UI is the lazily loaded `libmyfm_gui.so`. Neither native worker mode maps Qt. For explicitly isolated native QA, `./build-qa.sh` produces separate, uninstalled `build/qa/myfm` and `target/qa/myfm` artifacts; the production executable does not contain those test entrypoints.
 
 ## Devices and the Linux CLI
 
@@ -66,10 +66,10 @@ The following describes the separate legacy device service, not the reviewed typ
 Opening MyFM with Centeral linked starts the user service and enables it at login. All devices on the account get read and write access by default to Root, Home and detected user volumes within the Linux user's permissions. Right-click a peer and choose **Device access** to override that default. Existing read-only or disabled volumes stay that way. A manual volume selection uses the filesystem UUID and root inode across restarts.
 
 ```sh
-myfm-devices volumes
-myfm-devices access read "$HOME"
-myfm-devices access write "$HOME/Downloads"   # when Downloads is a separate volume
-myfm-devices access off "$HOME"
+myfm devices volumes
+myfm devices access read "$HOME"
+myfm devices access write "$HOME/Downloads"   # when Downloads is a separate volume
+myfm devices access off "$HOME"
 ```
 
 Volume roots use disk labels. A separate Downloads volume still appears under Home as Downloads. Each nested volume honors its own access setting. Readable `/boot` is read-only. Linked devices can mount eligible data partitions and unmount only those mounted through this service. Linux handles disk authorization.

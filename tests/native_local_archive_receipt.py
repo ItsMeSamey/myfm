@@ -1,4 +1,5 @@
 """Real MyFM context menu extraction with actual native input and exact worker receipt."""
+from qa_bundle import install_gui
 import argparse,json,os,pathlib,re,stat,subprocess,time,zipfile
 from native_myfm_dnd import Desktop,wait
 
@@ -10,10 +11,10 @@ def run(a):
  for kind in ('pid','mnt','net'):assert os.readlink('/proc/self/ns/'+kind)!=getattr(a,'parent_'+kind)
  assert not any(pathlib.Path(p).exists() for p in ('/dev/dri','/dev/nvidiactl','/dev/snd','/dev/bus/usb','/dev/fuse'))
  install=root/'install';(install/'build').mkdir(parents=True);(install/'target/release').mkdir(parents=True)
- exe=install/'build/myfm';subprocess.run(['cp','--reflink=auto',a.gui,exe],check=True)
+ exe=install/'build/myfm';install_gui(a.gui,exe)
  worker=install/'target/release/myfm-core';worker.write_text('''#!/usr/bin/python3
 import json,os,pathlib,sys,subprocess,time
-args=sys.argv[1:];base=pathlib.Path(os.environ['MYFM_ARCHIVE_AUDIT']).parent
+assert sys.argv[1]=="--core";args=sys.argv[2:];base=pathlib.Path(os.environ['MYFM_ARCHIVE_AUDIT']).parent
 if args==['devices'] or args==['mtp-detect']:print('[]');sys.exit(0)
 if not args or args[0] not in ('scan','trash-state','trash-list','archive-extract-here'):sys.exit(92)
 if args[0]=='archive-extract-here':
@@ -24,7 +25,7 @@ if args[0]=='archive-extract-here':
    if (base/'release').exists():break
    time.sleep(.01)
   else:sys.exit(96)
-r=subprocess.run([os.environ['MYFM_REAL_CORE'],*args])
+r=subprocess.run([os.environ['MYFM_REAL_CORE'],'--core',*args])
 with open(os.environ['MYFM_ARCHIVE_AUDIT'],'a') as f:f.write(json.dumps({'args':args,'code':r.returncode})+'\\n')
 sys.exit(r.returncode)
 ''');worker.chmod(0o700)

@@ -3,15 +3,29 @@ name = "myfm-core"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+[[bin]]
+name = "myfm"
+path = "src/main.rs"
 [dependencies]
 serde_json = "1"
 sha2 = "=0.10.9"
+base64 = "=0.22.1"
+unicode-casefold = "=0.2.0"
+mime_guess = "=2.0.5"
+chrono = { version = "=0.4.42", default-features = false, features = ["clock"] }
+tempfile = "=3.27.0"
 libc = "0.2"
 fuzzy-matcher = "=0.3.7"
 myfm-usage = { path = "usage-core" }
+[features]
+native-qa = []
 [profile.release]
 lto = "thin"
 strip = true
+[profile.qa]
+inherits = "release"
+debug-assertions = true
+strip = false
 
 [workspace]
 members = ["ui-model", "usage-core", "ldu-tui"]

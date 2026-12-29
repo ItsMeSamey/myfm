@@ -6,7 +6,7 @@ import tempfile
 import zipfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
-gui = pathlib.Path(os.environ.get('MYFM_GUI', root/'build/myfm'))
+gui = pathlib.Path(os.environ.get('MYFM_GUI', root/'build/qa/myfm'))
 with tempfile.TemporaryDirectory(dir=root/'.tmp', prefix='ui-extract-') as tmp:
     p = pathlib.Path(tmp); fixture = p/'fixture'; fixture.mkdir()
     for name, entries in [('single.zip', {'solo.txt':'correct'}), ('other.zip', {'wrong.txt':'wrong'}), ('many.zip', {'one':'first','two':'second'})]:

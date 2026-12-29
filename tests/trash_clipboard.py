@@ -1,14 +1,14 @@
 """Trash clipboard transfer: exact destination names, safe capabilities and metadata."""
 import json,os,pathlib,subprocess,tempfile,urllib.parse
 root=pathlib.Path(__file__).resolve().parents[1]
-core=pathlib.Path(os.environ.get('MYFM_CORE',root/'target/release/myfm-core'))
+core=pathlib.Path(os.environ.get('MYFM_CORE',root/'target/qa/myfm'))
 (root/'.tmp').mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='trash-clipboard-') as d:
  p=pathlib.Path(d);files=p/'data/Trash/files';info=p/'data/Trash/info';files.mkdir(parents=True);info.mkdir()
  original=p/'original';original.mkdir();dst=p/'dest';dst.mkdir();other=p/'other';other.mkdir()
  env=dict(os.environ,XDG_DATA_HOME=str(p/'data'),MYFM_TEST_TRASH_HOME_ONLY='1')
  def run(*args,ok=True):
-  r=subprocess.run([core,*map(str,args)],env=env,capture_output=True,text=True,timeout=20)
+  r=subprocess.run([core,"--core",*map(str,args)],env=env,capture_output=True,text=True,timeout=20)
   assert (r.returncode==0)==ok,(args,r.returncode,r.stdout,r.stderr)
   return r.stdout
  def add(stored,name=None,content='original',directory=False):

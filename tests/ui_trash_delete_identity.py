@@ -1,7 +1,7 @@
 """Actual confirm dialogs on disposable Trash, with same-path replacements and a late arrival."""
 import os,pathlib,subprocess,tempfile,urllib.parse
 root=pathlib.Path(__file__).resolve().parents[1]
-gui=pathlib.Path(os.environ.get('MYFM_GUI',root/'build/myfm'))
+gui=pathlib.Path(os.environ.get('MYFM_GUI',root/'build/qa/myfm'))
 (root/'.tmp').mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='trash-delete-ui-') as d:
  p=pathlib.Path(d);files=p/'data/Trash/files';info=p/'data/Trash/info';files.mkdir(parents=True);info.mkdir();home=p/'home';home.mkdir()

@@ -1,10 +1,10 @@
 import json, os, pathlib, subprocess, tempfile
 root=pathlib.Path(__file__).resolve().parents[1]
-core=root/'target/release/myfm-core'
+core=root/'target/qa/myfm'
 with tempfile.TemporaryDirectory(dir=root/'.tmp') as d:
  p=pathlib.Path(d).resolve();src=p/'source';dst=p/'target';dst.mkdir();src.write_text('original')
  env=dict(os.environ,XDG_DATA_HOME=str(p/'data'))
- def run(*args):return subprocess.run([core,*map(str,args)],env=env,capture_output=True,text=True)
+ def run(*args):return subprocess.run([core,"--core",*map(str,args)],env=env,capture_output=True,text=True)
  result=run('batch-progress','copy',dst,src)
  assert result.returncode==0,result.stderr
  records=[json.loads(line[10:]) for line in result.stdout.splitlines() if line.startswith('undo-copy ')]

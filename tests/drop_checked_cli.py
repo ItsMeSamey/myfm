@@ -17,7 +17,7 @@ def receipt(op, dest, *src):
 def run(r, expected_ok):
     # Preserve the owning stdin until terminal so EOF cannot cancel a valid
     # first item. Bounded cases generate small stdout/stderr.
-    p=S.Popen([str(core),'drop-batch-task'],stdin=S.PIPE,stdout=S.PIPE,stderr=S.PIPE,cwd=root)
+    p=S.Popen([str(core),"--core",'drop-batch-task'],stdin=S.PIPE,stdout=S.PIPE,stderr=S.PIPE,cwd=root)
     try:
         p.stdin.write(json.dumps(r,separators=(',',':')).encode()+b'\n');p.stdin.flush()
         rc=p.wait(timeout=20)
@@ -85,7 +85,7 @@ print('SAME folder move refused; copy duplicates safely')
 # does not claim a cancel command after a valid receipt always wins before
 # the first item (existing task-control deliberately acknowledges boundaries).
 a=file('cancel.txt');before=identity(a)
-p=S.run([str(core),'drop-batch-task'],input=b'',capture_output=True,cwd=root,timeout=10)
+p=S.run([str(core),"--core",'drop-batch-task'],input=b'',capture_output=True,cwd=root,timeout=10)
 assert p.returncode!=0 and a.exists() and identity(a)==before and not (dst/a.name).exists()
 assert b'undo-copy ' not in p.stdout and b'move-consumed ' not in p.stdout and b'changed ' not in p.stdout
 print('CANCEL no initial receipt: actual CLI fails closed without mutation')

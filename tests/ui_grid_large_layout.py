@@ -7,7 +7,7 @@ import sys
 import tempfile
 
 root=Path(__file__).resolve().parents[1]
-gui=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else root/'build/myfm'
+gui=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else root/'build/qa/myfm'
 (root/'.tmp').mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='large-grid-model-') as temp:
     scratch=Path(temp)

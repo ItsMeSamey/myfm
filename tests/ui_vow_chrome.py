@@ -1,7 +1,7 @@
 """Focused Vow-style tabs and explicit usage preference in actual MyFM UI."""
 import os,pathlib,subprocess,tempfile
 root=pathlib.Path(__file__).resolve().parents[1]
-gui=pathlib.Path(os.environ.get('MYFM_GUI', root/'build/myfm'))
+gui=pathlib.Path(os.environ.get('MYFM_GUI', root/'build/qa/myfm'))
 with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='vow-chrome-') as tmp:
     p=pathlib.Path(tmp); fixture=p/'fixture';fixture.mkdir()
     with (fixture/'sparse.bin').open('wb') as f:f.truncate(1024*1024)

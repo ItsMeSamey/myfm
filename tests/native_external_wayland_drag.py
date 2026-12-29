@@ -15,6 +15,7 @@ import hashlib
 import io
 import zipfile
 import os
+import shutil
 from pathlib import Path
 import re
 import shlex
@@ -24,6 +25,7 @@ import sys
 import time
 import urllib.parse
 from private_document_portal import PrivateDocumentPortal
+from qa_bundle import install_gui
 
 root, gui, core, wm, peer, weston = [Path(a).resolve() for a in sys.argv[1:]]
 assert root.is_dir() and all(p.is_file() for p in (gui, core, wm, peer))
@@ -123,21 +125,22 @@ install=root/"install"
 (install/"build").mkdir(parents=True)
 (install/"target/release").mkdir(parents=True)
 app=install/"build/myfm"
-subprocess.run(["cp","--reflink=auto",gui,app],check=True)
+install_gui(gui,app)
 script=install/"target/release/myfm-core"
-script.write_text("#!/bin/sh\ncase \"$1\" in devices|mtp*) printf '[]\\n'; exit 0;; esac\n"
+script.write_text("#!/bin/sh\n[ \"$1\" = --core ] || exit 92; shift\ncase \"$1\" in devices|mtp*) printf '[]\\n'; exit 0;; esac\n"
                   "case \"$1\" in archive-export|archive-export-group|archive-vfs) if [ -n \"$MYFM_TEST_ARCHIVE_GROUP_AUDIT\" ]; then printf '%s\\n' \"$1\" >> \"$MYFM_TEST_ARCHIVE_GROUP_AUDIT\"; fi;; esac\n"
                   "case \"$1\" in archive-retire-leases) if [ -n \"$MYFM_TEST_ARCHIVE_RETIRE_AUDIT\" ]; then "
                   "printf '%s\\n' \"$1\" >> \"$MYFM_TEST_ARCHIVE_RETIRE_AUDIT\"; "
-                  "exec "+shlex.quote(str(core))+" \"$@\" >> \"$MYFM_TEST_ARCHIVE_RETIRE_AUDIT\" 2>&1; fi;; esac\n"
+                  "exec "+shlex.quote(str(core))+" --core \"$@\" >> \"$MYFM_TEST_ARCHIVE_RETIRE_AUDIT\" 2>&1; fi;; esac\n"
                   "case \"$1\" in drop-batch-task) if [ -n \"$MYFM_TEST_FAIL_BATCH\" ]; then "
                   "IFS= read -r receipt || exit 43; printf '%s\\n%s\\n' \"$1\" \"$receipt\" > \"$MYFM_TEST_FAIL_BATCH\"; "
                   "echo synthetic-transfer-refusal >&2; exit 42; fi;; esac\n"
                   "case \"$1\" in batch|batch-task|batch-progress) if [ -n \"$MYFM_TEST_FAIL_BATCH\" ]; then "
                   "printf '%s\\n' \"$@\" > \"$MYFM_TEST_FAIL_BATCH\"; "
                   "echo synthetic-transfer-refusal >&2; exit 42; fi;; esac\n"
-                  "exec "+shlex.quote(str(core))+" \"$@\"\n")
+                  "exec "+shlex.quote(str(core))+" --core \"$@\"\n")
 script.chmod(0o700)
+env["MYFM_TEST_CORE"]=str(script)
 
 try:
     base=weston
@@ -179,7 +182,7 @@ try:
             assert proc.poll() is None,(tag,proc.returncode,(root/f"{tag}.log").read_text())
             fresh=set(windows())-prior
             assert len(fresh)<=1,(tag,fresh)
-            return next(iter(fresh)) if fresh and readjson(ready) else None
+            return next(iter(fresh)) if fresh and (ready is None or readjson(ready)) else None
         return proc,wait(active,f"{tag} mapped")
     def geometry_sample(specs):
         # Every global point is derived from one compositor snapshot and one
@@ -435,11 +438,57 @@ try:
         stop(extproc);stop(fmproc)
         wait(lambda:fmid not in windows() and extid not in windows(),"multi clients retired")
 
+    def product_multi_repeat():
+        # Actual RELEASE MyFM, no fixture entrypoint, no fake worker, no
+        # internal observation or selection injection. WM physical pointer,
+        # Ctrl+A, compositor drag evidence and independent external receipt.
+        src=root/"product-multi-source";dst=root/"product-multi-destination";src.mkdir();dst.mkdir()
+        markers={}
+        for i in range(16):
+            name=f"item-{i:02d}.txt";markers[name]=f"owned synthetic product marker {i}\n".encode();(src/name).write_bytes(markers[name])
+        (src/"folder").mkdir();(src/"folder/child.txt").write_bytes(b"product owned folder\n")
+        names=set(markers)|{"folder"};peerready=root/"product-peer.json";result=root/"product-result.json"
+        caseenv=dict(clientenv,WAYLAND_DEBUG="client");caseenv.pop("MYFM_TEST_CORE",None)
+        fmproc,fmid=new_client([app,src],caseenv,"product-fm",None)
+        maps=Path(f"/proc/{fmproc.pid}/maps").read_text();assert "libmyfm_gui.so" in maps and "libQt6Widgets" in maps
+        extproc,extid=new_client([peer,root,peerready,result,dst,"PRODUCT_MULTI_EXTERNAL","multi-receive","copy"],caseenv,"product-external",peerready)
+        for round in (1,2):
+            ipc("focus",id=fmid);time.sleep(.65)
+            snapshot=windows();assert set(snapshot)=={fmid,extid};rects={i:tuple(w["rect"]) for i,w in snapshot.items()};x,y,width,height=rects[fmid];r=readjson(peerready);ex,ey,ew,eh=rects[extid];assert (ew,eh)==(r["width"],r["height"])
+            # The default grid has its first icon at the same visible tile as
+            # the verified normal MyFM window, relative to actual WM geometry.
+            # Save native screenshot for independently reviewable geometry.
+            assert width>=650 and height>=400;source=(x+248,y+124);target=(ex+r["point"][0],ey+r["point"][1]);assert_hit(rects,fmid,source);assert_hit(rects,extid,target)
+            capture=ipc("screenshot")["capture_id"];image=wait(lambda:ipc("screenshot_result",capture_id=capture).get("path"),"actual product screenshot");shutil.copyfile(image,root/f"product-before-{round}.png")
+            move(source);time.sleep(.12);button(True);time.sleep(.08);button(False);time.sleep(.1)
+            key(29,True);key(30,True);key(30,False);key(29,False);time.sleep(.15)
+            capture=ipc("screenshot")["capture_id"];image=wait(lambda:ipc("screenshot_result",capture_id=capture).get("path"),"actual selected product screenshot");shutil.copyfile(image,root/f"product-selected-{round}.png")
+            before=stats();assert not before["drag_active"];move(source);time.sleep(.1);button(True)
+            try:
+                move(target);time.sleep(.25)
+                capture=ipc("screenshot")["capture_id"];image=wait(lambda:ipc("screenshot_result",capture_id=capture).get("path"),"actual held product screenshot");shutil.copyfile(image,root/f"product-held-{round}.png")
+                wait(lambda:v if (v:=stats())["drags"]==before["drags"]+1 and v["drag_active"] and v["drag_icon_frames"]>before["drag_icon_frames"] else None,"actual product drag ghost")
+                wait(lambda:sum(".action(1)" in l and "wl_data_source" in l for l in (root/"product-fm.log").read_text(errors="replace").splitlines())>=round,"actual product Copy negotiation")
+                button(False);wait(lambda:not stats()["drag_active"],"actual product native drag retired")
+            finally:
+                if stats()["drag_active"]:key(1,True);key(1,False)
+                button(False)
+            receipt=wait(lambda:r if (r:=readjson(result)) and r.get("round")==round else None,"actual product independent receipt")
+            assert receipt["action"]==1 and {row["name"] for row in receipt["files"]}==names and len(receipt["files"])==17,receipt
+            out=dst/f"round-{round}";assert {p.name for p in out.iterdir()}==names
+            for name,b in markers.items():assert (src/name).read_bytes()==(out/name).read_bytes()==b
+            assert (src/"folder/child.txt").read_bytes()==(out/"folder/child.txt").read_bytes()==b"product owned folder\n"
+            print("NATIVE_RELEASE_PORTAL_MULTI_REPEAT_PASS",round,"17 actual selected entries, real ghost, exact cross-app bytes, no QA hook",flush=True)
+        stop(extproc);stop(fmproc);wait(lambda:extid not in windows() and fmid not in windows(),"actual product clients retired")
+
     # The guarded native test entry requires the readiness file's parent
     # to be a strict descendant of the fixture root. Keep these receipts
     # outside both visible source and destination trees.
     points=root/"points"
     points.mkdir(mode=0o700)
+    if os.environ.get("MYFM_TEST_EXTERNAL_CASES")=="out-multi-product":
+        assert not raw_mode and not no_portal and not first_cross
+        product_multi_repeat()
     if os.environ.get("MYFM_TEST_EXTERNAL_CASES")=="out-multi-repeat":
         assert not raw_mode and not no_portal and not first_cross
         multi_repeat()

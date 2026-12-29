@@ -1,7 +1,7 @@
 """Exact read-only Trash worker: root identity, nested fd traversal and refusal."""
 import json, os, pathlib, struct, subprocess, tempfile, urllib.parse
 root=pathlib.Path(__file__).resolve().parents[1]
-core=root/'target/release/myfm-core'
+core=root/'target/qa/myfm'
 with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='trash-browse-') as d:
  p=pathlib.Path(d);files=p/'data/Trash/files';info=p/'data/Trash/info';files.mkdir(parents=True);info.mkdir();original=p/'original';original.mkdir()
  outside=p/'outside';outside.mkdir();(outside/'secret.txt').write_text('outside owned sentinel')
@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='trash-browse-') as d:
  (info/'folder.trashinfo').write_text('[Trash Info]\nPath='+urllib.parse.quote(str(target))+'\nDeletionDate=2026-12-23T00:00:00\n')
  env=dict(os.environ,XDG_DATA_HOME=str(p/'data'),MYFM_TEST_TRASH_HOME_ONLY='1')
  def run(*args,ok=True):
-  r=subprocess.run([core,*map(str,args)],env=env,capture_output=True,timeout=5)
+  r=subprocess.run([core,"--core",*map(str,args)],env=env,capture_output=True,timeout=5)
   assert (r.returncode==0)==ok,(args,r.returncode,r.stderr)
   return r.stdout
  listing=json.loads(run('trash-list'));item=next(x for x in listing if x['file']==str(entry));identity=item['identity']

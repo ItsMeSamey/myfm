@@ -1,8 +1,9 @@
 """Private actual context-menu launch: selected/current divergence and exact argv/cwd."""
+from qa_bundle import install_gui
 import os,pathlib,subprocess,tempfile,shlex,json
 root=pathlib.Path(__file__).resolve().parents[1]
-gui=pathlib.Path(os.environ.get("MYFM_GUI",root/"build/myfm")).resolve()
-core=pathlib.Path(os.environ.get("MYFM_CORE",root/"target/release/myfm-core")).resolve()
+gui=pathlib.Path(os.environ.get("MYFM_GUI",root/"build/qa/myfm")).resolve()
+core=pathlib.Path(os.environ.get("MYFM_CORE",root/"target/qa/myfm")).resolve()
 (root/".tmp").mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=root/".tmp",prefix="context-launch-") as temporary:
     p=pathlib.Path(temporary);data=p/"data";apps=data/"applications";apps.mkdir(parents=True)
@@ -11,9 +12,9 @@ with tempfile.TemporaryDirectory(dir=root/".tmp",prefix="context-launch-") as te
     for name in ("current space.txt","other \n日本.txt"):(files/name).write_text("fixture")
     (data/"mime").symlink_to("/usr/share/mime",target_is_directory=True)
     (p/"build").mkdir();(p/"target/release").mkdir(parents=True)
-    binary=p/"build/myfm";subprocess.run(["cp","--reflink=auto",gui,binary],check=True)
+    binary=p/"build/myfm";install_gui(gui,binary)
     worker=p/"target/release/myfm-core"
-    worker.write_text("#!/bin/sh\ncase \"$1\" in devices|mtp*) printf '[]\\n'; exit 0;; esac\nexec "+shlex.quote(str(core))+" \"$@\"\n");worker.chmod(0o700)
+    worker.write_text("#!/bin/sh\n[ \"$1\" = --core ] || exit 92; shift\ncase \"$1\" in devices|mtp*) printf '[]\\n'; exit 0;; esac\nexec "+shlex.quote(str(core))+" --core \"$@\"\n");worker.chmod(0o700)
     opened=p/"opened.json";terminal=p/"terminal.json"
     recorder=p/"application recorder"
     recorder.write_text("#!/usr/bin/python3\nimport json,sys,os,pathlib\np=pathlib.Path(os.environ['MYFM_CONTEXT_OPEN_RECORD']);t=p.with_suffix('.part');t.write_text(json.dumps(sys.argv[1:]));t.rename(p)\n")

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "core_worker.hpp"
 #include <QtWidgets>
 
 class TrashDetails final : public QDialog {
@@ -97,7 +98,7 @@ public:
         connect(buttons,&QDialogButtonBox::rejected,this,&QDialog::reject);
         connect(refresh,&QPushButton::clicked,this,&TrashDetails::load);
         scan.setProgram(core);
-        scan.setArguments({"trash-list","--sizes"});
+        scan.setArguments(CoreWorker::args({"trash-list","--sizes"}));
         connect(&scan,&QProcess::finished,this,[this](int code,QProcess::ExitStatus status){
             populate(!code && status==QProcess::NormalExit?scan.readAllStandardOutput():QByteArray());
         });

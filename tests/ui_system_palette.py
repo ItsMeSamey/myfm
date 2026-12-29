@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
-gui = pathlib.Path(os.environ.get("MYFM_GUI", root / "build/myfm")).resolve()
+gui = pathlib.Path(os.environ.get("MYFM_GUI", root / "build/qa/myfm")).resolve()
 # Native fixture refuses paths outside the running binary’s private .tmp.
 # Package tests may copy the exact binary into an isolated project subroot.
 assert root in gui.parents, "palette fixture requires a project-local test binary"

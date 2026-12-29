@@ -1,11 +1,11 @@
 import json,pathlib,select,subprocess,tempfile,time
 root=pathlib.Path(__file__).resolve().parents[1]
-core=root/'target/release/myfm-core'
+core=root/'target/qa/myfm'
 with tempfile.TemporaryDirectory(dir=root/'.tmp') as d:
  p=pathlib.Path(d)
  for n in ['report.txt','Report.txt','unrelated.bin','日本語.txt','plot.csv']: (p/n).touch()
  for i in range(2500): (p/f'item-{i:05}.log').touch()
- proc=subprocess.Popen([core,'search-session',p],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,bufsize=1)
+ proc=subprocess.Popen([core,"--core",'search-session',p],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,bufsize=1)
  def result(id,query):
   proc.stdin.write(json.dumps({'id':id,'q':query})+'\n');proc.stdin.flush()
   until=time.monotonic()+10

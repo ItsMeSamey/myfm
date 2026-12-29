@@ -367,6 +367,7 @@ void typedStatRow(const QString &label){
 }
 
 
+#ifdef MYFM_NATIVE_QA
 // Read-only private compositor observation, like the existing native DnD
 // geometry hook. It neither selects rows nor navigates, overrides the helper,
 // reports source handles/guards/accounts, or runs during normal usage.
@@ -409,3 +410,5 @@ public:
   });timer->start();
  }
 private:
+
+#endif // MYFM_NATIVE_QA

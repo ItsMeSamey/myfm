@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='ui-places-') as tmp:
  def check(full):
   shots=p/('shots-full' if full else 'shots-empty');shots.mkdir()
   e=dict(env,MYFM_UI_SCREENSHOT_DIR=str(shots),MYFM_TEST_EXPECT_TRASH_FULL=str(int(full)))
-  r=subprocess.run([root/'build/myfm',fixture,'--places-ui-test'],env=e,capture_output=True,text=True,timeout=25)
+  r=subprocess.run([root/'build/qa/myfm',fixture,'--places-ui-test'],env=e,capture_output=True,text=True,timeout=25)
   assert r.returncode==0,(full,r.returncode,r.stderr)
   for name in ('myfm-places-hover.png','myfm-folder-native-menu.png','myfm-home-native-menu.png','myfm-device-native-menu.png','myfm-unmounted-device-menu.png'):
    assert (shots/name).stat().st_size>100
@@ -26,6 +26,6 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='ui-places-') as tmp:
    for f in shots.iterdir():shutil.copyfile(f,dest/f.name)
  check(False)
  # This is a disposable test-only Trash root; external volume Trash is disabled.
- subprocess.run([root/'target/release/myfm-core','trash',fixture/'trash-probe.txt'],env=env,check=True,capture_output=True)
+ subprocess.run([root/'target/qa/myfm',"--core",'trash',fixture/'trash-probe.txt'],env=env,check=True,capture_output=True)
  check(True)
  print('Native Places icons (empty/full), menu actions, protected device, breadcrumb focus-out, hover strip and toolbar passed')

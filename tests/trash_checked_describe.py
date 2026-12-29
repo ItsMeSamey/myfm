@@ -1,11 +1,11 @@
 """Real core: selected Trash receipts must precede clipboard/preview admission."""
 import json,os,pathlib,stat,struct,subprocess,tempfile,urllib.parse
-ROOT=pathlib.Path(__file__).resolve().parents[1];CORE=pathlib.Path(os.environ.get('MYFM_CORE',ROOT/'target/release/myfm-core')).resolve()
+ROOT=pathlib.Path(__file__).resolve().parents[1];CORE=pathlib.Path(os.environ.get('MYFM_CORE',ROOT/'target/qa/myfm')).resolve()
 (ROOT/'.tmp').mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=ROOT/'.tmp',prefix='trash-checked-receipts-') as d:
  p=pathlib.Path(d);home=p/'home';home.mkdir();data=p/'data';files=data/'Trash/files';info=data/'Trash/info';files.mkdir(parents=True);info.mkdir();original=p/'original';original.mkdir();dest=p/'dest';dest.mkdir();env=dict(os.environ,HOME=str(home),XDG_DATA_HOME=str(data),MYFM_TEST_TRASH_HOME_ONLY='1')
  def run(*args,ok=True):
-  r=subprocess.run([CORE,*map(str,args)],env=env,capture_output=True,timeout=10)
+  r=subprocess.run([CORE,"--core",*map(str,args)],env=env,capture_output=True,timeout=10)
   assert (r.returncode==0)==ok,(args,r.returncode,r.stderr,r.stdout[:256]);assert ok or not r.stdout,(args,r.stdout[:256]);return r.stdout
  def meta(name,original_name=None):
   (info/(name+'.trashinfo')).write_text('[Trash Info]\nPath='+urllib.parse.quote(str(original/(original_name or name)))+'\nDeletionDate=2026-12-24T00:00:00\n')

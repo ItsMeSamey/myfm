@@ -66,7 +66,7 @@ def check_package(work):
     fm, fm_files = package_info(args.myfm_package)
     ldu, ldu_files = package_info(args.ldu_package)
     assert fm["pkgname"] == ["itsmesamey.myfm"] and ldu["pkgname"] == ["itsmesamey.ldu"]
-    assert "usr/bin/myfm" in fm_files and "usr/lib/myfm/myfm-core" in fm_files
+    assert "usr/bin/myfm" in fm_files and "usr/lib/myfm/libmyfm_gui.so" in fm_files and "usr/lib/myfm/myfm-core" not in fm_files and "usr/bin/myfm-devices" not in fm_files
     assert "usr/bin/ldu" in ldu_files and "usr/bin/ldu" not in fm_files
     assert "usr/bin/myfm" not in ldu_files and "usr/lib/myfm/myfm-core" not in ldu_files
     assert not (fm_files & ldu_files), fm_files & ldu_files
@@ -79,7 +79,7 @@ def check_package(work):
     license_dir = "usr/share/licenses/itsmesamey.ldu/"
     for name in ("LICENSE", "LICENSE-LDU", "THIRD-PARTY-NOTICES.txt.gz", "RUST-STDLIB-COPYRIGHT.html.gz"):
         assert license_dir + name in ldu_files, name
-    for package, member, binary in ((args.myfm_package, "usr/lib/myfm/myfm-core", args.core),
+    for package, member, binary in ((args.myfm_package, "usr/bin/myfm", args.core),
                                     (args.ldu_package, "usr/bin/ldu", args.ldu)):
         elf = run("bsdtar", "-xOf", package, member)
         assert elf.returncode == 0 and elf.stdout.startswith(b"\x7fELF")
@@ -93,7 +93,7 @@ def check_package(work):
 
 class UsageSession:
     def __init__(self):
-        self.proc = subprocess.Popen([args.core, "usage-session"], stdin=subprocess.PIPE,
+        self.proc = subprocess.Popen([args.core,"--core", "usage-session"], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.pending = queue.Queue()
         self.requests = {}

@@ -11,11 +11,11 @@ import sys
 import tempfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
-core = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root / 'target/release/myfm-core'
+core = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root / 'target/qa/myfm'
 
 
 def run(*args, env=None):
-    return subprocess.run([core, *map(str, args)], text=True, capture_output=True, env=env, timeout=15)
+    return subprocess.run([core,"--core", *map(str, args)], text=True, capture_output=True, env=env, timeout=15)
 
 
 def records(result, prefix):
@@ -111,7 +111,7 @@ with tempfile.TemporaryDirectory(dir=root / '.tmp', prefix='self-copy-') as d:
     # a vulnerable pre-stat check or modifying the original item.
     concurrent=source/'concurrent.txt'
     concurrent.write_text('shared data')
-    ps=[subprocess.Popen([core,'batch','copy',source,concurrent],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    ps=[subprocess.Popen([core,"--core",'batch','copy',source,concurrent],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         for _ in range(2)]
     for child in ps:
         out,err=child.communicate(timeout=10)

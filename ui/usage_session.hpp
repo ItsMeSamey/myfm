@@ -1,4 +1,5 @@
 #pragma once
+#include "core_worker.hpp"
 #include <QtWidgets>
 #include <QJsonObject>
 #include <QJsonDocument>
@@ -78,7 +79,7 @@ private:
   connect(p,&QProcess::readyReadStandardOutput,this,[this,p]{if(p==worker&&!drainQueued)drain(p);});
   connect(p,&QProcess::readyReadStandardError,this,[p]{p->readAllStandardError();});
   connect(p,&QProcess::finished,this,[this,p](int,QProcess::ExitStatus){finish(p,"Disk usage worker ended; restart the scan");});
-  connect(p,&QProcess::errorOccurred,this,[this,p](QProcess::ProcessError e){if(e==QProcess::FailedToStart)finish(p,p->errorString());});p->start(core,{"usage-session"});
+  connect(p,&QProcess::errorOccurred,this,[this,p](QProcess::ProcessError e){if(e==QProcess::FailedToStart)finish(p,p->errorString());});p->start(core,CoreWorker::args({"usage-session"}));
  }
  void drain(QProcess*p){drainQueued=false;if(retired||p!=worker)return;QElapsedTimer elapsed;elapsed.start();int batches=0;while(p->canReadLine()&&batches++<32&&elapsed.elapsed()<5){auto doc=QJsonDocument::fromJson(p->readLine());if(!doc.isObject())continue;auto msg=doc.object();msg.insert("worker_generation",QString::number(workerGeneration));auto id=quint64(msg.value("id").toInteger());auto fn=receivers.value(id);if(fn)fn(std::move(msg));if(retired||p!=worker)return;}if(p->canReadLine()&&!drainQueued){drainQueued=true;auto guard=QPointer<QProcess>(p);QTimer::singleShot(0,this,[this,guard]{if(guard&&guard==worker)drain(guard);else drainQueued=false;});}}
  void command(const QJsonObject&object){if(retired)return;if(closing){if(!queued.add(object)){

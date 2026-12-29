@@ -23,10 +23,10 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='trash-activate-') as d:
  env=dict(os.environ,HOME=str(home),XDG_DATA_HOME=str(p/'data'),XDG_CONFIG_HOME=str(p/'config'),
           XDG_CACHE_HOME=str(p/'cache'),MYFM_TEST_TRASH_HOME_ONLY='1',
           QT_QPA_PLATFORM=os.environ.get('MYFM_TEST_PLATFORM','offscreen'))
- result=subprocess.run([root/'build/myfm','trash:/','--trash-activation-test'],env=env,capture_output=True,text=True,timeout=28)
+ result=subprocess.run([root/'build/qa/myfm','trash:/','--trash-activation-test'],env=env,capture_output=True,text=True,timeout=28)
  assert result.returncode==0,(result.returncode,result.stderr)
  assert 'TRASH_ACTIVATION PASS' in result.stderr
- second=subprocess.run([root/'build/myfm','trash:/','--trash-header-state-test'],env=env,capture_output=True,text=True,timeout=10)
+ second=subprocess.run([root/'build/qa/myfm','trash:/','--trash-header-state-test'],env=env,capture_output=True,text=True,timeout=10)
  assert second.returncode==0 and 'TRASH_HEADER_PERSIST PASS' in second.stderr,(second.returncode,second.stderr)
  assert not list(originals.iterdir())
  assert (files/'trashed.txt').read_text()=='kept in trash'

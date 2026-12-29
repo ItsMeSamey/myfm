@@ -42,7 +42,7 @@ def exercise(root, src, payload, head, first, tail, mode, unknown):
     with payload.open('r+b') as held:
         fcntl.fcntl(held, fcntl.F_SETLEASE, fcntl.F_WRLCK)
         lease_active = True
-        worker = subprocess.Popen([str(CORE), 'batch-task', 'copy', str(dest), *map(str, selected)],
+        worker = subprocess.Popen([str(CORE),"--core", 'batch-task', 'copy', str(dest), *map(str, selected)],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   text=True, start_new_session=True)
         received = []
@@ -169,7 +169,7 @@ def late_cancel_at_direct_boundary(root, first, tail):
     with tiny.open('r+b') as held:
         fcntl.fcntl(held, fcntl.F_SETLEASE, fcntl.F_WRLCK)
         lease_active = True
-        worker = subprocess.Popen([str(CORE), 'batch-task', 'copy', str(dest), str(first), str(tiny), str(tail)],
+        worker = subprocess.Popen([str(CORE),"--core", 'batch-task', 'copy', str(dest), str(first), str(tiny), str(tail)],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   text=True, start_new_session=True)
         received=[]; lines=queue.Queue()

@@ -1,13 +1,13 @@
 import os,pathlib,struct,subprocess,tempfile
 root=pathlib.Path(__file__).resolve().parents[1]
-core=root/'target/release/myfm-core'
+core=root/'target/qa/myfm'
 with tempfile.TemporaryDirectory(dir=root/'.tmp') as d:
  p=pathlib.Path(d)
  (p/'Test.desktop').write_text('[Desktop Entry]\nType=Application\nName=Example\nIcon=applications-system\n')
  (p/'Regular.txt').write_text('plain text')
  (p/'Subdir').mkdir();(p/'Subdir'/'.directory').write_text('[Desktop Entry]\nIcon=folder-blue\n')
  (p/'Link.desktop').symlink_to('Test.desktop')
- raw=subprocess.check_output([core,'scan',p])
+ raw=subprocess.check_output([core,"--core",'scan',p])
  count,=struct.unpack_from('<I',raw)
  pool=raw[4+count*32:];rows={}
  for n in range(count):
@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp') as d:
  config=home/'.config';config.mkdir()
  (config/'user-dirs.dirs').write_text('XDG_DESKTOP_DIR="$HOME/MyDesktop"\nXDG_DOCUMENTS_DIR="$HOME/Documents"\n')
  env=dict(os.environ,HOME=str(home),XDG_CONFIG_HOME=str(config))
- raw=subprocess.check_output([core,'scan',home],env=env)
+ raw=subprocess.check_output([core,"--core",'scan',home],env=env)
  count,=struct.unpack_from('<I',raw)
  pool=raw[4+count*32:]
  icons={}

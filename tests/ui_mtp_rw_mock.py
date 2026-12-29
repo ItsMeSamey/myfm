@@ -5,11 +5,12 @@ command is intercepted; ordinary local commands use the exact real core.
 The two modes distinguish a valid cut publication receipt from a copied
 file whose receipt does not authorize remote deletion.
 """
+from qa_bundle import install_gui
 import json, os, pathlib, shutil, subprocess, sys, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-GUI = pathlib.Path(os.environ.get("MYFM_GUI", ROOT / "build/myfm")).resolve()
-CORE = pathlib.Path(os.environ.get("MYFM_CORE", ROOT / "target/release/myfm-core")).resolve()
+GUI = pathlib.Path(os.environ.get("MYFM_GUI", ROOT / "build/qa/myfm")).resolve()
+CORE = pathlib.Path(os.environ.get("MYFM_CORE", ROOT / "target/qa/myfm")).resolve()
 WORKER = ROOT / "tests/fixtures/mtp_rw_ui_worker.py"
 
 
@@ -18,7 +19,7 @@ def prepare(work, extra_env=None):
     (work / "build").mkdir(); (work / "target/release").mkdir(parents=True); (work / ".tmp").mkdir()
     for name in ("home","config","state","data","cache","runtime"):
         (work / name).mkdir(mode=0o700)
-    shutil.copy2(GUI, work / "build/myfm")
+    install_gui(GUI,work / "build/myfm")
     fake = work / "target/release/myfm-core"
     fake.write_text("#!" + sys.executable + "\n" + WORKER.read_text()); fake.chmod(0o700)
     fixture=work / "fixture"; fixture.mkdir(); (fixture / "download").mkdir()

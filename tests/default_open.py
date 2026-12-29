@@ -3,7 +3,7 @@ The entire desktop registry, config and launcher receipts are disposable.
 """
 import configparser, os, pathlib, subprocess, tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
-gui = pathlib.Path(os.environ.get('MYFM_GUI',root/'build/myfm'))
+gui = pathlib.Path(os.environ.get('MYFM_GUI',root/'build/qa/myfm'))
 with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='default-open-') as tmp:
     p=pathlib.Path(tmp);data=p/'data';apps=data/'applications';apps.mkdir(parents=True)
     config=p/'config';config.mkdir();files=p/'files';files.mkdir()

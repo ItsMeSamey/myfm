@@ -1,4 +1,8 @@
+#[cfg(all(feature="native-qa",not(debug_assertions)))]
+compile_error!("native-qa is forbidden in the normal release profile");
 mod access;
+mod device_host;
+mod gui;
 mod properties;
 mod archive;
 mod archive_retire;
@@ -901,7 +905,19 @@ fn batch_impl_admitted(op:&str,dest:&str,paths:&[String],bytes:bool,control:Opti
     }
 }
 fn main() -> ExitCode {
-    let a: Vec<String> = env::args().collect();
+    let raw: Vec<_>=env::args_os().collect();
+    let mode=raw.get(1).and_then(|s|s.to_str());
+    if mode==Some("--version")&&raw.len()==2{println!("myfm 0.1.0");return ExitCode::SUCCESS;}
+    if !matches!(mode,Some("--core"|"devices"|"--devices-digest-worker")){return gui::main(raw);}
+    let a:Vec<String>=match raw.into_iter().map(std::ffi::OsString::into_string).collect::<Result<_,_>>(){Ok(v)=>v,Err(_)=>{eprintln!("MyFM command requires UTF-8 arguments");return ExitCode::FAILURE;}};
+    match a.get(1).map(String::as_str){
+        Some("devices")=>match device_host::run(&a[2..]){Ok(())=>ExitCode::SUCCESS,Err(e)=>{eprintln!("MyFM device access failed: {e}");ExitCode::FAILURE}},
+        Some("--devices-digest-worker")=>match a.get(2).and_then(|s|s.parse().ok()).filter(|_|a.len()==3){Some(size) if device_host::digest_worker(size).is_ok()=>ExitCode::SUCCESS,_=>ExitCode::FAILURE},
+        Some("--core")=>core_main(std::iter::once(a[0].clone()).chain(a.into_iter().skip(2)).collect()),
+        _=>ExitCode::FAILURE
+    }
+}
+fn core_main(a:Vec<String>)->ExitCode{
     let result = (|| -> Result<(), String> {
         let arg = |i: usize| {
             a.get(i)
@@ -1171,6 +1187,7 @@ fn main() -> ExitCode {
                 }
             }
             "copy" => transfer(Path::new(arg(2)?), Path::new(arg(3)?), false),
+            "device-trash-checked" => {if a.len()!=4{return Err("Invalid checked Trash arguments".into());}trash::move_checked(Path::new(arg(2)?),arg(3)?)?;Ok(())},
             "trash" => {
                 trash::move_record(arg(2)?)?;
                 Ok(())

@@ -7,7 +7,7 @@ import tempfile
 import time
 
 root = pathlib.Path(__file__).resolve().parents[1]
-binary = root / "build/myfm"
+binary = root / "build/qa/myfm"
 
 with tempfile.TemporaryDirectory(dir=root / ".tmp", prefix="session-writes-") as tmp:
     p = pathlib.Path(tmp)

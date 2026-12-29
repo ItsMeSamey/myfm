@@ -1,4 +1,5 @@
 """Actual MTP file activation via existing private MyWM Desktop. No real USB."""
+from qa_bundle import install_gui
 import argparse,json,os,pathlib,re,stat,subprocess,sys,time
 from native_myfm_dnd import Desktop,wait,WORKER
 
@@ -8,7 +9,7 @@ def run(a):
  for kind in ('pid','mnt','net'):assert os.readlink('/proc/self/ns/'+kind)!=getattr(a,'parent_'+kind)
  assert not any(pathlib.Path(p).exists() for p in ('/dev/dri','/dev/nvidiactl','/dev/snd','/dev/bus/usb','/dev/fuse'))
  install=root/'install';(install/'build').mkdir(parents=True);(install/'target/release').mkdir(parents=True)
- exe=install/'build/myfm';subprocess.run(['cp','--reflink=auto',a.gui,exe],check=True)
+ exe=install/'build/myfm';install_gui(a.gui,exe)
  worker=install/'target/release/myfm-core';worker.write_text('#!/usr/bin/python3\n'+WORKER.read_text());worker.chmod(0o700)
  d=Desktop(root,a.wm,str(a.weston),a.parent_pid,a.parent_mnt,use_portal=False)
  try:

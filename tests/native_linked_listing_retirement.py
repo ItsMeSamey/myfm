@@ -1,5 +1,6 @@
 import argparse,json,os,pathlib,re,stat,sys,subprocess,time,shutil
 sys.path.insert(0,'/source/tests')
+from qa_bundle import install_gui
 from native_myfm_dnd import Desktop,wait
 from native_thumbnail_invalidation import pixels,classify
 p=argparse.ArgumentParser()
@@ -8,14 +9,14 @@ a=p.parse_args();root=pathlib.Path('/fixture');assert root.is_dir() and not any(
 for k in ('pid','mnt','net'):assert os.readlink('/proc/self/ns/'+k)!=getattr(a,'parent_'+k)
 assert not any(pathlib.Path(p).exists() for p in ('/dev/dri','/dev/nvidiactl','/dev/snd','/dev/bus/usb','/dev/fuse'))
 install=root/'install';(install/'build').mkdir(parents=True);(install/'target/release').mkdir(parents=True)
-exe=install/'build/myfm';shutil.copy2('/inputs/myfm',exe)
+exe=install/'build/myfm';install_gui('/inputs/myfm',exe)
 worker=install/'target/release/myfm-core';worker.write_text('''#!/usr/bin/python3
 import os,sys,json,time
-args=sys.argv[1:]
+assert sys.argv[1]=="--core";args=sys.argv[2:]
 if args in (['devices'],['mtp-detect']):print('[]');sys.exit(0)
 if not args or args[0].startswith('mtp-') or args[0] in ('open','open-with','batch','rename-record'):sys.exit(92)
 with open('/fixture/local.jsonl','a') as f:f.write(json.dumps({'args':args,'time':time.monotonic()})+'\\n')
-os.execv('/inputs/core',['/inputs/core',*args])
+os.execv('/inputs/core',['/inputs/core','--core',*args])
 ''');worker.chmod(0o700)
 d=Desktop(root,pathlib.Path('/inputs/mywm'),'/weston',a.parent_pid,a.parent_mnt,use_portal=False)
 try:

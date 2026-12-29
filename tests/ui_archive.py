@@ -1,6 +1,6 @@
 import pathlib,subprocess,tempfile,os,io,zipfile
 root=pathlib.Path(__file__).resolve().parents[1]
-gui=pathlib.Path(os.environ.get('MYFM_GUI',root/'build/myfm'))
+gui=pathlib.Path(os.environ.get('MYFM_GUI',root/'build/qa/myfm'))
 with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='ui-archive-') as tmp:
  p=pathlib.Path(tmp);fixture=p/'fixture 100% ! 日本語';fixture.mkdir();inner=io.BytesIO()
  with zipfile.ZipFile(inner,'w') as z:z.writestr('deep/nested.txt','hello')

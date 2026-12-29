@@ -50,13 +50,13 @@ def exercise(cancel=False, prior_failure=False, moving=False):
                 "[Trash Info]\nPath=" + urllib.parse.quote(str(original / name)) +
                 "\nDeletionDate=2026-12-24T00:00:00\n")
         metadata_before = {n: (infos / (n + ".trashinfo")).read_bytes() for n in names}
-        listed = json.loads(subprocess.check_output([CORE, "trash-list"], env=env, timeout=10))
+        listed = json.loads(subprocess.check_output([CORE,"--core", "trash-list"], env=env, timeout=10))
         identities = {r["file"]: r["identity"] for r in listed}
         args = []
         for name in names:
             args += [str(files / name), identities[str(files / name)], ""]
         rows = json.loads(subprocess.check_output(
-            [CORE, "trash-transfer-describe", *args], env=env, timeout=10))
+            [CORE,"--core", "trash-transfer-describe", *args], env=env, timeout=10))
         descriptors = [json.dumps(row) for row in rows]
         if prior_failure:
             (dest / "first").write_text("independent")
@@ -73,7 +73,7 @@ def exercise(cancel=False, prior_failure=False, moving=False):
                     fcntl.fcntl(held, fcntl.F_SETLEASE, fcntl.F_WRLCK)
                     leased = True
                 proc = subprocess.Popen(
-                    [CORE, "trash-transfer-paste-task", "move" if moving else "copy",
+                    [CORE,"--core", "trash-transfer-paste-task", "move" if moving else "copy",
                      str(dest), *descriptors],
                     env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE, text=True, start_new_session=True)

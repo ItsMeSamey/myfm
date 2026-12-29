@@ -4,6 +4,7 @@ The package GUI is real. Its existing private geometry hook only identifies
 viewport coordinates; every menu invocation/dismissal and navigation uses real
 Wayland pointer/key events. No real device, host bus, user files or picker.
 """
+from qa_bundle import install_gui
 import argparse,json,os,pathlib,re,shlex,stat,subprocess,time,urllib.parse,zipfile
 from native_myfm_dnd import Desktop,wait,WORKER
 
@@ -15,10 +16,10 @@ def run(a):
  assert not any(pathlib.Path(p).exists() for p in ('/dev/dri','/dev/nvidiactl','/dev/snd','/dev/bus/usb','/dev/fuse'))
  assert all(p.is_absolute() and p.is_file() for p in (a.gui,a.core,a.wm))
  install=root/'install';(install/'build').mkdir(parents=True);(install/'target/release').mkdir(parents=True)
- exe=install/'build/myfm';subprocess.run(['cp','--reflink=auto',a.gui,exe],check=True)
+ exe=install/'build/myfm';install_gui(a.gui,exe)
  worker=install/'target/release/myfm-core';worker.write_text('''#!/usr/bin/python3
 import json,os,runpy,sys
-args=sys.argv[1:]
+assert sys.argv[1]=="--core";args=sys.argv[2:]
 if args==['devices']:print('[]');sys.exit(0)
 if os.environ.get('MYFM_MENU_MTP')=='1' and args and args[0].startswith('mtp-'):
     runpy.run_path(os.environ['MYFM_MENU_WORKER'],run_name='__main__');sys.exit(0)
@@ -27,7 +28,7 @@ if not args or args[0].startswith('mtp-') or args[0] in ('open','open-with','bat
 with open(os.environ['MYFM_MENU_LOCAL_AUDIT'],'a') as f:f.write(json.dumps(args)+'\\n')
 if args==['usage-session']:
     import subprocess,threading,pathlib,time
-    peer=subprocess.Popen([os.environ['MYFM_MTP_RW_REAL_CORE'],*args],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+    peer=subprocess.Popen([os.environ['MYFM_MTP_RW_REAL_CORE'],'--core',*args],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
     def pump(source,sink,audit):
         try:
             with open(audit,'ab',buffering=0) as f:
@@ -47,7 +48,7 @@ if args==['usage-session']:
             if sink==peer.stdin:sink.close()
     threading.Thread(target=pump,args=(sys.stdin.buffer,peer.stdin,os.environ['MYFM_MENU_USAGE_COMMANDS']),daemon=True).start()
     pump(peer.stdout,sys.stdout.buffer,os.environ['MYFM_MENU_USAGE_EVENTS']);sys.exit(peer.wait())
-os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'],*args])
+os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'],'--core',*args])
 ''');worker.chmod(0o700)
  d=Desktop(root,a.wm,str(a.weston),a.parent_pid,a.parent_mnt,use_portal=False)
  def client(tag,route,names=(),mtp=False,trash=False,usage_observe=False,sidebar=False):

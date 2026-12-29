@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='chrome-scale-') as tmp:
   env=dict(os.environ,HOME=str(home),XDG_CONFIG_HOME=str(config.parent),XDG_DATA_HOME=str(p/'data'),XDG_STATE_HOME=str(p/'state'),XDG_CACHE_HOME=str(p/'cache'),QT_QPA_PLATFORM='offscreen',QT_SCALE_FACTOR=scale,MYFM_TEST_TRASH_HOME_ONLY='1')
   env.pop('QT_QPA_PLATFORMTHEME',None)
   if colors.is_file():env.update(QT_STYLE_OVERRIDE='Breeze',KDE_COLOR_SCHEME_PATH=str(colors))
-  t=subprocess.run([root/'build/myfm','--thin-scroll-test'],env=env,capture_output=True,text=True,timeout=6);assert t.returncode==0 and 'THIN_SCROLL PASS' in t.stderr,(scale,t.returncode,t.stderr);print(t.stderr)
+  t=subprocess.run([root/'build/qa/myfm','--thin-scroll-test'],env=env,capture_output=True,text=True,timeout=6);assert t.returncode==0 and 'THIN_SCROLL PASS' in t.stderr,(scale,t.returncode,t.stderr);print(t.stderr)
   # This native fixture deliberately sets QApplication's palette directly.
   # A managed explicit KDE scheme must remain authoritative and would
   # correctly overwrite that synthetic change (tested by system_palette).
@@ -26,6 +26,6 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='chrome-scale-') as tmp:
   (chrome_config/'myfm.conf').write_bytes((config/'myfm.conf').read_bytes())
   chrome_env=dict(env,HOME=str(chrome_home),XDG_CONFIG_HOME=str(chrome_config.parent))
   chrome_env.pop('KDE_COLOR_SCHEME_PATH',None);chrome_env.pop('QT_STYLE_OVERRIDE',None)
-  r=subprocess.run([root/'build/myfm',fixture,'--chrome-scale-test'],env=chrome_env,capture_output=True,text=True,timeout=10)
+  r=subprocess.run([root/'build/qa/myfm',fixture,'--chrome-scale-test'],env=chrome_env,capture_output=True,text=True,timeout=10)
   assert r.returncode==0 and 'CHROME_SCALE PASS' in r.stderr,(scale,r.returncode,r.stderr)
   print(r.stderr)

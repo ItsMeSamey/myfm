@@ -1,4 +1,5 @@
 """Actual archive Properties summary and isolated last-observer cancellation."""
+from qa_bundle import install_gui
 import os
 import pathlib
 import shutil
@@ -8,12 +9,12 @@ import zipfile
 from urllib.parse import quote
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-GUI = pathlib.Path(os.environ.get("MYFM_GUI", ROOT / "build/myfm")).resolve()
-CORE = pathlib.Path(os.environ.get("MYFM_CORE", ROOT / "target/release/myfm-core")).resolve()
+GUI = pathlib.Path(os.environ.get("MYFM_GUI", ROOT / "build/qa/myfm")).resolve()
+CORE = pathlib.Path(os.environ.get("MYFM_CORE", ROOT / "target/qa/myfm")).resolve()
 WRAPPER = r"""
 import json, os, sys, time
 from pathlib import Path
-args = sys.argv[1:]
+assert sys.argv[1]=="--core";args = sys.argv[2:]
 if args == ["mtp-detect"]:
     print("[]")
     sys.exit(0)
@@ -30,7 +31,7 @@ if args and args[0] == "archive-folder-summary-progress":
         Path(os.environ["MYFM_ARCHIVE_SUMMARY_MARKER"]).touch()
         while True: time.sleep(1)
 real = os.environ["MYFM_ARCHIVE_REAL_CORE"]
-os.execv(real, [real, *args])
+os.execv(real, [real,"--core", *args])
 """
 
 def run(work, cancel):
@@ -38,7 +39,7 @@ def run(work, cancel):
     for name in ("home", "runtime", "config", "state", "data", "cache", "build"):
         (work / name).mkdir(mode=0o700)
     (work / "target/release").mkdir(parents=True)
-    shutil.copy2(GUI, work / "build/myfm")
+    install_gui(GUI,work / "build/myfm")
     shim = work / "target/release/myfm-core"
     shim.write_text("#!/usr/bin/python3\n" + WRAPPER)
     shim.chmod(0o700)

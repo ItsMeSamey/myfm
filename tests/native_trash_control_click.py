@@ -1,4 +1,5 @@
 """Private native Wayland task-button click with actual held Trash copy."""
+from qa_bundle import install_gui
 import argparse,fcntl,json,os,pathlib,re,signal,stat,subprocess,time,urllib.parse,shutil
 from native_myfm_dnd import Desktop,wait
 def run(a):
@@ -7,21 +8,21 @@ def run(a):
  for kind in ('pid','mnt','net'):assert os.readlink('/proc/self/ns/'+kind)!=getattr(a,'parent_'+kind)
  assert not any(pathlib.Path(p).exists() for p in ('/dev/dri','/dev/nvidiactl','/dev/snd','/dev/bus/usb','/dev/fuse'))
  install=root/'install';(install/'build').mkdir(parents=True);(install/'target/release').mkdir(parents=True)
- exe=install/'build/myfm';subprocess.run(['cp','--reflink=auto',a.gui,exe],check=True)
+ exe=install/'build/myfm';install_gui(a.gui,exe)
  worker=install/'target/release/myfm-core';worker.write_text('''#!/usr/bin/python3
 import json,os,pathlib,subprocess,sys
-args=sys.argv[1:];base=pathlib.Path(os.environ['MYFM_TRASH_AUDIT']).parent
+assert sys.argv[1]=="--core";args=sys.argv[2:];base=pathlib.Path(os.environ['MYFM_TRASH_AUDIT']).parent
 if args==['devices'] or args==['mtp-detect']:print('[]');sys.exit(0)
 if not args or args[0] not in ('trash-list','trash-state','trash-transfer-describe-checked','trash-transfer-paste-task','scan'):sys.exit(92)
 if args[0]=='trash-transfer-paste-task':
  (base/'admitted.json').write_text(json.dumps(args))
- x=subprocess.Popen([os.environ['MYFM_REAL_CORE'],*args],stdin=sys.stdin.buffer,stdout=subprocess.PIPE)
+ x=subprocess.Popen([os.environ['MYFM_REAL_CORE'],'--core',*args],stdin=sys.stdin.buffer,stdout=subprocess.PIPE)
  for line in x.stdout:
   sys.stdout.buffer.write(line);sys.stdout.buffer.flush()
   with open(base/'transfer-wire','ab') as f:f.write(line)
  code=x.wait()
 else:
- code=subprocess.run([os.environ['MYFM_REAL_CORE'],*args]).returncode
+ code=subprocess.run([os.environ['MYFM_REAL_CORE'],'--core',*args]).returncode
 with open(os.environ['MYFM_TRASH_AUDIT'],'a') as f:f.write(json.dumps({'args':args,'code':code})+'\\n')
 sys.exit(code)
 ''');worker.chmod(0o700)

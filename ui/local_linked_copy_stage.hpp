@@ -1,4 +1,5 @@
 #pragma once
+#include "core_worker.hpp"
 #include "retained_linked_browse.hpp"
 #include <QtEndian>
 
@@ -30,7 +31,7 @@ class LocalCopyStage final {
     static QJsonObject identity(const CopyIdentity&i){return {{"selection",i.selection.selection},{"session",i.session},{"original_operation",i.originalOperation},{"guard",i.guard},{"item",i.item},{"token",i.token},{"version",i.version},{"size",qint64(i.size)}};}
 public:
     LocalCopyStage(const QString&core,const QJsonObject&destination,const QString&name,std::function<void(quint64,quint64)> observe,const Admission&a):progress(std::move(observe)){
-        process.setProgram(core);process.setArguments({"linked-copy-stage"});process.start();require(process.waitForStarted(3000),"Linked local stage worker unavailable");
+        process.setProgram(core);process.setArguments(CoreWorker::args({"linked-copy-stage"}));process.start();require(process.waitForStarted(3000),"Linked local stage worker unavailable");
         try{const auto receipt=exchange({{"kind","init"},{"destination",destination},{"name",name}},{},a);require(receipt.size()==1&&receipt.value("kind")=="ready","Linked destination selection refused");}
         catch(...){stop();const auto reason=QString::fromUtf8(process.readAllStandardError().left(512)).trimmed();
             // Exact pre-source local rejection only, never infer a failed publication from stderr.

@@ -24,7 +24,7 @@ after('#include "directory_self_watch.hpp"', '''
 #include "linked_route_owner.hpp"
 #include "retained_linked_pane.hpp"
 #include "typed_linked_listing.hpp"''')
-after('int main(int argc,char**argv){', '''
+replace('int main(int argc,char**argv){', '''extern "C" Q_DECL_EXPORT int myfm_qt_main(int argc,char**argv){
  if (auto status = DesktopCli::dispatch(argc, argv)) return *status;''')
 after(' mutable QCache<QString,QPixmap> thumbnails{16384};', '\n RemoteThumbnailGrid *remoteThumbnails=nullptr;')
 after(' void setDirectory(QString p){','\n  if(remoteThumbnails)remoteThumbnails->setDirectory(p);')
@@ -78,7 +78,10 @@ replace('navigate(p,true,true,-1,inheritedMtpToken);}', 'navigate(p,true,true,-1
 after('if(activeTab>=0&&activeTab<tabStates.size()){auto&tokens=tabStates[activeTab].mtpHistoryTokens;for(auto i=tokens.begin();i!=tokens.end();)if(i.key()>pos)i=tokens.erase(i);else ++i;}', 'if(activeTab>=0&&activeTab<tabStates.size()){auto&owners=tabStates[activeTab].linkedHistory;for(auto i=owners.begin();i!=owners.end();)if(i.key()>pos)i=owners.erase(i);else ++i;}')
 after('Window w;themeWindow=&w;', '''
  DesktopCli::listen(&w, [&w](const QString &op, const QString &location) { w.receiveCli(op,location); });
- if(app.arguments().contains("--linked-typed-observe"))w.linkedBrowseObservationFixture();''')
+
+#ifdef MYFM_NATIVE_QA
+ if(app.arguments().contains("--linked-typed-observe"))w.linkedBrowseObservationFixture();
+#endif''')
 after('deviceRoot->setExpanded(true);', '''
  deviceRoot->setText(0,"Local storage");
  auto *linked = new QTreeWidgetItem;

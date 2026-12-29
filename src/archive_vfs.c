@@ -43,7 +43,11 @@ static pthread_t watchdog;
 static int watchdog_started;
 static int control_fd = -1;
 static int direct_mmap;
+#ifdef MYFM_NATIVE_QA
 static int test_mount;
+#else
+#define test_mount 0
+#endif
 #if FUSE_VERSION >= FUSE_MAKE_VERSION(3,17)
 static bool (*set_feature)(struct fuse_conn_info *, uint64_t);
 #endif
@@ -276,8 +280,10 @@ int myfm_archive_fuse(const char *mount, void *data, int control) {
         return -wake_error;
     }
     control_fd = control;
+#ifdef MYFM_NATIVE_QA
     const char *test = getenv("MYFM_TEST_STREAM_MOUNT");
     test_mount = test && test[0] == '1' && test[1] == '\0';
+#endif
     struct fuse_operations ops = {
         .getattr = getattr_cb, .readdir = readdir_cb,
         .opendir = opendir_cb, .releasedir = releasedir_cb,

@@ -8,5 +8,5 @@ bwrap --unshare-all --cap-drop ALL --die-with-parent --new-session --clearenv --
  --ro-bind "$etc/passwd" /etc/passwd --ro-bind "$etc/group" /etc/group --ro-bind "$etc/nsswitch.conf" /etc/nsswitch.conf --ro-bind "$etc/machine-id" /etc/machine-id \
  --proc /proc --dev /dev --tmpfs /dev/shm --tmpfs /run --tmpfs /tmp --dir /source --dir /inputs \
  --ro-bind "$source/tests" /source/tests --ro-bind "$here/native_linked_listing_retirement.py" /source/driver.py --ro-bind "$here/fixtures/linked_listing_retirement_peer.py" /usr/bin/centeral-folders --ro-bind /usr/bin/false /usr/bin/myfm-devices \
- --ro-bind "$gui" /inputs/myfm --ro-bind "$core" /inputs/core --ro-bind "$wm" /inputs/mywm --ro-bind "$weston" /weston --bind "$work" /fixture --chdir /fixture --setenv PATH /usr/bin --setenv HOME /fixture --setenv LC_ALL C.UTF-8 \
+ --ro-bind "$gui" /inputs/myfm --ro-bind "$(dirname "$gui")/libmyfm_gui.so" /inputs/libmyfm_gui.so --ro-bind "$core" /inputs/core --ro-bind "$wm" /inputs/mywm --ro-bind "$weston" /weston --bind "$work" /fixture --chdir /fixture --setenv PATH /usr/bin --setenv HOME /fixture --setenv LC_ALL C.UTF-8 \
  /usr/bin/python3 -B /source/driver.py --parent-pid "$(readlink /proc/self/ns/pid)" --parent-mnt "$(readlink /proc/self/ns/mnt)" --parent-net "$(readlink /proc/self/ns/net)"

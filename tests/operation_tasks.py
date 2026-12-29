@@ -52,7 +52,7 @@ def exercise(mode, cancel, prior_failure=False):
         env = dict(os.environ, PATH=f"{bins}:/usr/bin", TASK_FIRST=str(src / (names[1] if prior_failure else names[0])),
                    TASK_MARKER=str(marker), TASK_GATE=str(gate))
         proc = subprocess.Popen(
-            [CORE, "batch-task", mode, str(dst), *(str(src / name) for name in names)],
+            [CORE,"--core", "batch-task", mode, str(dst), *(str(src / name) for name in names)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=env, text=True, start_new_session=True,
         )

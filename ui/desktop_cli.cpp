@@ -1,3 +1,4 @@
+#include "core_worker.hpp"
 // SPDX-License-Identifier: MIT
 #include "desktop_cli.hpp"
 #include "linked_devices.hpp"
@@ -70,10 +71,7 @@ static Result list(const QString &path) {
     return {{}, QJsonDocument(QJsonArray::fromStringList(names)).toJson(QJsonDocument::Compact) + '\n'};
 }
 
-static QString coreExecutable(){
-    const auto base=QCoreApplication::applicationDirPath();auto core=base+"/../lib/myfm/myfm-core";
-    if(!QFileInfo::exists(core))core=base+"/../target/release/myfm-core";return core;
-}
+static QString coreExecutable(){return CoreWorker::program();}
 static Result execute(QString op, QStringList paths) {
     const bool transfer = op == "copy" || op == "move";
     const bool modify = op=="trash" || op=="restore" || op=="delete";
@@ -115,7 +113,7 @@ static Result execute(QString op, QStringList paths) {
     const auto core=coreExecutable();
     QProcess worker;
     worker.setStandardInputFile(QProcess::nullDevice());
-    worker.start(core, QStringList{"batch", op, destination} + paths);
+    worker.start(core, CoreWorker::args(QStringList{"batch", op, destination} + paths));
     if (!worker.waitForFinished(-1)) return worker.errorString();
     if (worker.exitCode() || worker.exitStatus() != QProcess::NormalExit) {
         auto message = QString::fromUtf8(worker.readAllStandardError()).trimmed();

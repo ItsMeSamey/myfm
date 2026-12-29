@@ -21,7 +21,7 @@ import urllib.parse
 import zipfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
-gui = pathlib.Path(os.environ.get("MYFM_GUI", root / "build/myfm")).resolve()
+gui = pathlib.Path(os.environ.get("MYFM_GUI", root / "build/qa/myfm")).resolve()
 xvfb = pathlib.Path(os.environ["MYFM_TEST_XVFB"]).resolve()
 stream_mode = os.environ.get("MYFM_TEST_STREAM_GUI") == "1"
 if stream_mode:

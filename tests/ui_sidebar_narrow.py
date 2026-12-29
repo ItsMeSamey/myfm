@@ -8,6 +8,6 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='sidebar-narrow-') as tm
  env=dict(os.environ,HOME=str(home),XDG_CONFIG_HOME=str(config.parent),XDG_DATA_HOME=str(p/'data'),XDG_STATE_HOME=str(p/'state'),XDG_CACHE_HOME=str(p/'cache'),QT_QPA_PLATFORM=os.environ.get('MYFM_TEST_PLATFORM','offscreen'),MYFM_TEST_TRASH_HOME_ONLY='1')
  for width in (185,0):
   (config/'myfm.conf').write_text(f'[General]\nsidebarWidth={width}\niconSize=64\n')
-  r=subprocess.run([root/'build/myfm',fixture,'--narrow-sidebar-test'],env=env,capture_output=True,text=True,timeout=15)
+  r=subprocess.run([root/'build/qa/myfm',fixture,'--narrow-sidebar-test'],env=env,capture_output=True,text=True,timeout=15)
   assert r.returncode==0 and 'SIDEBAR_NARROW PASS' in r.stderr,(width,r.returncode,r.stderr)
   print(f'initial sidebarWidth={width}\n'+r.stderr)

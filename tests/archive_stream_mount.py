@@ -25,7 +25,7 @@ with open("/proc/self/mountinfo") as info:
            for line in info):
         raise SystemExit("Shared mount propagation is not allowed for this fixture")
 root = pathlib.Path(__file__).resolve().parents[1]
-core = pathlib.Path(os.environ.get("MYFM_CORE", root / "target/release/myfm-core")).resolve()
+core = pathlib.Path(os.environ.get("MYFM_CORE", root / "target/qa/myfm")).resolve()
 base = pathlib.Path(os.environ.get("MYFM_TEST_STREAM_TMP", root / ".tmp")).resolve()
 base.mkdir(exist_ok=True)
 fixture = pathlib.Path(tempfile.mkdtemp(prefix="vfs-", dir=base))
@@ -52,7 +52,7 @@ try:
     server.bind(str(control))
     server.listen(1)
     server.settimeout(5)
-    proc = subprocess.Popen([core, "archive-vfs", mount, payload, control],
+    proc = subprocess.Popen([core,"--core", "archive-vfs", mount, payload, control],
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     peer, _ = server.accept()
     peer.settimeout(20)

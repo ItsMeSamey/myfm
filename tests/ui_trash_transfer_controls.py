@@ -1,6 +1,6 @@
 """Actual Qt Paste safe-boundary Pause/Resume/Cancel on owned Trash fixture."""
 import fcntl,json,os,pathlib,signal,subprocess,tempfile,time,urllib.parse
-ROOT=pathlib.Path(__file__).resolve().parents[1];GUI=pathlib.Path(os.environ.get('MYFM_GUI',ROOT/'build/myfm'));CORE=pathlib.Path(os.environ.get('MYFM_CORE',ROOT/'target/release/myfm-core'))
+ROOT=pathlib.Path(__file__).resolve().parents[1];GUI=pathlib.Path(os.environ.get('MYFM_GUI',ROOT/'build/qa/myfm'));CORE=pathlib.Path(os.environ.get('MYFM_CORE',ROOT/'target/qa/myfm'))
 (ROOT/'.tmp').mkdir(exist_ok=True)
 def wait(pred,proc,timeout=10):
  end=time.monotonic()+timeout
@@ -15,11 +15,11 @@ for mode in ('pause','cancel','move'):
   env=dict(os.environ,HOME=str(home),XDG_CONFIG_HOME=str(p/'config'),XDG_CACHE_HOME=str(p/'cache'),XDG_STATE_HOME=str(p/'state'),XDG_DATA_HOME=str(data),XDG_RUNTIME_DIR=str(runtime),QT_QPA_PLATFORM='offscreen',MYFM_TEST_TRASH_HOME_ONLY='1',MYFM_TRASH_CONTROL_UI_FIXTURE=str(p),MYFM_TRASH_CONTROL_UI_MODE=mode,DBUS_SESSION_BUS_ADDRESS='unix:path='+str(runtime/'no-bus'),DBUS_SYSTEM_BUS_ADDRESS='unix:path='+str(runtime/'no-system'))
   for name in ('first','second','third'):
    (files/name).write_text(name);(info/(name+'.trashinfo')).write_text('[Trash Info]\nPath='+urllib.parse.quote(str(original/name))+'\nDeletionDate=2026-12-28T00:00:00\n')
-  rows={pathlib.Path(r['file']).name:r for r in json.loads(subprocess.check_output([CORE,'trash-list'],env=env,timeout=8))}
+  rows={pathlib.Path(r['file']).name:r for r in json.loads(subprocess.check_output([CORE,"--core",'trash-list'],env=env,timeout=8))}
   args=[]
   for name in ('first','second','third'):
    r=rows[name];args += [r['file'],r['identity'],'',r['identity'],r['info_identity']]
-  selection=subprocess.check_output([CORE,'trash-transfer-describe-checked',*args],env=env,timeout=8);(p/'selection.json').write_bytes(selection)
+  selection=subprocess.check_output([CORE,"--core",'trash-transfer-describe-checked',*args],env=env,timeout=8);(p/'selection.json').write_bytes(selection)
   sig={signal.SIGIO};previous=signal.pthread_sigmask(signal.SIG_BLOCK,sig)
   proc=None;leased=False
   with (files/'first').open('r+b') as held:

@@ -1,8 +1,9 @@
 """Actual Qt key events on disposable paths, no destructive approval."""
+from qa_bundle import install_gui
 import os, pathlib, subprocess, tempfile, shlex
 root = pathlib.Path(__file__).resolve().parents[1]
-app = pathlib.Path(os.environ.get('MYFM_GUI', root / 'build/myfm')).resolve()
-core = pathlib.Path(os.environ.get('MYFM_CORE', root / 'target/release/myfm-core')).resolve()
+app = pathlib.Path(os.environ.get('MYFM_GUI', root / 'build/qa/myfm')).resolve()
+core = pathlib.Path(os.environ.get('MYFM_CORE', root / 'target/qa/myfm')).resolve()
 (root / '.tmp').mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=root / '.tmp', prefix='keyboard-actions-') as scratch:
     p = pathlib.Path(scratch)
@@ -13,10 +14,10 @@ with tempfile.TemporaryDirectory(dir=root / '.tmp', prefix='keyboard-actions-') 
     (p/'build').mkdir()
     (p/'target/release').mkdir(parents=True)
     binary = p/'build/myfm'
-    subprocess.run(['cp', '--reflink=auto', app, binary], check=True)
+    install_gui(app,binary)
     # Never probe the host devices from this private keyboard fixture.
     worker=p/'target/release/myfm-core'
-    worker.write_text("#!/bin/sh\ncase \"$1\" in devices|mtp*) printf '[]\\n'; exit 0;; esac\nexec "+shlex.quote(str(core))+" \"$@\"\n")
+    worker.write_text("#!/bin/sh\n[ \"$1\" = --core ] || exit 92; shift\ncase \"$1\" in devices|mtp*) printf '[]\\n'; exit 0;; esac\nexec "+shlex.quote(str(core))+" --core \"$@\"\n")
     worker.chmod(0o700)
     env = dict(os.environ, HOME=str(p/'home'), XDG_RUNTIME_DIR=str(p/'runtime'),
                XDG_CONFIG_HOME=str(p/'config'), XDG_STATE_HOME=str(p/'state'),

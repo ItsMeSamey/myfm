@@ -44,7 +44,7 @@ def rows(entries):
     return bytes(records + arena)
 
 
-args = sys.argv[1:]
+args = sys.argv[2:] if sys.argv[1:2]==["--core"] else sys.argv[1:]
 # The private navigation fixture owns device discovery completely. It may
 # deliberately fail lsblk without accessing sysfs or a real device.
 discovery_phase = os.environ.get("MYFM_MTP_NAV_DISCOVERY_PHASE", "")
@@ -182,7 +182,7 @@ if args != ["mtp-session", endpoint]:
         sys.stdout.buffer.write(result.stdout);sys.stdout.buffer.flush()
         sys.stderr.buffer.write(result.stderr);sys.stderr.buffer.flush()
         sys.exit(result.returncode)
-    os.execv(real, [str(real), *args])
+    os.execv(real, [str(real), "--core", *args])
 
 # The fake worker intentionally enforces its current folder and ticket
 # scope. It does not decide GUI cut safety: an invalid receipt still leaves a

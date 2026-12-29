@@ -1,10 +1,10 @@
 """Archive virtual directory, nested streaming, safe extraction/compression."""
 import gzip, io, os, pathlib, struct, subprocess, tarfile, tempfile, urllib.parse, zipfile, time
 root=pathlib.Path(__file__).resolve().parents[1]
-core=pathlib.Path(os.environ.get('MYFM_CORE',root/'target/release/myfm-core'))
+core=pathlib.Path(os.environ.get('MYFM_CORE',root/'target/qa/myfm'))
 def enc(s):return urllib.parse.quote(str(s),safe='')
 def uri(p,member=''):return 'archive:/'+enc(p)+'!/'+enc(member)
-def command(*args,check=True):return subprocess.run([core,*map(str,args)],capture_output=True,check=check)
+def command(*args,check=True):return subprocess.run([core,"--core",*map(str,args)],capture_output=True,check=check)
 def scan(p):
  data=command('scan',p).stdout
  count,=struct.unpack_from('<I',data); names=data[4+32*count:]; rows={}
@@ -61,7 +61,7 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='archive-') as tmp:
  fifo_link=d/'blocked-link.zip';fifo_link.symlink_to(fifo)
  for special in (fifo,fifo_link):
   for args in (('scan',uri(special)),('archive-member',uri(special,'x'),d/'fifo-member'),('archive-extract',uri(special),d/'fifo-extract')):
-   run=subprocess.run([core,*map(str,args)],capture_output=True,timeout=2)
+   run=subprocess.run([core,"--core",*map(str,args)],capture_output=True,timeout=2)
    assert run.returncode!=0 and b'not a regular file' in run.stderr, (args,run.stderr)
  assert not (d/'fifo-member').exists() and not (d/'fifo-extract').exists()
  regular_link=d/'regular-link.zip';regular_link.symlink_to(safe)
@@ -195,7 +195,7 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='archive-') as tmp:
    block=b'\0'*(1024*1024)
    for _ in range(128):f.write(block)
  dest=d/'cancelled'
- proc=subprocess.Popen([core,'archive-extract',uri(long),dest],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+ proc=subprocess.Popen([core,"--core",'archive-extract',uri(long),dest],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
  deadline=time.monotonic()+3
  while not list(d.glob('.myfm-extract-*')) and proc.poll() is None and time.monotonic()<deadline:time.sleep(.001)
  assert list(d.glob('.myfm-extract-*')), 'operation completed before cancellation fixture could observe staging'

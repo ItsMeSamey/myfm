@@ -1,7 +1,7 @@
 """Native chooser with an isolated application registry and exact Exec arguments."""
 import json, os, pathlib, subprocess, tempfile, time
 root=pathlib.Path(__file__).resolve().parents[1]
-gui=pathlib.Path(os.environ.get('MYFM_GUI',root/'build/myfm'))
+gui=pathlib.Path(os.environ.get('MYFM_GUI',root/'build/qa/myfm'))
 with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='open-with-') as tmp:
  p=pathlib.Path(tmp);data=p/'data';apps=data/'applications';apps.mkdir(parents=True);config=p/'config';config.mkdir()
  files=p/'files';files.mkdir()

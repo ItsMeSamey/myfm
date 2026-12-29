@@ -7,7 +7,7 @@ allows duplicate names so admission/no-overwrite is tested in real MyFM code.
 import json, os, pathlib, select, struct, subprocess, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-CORE = pathlib.Path(os.environ.get("MYFM_CORE", ROOT / "target/release/myfm-core")).resolve()
+CORE = pathlib.Path(os.environ.get("MYFM_CORE", ROOT / "target/qa/myfm")).resolve()
 ENDPOINT = "mtp:/99/2"
 STORAGE = ENDPOINT + "/7"
 OWNED = STORAGE + "/11"
@@ -45,7 +45,7 @@ class Worker:
         self.id = 0
         self.buffer = bytearray()
         self.proc = subprocess.Popen(
-            [CORE, "mtp-session", ENDPOINT], stdin=subprocess.PIPE,
+            [CORE,"--core", "mtp-session", ENDPOINT], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=dict(os.environ, LD_PRELOAD=str(library),
                      MYFM_MTP_RW_LOG=str(self.log), MYFM_MTP_RW_CONTROL=str(self.control),

@@ -1,0 +1,281 @@
+use super::*;
+use std::{
+    fs as disk,
+    os::unix::fs::{PermissionsExt, symlink},
+};
+struct Fixture {
+    _temp: tempfile::TempDir,
+    host: DeviceHost,
+    root: PathBuf,
+}
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::Builder::new()
+            .prefix("myfm-device-native-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let home = temp.path().join("home");
+        let root = home.join("Shared");
+        disk::create_dir_all(&root).unwrap();
+        let mut host = DeviceHost::new(home, &"a".repeat(64), false, false).unwrap();
+        host.update("grant-write", root.to_str().unwrap(), None)
+            .unwrap();
+        Self {
+            _temp: temp,
+            host,
+            root,
+        }
+    }
+    fn query(&mut self, op: &str, id: &str, fields: Value) -> Result<Value> {
+        let mut q = json!({"op":op,"id":id});
+        for (k, v) in fields.as_object().unwrap() {
+            q[k] = v.clone();
+        }
+        self.host.query(&q)
+    }
+    fn root(&mut self) -> String {
+        let roots = self.host.query(&json!({"op":"roots"})).unwrap();
+        text(&roots[0], "id").unwrap().to_owned()
+    }
+    fn child(&mut self, parent: &str, name: &str) -> String {
+        let rows = self.query("list", parent, json!({})).unwrap();
+        text(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["name"] == name)
+                .unwrap(),
+            "id",
+        )
+        .unwrap()
+        .to_owned()
+    }
+}
+#[test]
+fn actual_native_read_write_create_rename_and_delete() {
+    let mut f = Fixture::new();
+    let root = f.root();
+    let a = f
+        .query(
+            "create",
+            &root,
+            json!({"name":"owned.txt","mime":"text/plain"}),
+        )
+        .unwrap();
+    let id = text(&a, "id").unwrap();
+    assert_eq!(
+        f.query("write", id, json!({"offset":0,"hex":"616263"}))
+            .unwrap()["written"],
+        3
+    );
+    assert_eq!(
+        f.query("read", id, json!({"offset":1,"length":2})).unwrap()["hex"],
+        "6263"
+    );
+    f.query("truncate", id, json!({"size":2})).unwrap();
+    assert_eq!(disk::read(f.root.join("owned.txt")).unwrap(), b"ab");
+    let folder = f
+        .query("create", &root, json!({"name":"folder","mime":DIR}))
+        .unwrap();
+    let renamed = f
+        .query(
+            "rename",
+            id,
+            json!({"name":"new.txt","parent":folder["id"]}),
+        )
+        .unwrap();
+    let moved = text(&renamed, "id").unwrap();
+    assert_eq!(disk::read(f.root.join("folder/new.txt")).unwrap(), b"ab");
+    assert!(f.query("stat", id, json!({})).is_err());
+    assert!(f.query("delete", &root, json!({})).is_err());
+    assert!(
+        f.query("delete", text(&folder, "id").unwrap(), json!({}))
+            .is_err()
+    );
+    f.query("delete", moved, json!({})).unwrap();
+    f.query("delete", text(&folder, "id").unwrap(), json!({}))
+        .unwrap();
+    assert!(!f.root.join("folder").exists());
+}
+#[test]
+fn exact_grant_revoke_and_read_only() {
+    let mut f = Fixture::new();
+    disk::write(f.root.join("file.txt"), b"owned").unwrap();
+    let root = f.root();
+    let id = f.child(&root, "file.txt");
+    f.host
+        .update("grant-read", f.root.to_str().unwrap(), None)
+        .unwrap();
+    assert_eq!(f.query("stat", &id, json!({})).unwrap()["writable"], false);
+    assert!(
+        f.query("write", &id, json!({"offset":0,"hex":"78"}))
+            .is_err()
+    );
+    assert!(f.query("delete", &id, json!({})).is_err());
+    assert_eq!(
+        f.query("read", &id, json!({"offset":0,"length":5}))
+            .unwrap()["hex"],
+        "6f776e6564"
+    );
+    f.host
+        .update("revoke", f.root.to_str().unwrap(), None)
+        .unwrap();
+    assert!(f.query("stat", &id, json!({})).is_err());
+    assert!(f.host.grants().unwrap().is_empty());
+}
+#[test]
+fn no_symlink_hardlink_fifo_or_denied_components() {
+    let mut f = Fixture::new();
+    let outside = f.host.home.join("outside.txt");
+    disk::write(&outside, b"outside").unwrap();
+    symlink(&outside, f.root.join("link.txt")).unwrap();
+    disk::hard_link(&outside, f.root.join("hard.txt")).unwrap();
+    disk::write(f.root.join("allowed.txt"), b"owned").unwrap();
+    disk::write(f.root.join(".env"), b"never").unwrap();
+    disk::write(f.root.join("paßwords"), b"never").unwrap();
+    let fifo = f.root.join("fifo");
+    let c =
+        std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(fifo.as_os_str())).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let root = f.root();
+    let rows = f.query("list", &root, json!({})).unwrap();
+    assert_eq!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["allowed.txt"]
+    );
+    for name in [
+        "../outside.txt",
+        ".env",
+        "paßwords",
+        "id_rsa",
+        "x.pem",
+        "a/b",
+        "a\\b",
+    ] {
+        assert!(
+            f.query("create", &root, json!({"name":name,"mime":"text/plain"}))
+                .is_err(),
+            "{name}"
+        );
+    }
+    assert_eq!(disk::read(outside).unwrap(), b"outside");
+}
+#[test]
+fn replacements_and_no_overwrite() {
+    let mut f = Fixture::new();
+    disk::write(f.root.join("old"), b"original").unwrap();
+    disk::write(f.root.join("existing"), b"existing").unwrap();
+    let root = f.root();
+    let id = f.child(&root, "old");
+    assert!(f.query("rename", &id, json!({"name":"existing"})).is_err());
+    assert_eq!(disk::read(f.root.join("existing")).unwrap(), b"existing");
+    disk::rename(f.root.join("old"), f.root.join("retired")).unwrap();
+    disk::write(f.root.join("old"), b"replacement").unwrap();
+    assert!(f.query("delete", &id, json!({})).is_err());
+    assert!(
+        f.query("read", &id, json!({"offset":0,"length":5}))
+            .is_err()
+    );
+    assert_eq!(disk::read(f.root.join("old")).unwrap(), b"replacement");
+    assert_eq!(disk::read(f.root.join("retired")).unwrap(), b"original");
+}
+#[test]
+fn nested_grant_boundary_and_off_mode() {
+    let mut f = Fixture::new();
+    let nested = f.root.join("nested");
+    disk::create_dir(&nested).unwrap();
+    disk::write(nested.join("file"), b"owned").unwrap();
+    let root = f.root();
+    let old = f.child(&root, "nested");
+    f.host
+        .update("grant-read", nested.to_str().unwrap(), None)
+        .unwrap();
+    assert!(f.query("list", &old, json!({})).is_err());
+    let alias = f.child(&root, "nested");
+    let child = f.child(&alias, "file");
+    assert_eq!(
+        f.query("stat", &child, json!({})).unwrap()["writable"],
+        false
+    );
+    assert!(f.query("delete", &child, json!({})).is_err());
+    f.host
+        .update("revoke", nested.to_str().unwrap(), None)
+        .unwrap();
+    assert!(f.query("list", &alias, json!({})).is_err());
+    let current = f.child(&root, "nested");
+    assert_eq!(
+        f.query("stat", &current, json!({})).unwrap()["writable"],
+        true
+    );
+}
+#[test]
+fn binding_rejects_replaced_root_and_config_permissions() {
+    let mut f = Fixture::new();
+    let root = f.root();
+    let original = f.root.with_file_name("retired");
+    disk::rename(&f.root, &original).unwrap();
+    disk::create_dir(&f.root).unwrap();
+    assert!(f.query("list", &root, json!({})).is_err());
+    assert!(
+        f.host
+            .query(&json!({"op":"roots"}))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["id"] == "trash")
+    );
+    let cfg = f.host.config.clone();
+    disk::set_permissions(&cfg, disk::Permissions::from_mode(0o644)).unwrap();
+    assert!(f.host.grants().is_err());
+}
+#[test]
+fn metadata_versions_and_limits_are_truthful() {
+    let mut f = Fixture::new();
+    disk::write(f.root.join("pic.png"), b"original").unwrap();
+    let root = f.root();
+    let id = f.child(&root, "pic.png");
+    let first = f.query("stat", &id, json!({})).unwrap();
+    assert_eq!(first["mime"], "image/png");
+    assert_eq!(first["thumbnailVersion"], first["digestVersion"]);
+    assert!(hex64(first["digestVersion"].as_str().unwrap()));
+    disk::write(f.root.join("pic.png"), b"changed!").unwrap();
+    let next = f.query("stat", &id, json!({})).unwrap();
+    assert_ne!(first["thumbnailVersion"], next["thumbnailVersion"]);
+    assert!(
+        f.query("read", &id, json!({"offset":0,"length":262145}))
+            .is_err()
+    );
+    assert!(
+        f.query("write", &id, json!({"offset":0,"hex":"a"}))
+            .is_err()
+    );
+    assert!(f.query("truncate", &id, json!({"size":-1})).is_err());
+    assert!(
+        f.query(
+            "thumbnail",
+            &id,
+            json!({"edge":128,"version":first["thumbnailVersion"]})
+        )
+        .is_err()
+    );
+}
+#[test]
+fn protected_names_and_unknown_queries_never_mutate() {
+    assert!(!fs::allowed_system_path(Path::new("/etc/passwd")));
+    assert!(fs::confined_name("Safe Name", true).is_ok());
+    assert!(fs::confined_name(".secret", false).is_err());
+    assert!(fs::confined_name(".secret", true).is_ok());
+    assert!(fs::confined_name(".git", true).is_err());
+    assert!(fs::confined_name("PAẞWORDS", true).is_err());
+    let mut f = Fixture::new();
+    let root = f.root();
+    assert!(f.query("unknown", &root, json!({})).is_err());
+    assert!(f.query("mount", &root, json!({})).unwrap()["ok"] == false);
+    assert!(f.query("unmount", &root, json!({})).unwrap()["ok"] == false);
+    assert!(f.query("trash", &root, json!({})).unwrap()["ok"] == false);
+}

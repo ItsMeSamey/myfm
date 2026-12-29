@@ -4,7 +4,7 @@ Optional MYFM_ARCHIVE_GROUP_TEST_TMP points to private RAM scratch.
 """
 import io,json,os,pathlib,signal,subprocess,tempfile,time,urllib.parse,zipfile
 repo=pathlib.Path(__file__).resolve().parents[1]
-core=pathlib.Path(os.environ.get("MYFM_CORE",repo/"target/release/myfm-core"))
+core=pathlib.Path(os.environ.get("MYFM_CORE",repo/"target/qa/myfm"))
 base=pathlib.Path(os.environ.get("MYFM_ARCHIVE_GROUP_TEST_TMP",repo/".tmp"))
 def enc(value):return urllib.parse.quote(str(value),safe="")
 def stamp(path):
@@ -16,7 +16,7 @@ def rows(outer,selection,identity=None):
     root="archive:/"+enc(outer)+"!/"+enc("dir/inner !.zip")+"!/"
     return [json.dumps({"uri":root+enc(name),"kind":kind,"identity":identity or stamp(outer)}) for name,kind in selection]
 def cmd(dest,selection,byte_limit=17,node_limit=6,identity=None):
-    return [core,"archive-export-group",dest,str(byte_limit),str(node_limit),identity or pin(dest),*selection]
+    return [core,"--core","archive-export-group",dest,str(byte_limit),str(node_limit),identity or pin(dest),*selection]
 with tempfile.TemporaryDirectory(dir=base,prefix="archive-group-export-") as td:
     p=pathlib.Path(td)
     outer=p/"outer %!.zip";inner=io.BytesIO()

@@ -6,6 +6,7 @@ points hook provides coordinates only; thumbnails are rendered normally.
 On an affected build, the in-place result is reported before the test
 fails so atomic replacement and explicit Refresh remain distinguishable.
 """
+from qa_bundle import install_gui
 import argparse
 import hashlib
 import json
@@ -101,15 +102,15 @@ def run(a):
     assert not any(pathlib.Path(p).exists() for p in ("/dev/dri","/dev/nvidiactl","/dev/snd","/dev/bus/usb","/dev/fuse"))
     assert all(p.is_absolute() and p.is_file() for p in (a.gui,a.core,a.wm))
     install = root/"install";(install/"build").mkdir(parents=True);(install/"target/release").mkdir(parents=True)
-    exe = install/"build/myfm";subprocess.run(["cp","--reflink=auto",a.gui,exe],check=True)
+    exe = install/"build/myfm";install_gui(a.gui,exe)
     worker = install/"target/release/myfm-core"
     worker.write_text("#!/usr/bin/python3\n"+'''import os,sys
-a=sys.argv[1:]
+assert sys.argv[1]=="--core";a=sys.argv[2:]
 if a in (["devices"],["mtp-detect"]): print("[]");sys.exit(0)
 if not a or a[0].startswith("mtp-") or a[0] in ("open","open-with") or (a[0]=="scan" and len(a)>1 and a[1].startswith("mtp:/")):sys.exit(92)
 if a[0]=="scan" and len(a)>1 and a[1]==os.environ["THUMBNAIL_TEST_DIRECTORY"]:
     with open(os.environ["THUMBNAIL_SCAN_AUDIT"],"a") as f:f.write("scan\\n")
-os.execv(os.environ["THUMBNAIL_REAL_CORE"],[os.environ["THUMBNAIL_REAL_CORE"],*a])
+os.execv(os.environ["THUMBNAIL_REAL_CORE"],[os.environ["THUMBNAIL_REAL_CORE"],"--core",*a])
 ''')
     worker.chmod(0o700)
     local = root/"contents";local.mkdir(mode=0o700)

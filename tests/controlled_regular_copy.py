@@ -14,7 +14,7 @@ root=pathlib.Path(__file__).resolve().parents[1]/".tmp"
 root.mkdir(exist_ok=True)
 
 def run(src,dest):
-    p=subprocess.Popen([str(core),"batch-task","copy",str(dest),str(src)],
+    p=subprocess.Popen([str(core),"--core","batch-task","copy",str(dest),str(src)],
                        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                        text=True,start_new_session=True)
     # Keep the owner channel open until terminal; EOF intentionally cancels.

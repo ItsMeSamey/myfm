@@ -753,6 +753,7 @@ pub(super) fn mount(path: &Path, payload: &str, control: &Path) -> Result<(), St
                 socket.as_raw_fd(),
             )
         };
+        #[cfg(any(test, feature="native-qa"))]
         if std::env::var_os("MYFM_TEST_STREAM_MOUNT").as_deref() == Some(std::ffi::OsStr::new("1"))
         {
             eprintln!(

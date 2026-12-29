@@ -1,4 +1,5 @@
 """Private delayed parent scan, tab departure/reentry and actual Up highlight."""
+from qa_bundle import install_gui
 import os
 from pathlib import Path
 import shutil
@@ -7,8 +8,8 @@ import sys
 import tempfile
 
 root=Path(__file__).resolve().parents[1]
-gui=Path(os.environ.get("MYFM_GUI",root/"build/myfm")).resolve()
-core=Path(os.environ.get("MYFM_CORE",root/"target/release/myfm-core")).resolve()
+gui=Path(os.environ.get("MYFM_GUI",root/"build/qa/myfm")).resolve()
+core=Path(os.environ.get("MYFM_CORE",root/"target/qa/myfm")).resolve()
 assert os.environ.get("MYFM_PENDING_PARENT_SELECTION_TEST")=="1"
 with tempfile.TemporaryDirectory(dir=root/".tmp",prefix="pending-parent-") as scratch:
     tmp=Path(scratch);fixture=tmp/".tmp/fixture";fixture.mkdir(parents=True)
@@ -18,12 +19,13 @@ with tempfile.TemporaryDirectory(dir=root/".tmp",prefix="pending-parent-") as sc
     (other/"child").write_text("unrelated row with same name")
     (parent/"unrelated").mkdir()
     (tmp/"build").mkdir();(tmp/"target/release").mkdir(parents=True)
-    shutil.copy2(gui,tmp/"build/myfm")
+    install_gui(gui,tmp/"build/myfm")
     wrapper=tmp/"target/release/myfm-core"
     wrapper.write_text("#!"+sys.executable+"\n"+f'''
 import os, pathlib, sys, time
 fixture=pathlib.Path({str(fixture)!r})
 real={str(core)!r}
+assert sys.argv[1]=="--core";sys.argv.pop(1)
 if sys.argv[1:]==["scan",str(fixture/"parent")] and not (fixture/"parent-release").exists():
     try:
         (fixture/"parent-started").touch(exist_ok=False)
@@ -33,7 +35,7 @@ if sys.argv[1:]==["scan",str(fixture/"parent")] and not (fixture/"parent-release
     while not (fixture/"parent-release").exists():
         if time.monotonic()>deadline:sys.exit(70)
         time.sleep(.02)
-os.execv(real,[real,*sys.argv[1:]])
+os.execv(real,[real,"--core",*sys.argv[1:]])
 ''')
     wrapper.chmod(0o700)
     home=tmp/"home";home.mkdir();runtime=tmp/"runtime";runtime.mkdir(mode=0o700)

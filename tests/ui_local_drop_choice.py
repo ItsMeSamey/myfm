@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """Actual guarded local-drop chooser fixture; no user files or device access."""
+from qa_bundle import install_gui
 import os,pathlib,shlex,shutil,subprocess,tempfile
 root=pathlib.Path(__file__).resolve().parents[1]
-gui=(root/'build/myfm').resolve(strict=True)
-core=(root/'target/release/myfm-core').resolve(strict=True)
+gui=(root/'build/qa/myfm').resolve(strict=True)
+core=(root/'target/qa/myfm').resolve(strict=True)
 assert gui.is_file() and core.is_file()
 (root/'.tmp').mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='local-drop-choice-') as tmp:
     outer=pathlib.Path(tmp);install=outer/'install'
     for p in (install/'build',install/'target/release',install/'.tmp/choice/source',install/'.tmp/choice/destination',outer/'home',outer/'runtime'):
         p.mkdir(mode=0o700,parents=True)
-    app=install/'build/myfm';shutil.copy2(gui,app)
+    app=install/'build/myfm';install_gui(gui,app)
     fake=install/'target/release/myfm-core'
-    fake.write_text("#!/bin/sh\ncase \"$1\" in devices|mtp*) printf '[]\\n'; exit 0;; esac\nexec "+shlex.quote(str(core))+" \"$@\"\n")
+    fake.write_text("#!/bin/sh\n[ \"$1\" = --core ] || exit 92; shift\ncase \"$1\" in devices|mtp*) printf '[]\\n'; exit 0;; esac\nexec "+shlex.quote(str(core))+" --core \"$@\"\n")
     fake.chmod(0o700)
     fixture=install/'.tmp/choice';source=fixture/'source';dest=fixture/'destination'
     env=dict(os.environ,HOME=str(outer/'home'),XDG_RUNTIME_DIR=str(outer/'runtime'),

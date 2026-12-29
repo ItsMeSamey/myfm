@@ -16,10 +16,10 @@ def attrs(p):return {n:os.getxattr(p,n,follow_symlinks=False) for n in os.listxa
 def exact_info(p):
  s=p.lstat();return p.read_bytes(),s.st_mode,s.st_uid,s.st_gid,s.st_mtime_ns,attrs(p)
 def rows(core,env,stored):
- e=next(v for v in json.loads(subprocess.check_output([core,"trash-list"],env=env,timeout=6)) if v["file"]==str(stored))
- return json.loads(subprocess.check_output([core,"trash-transfer-describe-checked",e["file"],e["identity"],"",e["identity"],e["info_identity"]],env=env,timeout=6))
+ e=next(v for v in json.loads(subprocess.check_output([core,"--core","trash-list"],env=env,timeout=6)) if v["file"]==str(stored))
+ return json.loads(subprocess.check_output([core,"--core","trash-transfer-describe-checked",e["file"],e["identity"],"",e["identity"],e["info_identity"]],env=env,timeout=6))
 def run_move(env,record,ok):
- child=subprocess.Popen([CORE,"virtual-drop-task"],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+ child=subprocess.Popen([CORE,"--core","virtual-drop-task"],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
  try:
   child.stdin.write(json.dumps(record).encode()+b"\n");child.stdin.flush();code=child.wait(timeout=25);out=child.stdout.read();err=child.stderr.read()
   assert (code==0)==ok,(code,out,err);return out,err
@@ -27,7 +27,7 @@ def run_move(env,record,ok):
   if child.poll() is None:os.killpg(child.pid,signal.SIGTERM);child.wait(timeout=5)
   child.stdin.close();child.stdout.close();child.stderr.close()
 def undo(env,row,ok):
- q=subprocess.run([CORE,"undo-trash-cross-mount"],input=json.dumps(row).encode()+b"\n",env=env,capture_output=True,timeout=25)
+ q=subprocess.run([CORE,"--core","undo-trash-cross-mount"],input=json.dumps(row).encode()+b"\n",env=env,capture_output=True,timeout=25)
  assert (q.returncode==0)==ok,(q.returncode,q.stdout,q.stderr)
  return q
 def extract(out,prefix):

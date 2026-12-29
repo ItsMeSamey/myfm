@@ -9,7 +9,7 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp', prefix='usage-toolbar-') as d:
     env = dict(os.environ, HOME=str(home), QT_QPA_PLATFORM=os.environ.get('MYFM_TEST_PLATFORM','offscreen'),
                XDG_CONFIG_HOME=str(p/'config'), XDG_DATA_HOME=str(p/'data'), XDG_STATE_HOME=str(p/'state'),
                XDG_CACHE_HOME=str(p/'cache'), MYFM_TEST_TRASH_HOME_ONLY='1')
-    binary = pathlib.Path(os.environ.get('MYFM_GUI',root/'build/myfm'))
+    binary = pathlib.Path(os.environ.get('MYFM_GUI',root/'build/qa/myfm'))
     r = subprocess.run([binary, owned, '--usage-toolbar-toggle-test'], env=env,
                        capture_output=True, text=True, timeout=15)
     assert r.returncode == 0 and 'USAGE_TOOL PASS' in r.stderr, (r.returncode,r.stderr)

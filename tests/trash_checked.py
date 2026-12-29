@@ -1,19 +1,19 @@
 """Exact controlled Trash snapshot task: reject same-path replacements and never delete unconfirmed arrivals."""
 import json,os,pathlib,subprocess,tempfile,urllib.parse
 root=pathlib.Path(__file__).resolve().parents[1]
-core=pathlib.Path(os.environ.get('MYFM_CORE',root/'target/release/myfm-core'))
+core=pathlib.Path(os.environ.get('MYFM_CORE',root/'target/qa/myfm'))
 (root/'.tmp').mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='trash-checked-') as tmp:
  p=pathlib.Path(tmp).resolve();data=p/'data';files=data/'Trash/files';info=data/'Trash/info';files.mkdir(parents=True);info.mkdir();home=p/'home';home.mkdir();outside=p/'outside';outside.mkdir();(outside/'safe').write_text('untouched')
  env=dict(os.environ,HOME=str(home),XDG_DATA_HOME=str(data),MYFM_TEST_TRASH_HOME_ONLY='1')
- def run(*args):return subprocess.run([core,*map(str,args)],env=env,check=True,capture_output=True).stdout
+ def run(*args):return subprocess.run([core,"--core",*map(str,args)],env=env,check=True,capture_output=True).stdout
  def add(name,content):
   (files/name).write_text(content);(info/(name+'.trashinfo')).write_text('[Trash Info]\nPath='+urllib.parse.quote(str(p/name))+'\nDeletionDate=2026-12-24T00:00:00\n')
  def snapshot(*names):
   rows={pathlib.Path(e['file']).name:e for e in json.loads(run('trash-list'))}
   return [{'stored':rows[n]['file'],'file':rows[n]['identity'],'info':rows[n]['info_identity']} for n in names]
  def task(rows,success):
-  proc=subprocess.Popen([core,'trash-delete-task'],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+  proc=subprocess.Popen([core,"--core",'trash-delete-task'],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
   try:
    proc.stdin.write(json.dumps(rows).encode()+b'\n');proc.stdin.flush() # keep controlling owner alive
    code=proc.wait(timeout=15);out=proc.stdout.read().decode();err=proc.stderr.read().decode()

@@ -1,7 +1,7 @@
 """Ordinary archive extraction uses the selected archive version, not a replacement."""
 import os,pathlib,subprocess,tempfile,urllib.parse,zipfile
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-CORE=pathlib.Path(os.environ.get('MYFM_CORE',ROOT/'target/release/myfm-core'))
+CORE=pathlib.Path(os.environ.get('MYFM_CORE',ROOT/'target/qa/myfm'))
 WORK=pathlib.Path(os.environ.get('MYFM_TEST_WORK',ROOT/'.tmp'))
 WORK.mkdir(exist_ok=True)
 def stamp(p):
@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory(dir=WORK,prefix='local-archive-receipt-') as d:
  archive(src,b'displayed');old=stamp(src);archive(replacement,b'unrelated replacement');src.rename(p/'old-held.zip');replacement.replace(src);current=stamp(src);assert old!=current
  uri='archive:/'+urllib.parse.quote(str(src),safe='')+'!/'
  def run(dest,receipt=None):
-  dest.mkdir();args=[CORE,'archive-extract-here',uri,dest,'keep']
+  dest.mkdir();args=[CORE,"--core",'archive-extract-here',uri,dest,'keep']
   if receipt is not None:args.append(receipt)
   return subprocess.run(args,capture_output=True,timeout=15)
  legacy=p/'legacy';assert run(legacy).returncode==0 and (legacy/'proof.txt').read_bytes()==b'unrelated replacement'
@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory(dir=WORK,prefix='local-archive-receipt-') as d:
  print('LOCAL_ARCHIVE_RECEIPT_CORE_PASS path-only replacement admitted; stale receipt refuses before publication; current receipt exact bytes; sources retained')
 
 if os.environ.get('MYFM_TEST_LOCAL_ARCHIVE_UI')=='1':
- GUI=pathlib.Path(os.environ.get('MYFM_GUI',ROOT/'build/myfm'))
+ GUI=pathlib.Path(os.environ.get('MYFM_GUI',ROOT/'build/qa/myfm'))
  with tempfile.TemporaryDirectory(dir=ROOT/'.tmp',prefix='local-archive-ui-') as d:
   p=pathlib.Path(d);fixture=p/'fixture';fixture.mkdir();archive(fixture/'selected.zip',b'old');archive(fixture/'replacement.zip',b'fresh exact bytes')
   home=p/'home';home.mkdir();runtime=p/'runtime';runtime.mkdir(mode=0o700)

@@ -45,7 +45,9 @@ fn optional_fuse() {
     let cc = env::var_os("CC").unwrap_or_else(|| "cc".into());
     let ar = env::var_os("AR").unwrap_or_else(|| "ar".into());
     let flags = String::from_utf8_lossy(&flags.stdout);
-    let built = Command::new(cc)
+    let mut compiler = Command::new(cc);
+    if env::var_os("CARGO_FEATURE_NATIVE_QA").is_some(){compiler.arg("-DMYFM_NATIVE_QA=1");}
+    let built = compiler
         .args(flags.split_whitespace())
         .args(["-O2", "-fPIC", "-c", "src/archive_vfs.c", "-o"])
         .arg(&object)

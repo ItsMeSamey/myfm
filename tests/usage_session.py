@@ -2,12 +2,12 @@
 import json, os, pathlib, queue, subprocess, tempfile, threading, time
 
 root = pathlib.Path(__file__).resolve().parents[1]
-binary = pathlib.Path(os.environ.get("MYFM_CORE", root / "target/release/myfm-core"))
+binary = pathlib.Path(os.environ.get("MYFM_CORE", root / "target/qa/myfm"))
 (root / ".tmp").mkdir(exist_ok=True)
 
 class Session:
     def __init__(self):
-        self.p = subprocess.Popen([binary, "usage-session"], stdin=subprocess.PIPE,
+        self.p = subprocess.Popen([binary,"--core", "usage-session"], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.q = queue.Queue()
         self.rows, self.states, self.epochs, self.requests = {}, {}, {}, {}

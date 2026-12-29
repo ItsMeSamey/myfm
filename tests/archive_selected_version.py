@@ -8,8 +8,8 @@ import urllib.parse
 import zipfile
 
 ROOT=Path(__file__).resolve().parents[1]
-CORE=Path(os.environ.get('MYFM_CORE',ROOT/'target/release/myfm-core'))
-GUI=Path(os.environ.get('MYFM_GUI',ROOT/'build/myfm'))
+CORE=Path(os.environ.get('MYFM_CORE',ROOT/'target/qa/myfm'))
+GUI=Path(os.environ.get('MYFM_GUI',ROOT/'build/qa/myfm'))
 assert os.environ.get('MYFM_ARCHIVE_SELECTED_VERSION_FIXTURE')=='1'
 
 def stamp(path):
@@ -26,7 +26,7 @@ def inner(entries):
     b=io.BytesIO();makezip(b,entries);return b.getvalue()
 
 def run(args,ok):
-    result=subprocess.run([CORE,*map(str,args)],capture_output=True,timeout=15)
+    result=subprocess.run([CORE,"--core",*map(str,args)],capture_output=True,timeout=15)
     assert (result.returncode==0)==ok,(args,result.returncode,result.stderr)
     return result
 

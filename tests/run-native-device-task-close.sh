@@ -12,7 +12,7 @@ bwrap --unshare-all --cap-drop ALL --die-with-parent --new-session --clearenv --
  --ro-bind /etc/fonts /etc/fonts --ro-bind "$etc/passwd" /etc/passwd --ro-bind "$etc/group" /etc/group \
  --ro-bind "$etc/nsswitch.conf" /etc/nsswitch.conf --ro-bind "$etc/machine-id" /etc/machine-id \
  --proc /proc --dev /dev --tmpfs /dev/shm --tmpfs /run --tmpfs /tmp --dir /source --dir /inputs \
- --ro-bind "$PWD/tests" /source/tests --ro-bind "$gui" /inputs/myfm --ro-bind "$core" /inputs/core \
+ --ro-bind "$PWD/tests" /source/tests --ro-bind "$gui" /inputs/myfm --ro-bind "$(dirname "$gui")/libmyfm_gui.so" /inputs/libmyfm_gui.so --ro-bind "$core" /inputs/core \
  --ro-bind "$wm" /inputs/mywm --ro-bind "$weston" /weston \
  --ro-bind "$PWD/tests/fixtures/device_task_close_peer.py" /usr/bin/centeral-folders --ro-bind /usr/bin/false /usr/bin/myfm-devices \
  --bind "$work" /fixture --chdir /fixture --setenv PATH /usr/bin --setenv HOME /fixture --setenv LC_ALL C.UTF-8 \

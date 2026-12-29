@@ -1,7 +1,7 @@
 """The native libmtp worker must never mix diagnostics into its wire format."""
 import json, os, pathlib, struct, subprocess, tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
-core = root/'target/release/myfm-core'
+core = root/'target/qa/myfm'
 with tempfile.TemporaryDirectory(dir=root/'.tmp', prefix='mtp-protocol-') as d:
     p = pathlib.Path(d)
     source = p/'noise.c'
@@ -55,7 +55,7 @@ void LIBMTP_Release_Device(LIBMTP_mtpdevice_t *d){free(d->storage);free(d);puts(
     def run(*args,missing=False):
         e = dict(env)
         if missing:e['MYFM_MTP_NO_DEVICE']='1'
-        r=subprocess.run([core,*args],env=e,capture_output=True,timeout=5)
+        r=subprocess.run([core,"--core",*args],env=e,capture_output=True,timeout=5)
         assert r.returncode==0,r.stderr
         assert b'buffered initialization diagnostic' in r.stderr and b'diagnostic through fd1' in r.stderr,r.stderr
         return r
@@ -66,20 +66,20 @@ void LIBMTP_Release_Device(LIBMTP_mtpdevice_t *d){free(d->storage);free(d);puts(
     assert struct.unpack_from('<I',r.stdout)==(1,)
     assert struct.unpack_from('<QqIIII',r.stdout,4)==(12345,0,0,13,1,7)
     assert r.stdout[36:]==b'Owned fixture',r.stdout
-    transient=subprocess.run([core,'scan','mtp:/99/3'],env=dict(env,MYFM_MTP_TRANSIENT='1'),capture_output=True,timeout=5)
+    transient=subprocess.run([core,"--core",'scan','mtp:/99/3'],env=dict(env,MYFM_MTP_TRANSIENT='1'),capture_output=True,timeout=5)
     assert transient.returncode==0 and transient.stdout==r.stdout and transient.stderr.count(b'native listing diagnostic')==1,transient
     assert b'raw detection attempt 1 failed' in transient.stderr and b'device open failed' in transient.stderr,transient.stderr
     assert run('scan','mtp:/99/3/7/42').stdout==b'\0'*4 # no stale open warning becomes false failure
-    recovered=subprocess.run([core,'scan','mtp:/99/3/7/42'],env=dict(env,MYFM_MTP_PTP_ONCE='1'),capture_output=True,timeout=5)
+    recovered=subprocess.run([core,"--core",'scan','mtp:/99/3/7/42'],env=dict(env,MYFM_MTP_PTP_ONCE='1'),capture_output=True,timeout=5)
     assert recovered.returncode==0 and recovered.stdout==b'\0'*4 and recovered.stderr.count(b'folder listing retry')==1,recovered
-    exhausted=subprocess.run([core,'scan','mtp:/99/3/7/42'],env=dict(env,MYFM_MTP_PTP_ALWAYS='1'),capture_output=True,timeout=5)
+    exhausted=subprocess.run([core,"--core",'scan','mtp:/99/3/7/42'],env=dict(env,MYFM_MTP_PTP_ALWAYS='1'),capture_output=True,timeout=5)
     assert exhausted.returncode!=0 and exhausted.stdout==b'' and exhausted.stderr.count(b'folder listing retry')==2,exhausted
-    filled=subprocess.run([core,'scan','mtp:/99/3/7/42'],env=dict(env,MYFM_MTP_POPULATED='1'),capture_output=True,timeout=5)
+    filled=subprocess.run([core,"--core",'scan','mtp:/99/3/7/42'],env=dict(env,MYFM_MTP_POPULATED='1'),capture_output=True,timeout=5)
     assert filled.returncode==0 and struct.unpack_from('<I',filled.stdout)==(2,),filled
     assert filled.stdout[68:]=='日本語.txtowned-folder'.encode(),filled.stdout
     assert struct.unpack_from('<QqIIII',filled.stdout,4)==(123,0,0,len('日本語.txt'.encode()),0,43)
-    stale=subprocess.run([core,'scan','mtp:/99/3/7/42'],env=dict(env,MYFM_MTP_STALE='1'),capture_output=True,timeout=5)
+    stale=subprocess.run([core,"--core",'scan','mtp:/99/3/7/42'],env=dict(env,MYFM_MTP_STALE='1'),capture_output=True,timeout=5)
     assert stale.returncode!=0 and stale.stdout==b'' and b'metadata missing/stale' in stale.stderr,stale
-    failed=subprocess.run([core,'scan','mtp:/99/3/7/42'],env=dict(env,MYFM_MTP_LIST_ERROR='1'),capture_output=True,timeout=5)
+    failed=subprocess.run([core,"--core",'scan','mtp:/99/3/7/42'],env=dict(env,MYFM_MTP_LIST_ERROR='1'),capture_output=True,timeout=5)
     assert failed.returncode!=0 and failed.stdout==b'' and b'new native listing error' in failed.stderr,failed
 print('Native MTP diagnostics isolated from exact JSON and binary listing protocol')

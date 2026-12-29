@@ -2,7 +2,7 @@
 Use exact installed old core for negative baseline or built candidate for positive."""
 import json, os, pathlib, signal, subprocess, tempfile, urllib.parse
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-CORE=pathlib.Path(os.environ.get("MYFM_CORE",ROOT/"target/release/myfm-core"))
+CORE=pathlib.Path(os.environ.get("MYFM_CORE",ROOT/"target/qa/myfm"))
 (ROOT/".tmp").mkdir(exist_ok=True)
 def ident(p):
  m=p.lstat();return ":".join(map(str,(m.st_dev,m.st_ino,m.st_ctime_ns//10**9,m.st_ctime_ns%10**9,m.st_size,m.st_mode)))
@@ -26,13 +26,13 @@ with tempfile.TemporaryDirectory(dir=ROOT/".tmp",prefix="nested-trash-move-") as
  original_info=ident(info)
  (root/"direct").write_bytes(b"direct");(sub/"deep").write_bytes(b"deep");(root/"symlink").symlink_to("missing");(sub/"dir").mkdir();(sub/"dir/f").write_bytes(b"tree")
  def rows(*rel):
-  e=next(e for e in json.loads(subprocess.check_output([CORE,"trash-list"],env=env,timeout=5)) if e["file"]==str(root))
+  e=next(e for e in json.loads(subprocess.check_output([CORE,"--core","trash-list"],env=env,timeout=5)) if e["file"]==str(root))
   args=[]
   for r in rel:args += [e["file"],e["identity"],r,ident(root/r),e["info_identity"]]
-  return json.loads(subprocess.check_output([CORE,"trash-transfer-describe-checked",*args],env=env,timeout=5))
+  return json.loads(subprocess.check_output([CORE,"--core","trash-transfer-describe-checked",*args],env=env,timeout=5))
  def run(rs,ok,destination=dest):
   rec=dict(kind="trash",op="move",destination=dest_receipt(destination),sources=rs)
-  child=subprocess.Popen([CORE,"virtual-drop-task"],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+  child=subprocess.Popen([CORE,"--core","virtual-drop-task"],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
   try:
    child.stdin.write(json.dumps(rec).encode()+b"\n");child.stdin.flush();code=child.wait(timeout=20);out=child.stdout.read();err=child.stderr.read()
    assert (code==0)==ok,(code,out,err);return out,err
@@ -67,7 +67,7 @@ with tempfile.TemporaryDirectory(dir=ROOT/".tmp",prefix="nested-trash-move-") as
  # LIFO undo uses exact root + parent receipts updated ONLY from worker
  # transitions. A conflict refuses without detaching target or overwriting.
  conflict=sub/"dir";conflict.mkdir();(conflict/"other").write_bytes(b"independent")
- stale=subprocess.run([CORE,"undo-trash-nested",json.dumps(undo[-1])],env=env,capture_output=True,timeout=5)
+ stale=subprocess.run([CORE,"--core","undo-trash-nested",json.dumps(undo[-1])],env=env,capture_output=True,timeout=5)
  assert stale.returncode and (dest/"dir/f").read_bytes()==b"tree" and (conflict/"other").read_bytes()==b"independent"
  # Removing the conflict alters the exact parent stamp. Do not forge a
  # fresh receipt to undo it; instead run the valid undo chain on another
@@ -83,7 +83,7 @@ with tempfile.TemporaryDirectory(dir=ROOT/".tmp",prefix="nested-trash-move-") as
   elif line.startswith("undo-trash-nested "):undo.append(json.loads(line[18:]))
  while undo:
   row=undo.pop()
-  result=subprocess.run([CORE,"undo-trash-nested",json.dumps(row)],env=env,capture_output=True,timeout=8)
+  result=subprocess.run([CORE,"--core","undo-trash-nested",json.dumps(row)],env=env,capture_output=True,timeout=8)
   assert result.returncode==0,(row,result.stdout,result.stderr)
   updates=events(result.stdout,"nested-root-update ");assert len(updates)==1
   advance(undo,updates[0])

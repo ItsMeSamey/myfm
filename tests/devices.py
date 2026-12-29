@@ -1,7 +1,7 @@
 """Read-only partition metadata; never mount/unmount/eject a real device."""
 import pathlib,subprocess,json
 root=pathlib.Path(__file__).resolve().parents[1]
-rows=json.loads(subprocess.check_output([root/'target/release/myfm-core','devices']))
+rows=json.loads(subprocess.check_output([root/'target/qa/myfm',"--core",'devices']))
 for r in rows:
  assert r['path'].startswith('/dev/') and r['label']
  assert min(r['total'],r['used'],r['available'])>=0

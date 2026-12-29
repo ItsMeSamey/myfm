@@ -1,8 +1,8 @@
 import pathlib,tempfile,subprocess
-root=pathlib.Path(__file__).resolve().parents[1];core=root/'target/release/myfm-core'
+root=pathlib.Path(__file__).resolve().parents[1];core=root/'target/qa/myfm'
 with tempfile.TemporaryDirectory(dir=root/'.tmp') as d:
  p=pathlib.Path(d);a=p/'a';b=p/'b';b.write_text('original')
- def run(*args):return subprocess.run([core,*args],capture_output=True)
+ def run(*args):return subprocess.run([core,"--core",*args],capture_output=True)
  ident=run('identity',b).stdout.decode().strip()
  a.write_text('conflict');assert run('undo-move',b,a,ident).returncode!=0
  a.unlink();assert run('undo-move',b,a,ident).returncode==0 and a.read_text()=='original'
