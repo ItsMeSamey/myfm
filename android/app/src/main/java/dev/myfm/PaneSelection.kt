@@ -105,6 +105,14 @@ internal class PaneSelection<O : Any,K : Any,V : Any>(
         return items.values.map { convert(it.value) ?: return null }
     }
 
+    /** Retire this selection only after all conversions and the clipboard publication succeed. */
+    fun <T : Any> stageAvailable(owner: O, convert: (V) -> T?, publish: (List<T>) -> Unit): Boolean {
+        val values = mapAvailable(owner,convert) ?: return false
+        publish(values)
+        clear(owner)
+        return true
+    }
+
     /** All or nothing: never silently copy a subset or an omitted hidden item. */
     fun available(owner: O): List<V>? =
         if (this.owner === owner && items.isNotEmpty() && items.values.all { it.available })

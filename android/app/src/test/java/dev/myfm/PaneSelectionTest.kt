@@ -37,6 +37,22 @@ class PaneSelectionTest {
         assertTrue(right.contains(b,folder.key))
     }
 
+    @Test fun successfulClipboardStageRetiresOnlyItsSourceAndPreservesFailure() {
+        val a=Pane("/same");val b=Pane("/same")
+        val one=file("one");val two=file("two");val other=file("other")
+        val left=PaneSelection<Pane,FileSelectionKey,Item>();val right=PaneSelection<Pane,FileSelectionKey,Item>()
+        left.bind(a);right.bind(b);left.toggle(a,one.key,one);left.toggle(a,two.key,two);right.toggle(b,other.key,other)
+        var clipboard=listOf("old")
+        assertFalse(left.stageAvailable(b,{it.name}) { clipboard=it })
+        assertFalse(left.stageAvailable(a,{it.name.takeUnless { _ -> it==two }}) { clipboard=it })
+        assertEquals(listOf("old"),clipboard);assertEquals(2,left.size)
+        assertTrue(runCatching { left.stageAvailable(a,{it.name}) { error("publication failed") } }.isFailure)
+        assertEquals(2,left.size);assertTrue(right.contains(b,other.key))
+        assertTrue(left.stageAvailable(a,{it.name}) { clipboard=it })
+        assertEquals(listOf("one","two"),clipboard);assertEquals(0,left.size)
+        assertTrue(right.contains(b,other.key))
+    }
+
     @Test fun routeReplacementCloseAndLateClickCannotCrossOwners() {
         val original=Pane("/source")
         val other=Pane("/other")

@@ -45,11 +45,12 @@ class SelectionModeActivityTest {
         while(System.nanoTime()<until){read()?.let{return it};repeat(8){main.runOneTask()};Thread.sleep(10)}
         error("Timed out: $label")
     }
-    private fun scenario(run:(MainActivity,Panes,File)->Unit){
+    private fun scenario(setup:(File)->Unit = {},run:(MainActivity,Panes,File)->Unit){
         val app=RuntimeEnvironment.getApplication()
         val root=File(app.cacheDir,"owned-selection-${System.nanoTime()}").apply{check(mkdir())}.canonicalFile
         File(root,"Download").mkdir();File(root,"Folder").mkdir();File(root,"Folder/inside-owned.txt").writeText("nested");File(root,"alpha.txt").writeText("alpha");File(root,"zeta.txt").writeText("zeta")
         ZipOutputStream(File(root,"bundle.zip").outputStream()).use{z->z.putNextEntry(ZipEntry("inside.txt"));z.write("archive".toByteArray());z.closeEntry()}
+        setup(root)
         OwnedSelectionEnvironment.owned=root;ShadowEnvironment.setExternalStorageDirectory(root.toPath());ShadowEnvironment.setExternalStorageState(Environment.MEDIA_MOUNTED)
         app.getSharedPreferences("browser",0).edit().clear().putInt("intro",3).putBoolean("showThumbnails",false).commit()
         val c=Robolectric.buildActivity(MainActivity::class.java).setup()
@@ -146,14 +147,57 @@ class SelectionModeActivityTest {
         println(detail)
         assertTrue(detail,shown.all{it});assertFalse(detail,android.graphics.Rect.intersects(a,b));assertFalse(detail,android.graphics.Rect.intersects(b,c));assertFalse(detail,android.graphics.Rect.intersects(a,c));assertTrue(detail,listOf(a,b,c).all{it.left>=0&&it.right<=w});assertFalse(detail,deck.page.descendants.any{it.contentDescription=="Up"&&it.isShown})
     }}
+    @Test fun copyThenGroupMovePasteActualFilesAndPreserveOtherPaneSelection() =
+        scenario(setup={ it.resolve("Download/marker.txt").writeText("marker") }) { activity,deck,root ->
+            fun action(label:String)=deck.page.descendants.firstOrNull { it.isShown && it.contentDescription==label }
+            fun toolbar(label:String)=await("toolbar $label"){action(label)}
+            fun press(label:String) { val v=toolbar(label);tap(v,v.width/2f) }
+            fun switch(offset:Int) { deck.onSwitch(offset);main.idleFor(Duration.ofMillis(650)) }
+            switch(1);tap(row(deck,"marker.txt"),25f)
+            assertTrue(row(deck,"marker.txt").isSelected)
+            switch(-1);tap(row(deck,"alpha.txt"),25f);press("Copy selected")
+            assertNull(action("Clear selection"));assertFalse(row(deck,"alpha.txt").isSelected)
+            assertNotNull(toolbar("Paste"))
+            switch(1);assertTrue("Other pane's selection survives staging",row(deck,"marker.txt").isSelected)
+            press("Clear selection");press("Paste")
+            await("actual copied bytes"){root.resolve("Download/alpha.txt").takeIf { it.isFile }}
+            assertEquals("alpha",root.resolve("Download/alpha.txt").readText());assertTrue(root.resolve("alpha.txt").isFile)
+            row(deck,"alpha.txt")
+            switch(-1);tap(row(deck,"Folder"),25f);tap(row(deck,"zeta.txt"),140f)
+            assertTrue(row(deck,"Folder").isSelected);assertTrue(row(deck,"zeta.txt").isSelected)
+            val more=toolbar("Selected actions")
+            assertTrue(more.performClick())
+            val modal=MainActivity::class.java.getDeclaredField("modal").apply{isAccessible=true}
+            val menu=await("actual group menu"){modal.get(activity) as? ViewGroup}
+            val move=await("actual Move action") {
+                menu.descendants.firstOrNull {
+                    val node=it.createAccessibilityNodeInfo()
+                    node?.text?.toString()=="Move" || node?.contentDescription?.toString()=="Move"
+                }?.let { label -> generateSequence(label) { it.parent as? View }
+                    .firstOrNull { it.isClickable && it.isEnabled } }
+            }
+            assertTrue("Actual enabled Move menu row",move.performClick())
+            assertNull(action("Clear selection"))
+            MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity)
+            main.idleFor(Duration.ofMillis(200))
+            assertFalse(row(deck,"Folder").isSelected);assertFalse(row(deck,"zeta.txt").isSelected)
+            switch(1);press("Paste")
+            await("actual moved group"){root.resolve("Download/Folder/inside-owned.txt").takeIf{it.isFile && root.resolve("Download/zeta.txt").isFile}}
+            assertEquals("nested",root.resolve("Download/Folder/inside-owned.txt").readText())
+            assertEquals("zeta",root.resolve("Download/zeta.txt").readText())
+            assertFalse(root.resolve("Folder").exists());assertFalse(root.resolve("zeta.txt").exists())
+            assertEquals("marker",root.resolve("Download/marker.txt").readText())
+            row(deck,"zeta.txt");assertNull(action("Paste"))
+        }
+
     @Test @Config(qualifiers="w240dp-h800dp-mdpi") fun visiblePasteNarrow()=visiblePasteWidth(240)
     @Test @Config(qualifiers="w620dp-h800dp-mdpi") fun visiblePasteWide()=visiblePasteWidth(620)
     private fun visiblePasteWidth(w:Int) {scenario{activity,deck,_->
         fun action(label:String)=deck.page.descendants.firstOrNull{it.isShown&&it.contentDescription==label}
         row(deck,"alpha.txt");assertNull(action("Paste"));assertNotNull(action("Search"))
         tap(row(deck,"alpha.txt"),25f); val copy=requireNotNull(action("Copy selected"));tap(copy,copy.width/2f)
-        val clear=requireNotNull(action("Clear selection"));tap(clear,clear.width/2f)
-        val paste=await("visible Paste without selection"){action("Paste")}
+        assertNull("Successful Copy retires the current selection",action("Clear selection"))
+        val paste=await("visible Paste without manual clear"){action("Paste")}
         val decor=activity.window.decorView;decor.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(decor.height,View.MeasureSpec.EXACTLY));decor.layout(0,0,w,decor.height)
         val controls=listOfNotNull(action("Up"),action("Paste"),action("Search"),action("More options"),deck.page.descendants.firstOrNull{it.isShown&&it.contentDescription?.startsWith("Pane ")==true})
         val rects=controls.map{android.graphics.Rect().also{r->assertTrue(it.getGlobalVisibleRect(r))}}
@@ -182,7 +226,7 @@ class SelectionModeActivityTest {
         val folder=row(deck,"Folder")
         await("direct item count below folder"){folder.descendants.filterIsInstance<TextView>().firstOrNull{it.isShown&&it.text.toString()=="1 item"}}
         assertNull(action("New"));tap(file,25f);val copy=requireNotNull(action("Copy selected"));tap(copy,copy.width/2f)
-        val clear=requireNotNull(action("Clear selection"));tap(clear,clear.width/2f)
+        assertNull("Successful Copy retires the current selection",action("Clear selection"))
         tap(row(deck,"Download"),140f)
         val paste=await("empty destination Paste"){action("Paste")};val create=await("visible New in empty destination"){action("New")}
         val decor=activity.window.decorView;decor.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(decor.height,View.MeasureSpec.EXACTLY));decor.layout(0,0,w,decor.height)

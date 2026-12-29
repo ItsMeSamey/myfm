@@ -327,7 +327,7 @@ class SelectionRangeDeviceTest {
             hit(row(activity,"leaf.txt"),true);hit(toolbar(activity,"Copy selected"));swipe(activity,1);row(activity,"Moved");hit(toolbar(activity,"More options"));menu("Paste leaf.txt")
             val copied=other.resolve("leaf.txt");val copyEnd=SystemClock.elapsedRealtime()+8000;while(!runCatching{copied.readText()=="deep"}.getOrDefault(false)&&SystemClock.elapsedRealtime()<copyEnd)settle()
             assertEquals("deep",copied.readText());assertTrue(leaf.file.exists());assertEquals(leaf.receipt,SharedTrash.children(root,TrashPath(root,originalRecord.id,"Deep/Sub","Folder")).single().receipt);val afterCopy=SharedTrash.displayed(root).single{it.id==originalRecord.id}.receipt!!;assertEquals(metadata,afterCopy.infoText);assertEquals(originalReceipt.info,afterCopy.info);assertEquals(originalReceipt.root,afterCopy.root)
-            swipe(activity,-1);assertTrue(selected(activity,"leaf.txt"));hit(row(activity,"leaf.txt"),hold=650);menu("Move");swipe(activity,1);hit(row(activity,"Moved"));hit(toolbar(activity,"More options"));menu("Paste leaf.txt")
+            swipe(activity,-1);assertFalse(selected(activity,"leaf.txt"));hit(row(activity,"leaf.txt"),true);hit(row(activity,"leaf.txt"),hold=650);menu("Move");swipe(activity,1);hit(row(activity,"Moved"));hit(toolbar(activity,"More options"));menu("Paste leaf.txt")
             val moved=destination.resolve("leaf.txt");val moveEnd=SystemClock.elapsedRealtime()+8000;while(!moved.exists()&&SystemClock.elapsedRealtime()<moveEnd)settle()
             assertEquals("deep",moved.readText());assertFalse(leaf.file.exists());assertTrue(originalRecord.file.resolve("alpha.txt").exists());assertEquals(sibling.receipt,SharedTrash.children(root,TrashPath(root,originalRecord.id,"","Folder")).single{it.originalName=="alpha.txt"}.receipt);val afterMove=SharedTrash.displayed(root).single{it.id==originalRecord.id}.receipt!!;assertEquals(metadata,afterMove.infoText);assertEquals(originalReceipt.info,afterMove.info);assertEquals(originalReceipt.root,afterMove.root)
             swipe(activity,-1);runner.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);settle();runner.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);settle();hit(row(activity,"alpha.txt"),true);hit(row(activity,"beta.txt"),hold=650);assertTrue(selected(activity,"alpha.txt"));assertTrue(selected(activity,"beta.txt"));hit(row(activity,"alpha.txt"),hold=650);menu("Restore")
@@ -359,7 +359,7 @@ class SelectionRangeDeviceTest {
         val root=ownedUiRoot();root.resolve("one.txt").writeText("one");root.resolve("two.txt").writeText("two");val destination=root.resolve("Destination").apply{mkdir()};val activity=launch(root,destination)
         try {
             hit(row(activity,"one.txt"),true);hit(row(activity,"two.txt"));assertTrue(selected(activity,"one.txt"));assertTrue(selected(activity,"two.txt"))
-            hit(toolbar(activity,"Selected actions"));menu("Move");swipe(activity,1);hit(toolbar(activity,"More options"));menu("Paste 2 items")
+            hit(toolbar(activity,"Selected actions"));menu("Move");assertFalse(selected(activity,"one.txt"));assertFalse(selected(activity,"two.txt"));assertTrue(toolbar(activity,"Paste").isShown);swipe(activity,1);hit(toolbar(activity,"Paste"))
             val deadline=SystemClock.elapsedRealtime()+8000;while((!destination.resolve("one.txt").exists()||!destination.resolve("two.txt").exists())&&SystemClock.elapsedRealtime()<deadline)settle()
             assertEquals("one",destination.resolve("one.txt").readText());assertEquals("two",destination.resolve("two.txt").readText());assertFalse(root.resolve("one.txt").exists());assertFalse(root.resolve("two.txt").exists())
         }finally{runner.runOnMainSync{activity.finish()};settle();root.deleteRecursively()}
@@ -378,6 +378,7 @@ class SelectionRangeDeviceTest {
         try {
             row(activity,"alpha.txt"); noPaste()
             hit(row(activity,"alpha.txt"),true); hit(toolbar(activity,"Copy selected"))
+            assertFalse(selected(activity,"alpha.txt")); assertTrue(toolbar(activity,"Paste").isShown)
             swipe(activity,1); row(activity,"Nested")
             runner.runOnMainSync { assertFalse(deck(activity).page.descendants.any { it.isShown && it.contentDescription == "Clear selection" }) }
             hit(toolbar(activity,"Paste")); fileEquals(dest.resolve("alpha.txt"),"alpha")
@@ -387,7 +388,7 @@ class SelectionRangeDeviceTest {
             assertTrue(toolbar(activity,"Paste").isShown);hit(toolbar(activity,"Close search"))
             hit(row(activity,"Nested")); hit(toolbar(activity,"Paste")); fileEquals(nested.resolve("alpha.txt"),"alpha")
             assertTrue(root.resolve("alpha.txt").isFile)
-            swipe(activity,-1); assertTrue(selected(activity,"alpha.txt")); hit(toolbar(activity,"Clear selection"))
+            swipe(activity,-1); assertFalse(selected(activity,"alpha.txt")); assertTrue(toolbar(activity,"Paste").isShown)
             hit(row(activity,"bundle.zip"));row(activity,"inside.txt");noPaste()
             hit(toolbar(activity,"Up"));row(activity,"zeta.txt");assertTrue(toolbar(activity,"Paste").isShown)
             hit(row(activity,"zeta.txt"),true); hit(toolbar(activity,"Selected actions")); menu("Move")

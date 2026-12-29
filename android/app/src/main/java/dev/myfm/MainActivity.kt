@@ -980,12 +980,6 @@ class MainActivity : ComponentActivity() {
         return selectionReady && list.isEnabled && selection.canMapAvailable(p)
     }
 
-    private fun Browser.selectedClips(): List<Clip>? {
-        val p = boundPane ?: return null
-        if (!selectionReady || !list.isEnabled) return null
-        return selection.mapAvailable(p) { it.copyClip(p) }
-    }
-
     private fun Browser.pasteTarget(clips: List<Clip>): Any? {
         val p = boundPane ?: return null
         if (clips.isEmpty() || writing || !selectionReady || !list.isEnabled || !canCreate ||
@@ -1074,11 +1068,22 @@ class MainActivity : ComponentActivity() {
         selectionCopy.alpha = if (selectionCopy.isEnabled) 1f else .4f
     }
 
-    private fun Browser.copySelection() {
-        if (browsers.getOrNull(index) !== this || boundPane !== panes.getOrNull(index) || deck.expanded) return
-        val clips = selectedClips() ?: return
-        clipboard = clips
-        toast(if (clips.size == 1) "Copied ${clips.first().name}" else "Copied ${clips.size} items")
+    private fun Browser.copySelection() = stageSelection(move=false)
+
+    private fun Browser.stageSelection(move: Boolean) {
+        val p = boundPane ?: return
+        if (browsers.getOrNull(index) !== this || p !== panes.getOrNull(index) || deck.expanded ||
+            !selectionReady || !list.isEnabled) return
+        // Stage all clips before retiring the current selection. The normal/search header
+        // then exposes Paste immediately without changing any other pane's selection.
+        if (!selection.stageAvailable(p,{ row -> row.copyClip(p)?.let { if (move) it.copy(move=true) else it } }) {
+                clipboard = it
+            }) return
+        adapter.notifyDataSetChanged()
+        updateSelection()
+        val clips = requireNotNull(clipboard)
+        toast(if (move) "Selected ${clips.size} items to move"
+            else if (clips.size == 1) "Copied ${clips.first().name}" else "Copied ${clips.size} items")
     }
 
     private fun Browser.groupActions(anchor: View, origin: NativeMenuOrigin? = null) {
@@ -1101,7 +1106,7 @@ class MainActivity : ComponentActivity() {
         val editableDocs = allDocs && docs.all { !it.trashed && it.flags and Doc.FLAG_SUPPORTS_DELETE != 0 }
         val label = "${selected.size} items"
         if (checkedLocal || allTrash || editableDocs) options += Action(Icon.ContentCut,"Move",guarded {
-            clipboard = clips.map { it.copy(move=true) }; toast("Selected $label to move")
+            stageSelection(move=true)
         })
         if (checkedLocal) {
             options += Action(Icon.Save,"Compress",guarded {
