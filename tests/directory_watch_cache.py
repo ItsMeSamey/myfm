@@ -13,7 +13,7 @@ gui = pathlib.Path(os.environ.get("MYFM_GUI", repo / "build/qa/myfm")).resolve()
 core = pathlib.Path(os.environ.get("MYFM_CORE", repo / "target/qa/myfm")).resolve()
 with tempfile.TemporaryDirectory(dir=repo / ".tmp", prefix="watch-cache-") as scratch:
     root = pathlib.Path(scratch)
-    for name in ("home", "runtime", "build", "target/release", "large", "slow", "last"):
+    for name in ("home", "runtime", "build/qa", "target/qa", "large", "slow", "last"):
         (root / name).mkdir(parents=True)
     for name in ("large", "slow", "last"):
         (root / name / "before.txt").write_text("fixture")

@@ -12,6 +12,7 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='model-pref-') as d:
  for folder,leaf in ((a,'a.txt'),(b,'b.txt'),(c,'c.txt'),(d,'d.txt')):
   folder.mkdir();(folder/leaf).write_text('owned '+leaf);(folder/'same.txt').write_text('owned same in '+folder.name)
  core=p/'target/release/myfm-core';core.write_text('#!'+sys.executable+'\n'+f'import os,sys,time\nreal={str(root/"target/qa/myfm")!r}\nassert sys.argv[1]=="--core";sys.argv.pop(1)\nif sys.argv[1:]==["scan",{str(a)!r}] and os.path.exists({str(p/"fail-back")!r}):\n open({str(p/"fail-back.seen")!r},"w").close();sys.exit(1)\nif len(sys.argv)==3 and sys.argv[1]=="scan" and sys.argv[2] in {list(map(str,(new,c,missing)))!r}:time.sleep(.65)\nos.execv(real,[real,"--core",*sys.argv[1:]])\n');core.chmod(0o700)
+ env["MYFM_TEST_CORE"]=str(core) # refresh explicit owned mock admission after install_gui
  r=subprocess.run([p/'build/myfm',old,new,'--pending-navigation-test'],env=env,capture_output=True,text=True,timeout=8);assert r.returncode==0 and 'PENDING_NAV PASS' in r.stderr,(r.returncode,r.stderr)
  assert (old/'keep.txt').read_text()=='owned fixture retained'
  (old/'same.txt').write_text('old owned identity');(new/'same.txt').write_text('new owned identity')

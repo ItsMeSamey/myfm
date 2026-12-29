@@ -1,18 +1,27 @@
 // SPDX-License-Identifier: MIT
 // Centeral owns account checks, device discovery and opaque document handles.
 #include "linked_devices.hpp"
+#ifndef MYFM_DEVICE_TEST
+#include "mysync_folder_api.hpp"
+#endif
 #include <fcntl.h>
+#include <array>
 #include <QtEndian>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace LinkedDevices {
+// The single native core's exact local CopyName planner. Received once
+// through the product entry ABI before any GUI or worker is started.
+static CopyNamePlanner copyNamePlanner=nullptr;
+void setCopyNamePlanner(CopyNamePlanner planner){copyNamePlanner=planner;}
 static bool thumbnailVersion(const QString &value) {
     return QRegularExpression("^[0-9a-f]{64}$").match(value).hasMatch();
 }
 static const QString directory = "vnd.android.document/directory";
 static constexpr int block = 256 * 1024;
 static constexpr qint64 digestMax = 256LL * 1024 * 1024;
+struct UnknownMutation {QString reason;};
 
 static void require(bool ok, const QString &why) {
     if (!ok) throw why;
@@ -23,68 +32,82 @@ static bool component(const QString &name) {
     return true;
 }
 bool valid(const QString &path) {
-    if (path==root) return true;
+    if (routeTop(path)&&inside(path)) return true;
     if (!inside(path)) return false;
-    for (const auto &part : path.mid(root.size()).split('/')) if (!component(part)) return false;
+    for (const auto &part : path.mid(routeRoot(path).size()).split('/')) if (!component(part)) return false;
     return true;
 }
 
 #ifdef MYFM_DEVICE_TEST
 static std::function<QByteArray(QJsonObject)> request;
-#else
-static QByteArray request(QJsonObject query) {
-    QProcess helper;
-    helper.start("/usr/bin/centeral-folders",QStringList{});
-    require(helper.waitForStarted(3000),"Install Centeral with its folder helper to browse devices.");
-    const auto bytes=QJsonDocument(query).toJson(QJsonDocument::Compact);
-    require(helper.write(bytes)==bytes.size(),"Could not send device request.");
-    helper.closeWriteChannel();
-    if (!helper.waitForFinished(20000)) {
-        helper.kill(); helper.waitForFinished();
-        throw QStringLiteral("Device timed out. Check the destination before retrying.");
-    }
-    require(helper.exitStatus()==QProcess::NormalExit && !helper.exitCode(),
-            "Device unavailable or access denied. Check Centeral on both devices.");
-    return helper.readAllStandardOutput();
-}
-#endif
-
-// Only reviewed read-only roots/list use the cancellable process. Mutations,
-// transfer reads and writes keep their existing acknowledged request boundary.
-static QByteArray listingRequest(QJsonObject query,const std::shared_ptr<ListingRead>&read){
-    if(!read)return request(std::move(query));
-    const auto admitted=[&]{require(read->admitted(),"Linked device listing cancelled");};admitted();
-#ifdef MYFM_DEVICE_TEST
-    auto result=request(std::move(query));admitted();return result;
-#else
-    require(query["op"]=="roots"||query["op"]=="list","Invalid linked listing request");
-    const auto bytes=QJsonDocument(query).toJson(QJsonDocument::Compact);
-    QProcess helper;QEventLoop loop;QTimer timeout;timeout.setSingleShot(true);
-    bool timedOut=false,written=false;
-    QObject::connect(&helper,&QProcess::started,&loop,[&]{
-        if(timedOut||!read->admitted()){helper.kill();return;}
-        timeout.start(20000);written=helper.write(bytes)==bytes.size();
-        if(written)helper.closeWriteChannel();else helper.kill();
-    },Qt::QueuedConnection);
-    QObject::connect(&helper,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),&loop,&QEventLoop::quit);
-    QObject::connect(&helper,&QProcess::errorOccurred,&loop,[&](QProcess::ProcessError error){if(error==QProcess::FailedToStart)loop.quit();});
-    QObject::connect(&timeout,&QTimer::timeout,&loop,[&]{timedOut=true;helper.kill();if(helper.state()==QProcess::NotRunning)loop.quit();});
-    // Keep the exact QObject alive until retirement can no longer enqueue a
-    // kill. A queued cancellation targets this object's worker event loop.
-    struct Detach {ListingRead &read;QProcess *helper;~Detach(){read.detach(helper);}} detach{*read,&helper};
-    timeout.start(3000);require(read->start(&helper,QStringLiteral("/usr/bin/centeral-folders"),{}),"Linked device listing cancelled");
-    if(helper.state()!=QProcess::NotRunning)loop.exec();
-    timeout.stop();admitted();
-    require(!timedOut,"Device timed out. Check Centeral on both devices.");
-    require(written&&helper.exitStatus()==QProcess::NormalExit&&!helper.exitCode(),"Device unavailable or access denied. Check Centeral on both devices.");
-    return helper.readAllStandardOutput();
-#endif
-}
-
-static QJsonObject call(QJsonObject query) {
+static QJsonObject call(QJsonObject query,QByteArrayView raw={}){
+    if(!raw.empty())query["hex"]=QString::fromLatin1(raw.toByteArray().toHex()); // fixture only
     const auto result=QJsonDocument::fromJson(request(query)).object();
-    const auto error=result.value("error").toString().left(512);
-    require(!result.isEmpty() && !result.contains("error"),error.isEmpty()?QStringLiteral("Invalid device response."):error);
+    const auto e=result.value("error").toString().left(512);
+    require(!result.isEmpty()&&!result.contains("error"),e.isEmpty()?QStringLiteral("Invalid device response."):e);
+    return result;
+}
+#else
+struct Attached {
+    NativeFolder::Cancel cancel;
+    std::shared_ptr<ListingRead> original;
+    explicit Attached(std::shared_ptr<ListingRead> r):original(std::move(r)){
+        if(original)require(original->attach(cancel.token,[](void*p){NativeFolder::api().cancel_request(static_cast<mysync_cancel*>(p));}),"Linked device request cancelled");
+    }
+    ~Attached(){if(original)original->detach(cancel.token);}
+};
+// Keep the original identity lease for the explicit operation, including
+// every transfer block/path component. Local-only tasks never open it.
+struct NativeScope {
+    static thread_local NativeScope *current;
+    NativeScope *previous=current;
+    std::unique_ptr<NativeFolder::Client> client;
+    NativeScope(){current=this;}
+    ~NativeScope(){current=previous;}
+    NativeScope(const NativeScope&)=delete;
+};
+thread_local NativeScope* NativeScope::current=nullptr;
+static NativeFolder::Frame nativeRequest(const QJsonObject &q,QByteArrayView raw={},const std::shared_ptr<ListingRead>&read={}){
+    using namespace NativeFolder;
+    static const QHash<QString,uint32_t> kinds{
+        {"roots",MYSYNC_FOLDER_ROOTS},{"list",MYSYNC_FOLDER_LIST},{"stat",MYSYNC_FOLDER_STAT},{"read",MYSYNC_FOLDER_READ},
+        {"create",MYSYNC_FOLDER_CREATE},{"rename",MYSYNC_FOLDER_RENAME},{"truncate",MYSYNC_FOLDER_TRUNCATE},{"write",MYSYNC_FOLDER_WRITE},
+        {"delete",MYSYNC_FOLDER_DELETE},{"trash",MYSYNC_FOLDER_TRASH},{"restore",MYSYNC_FOLDER_RESTORE},{"mount",MYSYNC_FOLDER_MOUNT},
+        {"unmount",MYSYNC_FOLDER_UNMOUNT},{"thumbnail",MYSYNC_FOLDER_THUMBNAIL},{"digest",MYSYNC_FOLDER_DIGEST}};
+    const auto id=q["id"].toString().toUtf8(),name=q["name"].toString().toUtf8(),mime=q["mime"].toString().toUtf8(),
+        parent=q["parent"].toString().toUtf8(),version=q["version"].toString().toUtf8();
+    mysync_folder_query query{kinds.value(q["op"].toString()),slice(id),slice(name),slice(mime),slice(parent),slice(version),
+        quint64(q["offset"].toInteger()),quint64(q["length"].toInteger()),quint64(q["size"].toInteger())};
+    require(query.kind!=0,"Unknown linked folder operation");
+    // Identity and request have distinct one-use tokens, both bound to
+    // the same original GUI admission. Never reopen on uncertainty.
+    std::unique_ptr<Client> standalone;
+    auto &client=NativeScope::current?NativeScope::current->client:standalone;
+    if(!client){Attached c(read);client=std::make_unique<Client>(c.cancel.token);}
+    Attached c(read);mysync_folder_frame *frame=nullptr;
+    const auto status=api().folder_request(client->client,c.cancel.token,&query,slice(raw),&frame);
+    Frame result(frame);
+    if(status==MYSYNC_UNKNOWN&&query.kind!=MYSYNC_FOLDER_ROOTS&&query.kind!=MYSYNC_FOLDER_LIST&&query.kind!=MYSYNC_FOLDER_STAT&&query.kind!=MYSYNC_FOLDER_READ&&query.kind!=MYSYNC_FOLDER_THUMBNAIL&&query.kind!=MYSYNC_FOLDER_DIGEST)
+        throw UnknownMutation{failure(status,result)};
+    check(status,result);
+    if(read)require(read->admitted(),"Linked device request cancelled");
+    return result;
+}
+static QJsonObject call(QJsonObject query,QByteArrayView raw={}){
+    const auto frame=nativeRequest(query,raw);const auto result=QJsonDocument::fromJson(frame.header()).object();
+    require(!result.isEmpty()&&!result.contains("error"),QStringLiteral("Invalid device response."));
+    return result;
+}
+#endif
+static QJsonDocument listingRequest(QJsonObject query,const std::shared_ptr<ListingRead>&read){
+    if(read)require(read->admitted(),"Linked device listing cancelled");
+#ifdef MYFM_DEVICE_TEST
+    const auto result=QJsonDocument::fromJson(request(std::move(query)));
+#else
+    require(query["op"]=="roots"||query["op"]=="list"||query["op"]=="stat","Invalid linked listing request");
+    const auto frame=nativeRequest(query,{},read);const auto result=QJsonDocument::fromJson(frame.header());
+#endif
+    if(read)require(read->admitted(),"Linked device listing cancelled");
     return result;
 }
 struct Node {
@@ -95,6 +118,7 @@ struct Node {
     qint64 trashedAt=0;
     QString thumbnailVersion,digestVersion;
     QString mime;
+    QJsonObject partition;
     bool trash() const { return path.count('/')==2 && id.endsWith(".trash"); }
     bool remote() const {return inside(path);}
 };
@@ -112,7 +136,7 @@ static Node parse(const QJsonObject &obj, const QString &parent) {
             obj["trashedAt"].toInteger()/1000,
             !dir&&!obj["trashed"].toBool()&&thumbnailVersion(obj["thumbnailVersion"].toString())
                 ?obj["thumbnailVersion"].toString():QString(),
-            obj["digestVersion"].toString(),obj["mime"].toString()};
+            obj["digestVersion"].toString(),obj["mime"].toString(),obj["partition"].toObject()};
 }
 static Node local(const QString &path) {
     struct stat s{};
@@ -132,8 +156,8 @@ static QList<Node> children(const Node &parent,const std::shared_ptr<ListingRead
             result << local(entry.filePath());
         return result;
     }
-    const auto query=parent.path==root ? QJsonObject{{"op","roots"}} : QJsonObject{{"op","list"},{"id",parent.id}};
-    const auto doc=QJsonDocument::fromJson(listingRequest(query,read));
+    const auto query=routeTop(parent.path) ? QJsonObject{{"op","roots"}} : QJsonObject{{"op","list"},{"id",parent.id}};
+    const auto doc=listingRequest(query,read);
     require(doc.isArray(),"Invalid device listing.");
     QHash<QString,int> counts;
     for (auto row:doc.array()) {
@@ -159,12 +183,12 @@ static QList<Node> children(const Node &parent,const std::shared_ptr<ListingRead
 static Node lookup(const QString &path, Listing *page=nullptr, const QString &peer={},const std::shared_ptr<ListingRead>&read={}) {
     if (!inside(path)) return local(path);
     require(valid(path),"Invalid device path.");
-    Node result{root,{}, {},0,true,false,false};
-    for (const auto &name:path.mid(root.size()).split('/',Qt::SkipEmptyParts)) {
+    Node result{routeRoot(path),{}, {},0,true,false,false};
+    for (const auto &name:path.mid(routeRoot(path).size()).split('/',Qt::SkipEmptyParts)) {
         const auto items=children(result,read);
         const auto at=std::find_if(items.begin(),items.end(),[&](const Node &x){return x.name==name;});
         require(at!=items.end(),"Device path not found: "+path);
-        if (result.path==root && !peer.isEmpty())
+        if (routeTop(result.path) && !peer.isEmpty())
             require(at->id==peer,"Linked device changed. Refresh Devices and try again.");
         result=*at;
         if (page && result.dir) page->folders.insert(result.path,Folder{result.id,result.writable});
@@ -172,18 +196,30 @@ static Node lookup(const QString &path, Listing *page=nullptr, const QString &pe
     return result;
 }
 
-Listing list(const QString &path, const Folder &hint,const std::shared_ptr<ListingRead>&read) {
+Listing list(const QString &path, const Folder &hint,const std::shared_ptr<ListingRead>&read,bool exactOwner) {
+#ifndef MYFM_DEVICE_TEST
+    NativeScope original;
+#endif
     Listing out;
     try {
         // Only navigation may use a hint. Centeral rechecks the account and device
         // for each list. Mutations and transfers always resolve the path afresh.
-        const bool cached=path!=root && valid(path) && !hint.id.isEmpty();
+        const bool cached=!routeTop(path) && valid(path) && !hint.id.isEmpty();
+        require(!exactOwner||routeTop(path)||cached,"Original device folder selection is no longer available");
         auto folder=cached ? Node{path,hint.id,path.section('/',-1),0,true,hint.writable,false}
                            : lookup(path,&out,{},read);
+        if(exactOwner&&cached){
+            const auto statQuery=QJsonObject{{"op","stat"},{"id",hint.id}};
+            // The selected opaque handle, not a displayed path, is authority.
+            const auto statFrame=listingRequest(statQuery,read);
+            auto current=parse(statFrame.object(),up(path));
+            require(current.id==hint.id&&current.dir,"Original device folder changed");
+            current.path=path;folder=std::move(current);
+        }
         QList<Node> rows;
         try { rows=children(folder,read); }
         catch (const QString &) {
-            if (!cached||(read&&!read->admitted())) throw;
+            if (exactOwner||!cached||(read&&!read->admitted())) throw;
             folder=lookup(path,&out,hint.id.section('.',0,0),read);
             if (folder.id==hint.id) throw;
             rows=children(folder,read);
@@ -191,7 +227,7 @@ Listing list(const QString &path, const Folder &hint,const std::shared_ptr<Listi
         out.folder=folder.id;
         out.trash=folder.trash();
         out.writable=folder.writable;
-        if (path!=root) out.folders.insert(path,Folder{folder.id,folder.writable});
+        if (!routeTop(path)) out.folders.insert(path,Folder{folder.id,folder.writable});
         QByteArray names;
         // The same little-endian directory packet consumed by myfm_snapshot_parse.
         QDataStream data(&out.packet,QIODevice::WriteOnly);
@@ -207,7 +243,9 @@ Listing list(const QString &path, const Folder &hint,const std::shared_ptr<Listi
                 out.removable.insert(entry.path);
                 if (entry.trashable && !entry.trashed) out.trashable.insert(entry.path);
             }
-            if (entry.dir && !entry.trashed) out.folders.insert(entry.path,Folder{entry.id,entry.writable});
+            if(entry.partition.contains("mounted")&&!entry.partition["mounted"].toBool())out.mountable.insert(entry.path);
+            if(entry.partition["canUnmount"].toBool())out.unmountable.insert(entry.path);
+            if (entry.dir && !entry.trashed && (!entry.partition.contains("mounted")||entry.partition["mounted"].toBool())) out.folders.insert(entry.path,Folder{entry.id,entry.writable});
             // The existing variable icon arena carries a remote MIME hint.
             // No fixed per-row cost, no arbitrary path or command. Generic,
             // oversized, or malformed MIME strings do not aid classification.
@@ -226,34 +264,21 @@ Listing list(const QString &path, const Folder &hint,const std::shared_ptr<Listi
     return out;
 }
 
-QByteArray thumbnail(const QString &id,const QString &version,const std::function<bool()> &admitted) {
-    if(!admitted() || !thumbnailVersion(version) ||
+ThumbnailData thumbnail(const QString &id,const QString &version,const std::shared_ptr<ListingRead>&read) {
+    if((read&&!read->admitted()) || !thumbnailVersion(version) ||
         !QRegularExpression("^[a-f0-9]{64}_[a-f0-9]{64}\\.[a-zA-Z0-9_-]{1,128}$").match(id).hasMatch())return {};
     const QJsonObject q{{"op","thumbnail"},{"id",id},{"edge",128},{"version",version}};
-    QByteArray data;
+    ThumbnailData receipt;auto &data=receipt.bytes;
 #ifdef MYFM_DEVICE_TEST
     try{data=request(q);}catch(...){return {};}
 #else
-    QProcess helper; helper.setStandardErrorFile(QProcess::nullDevice());
-    helper.start("/usr/bin/centeral-folders",QStringList{});
-    if(!helper.waitForStarted(1000))return {};
-    auto bytes=QJsonDocument(q).toJson(QJsonDocument::Compact);
-    if(helper.write(bytes)!=bytes.size()){helper.kill();helper.waitForFinished();return {};}
-    helper.closeWriteChannel();
-    QElapsedTimer timer;timer.start();
-    while(helper.state()!=QProcess::NotRunning && admitted() && timer.elapsed()<16000){
-        helper.waitForReadyRead(80);data+=helper.readAllStandardOutput();
-        if(data.size()>96*1024)break;
-    }
-    if(helper.state()!=QProcess::NotRunning){helper.kill();helper.waitForFinished(1000);return {};}
-    if(helper.exitStatus()!=QProcess::NormalExit||helper.exitCode())return {};
-    data+=helper.readAllStandardOutput();
+    try{auto f=nativeRequest(q,{},read);data=f.raw();receipt.original=std::move(f.owner);}catch(...){return {};}
 #endif
-    if(!admitted()||data.size()<33||data.size()>96*1024||
+    if((read&&!read->admitted())||data.size()<33||data.size()>96*1024||
        !data.startsWith(QByteArray::fromHex("89504e470d0a1a0a0000000d49484452")))return {};
     auto u32=[&](int off){return qFromBigEndian<quint32>(reinterpret_cast<const uchar*>(data.constData()+off));};
     if(!u32(16)||!u32(20)||u32(16)>128||u32(20)>128)return {};
-    return data;
+    return receipt;
 }
 static Node fresh(const Node &node) {
     auto now=node.remote() ? parse(call({{"op","stat"},{"id",node.id}}),up(node.path)) : local(node.path);
@@ -300,14 +325,19 @@ static QByteArray stream(const Node &source,const Node *target=nullptr,qint64 *s
     qint64 offset=0;
     while (source.size<0 || offset<source.size) {
         const auto count=source.size<0?qint64(block):qMin<qint64>(block,source.size-offset);
-        const auto bytes=source.remote() ? request({{"op","read"},{"id",source.id},{"offset",offset},{"length",count}})
-                                         : input.read(count);
+#ifdef MYFM_DEVICE_TEST
+        const auto bytes=source.remote() ? request({{"op","read"},{"id",source.id},{"offset",offset},{"length",count}}):input.read(count);
+#else
+        const auto frame=source.remote()?nativeRequest({{"op","read"},{"id",source.id},{"offset",offset},{"length",count}}):NativeFolder::Frame{};
+        // Raw slice remains borrowed from the original receipt through
+        // hash/write; no intermediate hex or block copy.
+        const auto bytes=source.remote()?frame.raw():input.read(count);
+#endif
         if (bytes.isEmpty() && source.size<0) break;
         require(!bytes.isEmpty() && bytes.size()<=count,"Incomplete read: "+source.path);
         if (target) {
             if (target->remote()) {
-                const auto reply=call({{"op","write"},{"id",target->id},{"offset",offset},
-                                       {"hex",QString::fromLatin1(bytes.toHex())}});
+                const auto reply=call({{"op","write"},{"id",target->id},{"offset",offset}},bytes);
                 require(reply["written"].toInteger()==bytes.size(),"Incomplete device write.");
             } else require(output.write(bytes)==bytes.size(),"Incomplete local write.");
         }
@@ -339,10 +369,27 @@ static QByteArray copyDestinationHash(const Node &node, qint64 expectedSize) {
 
 static void copyOne(const Node &source,const Node &target,bool move) {
     require(!source.trashed && !source.trash(),"Restore this item before copying it.");
-    require(component(source.name) && source.path!=root && (!source.remote()||source.path.count('/')>1),
+    require(component(source.name) && !routeTop(source.path) && (!source.remote()||source.path.count('/')>1),
             "Choose files or folders on a device.");
+    QString destinationName=source.name;
     if (target.remote()) {
-        for (const auto &entry:children(target)) require(entry.name!=source.name,"Name already exists: "+source.name);
+        QSet<QString> occupied;for(const auto &entry:children(target))occupied.insert(entry.name);
+        if(occupied.contains(source.name)){
+            const bool same=source.remote()&&up(source.path)==target.path&&lookup(target.path).id==target.id;
+            require(same,"Name already exists: "+source.name);
+            require(!move,"Item is already in the destination folder.");
+            require(copyNamePlanner,"Native copy naming planner unavailable.");
+            const auto encoded=source.name.toUtf8();std::array<uint8_t,255> candidate{};
+            for(uint32_t ordinal=0;;++ordinal){
+                const auto length=copyNamePlanner(reinterpret_cast<const uint8_t*>(encoded.constData()),std::size_t(encoded.size()),source.dir?1:0,ordinal,candidate.data(),candidate.size());
+                require(length>0&&length<=candidate.size(),"No available duplicate name within filename limit.");
+                const auto next=QString::fromUtf8(reinterpret_cast<const char*>(candidate.data()),qsizetype(length));
+                require(component(next),"Native duplicate name invalid.");
+                if(!occupied.contains(next)){destinationName=next;break;}
+            }
+            // Only known existing names are skipped. The actual provider
+            // creates without replacement; a late Unknown is never retried.
+        }
     }
     struct Task {Node from; qsizetype parent;};
     QList<Task> queue{{source,-1}};
@@ -360,7 +407,7 @@ static void copyOne(const Node &source,const Node &target,bool move) {
     try {
         for (const auto &task:queue) {
             const auto &entry=task.from;
-            auto dest=create(task.parent<0?target:made.at(task.parent),entry.name,entry.dir);
+            auto dest=create(task.parent<0?target:made.at(task.parent),task.parent<0?destinationName:entry.name,entry.dir);
             made.append(dest);
             qint64 streamed=0;
             hashes.append(entry.dir?QByteArray{}:stream(entry,&dest,&streamed));
@@ -373,6 +420,9 @@ static void copyOne(const Node &source,const Node &target,bool move) {
             require(made[i].dir || (move?stream(made[i]):copyDestinationHash(made[i],sizes[i]))==hashes[i],
                     "Copy verification failed.");
         }
+    } catch (const UnknownMutation&uncertain) {
+        // The destination may already have changed; preserve it for inspection.
+        throw UnknownMutation{uncertain.reason+QStringLiteral(" Partial destination retained.")};
     } catch (const QString &error) {
         bool partial=false;
         while (!made.isEmpty()) {
@@ -390,11 +440,15 @@ static void copyOne(const Node &source,const Node &target,bool move) {
             require(fresh(made[i]).size==made[i].size,"Destination changed.");
             erase(item);
         }
-    } catch (const QString &error) {throw QStringLiteral("Copy verified, move incomplete. ")+error;}
+    } catch (const UnknownMutation&uncertain) {throw UnknownMutation{QStringLiteral("Copy verified, original move outcome unknown. ")+uncertain.reason};}
+    catch (const QString &error) {throw QStringLiteral("Copy verified, move incomplete. ")+error;}
 }
 
 QString transfer(const QStringList &sources,const QString &destination,bool move,
                  const QHash<QString,QString> &expected) {
+#ifndef MYFM_DEVICE_TEST
+    NativeScope original;
+#endif
     try {
         const auto resolve=[&](const QString &path){
             auto item=lookup(path);
@@ -405,10 +459,13 @@ QString transfer(const QStringList &sources,const QString &destination,bool move
         require(target.dir && target.writable,"Choose a writable destination folder.");
         for (const auto &path:sources) copyOne(resolve(path),target,move);
         return {};
-    } catch (const QString &e) {return e;}
+    } catch (const UnknownMutation&e) {return e.reason;} catch (const QString &e) {return e;}
 }
 
 QString changeItems(const QStringList &paths,const QString &operation,const QHash<QString,QString> &expected) {
+#ifndef MYFM_DEVICE_TEST
+    NativeScope original;
+#endif
     try {
         require(operation=="trash" || operation=="restore" || operation=="delete","Invalid device operation.");
         QHash<QString,QHash<QString,Node>> listings;
@@ -437,10 +494,13 @@ QString changeItems(const QStringList &paths,const QString &operation,const QHas
             else require(call({{"op",operation},{"id",item.id}})["ok"].toBool(),"Device operation failed: "+item.path);
         }
         return {};
-    } catch (const QString &e) {return e;}
+    } catch (const UnknownMutation&e) {return e.reason;} catch (const QString &e) {return e;}
 }
 
 QString change(const QString &folder,const QString &id,const QString &operation,const QString &name) {
+#ifndef MYFM_DEVICE_TEST
+    NativeScope original;
+#endif
     try {
         const auto parent=lookup(folder);
         require(parent.remote() && parent.writable,"Read-only folder.");
@@ -456,6 +516,19 @@ QString change(const QString &folder,const QString &id,const QString &operation,
             }
         }
         return "Device selection changed. Refresh and retry.";
-    } catch (const QString &e) {return e;}
+    } catch (const UnknownMutation&e) {return e.reason;} catch (const QString &e) {return e;}
 }
+QString changePartition(const QString &path,const QString &id,const QString &operation){
+#ifndef MYFM_DEVICE_TEST
+    NativeScope original;
+#endif
+    try{
+        require(operation=="mount"||operation=="unmount","Invalid device partition operation");
+        const auto node=lookup(path);
+        require(node.remote()&&node.id==id&&(operation=="mount"?node.partition.contains("mounted")&&!node.partition["mounted"].toBool():node.partition["canUnmount"].toBool()),"Original device partition changed or operation unavailable");
+        require(call({{"op",operation},{"id",id}})["ok"].toBool(),"Device partition operation failed");
+        return {};
+    }catch(const UnknownMutation&e){return e.reason;}catch(const QString&e){return e;}
+}
+
 }

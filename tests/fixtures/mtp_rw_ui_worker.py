@@ -15,7 +15,8 @@ nav_fail = os.environ.get("MYFM_MTP_NAV_FAIL_TEST", "")
 cut_mode = os.environ.get("MYFM_MTP_CUT_RETENTION_MODE", "")
 clipboard_hold = os.environ.get("MYFM_MTP_CLIPBOARD_HOLD_FIRST") == "1"
 properties_mode = os.environ.get("MYFM_MTP_PROPERTIES_MODE", "")
-endpoint = "mtp:/99/2" if (nav_fail=="other" or read_retry_mode=="other-device") and sys.argv[1:]==["mtp-session","mtp:/99/2"] else "mtp:/99/1"
+args = sys.argv[2:] if sys.argv[1:2]==["--core"] else sys.argv[1:]
+endpoint = "mtp:/99/2" if (nav_fail=="other" or read_retry_mode=="other-device") and args==["mtp-session","mtp:/99/2"] else "mtp:/99/1"
 writable = endpoint + "/3"
 owned = writable + "/4"
 readonly = endpoint + "/5"
@@ -44,7 +45,6 @@ def rows(entries):
     return bytes(records + arena)
 
 
-args = sys.argv[2:] if sys.argv[1:2]==["--core"] else sys.argv[1:]
 # The private navigation fixture owns device discovery completely. It may
 # deliberately fail lsblk without accessing sysfs or a real device.
 discovery_phase = os.environ.get("MYFM_MTP_NAV_DISCOVERY_PHASE", "")

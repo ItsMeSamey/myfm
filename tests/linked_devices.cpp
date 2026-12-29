@@ -241,10 +241,11 @@ int main() {
        assert(q==QJsonObject({{"op","thumbnail"},{"id",id},{"edge",128},{"version",v}}));
        return oversized?QByteArray(96*1024+1,'x'):png;
     };
-    assert(thumbnail(id,v,[]{return false;}).isEmpty() && thumbCalls==0);
-    assert(thumbnail("invalid",v,[]{return true;}).isEmpty() && thumbCalls==0);
-    assert(thumbnail(id,v,[]{return true;})==png && thumbCalls==1);
+    auto stopped=std::make_shared<ListingRead>();assert(stopped->cancel());
+    assert(thumbnail(id,v,stopped).bytes.isEmpty() && thumbCalls==0);
+    assert(thumbnail("invalid",v,std::make_shared<ListingRead>()).bytes.isEmpty() && thumbCalls==0);
+    assert(thumbnail(id,v,std::make_shared<ListingRead>()).bytes==png && thumbCalls==1);
     oversized=true;
-    assert(thumbnail(id,v,[]{return true;}).isEmpty() && thumbCalls==2);
+    assert(thumbnail(id,v,std::make_shared<ListingRead>()).bytes.isEmpty() && thumbCalls==2);
     puts("Device transfers, rollback, cached handles, account switch, Trash and thumbnail receipt passed");
 }

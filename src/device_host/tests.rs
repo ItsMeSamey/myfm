@@ -31,10 +31,35 @@ impl Fixture {
         for (k, v) in fields.as_object().unwrap() {
             q[k] = v.clone();
         }
-        self.host.query(&q)
+        // Existing fixture calls supply old hex shorthand for assertions.
+        // Only test code converts it; production host takes raw bytes.
+        let input = if op == "write" {
+            let encoded = text(&q, "hex")?.as_bytes();
+            require(
+                !encoded.is_empty()
+                    && encoded.len() % 2 == 0
+                    && encoded.iter().all(u8::is_ascii_hexdigit),
+            )?;
+            let decoded = encoded
+                .chunks_exact(2)
+                .map(|p| {
+                    u8::from_str_radix(std::str::from_utf8(p).expect("ASCII"), 16).expect("hex")
+                })
+                .collect::<Vec<_>>();
+            q.as_object_mut().unwrap().remove("hex");
+            decoded
+        } else {
+            Vec::new()
+        };
+        let (mut result, raw) = self.host.query(&q, &input)?;
+        if op == "read" {
+            result = json!({"hex":hex(&raw)});
+        }
+        Ok(result)
     }
     fn root(&mut self) -> String {
-        let roots = self.host.query(&json!({"op":"roots"})).unwrap();
+        let (roots, raw) = self.host.query(&json!({"op":"roots"}), &[]).unwrap();
+        assert!(raw.is_empty());
         text(&roots[0], "id").unwrap().to_owned()
     }
     fn child(&mut self, parent: &str, name: &str) -> String {
@@ -220,15 +245,8 @@ fn binding_rejects_replaced_root_and_config_permissions() {
     disk::rename(&f.root, &original).unwrap();
     disk::create_dir(&f.root).unwrap();
     assert!(f.query("list", &root, json!({})).is_err());
-    assert!(
-        f.host
-            .query(&json!({"op":"roots"}))
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|r| r["id"] == "trash")
-    );
+    let (roots, raw) = f.host.query(&json!({"op":"roots"}), &[]).unwrap();
+    assert!(raw.is_empty() && roots.as_array().unwrap().iter().all(|r| r["id"] == "trash"));
     let cfg = f.host.config.clone();
     disk::set_permissions(&cfg, disk::Permissions::from_mode(0o644)).unwrap();
     assert!(f.host.grants().is_err());
@@ -278,4 +296,31 @@ fn protected_names_and_unknown_queries_never_mutate() {
     assert!(f.query("mount", &root, json!({})).unwrap()["ok"] == false);
     assert!(f.query("unmount", &root, json!({})).unwrap()["ok"] == false);
     assert!(f.query("trash", &root, json!({})).unwrap()["ok"] == false);
+}
+
+#[test]
+fn actual_native_raw_folder_blocks_do_not_use_legacy_hex() {
+    let mut f = Fixture::new();
+    disk::write(f.root.join("raw.bin"), b"old").unwrap();
+    let root = f.root();
+    let id = f.child(&root, "raw.bin");
+    let q = json!({"op":"write","id":id,"offset":0});
+    let (meta, raw) = f.host.query(&q, &[0, 255, 3]).unwrap();
+    assert_eq!(meta, json!({"written":3}));
+    assert!(raw.is_empty());
+    assert!(
+        f.host
+            .query(
+                &json!({"op":"write","id":id,"offset":0,"hex":"abcd"}),
+                &[1, 2]
+            )
+            .is_err()
+    );
+    let (meta, raw) = f
+        .host
+        .query(&json!({"op":"read","id":id,"offset":0,"length":3}), &[])
+        .unwrap();
+    assert_eq!(meta, json!({"length":3}));
+    assert_eq!(raw, [0, 255, 3]);
+    assert!(f.host.query(&json!({"op":"stat","id":id}), &[1]).is_err());
 }

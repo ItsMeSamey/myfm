@@ -12,13 +12,13 @@ struct LocalCopyBatchResult{QList<CopyReceipt> committed;QString error;bool sour
 using LocalCopyProgress=std::function<void(qsizetype,quint64,quint64)>;
 
 // GUI-owned facade for one retained catalog/export in one pane. The worker
-// owns its QProcess for the entire lifetime; retirement never waits on GUI.
+// owns its native session for the entire lifetime; retirement never waits on GUI.
 // A list/Stat completion must be accepted into the original matching pane's
 // model or staging cache before the caller queues the exact consumption ACK.
 // Navigation generation is presentation scope, not source handle authority.
 class Pane final {
     struct Shared {
-        std::atomic_bool alive{true};
+        std::shared_ptr<LinkedDevices::ListingRead> alive=std::make_shared<LinkedDevices::ListingRead>();
         std::unique_ptr<Client> client; // worker thread only
     };
     std::shared_ptr<Shared> state=std::make_shared<Shared>();
@@ -36,9 +36,9 @@ public:
     }
     Pane(const Pane&)=delete;Pane&operator=(const Pane&)=delete;
     ~Pane(){retire();}
-    bool available()const{return state->alive.load(std::memory_order_acquire);}
+    bool available()const{return state->alive->admitted();}
     void retire(){
-        Q_ASSERT(gui==QThread::currentThread());if(!state->alive.exchange(false))return;
+        Q_ASSERT(gui==QThread::currentThread());if(!state->alive->cancel())return;
         auto shared=state;auto *ownedThread=thread;
         QMetaObject::invokeMethod(worker,[shared,ownedThread]{
             // Client::close reports local closure only; destruction/EOF after
@@ -48,10 +48,10 @@ public:
     }
 private:
     template<class T,class Work>void submit(Work work,Done<T> done,bool terminal=false){
-        Q_ASSERT(gui==QThread::currentThread());if(!state->alive.load()){if(terminal&&done)done(QStringLiteral("Original linked source unavailable"));return;}
+        Q_ASSERT(gui==QThread::currentThread());if(!state->alive->admitted()){if(terminal&&done)done(QStringLiteral("Original linked source unavailable"));return;}
         auto shared=state;auto *delivery=relay;
         QMetaObject::invokeMethod(worker,[shared,delivery,work=std::move(work),done=std::move(done),terminal]()mutable{
-            auto admitted=[shared]{return shared->alive.load(std::memory_order_acquire);};
+            Admission admitted;admitted.owners.append(shared->alive);
             if(!admitted()&&!terminal)return;
             Result<T> result=QStringLiteral("Original linked source unavailable");
             try{if(admitted()){if(!shared->client)shared->client=std::make_unique<Client>();result=work(*shared->client,admitted);}}
@@ -59,12 +59,12 @@ private:
             // The delivery QObject lives until this worker retires. User UI
             // receiver checks its own QPointer/tab/generation on the GUI thread.
             QMetaObject::invokeMethod(delivery,[shared,result=std::move(result),done=std::move(done),terminal]()mutable{
-                if((terminal||shared->alive.load(std::memory_order_acquire))&&done)done(std::move(result));
+                if((terminal||shared->alive->admitted())&&done)done(std::move(result));
             },Qt::QueuedConnection);
         },Qt::QueuedConnection);
     }
 public:
-    void wakePeer(QString device,Done<PeerReadiness> done){submit<PeerReadiness>([device=std::move(device)](Client&c,const Admission&a){return c.wakePeer(device,a);},std::move(done));}
+    void wakePeer(QString device,Done<WakeReceipt> done){submit<WakeReceipt>([device=std::move(device)](Client&c,const Admission&a){return c.wakePeer(device,a);},std::move(done));}
     void catalog(Done<Catalog> done){submit<Catalog>([](Client&c,const Admission&a){return c.catalog(a);},std::move(done));}
 #ifdef MYFM_LINKED_PANE_TEST
     void ownedCatalog(QString program,QStringList args,Done<Catalog> done){submit<Catalog>([program=std::move(program),args=std::move(args)](Client&c,const Admission&a){return c.catalog(a,program,args);},std::move(done));}
@@ -78,14 +78,14 @@ public:
     // The entire explicit group is one worker turn. No list/Stat or another
     // clipboard transfer interleaves the original OpenCopy/Read/Finish/Close.
     void copyLocal(QList<LocalCopyItem> items,QJsonObject destination,QString core,
-                   std::shared_ptr<std::atomic_bool> cancelled,LocalCopyProgress progress,Done<LocalCopyBatchResult> done){
+                   std::shared_ptr<LinkedDevices::ListingRead> cancelled,LocalCopyProgress progress,Done<LocalCopyBatchResult> done){
         auto *delivery=relay;
         submit<LocalCopyBatchResult>([items=std::move(items),destination=std::move(destination),core=std::move(core),cancelled,progress=std::move(progress),delivery](Client&client,const Admission&alive){
             LocalCopyBatchResult out;
-            const Admission admit=[alive,cancelled]{return alive()&&!cancelled->load(std::memory_order_acquire);};
+            Admission admit=alive;admit.owners.append(cancelled);
             for(const auto&item:items)if(!client.matchesAdmittedFile(item.parent,item.expected)){out.selectionUsable=false;out.error="Original linked selection changed";return out;}
             for(qsizetype i=0;i<items.size();++i){
-                if(!admit()){out.cancelledKnown=alive()&&cancelled->load(std::memory_order_acquire);out.error=out.cancelledKnown?"Linked copy cancelled":"Original linked source unavailable";return out;}
+                if(!admit()){out.cancelledKnown=alive()&&!cancelled->admitted();out.error=out.cancelledKnown?"Linked copy cancelled":"Original linked source unavailable";return out;}
                 const auto &item=items[i];bool sourceEntered=false;
                 try{
                     QElapsedTimer progressClock;progressClock.start();

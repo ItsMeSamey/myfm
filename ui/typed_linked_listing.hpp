@@ -8,7 +8,7 @@ using namespace RetainedLinkedBrowse;
 // selected catalog identity or session-owned item receipt is retained next to
 // the row; no path/name is sent to the Provider as a lookup authority.
 struct Row {
-    enum class Kind{Peer,Setup,Export,Directory,File};
+    enum class Kind{Peer,Setup,Export,DeviceFiles,Directory,File};
     Kind kind;QString name,route,peer;std::optional<Identity> selection;
     std::optional<DirectoryReceipt> parent;QString handle;
     std::optional<quint64> size;bool uploadHint=false;QString actualName;PeerReadiness readiness=PeerReadiness::Unknown;
@@ -32,7 +32,7 @@ inline Listing model(QList<Row> rows){
         // for its label; keep the original provider display name on Row.
         const auto modelName=row.route.section('/',-1);require(!out.byName.contains(modelName),"Duplicate linked model alias");out.byName.insert(modelName,i);
         const auto label=modelName.toUtf8();require(!label.isEmpty()&&label.size()<=255&&quint64(arena.size())+quint64(label.size())<=std::numeric_limits<quint32>::max(),"Invalid linked model label");
-        const bool directory=row.kind==Row::Kind::Peer||row.kind==Row::Kind::Setup||row.kind==Row::Kind::Export||row.kind==Row::Kind::Directory;
+        const bool directory=row.kind==Row::Kind::Peer||row.kind==Row::Kind::Setup||row.kind==Row::Kind::Export||row.kind==Row::Kind::DeviceFiles||row.kind==Row::Kind::Directory;
         data<<quint64(row.size.value_or(0))<<qint64(0)<<quint32(arena.size())<<quint32(label.size())<<quint32(directory)<<quint32(0);arena+=label;
     }out.packet+=arena;return out;
 }
@@ -47,8 +47,12 @@ struct CatalogRoutes {
             // Every catalog connection is an authenticated connected peer.
             // No reviewed root is not an offline peer and must not prevent
             // browsing/refreshing that device; the empty list grants no access.
-            if(!p.hasRoots){out.exports.insert(route,model({}));continue;}
-            const auto roots=byPeer.value(p.id);QHash<QString,int> rootCounts;for(const auto&r:roots)++rootCounts[r.displayName];QSet<QString> rootLabels,rootAliases;QList<Row> exports;
+            const auto roots=byPeer.value(p.id);QHash<QString,int> rootCounts;for(const auto&r:roots)++rootCounts[r.displayName];
+            QSet<QString> rootLabels,rootAliases{QStringLiteral("Device files")};
+            // A distinct explicit native mode8 request inside this one exact
+            // peer. This is not a reviewed-export grant or a readiness claim:
+            // mode8 independently checks current account/roster/host before list.
+            QList<Row> exports{{Row::Kind::DeviceFiles,"Device files",child(route,"Device files"),p.id,std::nullopt,std::nullopt,out.catalog.account+"_"+p.id}};
             for(const auto&r:roots){const auto key=identityKey(r.identity);const auto name=uniqueLabel(r.displayName,key,rootLabels,rootCounts);auto part=alias(name);if(rootAliases.contains(part))part=fit(part," ("+shortHash(key)+")");require(!rootAliases.contains(part),"Ambiguous linked export route");rootAliases.insert(part);
                 const auto exportRoute=child(route,part);out.roots.insert(exportRoute,r);exports.append({Row::Kind::Export,name,exportRoute,p.id,r.identity,std::nullopt,{},std::nullopt,r.uploadHint});}
             out.exports.insert(route,model(std::move(exports)));

@@ -3,6 +3,7 @@ mod command;
 mod disk;
 mod fs;
 mod grants;
+mod mysync;
 mod thumbnail;
 mod trash;
 use serde_json::{Value, json};
@@ -10,10 +11,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{File, Metadata},
-    io::{self, BufRead, Read, Write},
+    io,
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     time::Instant,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -202,9 +203,23 @@ impl DeviceHost {
             grant: grant.clone(),
         })
     }
-    fn query(&mut self, q: &Value) -> Result<Value> {
+    fn query(&mut self, q: &Value, raw_input: &[u8]) -> Result<(Value, Vec<u8>)> {
+        let mut raw_output = Vec::new();
+        let result = self.query_inner(q, raw_input, &mut raw_output)?;
+        Ok((result, raw_output))
+    }
+    fn query_inner(
+        &mut self,
+        q: &Value,
+        raw_input: &[u8],
+        raw_output: &mut Vec<u8>,
+    ) -> Result<Value> {
         let grants = self.active()?;
         let op = text(q, "op")?;
+        require((op == "write") == (!raw_input.is_empty()))?;
+        // The typed local API accepts raw write bytes only, never the old
+        // process/peer hex field, and no data on unrelated operations.
+        require(q.get("hex").is_none())?;
         if op == "roots" {
             let disks = if self.hardware {
                 disk::partitions()?
@@ -293,7 +308,7 @@ impl DeviceHost {
                 )?;
                 let version = text(q, "version")?;
                 require(hex64(version))?;
-                let row = thumbnail::thumbnail(
+                let png = thumbnail::thumbnail(
                     &s.file,
                     &s.info,
                     parts.last().ok_or_else(denied)?,
@@ -303,30 +318,22 @@ impl DeviceHost {
                 require(
                     version == thumbnail::version(&self.resolve(key, &current, false, false)?.info),
                 )?;
-                Ok(row)
+                let len = png.len();
+                *raw_output = png;
+                Ok(json!({"version":version,"length":len}))
             }
             "read" if !directory => {
                 let len = number(field(q, "length")?)?;
                 require(len > 0 && len <= LIMIT)?;
                 let mut bytes = vec![0; len as usize];
                 let n = s.file.read_at(&mut bytes, number(field(q, "offset")?)?)?;
-                Ok(json!({"hex":hex(&bytes[..n])}))
+                bytes.truncate(n);
+                *raw_output = bytes;
+                Ok(json!({"length":n}))
             }
             "write" if !directory => {
-                let raw = text(q, "hex")?.as_bytes();
-                require(
-                    !raw.is_empty()
-                        && raw.len() <= LIMIT as usize * 2
-                        && raw.len() % 2 == 0
-                        && raw.iter().all(u8::is_ascii_hexdigit),
-                )?;
-                let data: Vec<u8> = raw
-                    .chunks_exact(2)
-                    .map(|p| {
-                        u8::from_str_radix(std::str::from_utf8(p).expect("ASCII"), 16).expect("hex")
-                    })
-                    .collect();
-                let n = s.file.write_at(&data, number(field(q, "offset")?)?)?;
+                require(raw_input.len() <= LIMIT as usize)?;
+                let n = s.file.write_at(raw_input, number(field(q, "offset")?)?)?;
                 s.file.sync_all()?;
                 Ok(json!({"written":n}))
             }
@@ -401,10 +408,10 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     require(args.len() == count)?;
     let home = std::env::home_dir().ok_or_else(denied)?;
     require(home.is_absolute())?;
-    let mut identity = Command::new("/usr/bin/centeral-passwords");
-    identity.arg("--identity");
-    let raw = command::capture(identity, 8, 256, None)?;
-    let account = std::str::from_utf8(&raw)?.trim();
+    // Native shared library only. Not needed by any local file operation.
+    let api = mysync::Api::load()?;
+    let client = api.client()?;
+    let account = client.account()?;
     let mut host = DeviceHost::new(home, account, true, true)?;
     fn service(action: &[&str]) -> Result<()> {
         let mut cmd = Command::new("/usr/bin/systemctl");
@@ -458,44 +465,35 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         }
         "grant-read" | "grant-write" | "revoke" => host.update(action, &args[1], None)?,
         "serve" => {
-            let mut child = Command::new("/usr/bin/centeral-folders")
-                .args(["--serve", account])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()?;
-            let result = (|| -> Result<()> {
-                let output = child.stdout.take().ok_or_else(denied)?;
-                let mut input = child.stdin.take().ok_or_else(denied)?;
-                let mut reader = io::BufReader::new(output);
-                let mut line = Vec::new();
-                loop {
-                    line.clear();
-                    let n = Read::by_ref(&mut reader)
-                        .take(600001)
-                        .read_until(b'\n', &mut line)?;
-                    if n == 0 {
-                        break;
+            let retained = client.host()?;
+            loop {
+                let frame = retained.next()?;
+                let header = frame.metadata()?;
+                require(header["kind"] == "request")?;
+                let id = number(field(&header, "request_id")?)?;
+                require(id != 0)?;
+                let operation = field(&header, "operation")?;
+                let (metadata, raw) = match host.query(operation, frame.raw()?) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let reason = error.to_string();
+                        let reason = if !reason.is_empty()
+                            && reason.len() <= 512
+                            && !reason.chars().any(char::is_control)
+                        {
+                            reason
+                        } else {
+                            "Original linked device operation denied".into()
+                        };
+                        (json!({"error":reason}), Vec::new())
                     }
-                    require(n <= 600000 && line.last() == Some(&b'\n'))?;
-                    let data = serde_json::from_slice::<Value>(&line)
-                        .ok()
-                        .and_then(|q| host.query(&q).ok())
-                        .and_then(|v| serde_json::to_vec(&v).ok())
-                        .filter(|x| x.len() < 600000)
-                        .unwrap_or_else(|| b"{\"error\":\"denied\"}".to_vec());
-                    input.write_all(&data)?;
-                    input.write_all(b"\n")?;
-                    input.flush()?;
-                }
-                drop(input);
-                require(child.wait()?.success())?;
-                Ok(())
-            })();
-            if result.is_err() {
-                let _ = child.kill();
-                let _ = child.wait();
+                };
+                // One original reply. A confirmed Unknown settlement may
+                // mean the local file already changed. Continue only with
+                // a subsequent independent original request, never replay.
+                let body = serde_json::to_vec(&metadata)?;
+                let _ = retained.reply(id, &body, &raw)?;
             }
-            result?;
         }
         _ => return Err(denied()),
     }

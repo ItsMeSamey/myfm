@@ -1,5 +1,7 @@
 #pragma once
 #include <QtCore>
+#include <cstddef>
+#include <cstdint>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -7,13 +9,21 @@
 
 namespace LinkedDevices {
 inline const QString root = QStringLiteral("devices:/");
-inline bool inside(const QString &path) { return path.startsWith(root); }
+// Reviewed read/copy and explicit device-grant RW are distinct routes.
+inline const QString sharedRoot = QStringLiteral("device-files:/");
+inline bool sharedInside(const QString &path){return path.startsWith(sharedRoot);}
+inline bool reviewedInside(const QString &path){return path.startsWith(root);}
+inline bool inside(const QString &path){return sharedInside(path)||reviewedInside(path);}
+inline const QString& routeRoot(const QString &path){return sharedInside(path)?sharedRoot:root;}
+inline bool routeTop(const QString &path){return path==routeRoot(path);}
 inline QString child(const QString &parent, const QString &name) {
-    return parent + (parent == root ? "" : "/") + name;
+    return parent + (routeTop(parent) ? "" : "/") + name;
 }
 inline QString up(const QString &path) {
-    return path.count('/') < 2 ? root : path.left(path.lastIndexOf('/'));
+    return path.count('/') < 2 ? routeRoot(path) : path.left(path.lastIndexOf('/'));
 }
+using CopyNamePlanner=std::size_t (*)(const uint8_t*,std::size_t,uint8_t,uint32_t,uint8_t*,std::size_t);
+void setCopyNamePlanner(CopyNamePlanner);
 struct Folder {
     QString id;
     bool writable = false;
@@ -25,36 +35,40 @@ struct Listing {
     QByteArray packet;
     QHash<QString,QString> ids;
     QHash<QString,QString> thumbnailVersions;
-    QSet<QString> removable, trashable;
+    QSet<QString> removable, trashable, mountable, unmountable;
     bool trash = false;
     QString folder;
     bool writable = false;
 };
 bool valid(const QString &path);
-QByteArray thumbnail(const QString &id,const QString &version,const std::function<bool()> &admitted);
-// A single original read-only listing. The GUI may stop admission and queue
-// retirement of only its actual worker-process object; never a process name,
-// numeric PID, mutation, or a replacement listing.
+class ListingRead;
+struct ThumbnailData {QByteArray bytes;std::shared_ptr<void> original;};
+ThumbnailData thumbnail(const QString &id,const QString &version,const std::shared_ptr<ListingRead>&read);
+// Admission and cancellation of exactly the original active native call.
+// No process, polling, numeric PID, or replay. The token is valid under
+// mutex until the worker has detached, then freed by that worker.
 class ListingRead final {
     mutable std::mutex mutex;
     std::atomic_bool stopped{false};
-    QProcess *process=nullptr;
+    void *token=nullptr;
+    void (*cancelToken)(void*)=nullptr;
 public:
-    bool admitted()const{return !stopped.load(std::memory_order_acquire); }
-    bool start(QProcess *owner,const QString&program,const QStringList&arguments){
-        std::lock_guard lock(mutex);if(!admitted()||process)return false;
-        process=owner;owner->start(program,arguments);return true;
+    bool admitted()const{return !stopped.load(std::memory_order_acquire);}
+    bool attach(void *original,void (*stop)(void*)){
+        std::lock_guard lock(mutex);if(!admitted()||token)return false;
+        token=original;cancelToken=stop;return true;
     }
-    void detach(QProcess *owner){std::lock_guard lock(mutex);if(process==owner)process=nullptr;}
-    void cancel(){
-        std::lock_guard lock(mutex);stopped.store(true,std::memory_order_release);
-        if(process)QMetaObject::invokeMethod(process,[owner=process]{owner->kill();},Qt::QueuedConnection);
+    void detach(void *original){std::lock_guard lock(mutex);if(token==original){token=nullptr;cancelToken=nullptr;}}
+    bool cancel(){
+        std::lock_guard lock(mutex);if(stopped.exchange(true,std::memory_order_acq_rel))return false;
+        if(token)cancelToken(token);return true;
     }
 };
-Listing list(const QString &path, const Folder &hint = {}, const std::shared_ptr<ListingRead>& read = {});
+Listing list(const QString &path, const Folder &hint = {}, const std::shared_ptr<ListingRead>& read = {}, bool exactOwner=false);
 QString transfer(const QStringList &sources, const QString &destination, bool move,
                  const QHash<QString,QString> &expected = {});
 QString changeItems(const QStringList &paths, const QString &operation,
                     const QHash<QString,QString> &expected = {});
 QString change(const QString &folder, const QString &id, const QString &operation, const QString &name);
+QString changePartition(const QString &path,const QString &id,const QString &operation);
 }

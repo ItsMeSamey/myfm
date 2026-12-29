@@ -9,7 +9,7 @@ OBJECTS_DIR = .obj/$$basename(UI_ROOT)
 INCLUDEPATH += "$$PWD/ui"
 HEADERS += $$files("$$PWD/ui/*.hpp")
 PKGCONFIG += gio-2.0 gio-unix-2.0
-LIBS += $$PWD/target/release/libmyfm_ui.a -ldl -lpthread -lm
+LIBS += $$PWD/target/release/libmyfm_ui.a -lmysync -ldl -lpthread -lm
 PRE_TARGETDEPS += $$PWD/target/release/libmyfm_ui.a
 QMAKE_LFLAGS += -Wl,--gc-sections
 QMAKE_CXXFLAGS += -fvisibility=hidden

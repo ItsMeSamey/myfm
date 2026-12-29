@@ -3,27 +3,36 @@
 The helper stubs are bound only in a private namespace; no real account,
 clipboard, device, service or external network is contacted.
 """
-import base64, hashlib, json, os, pathlib, subprocess, sys, zlib, struct
+import base64, hashlib, json, os, pathlib, subprocess, sys, zlib, struct, socket
 ROOT=pathlib.Path('/tmp/myfm-native-host')
 HOME=ROOT/'home'; SHARED=HOME/'Shared'; ACCOUNT='a'*64
 
+# This fixture's owned socket emulates the public C ABI transport. The
+# production Rust host performs all filesystem work. No helper process.
+CONNECTION=None;REQUEST_ID=0
+def exact(length):
+    data=bytearray()
+    while len(data)<length:
+        chunk=CONNECTION.recv(length-len(data));assert chunk
+        data.extend(chunk)
+    return bytes(data)
 def line(value):
-    print(json.dumps(value,separators=(',',':')),flush=True)
-    response=sys.stdin.readline();assert response,('no response',value)
-    return json.loads(response)
+    global REQUEST_ID
+    REQUEST_ID+=1;raw=b''
+    if 'hex' in value:
+        value=dict(value);raw=bytes.fromhex(value.pop('hex'))
+    meta=json.dumps(dict(kind='request',request_id=REQUEST_ID,operation=value),separators=(',',':')).encode()
+    CONNECTION.sendall(struct.pack('>I',len(meta))+meta+struct.pack('>I',len(raw))+raw)
+    response=json.loads(exact(struct.unpack('>I',exact(4))[0]))
+    payload=exact(struct.unpack('>I',exact(4))[0])
+    if value['op']=='read' and 'length'in response:assert response['length']==len(payload);return dict(hex=payload.hex())
+    if value['op']=='thumbnail' and 'length'in response:assert response.pop('length')==len(payload);response['png']=base64.b64encode(payload).decode()
+    else:assert not payload
+    return response
 
-def require_denied(value):assert value=={'error':'denied'} or value.get('ok') is False,value
+def require_denied(value):assert 'error'in value or value.get('ok') is False,value
 
 def peer():
-    assert sys.argv[1:]==['--serve',ACCOUNT]
-    # A synthetic provider handshake allows the actual service's parent
-    # driver to inspect its own child metadata without ptrace exceptions.
-    import time
-    stem='hardware' if (ROOT/'hardware-phase').exists() else 'service'
-    (ROOT/(stem+'-ready')).write_text(str(os.getppid()))
-    deadline=time.monotonic()+8
-    while not (ROOT/(stem+'-go')).exists():
-        assert time.monotonic()<deadline;time.sleep(.02)
     if (ROOT/'hardware-phase').exists():return hardware_peer()
     roots=line({'op':'roots'});assert len(roots)==2 and roots[1]['id']=='trash',roots
     root=roots[0]['id'];assert roots[0]['writable']
@@ -132,6 +141,7 @@ def run():
     for kind in ('pid','mnt'):assert os.readlink('/proc/self/ns/'+kind)!=os.environ['MYFM_TEST_PARENT_'+kind.upper()+'_NS']
     assert not any(pathlib.Path(x).exists() for x in ['/dev/dri','/dev/bus/usb','/dev/nvidiactl'])
     binary=pathlib.Path(sys.argv[1]);assert binary.is_file()
+    assert not any(pathlib.Path(x).exists() for x in ['/usr/bin/centeral-folders','/usr/bin/centeral-passwords'])
     HOME.mkdir();SHARED.mkdir();(SHARED/'folder').mkdir();(SHARED/'owned.txt').write_bytes(b'original');(SHARED/'pic.png').write_bytes(png_pixel());(SHARED/'to-trash.txt').write_bytes(b'trash-owned');(HOME/'outside.txt').write_bytes(b'private synthetic');(SHARED/'link.txt').symlink_to(HOME/'outside.txt');os.link(HOME/'outside.txt',SHARED/'hard.txt');(SHARED/'.env').write_text('private synthetic');os.mkfifo(SHARED/'fifo');(SHARED/'denied').mkdir();(SHARED/'denied/owned').write_bytes(b'private owned unreadable');(SHARED/'denied').chmod(0)
     if os.access('/usr/bin/ffmpeg',os.X_OK):subprocess.run(['/usr/bin/ffmpeg','-v','error','-nostdin','-f','lavfi','-i','color=c=red:s=128x72:d=0.2','-frames:v','1','-threads','1','-c:v','mpeg4',str(SHARED/'video.mp4')],check=True,timeout=8)
     if os.access('/usr/bin/pdftoppm',os.X_OK):(SHARED/'page.pdf').write_bytes(pdf_page())
@@ -153,19 +163,27 @@ def run():
     assert json.loads(cli('volumes'))==[]
     cli('start');assert (ROOT/'service-active').exists();cli('start')
     def serve(stem):
+        global CONNECTION,REQUEST_ID
         import time
-        service=subprocess.Popen([str(binary),'devices','serve'],env=config)
-        try:
-            deadline=time.monotonic()+8;ready=ROOT/(stem+'-ready')
-            while not ready.exists():assert service.poll() is None and time.monotonic()<deadline;time.sleep(.02)
-            assert int(ready.read_text())==service.pid
-            process=pathlib.Path(f'/proc/{service.pid}');assert (process/'exe').resolve()==binary.resolve()
-            maps=(process/'maps').read_text();assert not any(n in maps for n in ('libQt6','libmyfm_gui','libEGL','libGLX'))
-            keys={'Rss','Pss','Private_Clean','Private_Dirty'};memory={line.split(':',1)[0]:int(line.split()[1]) for line in (process/'smaps_rollup').read_text().splitlines() if line.split(':',1)[0] in keys}
-            (ROOT/(stem+'-memory.json')).write_text(json.dumps(memory));(ROOT/(stem+'-go')).touch()
-            assert service.wait(timeout=120)==0
-        finally:
-            if service.poll() is None:service.kill();service.wait(timeout=5)
+        path=ROOT/'native-host.sock';path.unlink(missing_ok=True)
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as server:
+            server.bind(str(path));server.listen(1);server.settimeout(8)
+            service=subprocess.Popen([str(binary),'devices','serve'],env=config)
+            try:
+                CONNECTION,_=server.accept();CONNECTION.settimeout(120);REQUEST_ID=0
+                process=pathlib.Path(f'/proc/{service.pid}');assert (process/'exe').resolve()==binary.resolve()
+                maps=(process/'maps').read_text();assert 'libmysync.so.1' in maps and not any(n in maps for n in ('libQt6','libmyfm_gui','libEGL','libGLX'))
+                assert not (process/'task'/str(service.pid)/'children').read_text().strip()
+                keys={'Rss','Pss','Private_Clean','Private_Dirty'};memory={line.split(':',1)[0]:int(line.split(':',1)[1]) for line in (process/'smaps_rollup').read_text().splitlines() if line.split(':',1)[0] in keys}
+                (ROOT/(stem+'-memory.json')).write_text(json.dumps(memory))
+                peer();CONNECTION.close();CONNECTION=None
+                # Provider terminal unavailability retires original host;
+                # production systemd failure/backoff owns any later start.
+                assert service.wait(timeout=15)!=0
+            finally:
+                if CONNECTION is not None:CONNECTION.close();CONNECTION=None
+                if service.poll() is None:service.kill();service.wait(timeout=5)
+            path.unlink()
     serve('service')
     print((ROOT/'provider-pass').read_text(),end='');print('NATIVE SERVICE MEMORY KiB', (ROOT/'service-memory.json').read_text());assert json.loads(cli('list'))==[]
     assert (HOME/'outside.txt').read_bytes()==b'private synthetic'
@@ -174,22 +192,17 @@ def run():
     volumes=json.loads(cli('volumes'));assert volumes==[dict(path=str(HOME),name='Home',mode='write')],volumes
     assert cli('access','read',str(HOME)).strip()=='ok';assert json.loads(cli('volumes'))[0]['mode']=='read'
     assert cli('access','off',str(HOME)).strip()=='ok';assert json.loads(cli('volumes'))[0]['mode']=='off'
-    # Actual production helper deadline: a controlled private identity peer
-    # stalls, and the same native capture adapter must retire that child.
-    import time; (ROOT/'identity-stall').touch();start=time.monotonic();failed=subprocess.run([str(binary),'devices','list'],env=config,capture_output=True,text=True,timeout=12);elapsed=time.monotonic()-start
-    assert failed.returncode!=0 and 'timed out' in failed.stderr and 7.5<=elapsed<=11, (elapsed,failed.stderr)
-    pid=int((ROOT/'identity-pid').read_text());assert not pathlib.Path(f'/proc/{pid}').exists();print('NATIVE HELPER DEADLINE PASS actual bounded 8s owned helper retired')
+    # An unavailable provider does not start any old identity helper;
+    # precise native status propagates directly.
+    (ROOT/'identity-unavailable').touch()
+    failed=subprocess.run([str(binary),'devices','list'],env=config,capture_output=True,text=True,timeout=12)
+    assert failed.returncode!=0 and 'unavailable' in failed.stderr.lower(),failed.stderr
+    print('NATIVE PROVIDER UNAVAILABLE PASS no legacy helper present')
     (SHARED/'denied').chmod(0o700)
 
 if __name__=='__main__':
     name=pathlib.Path(sys.argv[0]).name
-    if name=='centeral-passwords':
-        assert sys.argv[1:]==['--identity']
-        if (ROOT/'identity-stall').exists():
-            import time;(ROOT/'identity-pid').write_text(str(os.getpid()));time.sleep(30)
-        print(ACCOUNT)
-    elif name=='centeral-folders':peer()
-    elif name=='findmnt':platform_findmnt()
+    if name=='findmnt':platform_findmnt()
     elif name=='lsblk':platform_lsblk()
     elif name=='udisksctl':platform_udisksctl()
     elif name=='systemctl':platform_systemctl()

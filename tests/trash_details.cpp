@@ -4,8 +4,8 @@
 #include <cassert>
 
 int main(int argc,char **argv) {
-    if (argc==3) {
-        assert(QByteArray(argv[1])=="trash-list" && QByteArray(argv[2])=="--sizes");
+    if (argc==4) {
+        assert(QByteArray(argv[1])=="--core" && QByteArray(argv[2])=="trash-list" && QByteArray(argv[3])=="--sizes");
         puts(R"([
           {"name":"A","original":"/home/a/A","file":"/home/a/Trash/files/A","volume":"/home","size":50},
           {"name":"B","original":"/home/a/B","file":"/home/a/Trash/files/B","volume":"/home","size":125,"dir":true},
@@ -13,6 +13,7 @@ int main(int argc,char **argv) {
         ])");
         return 0;
     }
+    assert(argc==1); // Unexpected worker roles must not recursively launch the dialog.
     QApplication app(argc,argv);
     TrashDetails details(nullptr,app.applicationFilePath());
     details.show();

@@ -1,8 +1,9 @@
 """Actual native Window archive Copy/Paste regression in an isolated Qt session."""
 import io, os, pathlib, subprocess, tempfile, zipfile
+from qa_bundle import qa_fixture_root
 root = pathlib.Path(__file__).resolve().parents[1]
 gui = pathlib.Path(os.environ.get("MYFM_GUI",root/"build/qa/myfm"))
-scratch=gui.resolve().parent.parent/".tmp";scratch.mkdir(exist_ok=True)
+scratch=qa_fixture_root(gui)/".tmp";scratch.mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=scratch,prefix="ui-archive-copy-") as tmp:
     p=pathlib.Path(tmp); src=p/"source"; dst=p/"dest"; src.mkdir(); dst.mkdir()
     inner=io.BytesIO()

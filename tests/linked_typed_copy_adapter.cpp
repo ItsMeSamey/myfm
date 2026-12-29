@@ -1,3 +1,4 @@
+#define MYFM_LINKED_WIRE_FIXTURE
 // Owned wire lifecycle test only. The normal CLI integration separately runs
 // the real descriptor-owned Rust destination worker and actual local writes.
 #include "../ui/retained_linked_browse.hpp"

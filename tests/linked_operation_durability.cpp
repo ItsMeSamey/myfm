@@ -1,3 +1,4 @@
+#define MYFM_LINKED_WIRE_FIXTURE
 // Actual checked file-sync evidence and owned directory barrier faults.
 // This interposition is test-only; every ordinary observed sync calls the
 // real kernel syscall, not a fake successful persistence operation.

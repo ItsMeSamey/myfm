@@ -43,11 +43,12 @@ fn run(args: Vec<OsString>) -> Result<i32, String> {
         return Err(dlerror());
     }
     // The module stays mapped until exit, including Qt static destructors.
-    let symbol = unsafe { libc::dlsym(handle, c"myfm_qt_main".as_ptr()) };
+    let symbol = unsafe { libc::dlsym(handle, c"myfm_qt_main_v2".as_ptr()) };
     if symbol.is_null() {
         return Err(dlerror());
     }
-    type Main = unsafe extern "C" fn(libc::c_int, *mut *mut libc::c_char) -> libc::c_int;
+    type CopyNamePlanner=unsafe extern "C" fn(*const u8,usize,u8,u32,*mut u8,usize)->usize;
+    type Main = unsafe extern "C" fn(libc::c_int, *mut *mut libc::c_char,CopyNamePlanner) -> libc::c_int;
     let entry: Main = unsafe { std::mem::transmute(symbol) };
     let mut bytes: Vec<Vec<u8>> = args
         .iter()
@@ -61,7 +62,7 @@ fn run(args: Vec<OsString>) -> Result<i32, String> {
         bytes.iter_mut().map(|b| b.as_mut_ptr().cast()).collect();
     argv.push(std::ptr::null_mut());
     let count = libc::c_int::try_from(args.len()).map_err(|_| "Too many arguments")?;
-    Ok(unsafe { entry(count, argv.as_mut_ptr()) })
+    Ok(unsafe { entry(count, argv.as_mut_ptr(),crate::self_copy::copy_name_candidate) })
 }
 fn dlerror() -> String {
     let ptr = unsafe { libc::dlerror() };

@@ -2,15 +2,15 @@
 pkgname=itsmesamey.myfm
 conflicts=('myfm')
 pkgver=0.1.0
-pkgrel=108
+pkgrel=109
 pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
 license=('MIT')
-depends=('qt6-base' 'qt6-svg' 'libmtp' 'libarchive' 'glibc' 'libgcc' 'libstdc++' 'coreutils' 'util-linux' 'glib2' 'xdg-utils' 'udisks2' 'systemd' 'xz' 'gzip' 'bzip2' 'zstd' 'hicolor-icon-theme')
+depends=('libmysync>=1.0.0-3' 'libmysync.so=1-64' 'mysync-client-abi=1' 'mysync-client-folder=1' 'mysync-ore1-folder=1' 'mysync-client-folder-wake=1' 'mysync-ore1-folder-wake=1' 'qt6-base' 'qt6-svg' 'libmtp' 'libarchive' 'glibc' 'libgcc' 'libstdc++' 'coreutils' 'util-linux' 'glib2' 'xdg-utils' 'udisks2' 'systemd' 'xz' 'gzip' 'bzip2' 'zstd' 'hicolor-icon-theme')
 makedepends=('python' 'rust' 'gcc' 'make' 'binutils' 'pkgconf')
 checkdepends=('bubblewrap')
-optdepends=('smallthingz.centeral: linked-device identity and folder transport' 'breeze-icons: KDE Breeze MIME and folder icons' 'ffmpeg: video thumbnails' 'poppler: PDF thumbnails' 'itsmesamey.myterm: default terminal integration' 'polkit: optional native administrator deletion authorization' 'fuse3: optional archive drag streaming')
+optdepends=('breeze-icons: KDE Breeze MIME and folder icons' 'ffmpeg: video thumbnails' 'poppler: PDF thumbnails' 'itsmesamey.myterm: default terminal integration' 'polkit: optional native administrator deletion authorization' 'fuse3: optional archive drag streaming')
 options=('!debug' '!lto')
 # Read exactly two validated data lines. Never source/evaluate ui.lock.
 _ui_lock="${startdir:-$PWD}/ui.lock"
@@ -41,9 +41,10 @@ check(){
  mkdir -p .tmp
  python3 -B tests/stage_ui.py
  cargo test --locked --offline -p myfm-core -p myfm-ui -p myfm-usage
- # Only check() can prepare the uninstalled worker QA mode. The package
- # always consumes target/release/myfm and build/libmyfm_gui.so.
- cargo build --locked --offline --profile qa -p myfm-core --features native-qa || return 1
+ # Unconditional GUI checks require the same exact uninstalled QA
+ # worker and GUI module. Package consumes only normal release artifacts.
+ MYFM_BUILD_JOBS=1 ./build-qa.sh || return 1
+ [[ -x build/qa/myfm && -f build/qa/libmyfm_gui.so && build/qa/myfm -ef target/qa/myfm ]] || return 1
  local sandbox; sandbox=$(mktemp -d "$startdir/.tmp/pkg-test.XXXXXX")
  # Never inherit host Wayland/GTK theme plugins in the offscreen checks.
  unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET QT_QPA_PLATFORMTHEME GDK_BACKEND QT_STYLE_OVERRIDE MYFM_TEST_PLATFORM
@@ -61,6 +62,9 @@ check(){
  "$sandbox/linked_operation_durability" "$sandbox" --owned-file-sync-fault || return 1
  c++ -std=c++20 -fPIC -I"$frontend" tests/linked_typed_copy_adapter.cpp -o "$sandbox/linked_typed_copy_adapter" $(pkg-config --cflags --libs Qt6Core) || return 1
  "$sandbox/linked_typed_copy_adapter" "$startdir/tests/fixtures/linked_typed_browse.py" "$sandbox" || return 1
+ # Direct native ABI tests; legacy wire fixture checks alone cannot qualify it.
+ mkdir -m700 "$sandbox/native-linked-api"
+ bash tests/run-linked-listing-read.sh "$sandbox/native-linked-api" /usr/lib/libmysync.so.1 || return 1
  c++ -std=c++20 -fPIC -I"$frontend" tests/device_mutation_task.cpp -o "$sandbox/device_mutation_task" $(pkg-config --cflags --libs Qt6Core Qt6Concurrent) || return 1
  "$sandbox/device_mutation_task" || return 1
  c++ -std=c++20 -fPIC -I"$frontend" "$frontend/tests/file_icon_theme.cpp" -o "$sandbox/file_icon_theme" $(pkg-config --cflags --libs Qt6Widgets) || return 1
@@ -150,7 +154,7 @@ check(){
  TMPDIR="$sandbox" "$sandbox/mtp-stage-cleanup"
  # Optional true cross-process XDND gate uses an explicitly supplied
  # isolated Xvfb and existing libXtst; no new runtime/build dependency.
- if [[ -n "${MYFM_TEST_XVFB:-}" ]]; then MYFM_BUILD_JOBS=1 ./build-qa.sh || return 1; MYFM_TEST_STREAM_GUI=0 MYFM_GUI="$startdir/build/qa/myfm" MYFM_CORE="$startdir/target/qa/myfm" python tests/native_external_drag.py; fi
+ if [[ -n "${MYFM_TEST_XVFB:-}" ]]; then MYFM_TEST_STREAM_GUI=0 MYFM_GUI="$startdir/build/qa/myfm" MYFM_CORE="$startdir/target/qa/myfm" python tests/native_external_drag.py; fi
  # Explicit opt-in only. Refuse the mount test if an isolated mount namespace
  # cannot be created using existing permissions; ordinary checks never mount.
  if [[ "${MYFM_TEST_STREAM_MOUNT:-0}" == 1 ]]; then

@@ -1,7 +1,7 @@
 // Build-local Window members for the existing linked route. The standard
 // reviewed retained helper is the only typed browser transport; no fallback
 // to the legacy per-operation / generic volume protocol.
-struct TypedNavigation{QString path;quint64 tab,generation;bool record,force;int cursor;std::optional<LinkedRouteOwner::Identity> explicitRoot;QString peer;bool wake=false;RetainedLinkedBrowse::PeerReadiness readiness=RetainedLinkedBrowse::PeerReadiness::Unknown;};
+struct TypedNavigation{QString path;quint64 tab,generation;bool record,force;int cursor;std::optional<LinkedRouteOwner::Identity> explicitRoot;QString peer;bool wake=false;RetainedLinkedBrowse::PeerReadiness readiness=RetainedLinkedBrowse::PeerReadiness::Unknown;QString readinessReason;};
 struct TypedPaneState{
  std::shared_ptr<RetainedLinkedBrowse::Pane> pane;
  std::optional<RetainedLinkedBrowse::Identity> owner;
@@ -48,7 +48,7 @@ std::optional<std::pair<QString,LinkedRouteOwner::Identity>> typedExplicitRoot;
 std::optional<std::pair<QString,QString>> typedExplicitPeer;
 static constexpr int typedPeerIdentityRole=Qt::UserRole+31;
 bool typedCatalogStale=false;
-struct TypedWakeSettlement{QDeadlineTimer deadline;RetainedLinkedBrowse::PeerReadiness receipt;};
+struct TypedWakeSettlement{QDeadlineTimer deadline;RetainedLinkedBrowse::WakeReceipt receipt;};
 QHash<QString,TypedWakeSettlement> typedWakeSettling;
 std::shared_ptr<RetainedLinkedBrowse::Pane> catalogPane;
 quint64 typedCatalogEpoch=0,typedCatalogAccepted=0,typedOpenSerial=0;
@@ -60,9 +60,18 @@ std::shared_ptr<TypedPaneState> typedPane(quint64 tab){auto &entry=typedPanes[ta
 static void detachTypedState(const std::shared_ptr<TypedPaneState>&state){
  if(!state)return;state->attached=false;state->queued.reset();if(state->pane&&!state->retainedClipboard.contains(state->pane.get()))state->pane->retire();
 }
-void retireTypedPane(quint64 tab){detachTypedState(typedPanes.take(tab));}
-void retireTypedPanes(){for(auto state:typedPanes)detachTypedState(state);typedPanes.clear();if(catalogPane)catalogPane->retire();catalogPane.reset();typedCatalogWaiters.clear();typedCatalogBusy=false;++typedCatalogEpoch;}
-static QString typedPeerEmptyStatus(RetainedLinkedBrowse::PeerReadiness state){using R=RetainedLinkedBrowse::PeerReadiness;
+void retireTypedPane(quint64 tab){broadRetireTab(tab);detachTypedState(typedPanes.take(tab));}
+void retireTypedPanes(){cancelBroadListing();broadPanes.clear();for(auto state:typedPanes)detachTypedState(state);typedPanes.clear();if(catalogPane)catalogPane->retire();catalogPane.reset();typedCatalogWaiters.clear();typedCatalogBusy=false;++typedCatalogEpoch;}
+static QString typedPeerEmptyStatus(RetainedLinkedBrowse::PeerReadiness state,const QString&reason={}){
+ using R=RetainedLinkedBrowse::PeerReadiness;
+ if(reason=="root_unavailable")return "Connected · original reviewed root unavailable.";
+ if(reason=="cold_retirement_pending")return "Connected · previous shared-folder session still retiring.";
+ if(reason=="grant_changed")return "Connected · shared-folder access changed. Review access again.";
+ if(reason=="owner_changed"||reason=="registration_changed")return "Connected · original shared-folder owner changed.";
+ if(reason=="route_unavailable")return "Connected · original peer route unavailable.";
+ if(reason=="busy")return "Connected · shared-folder host busy.";
+ if(reason=="original_unobserved"||reason=="duplicate_original")return "Connected · original wake result unobserved.";
+
  switch(state){case R::SetupRequired:return "Connected · review shared folders in Centeral.";case R::Starting:return "Connected · shared folders starting. Refresh shortly.";
  case R::Unavailable:return "Connected · shared folders unavailable. Refresh to retry.";case R::Unsupported:return "Connected · shared folders not available. Peer wake unsupported.";
  default:return "Connected · no reviewed shared folders available yet. Refresh or review sharing in Centeral.";}
@@ -138,12 +147,13 @@ void typedCommit(const TypedNavigation&r,QString canonical,TypedLinkedListing::L
   }else if(window.pos>=0)state->peerHistory.remove(window.pos);
   if(directory&&tab.linkedOwner&&window.pos>=0){tab.linkedHistory.insert(window.pos,tab.linkedOwner);state->history.insert(window.pos,*directory);if(state->pendingRoot&&state->pendingRoot->first==r.path&&state->pendingRoot->second.sameStableRoot(tab.linkedOwner->owner))state->pendingRoot.reset();}
   if(directory&&canonical!=r.path&&canonical==state->rootAlias)window.status->setText("Opened shared folder root");
-  else if(!r.peer.isEmpty()&&window.model.rowCount()>0){using R=RetainedLinkedBrowse::PeerReadiness;
+  else if(!r.peer.isEmpty()&&std::any_of(receipt->rows.begin(),receipt->rows.end(),[](const auto&row){return row.kind==TypedLinkedListing::Row::Kind::Export;})){using R=RetainedLinkedBrowse::PeerReadiness;
    if(r.readiness==R::Starting)window.status->setText("Connected · reviewed folders found; host starting.");
-   else if(r.readiness==R::Unavailable||r.readiness==R::SetupRequired)window.status->setText(typedPeerEmptyStatus(r.readiness));
+   else if(r.readiness==R::Unavailable||r.readiness==R::SetupRequired)window.status->setText(typedPeerEmptyStatus(r.readiness,r.readinessReason));
    else if(r.readiness==R::Unknown)window.status->setText("Connected · reviewed folders found; host readiness unconfirmed.");
   }
-  else if(window.model.rowCount()==0)window.status->setText(!r.peer.isEmpty()?typedPeerEmptyStatus(r.readiness):canonical==LinkedDevices::root?"No connected devices":"No files available");
+  else if(!r.peer.isEmpty())window.status->setText(typedPeerEmptyStatus(r.readiness,r.readinessReason));
+  else if(window.model.rowCount()==0)window.status->setText(canonical==LinkedDevices::root?"No connected devices":"No files available");
   window.typedComplete(state);
  });
 }
@@ -203,7 +213,7 @@ void typedResolvePeerAfterWake(const std::shared_ptr<TypedPaneState>&state,Typed
   if(!error.isEmpty()||!self->typedCatalog){self->typedFailure(r,error.isEmpty()?"Linked catalog unavailable":error);self->typedComplete(state);return;}
   const auto*peer=self->typedCatalog->connectedPeer(r.peer);if(!peer){self->typedFailure(r,"Device is no longer connected. Refresh Devices and try again.");self->typedComplete(state);return;}
   const auto route=peer->route;auto ready=self->typedCatalog->exports.value(route);auto resolved=r;
-  if(!ready.rows.isEmpty()){
+  if(std::any_of(ready.rows.begin(),ready.rows.end(),[](const auto&row){return row.kind==TypedLinkedListing::Row::Kind::Export;})){
    // Advertisements can outlive host leases. Preserve the actual wake
    // receipt rather than upgrading an Unknown/Starting to false Ready.
    self->typedCommit(resolved,route,std::move(ready),state);return;
@@ -221,7 +231,7 @@ void typedWakeSelectedPeer(const std::shared_ptr<TypedPaneState>&state,TypedNavi
  status->setText("Connected · starting shared folders…");QPointer<Window> self(this);const auto epoch=typedCatalogAccepted;
  pane->wakePeer(r.peer,[self,state,r,pane,epoch](auto result)mutable{
   if(!self||self->shuttingDown)return;
-  if(auto receipt=std::get_if<RetainedLinkedBrowse::PeerReadiness>(&result);receipt&&(*receipt==RetainedLinkedBrowse::PeerReadiness::Starting||*receipt==RetainedLinkedBrowse::PeerReadiness::Ready))self->typedWakeSettling.insert(r.peer,{QDeadlineTimer(4500),*receipt});
+  if(auto receipt=std::get_if<RetainedLinkedBrowse::WakeReceipt>(&result);receipt&&(receipt->state==RetainedLinkedBrowse::PeerReadiness::Starting||receipt->state==RetainedLinkedBrowse::PeerReadiness::Ready))self->typedWakeSettling.insert(r.peer,{QDeadlineTimer(4500),*receipt});
   else self->typedWakeSettling.remove(r.peer);
   // Transport retirement belongs to the original worker even if the user
   // switched tabs before its wake receipt. Don't leave a retired helper in
@@ -230,7 +240,7 @@ void typedWakeSelectedPeer(const std::shared_ptr<TypedPaneState>&state,TypedNavi
   if(error&&self->catalogPane==pane){self->catalogPane.reset();if(self->typedCatalogAccepted<=epoch){self->typedCatalogStale=true;self->typedPeerSidebar();}}
   if(!self->typedCurrent(r)){self->typedComplete(state);return;}
   if(error){self->typedFailure(r,*error);self->typedComplete(state);return;}
-  r.readiness=std::get<RetainedLinkedBrowse::PeerReadiness>(result);self->typedResolvePeerAfterWake(state,r);
+  const auto receipt=std::get<RetainedLinkedBrowse::WakeReceipt>(result);r.readiness=receipt.state;r.readinessReason=receipt.reason;self->typedResolvePeerAfterWake(state,r);
  });
 }
 void startTypedNavigation(const std::shared_ptr<TypedPaneState>&state,const TypedNavigation&r){
@@ -255,7 +265,7 @@ void startTypedNavigation(const std::shared_ptr<TypedPaneState>&state,const Type
    if(!selected){typedFailure(r,"Device is no longer connected. Refresh Devices and try again.");typedComplete(state);return;}
    const auto route=selected->route;auto resolved=r;resolved.readiness=selected->readiness;
    if(r.wake&&typedCatalog->catalog.version==2){
-    const auto settling=typedWakeSettling.constFind(r.peer);if(settling!=typedWakeSettling.cend()&&!settling->deadline.hasExpired()){resolved.readiness=settling->receipt;typedResolvePeerAfterWake(state,resolved,0,settling->deadline);return;}
+    const auto settling=typedWakeSettling.constFind(r.peer);if(settling!=typedWakeSettling.cend()&&!settling->deadline.hasExpired()){resolved.readiness=settling->receipt.state;resolved.readinessReason=settling->receipt.reason;typedResolvePeerAfterWake(state,resolved,0,settling->deadline);return;}
     typedWakeSettling.remove(r.peer);typedWakeSelectedPeer(state,resolved);return;
    }
    typedCommit(resolved,route,typedCatalog->exports.value(route),state);return;
@@ -304,6 +314,7 @@ void typedActivateRow(const QString &label,bool newTab=false){
  using K=TypedLinkedListing::Row::Kind;
  if(row.kind==K::Peer||row.kind==K::Setup){typedNavigatePeer(row.route,row.peer,newTab);return;}
  if(row.kind==K::Export&&row.selection){typedNavigateExport(row.route,*row.selection,newTab);return;}
+ if(row.kind==K::DeviceFiles){openBroadPeer(row,newTab);return;}
  if(row.kind!=K::Directory||!row.parent){status->setText("Use Properties to inspect this file.");return;}
  auto state=typedPanes.value(activeTabIdentity());if(!state||!state->pane||state->busy)return;const auto tab=activeTabIdentity(),gen=generation;auto pane=state->pane;QPointer<Window> self(this);
  pane->child(*row.parent,row.handle,[self,state,pane,row,tab,gen,newTab](auto result){
@@ -339,7 +350,7 @@ void typedPaste(const QMimeData*m){
  auto destination=VirtualDropPin::capture(path);if(!destination){showOperationError("Choose a writable local destination");return;}
  const auto count=source->files.size();const auto task=operationTasks.begin("Copy files",destination->path,count,"items");if(!task)return;
  source->busy=true;const bool current=source->state->pane==source->pane;if(current)source->state->busy=true;
- auto cancelled=std::make_shared<std::atomic_bool>(false);operationTasks.setCancelHandler(task,[cancelled]{return !cancelled->exchange(true);},"Cancel copy");
+ auto cancelled=std::make_shared<LinkedDevices::ListingRead>();operationTasks.setCancelHandler(task,[cancelled]{return cancelled->cancel();},"Cancel copy");
  QPointer<Window> target(this);
  source->pane->copyLocal(source->files,destination->receipt(),core,cancelled,[target,task,count](qsizetype completed,quint64 bytes,quint64 total){
   if(!target||target->shuttingDown)return;if(count==1&&total)target->operationTasks.progress(task,bytes,total,"bytes");else target->operationTasks.progress(task,completed,count,"items");
@@ -394,17 +405,29 @@ public:
    if(shuttingDown||++*ticks>2400){timer->stop();return;}
    const bool linked=LinkedDevices::inside(path)&&stableRows()&&view&&view->isVisible();
    if(!linked&&!observeTasks)return;
-   QJsonArray rows;if(linked)for(int i=0;i<model.rowCount();++i){const auto name=model.file(i);const auto at=typedVisible.byName.constFind(name);if(at==typedVisible.byName.cend())continue;
-    const auto &row=typedVisible.rows[*at];const auto rect=view->visualRect(model.index(i,0));QJsonArray point;
+   QJsonArray rows;const auto *broad=linked?broadPage():nullptr;
+   if(linked)for(int i=0;i<model.rowCount();++i){
+    const auto name=model.file(i);const auto rect=view->visualRect(model.index(i,0));QJsonArray point;
     if(rect.isValid()&&view->viewport()->rect().contains(rect.center())){const auto p=view->viewport()->mapTo(this,rect.center());point={p.x(),p.y()};}
-    rows.append(QJsonObject{{"name",name},{"kind",int(row.kind)},{"point",point}});
+    if(broad){
+     const auto route=LinkedDevices::child(path,name);const auto &page=broad->visible;
+     if(!page.ids.contains(route))continue;
+     rows.append(QJsonObject{{"name",name},{"kindName",page.folders.contains(route)?"directory":"file"},{"point",point},
+      {"removable",page.removable.contains(route)},{"trashable",page.trashable.contains(route)},
+      {"mountable",page.mountable.contains(route)},{"unmountable",page.unmountable.contains(route)}});
+    }else{
+     const auto at=typedVisible.byName.constFind(name);if(at==typedVisible.byName.cend())continue;
+     const auto &row=typedVisible.rows[*at];using K=TypedLinkedListing::Row::Kind;
+     QString kind=row.kind==K::Peer?"peer":row.kind==K::Setup?"setup":row.kind==K::Export?"reviewed-export":row.kind==K::DeviceFiles?"device-files":row.kind==K::Directory?"directory":"file";
+     rows.append(QJsonObject{{"name",name},{"kind",int(row.kind)},{"kindName",kind},{"point",point}});
+    }
    }
    QJsonArray sidebar;if(linked&&linkedRoot)for(int i=0;i<linkedRoot->childCount();++i){auto*item=linkedRoot->child(i);const auto rect=side->visualItemRect(item);QJsonArray point;
     if(rect.isValid()&&side->viewport()->rect().contains(rect.center())){const auto p=side->viewport()->mapTo(this,rect.center());point={p.x(),p.y()};}
     sidebar.append(QJsonObject{{"name",item->text(0)},{"route",item->data(0,Qt::UserRole).toString()},{"tip",item->toolTip(0)},{"selectable",bool(item->flags()&Qt::ItemIsSelectable)},{"point",point}});
    }
    const auto state=typedPanes.value(activeTabIdentity());const auto serial=state?state->openedSerial:0;
-   QJsonObject snapshot{{"width",width()},{"height",height()},{"path",path},{"rows",rows},{"sidebar",sidebar},{"status",status->text()},{"pane",qint64(serial)},{"catalog",qint64(typedCatalogAccepted)},{"back",backAction->isEnabled()}};
+   QJsonObject snapshot{{"width",width()},{"height",height()},{"path",path},{"rows",rows},{"sidebar",sidebar},{"status",status->text()},{"pane",qint64(serial)},{"catalog",qint64(typedCatalogAccepted)},{"back",backAction->isEnabled()},{"broad",broad!=nullptr},{"broadWritable",broad&&broad->visible.writable}};
    if(observeTasks){
     const auto point=[this](QWidget*w){QJsonArray result;if(w&&w->isVisible()&&w->isEnabled()){const auto p=mapFromGlobal(w->mapToGlobal(w->rect().center()));result={p.x(),p.y()};}return result;};
     auto*button=findChild<QToolButton*>("operationTasksButton");QJsonArray cancel;

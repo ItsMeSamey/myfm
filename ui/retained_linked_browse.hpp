@@ -1,7 +1,13 @@
 #pragma once
 #include "linked_route_owner.hpp"
+#include "linked_devices.hpp"
+#ifndef MYFM_LINKED_WIRE_FIXTURE
+#include "mysync_folder_api.hpp"
+#endif
 #include <QtEndian>
 #include <functional>
+#include <concepts>
+#include <type_traits>
 #include <algorithm>
 #include <limits>
 #include <cerrno>
@@ -12,13 +18,29 @@
 
 namespace RetainedLinkedBrowse {
 using LinkedRouteOwner::Identity;
-using Admission=std::function<bool()>;
+struct Admission {
+    std::function<bool()> predicate;
+    QList<std::shared_ptr<LinkedDevices::ListingRead>> owners;
+    Admission()=default;
+    template<class F> requires (!std::same_as<std::remove_cvref_t<F>,Admission>)
+    Admission(F &&f):predicate(std::forward<F>(f)){}
+    explicit operator bool()const{return bool(predicate)||!owners.isEmpty();}
+    bool operator()()const{
+        if(predicate&&!predicate())return false;
+        return std::all_of(owners.begin(),owners.end(),[](const auto&o){return o->admitted();});
+    }
+};
 inline bool id(const QString&s){return LinkedRouteOwner::exportId(s);}
 inline bool visibleLabel(const QString&s){return LinkedRouteOwner::opaque(s,512);}
 struct Error{QString message;};
 inline void require(bool good,const QString &why){if(!good)throw Error{why};}
-struct Frame {QJsonObject header;QByteArray raw;};
+struct Frame {QJsonObject header;QByteArray raw;
+#ifndef MYFM_LINKED_WIRE_FIXTURE
+ NativeFolder::Frame original;
+#endif
+};
 enum class PeerReadiness{Ready,SetupRequired,Starting,Unavailable,Unknown,Unsupported};
+struct WakeReceipt{PeerReadiness state=PeerReadiness::Unknown;QString reason;};
 inline PeerReadiness peerReadiness(const QJsonValue&value,bool wake=false){
     const auto text=value.toString();if(text=="ready")return PeerReadiness::Ready;if(text=="setup_required")return PeerReadiness::SetupRequired;
     if(text=="starting")return PeerReadiness::Starting;if(text=="unavailable")return PeerReadiness::Unavailable;if(text=="unknown")return PeerReadiness::Unknown;
@@ -150,14 +172,22 @@ inline QJsonObject allocateOperation(const QString&statePath){return OperationDu
 template<class Barrier>QJsonObject allocateOperationForOwnedTest(const QString&statePath,Barrier barrier){return OperationDurability::allocate(statePath,std::move(barrier));}
 #endif
 
-// Single owner-thread retained subprocess. Construct, use and retire on one
-// dedicated pane worker thread; never share QProcess across QtConcurrent jobs.
+// Single owner-thread retained native session. Construct, use and retire on one
+// dedicated pane worker thread; never share a session across QtConcurrent jobs.
 // One in-flight result at a time; model or file staging ACKs only after actual
 // consumption. On cancellation/uncertainty retire, never replay on another
-// helper. A retained successful listing does not re-open or query catalog.
+// session. A retained successful listing does not re-open or query catalog.
 class Client final {
     enum class State{Fresh,Catalog,Open,Retired};
-    State state=State::Fresh;QProcess process;QThread *owner=QThread::currentThread();
+    State state=State::Fresh;
+#ifdef MYFM_LINKED_WIRE_FIXTURE
+    QProcess process;
+#else
+    std::unique_ptr<NativeFolder::Client> nativeClient;
+    mysync_folder_browse *nativeBrowse=nullptr;
+    std::optional<Frame> received;
+#endif
+    QThread *owner=QThread::currentThread();
     Catalog current;int protocolVersion=1;std::optional<Identity> selected;QString session;QJsonObject originalOperation,guard;
     quint64 next=1,pending=0;QSet<QString> admittedDirectories;QHash<QString,QSet<QString>> admittedCursors,admittedChildren;QHash<QString,QHash<QString,Entry>> admittedEntries;
     std::optional<Page> pendingPage;std::optional<StatReceipt> pendingStat;
@@ -165,11 +195,18 @@ class Client final {
     void ownerOnly()const{require(owner==QThread::currentThread(),"Wrong linked browse worker");}
     static bool live(const Admission&a){return !a||a();}
     static void active(const Admission&a){require(live(a),"Linked browse cancelled");}
+#ifdef MYFM_LINKED_WIRE_FIXTURE
     static int remaining(const QDeadlineTimer &timer){return int(qBound(qint64(0),timer.remainingTime(),qint64(100)));}
+#endif
     void stopTransport(){
+#ifdef MYFM_LINKED_WIRE_FIXTURE
         process.closeWriteChannel();if(process.state()!=QProcess::NotRunning&&!process.waitForFinished(1000)){process.terminate();if(!process.waitForFinished(1000)){process.kill();process.waitForFinished(1000);}}
+#else
+        received.reset();if(nativeBrowse){NativeFolder::api().folder_browse_free(nativeBrowse);nativeBrowse=nullptr;}nativeClient.reset();
+#endif
         state=State::Retired;selected.reset();session.clear();originalOperation={};guard={};pending=0;pendingPage.reset();pendingStat.reset();admittedDirectories.clear();admittedCursors.clear();admittedChildren.clear();admittedEntries.clear();
     }
+#ifdef MYFM_LINKED_WIRE_FIXTURE
     QByteArray exact(int size,QDeadlineTimer &timer,const Admission&a){
         QByteArray result;result.reserve(size);
         while(result.size()<size){active(a);require(!timer.hasExpired(),"Linked browse reply timed out");
@@ -193,6 +230,71 @@ class Client final {
         require(process.write(frame)==frame.size(),"Linked browse write uncertain");
         while(process.bytesToWrite()){active(a);require(!timer.hasExpired()&&process.state()!=QProcess::NotRunning,"Linked browse write uncertain");process.waitForBytesWritten(remaining(timer));}
     }
+#else
+    // Each command/identity call attaches its one-use token to the original
+    // pane and optional task owner. Both can cancel immediately, no polling.
+    struct NativeCall {
+        NativeFolder::Cancel cancel;
+        QList<std::shared_ptr<LinkedDevices::ListingRead>> attached;
+        explicit NativeCall(const Admission&a){
+            active(a);attached.reserve(a.owners.size());
+            try{for(const auto&o:a.owners){
+                if(attached.contains(o))continue;
+                require(o->attach(cancel.token,[](void*p){NativeFolder::api().cancel_request(static_cast<mysync_cancel*>(p));}),"Linked browse cancelled");
+                attached.append(o);
+            }}catch(...){detach();throw;}
+        }
+        void detach(){for(const auto&o:attached)o->detach(cancel.token);attached.clear();}
+        ~NativeCall(){detach();}
+    };
+    static Frame nativeFrame(mysync_status status,mysync_folder_frame *raw){
+        NativeFolder::Frame original(raw);if(status!=MYSYNC_OK)throw Error{NativeFolder::failure(status,original)};
+        const auto doc=QJsonDocument::fromJson(original.header());require(doc.isObject(),"Invalid native linked browse receipt");
+        return {doc.object(),original.raw(),std::move(original)};
+    }
+    Frame receive(QDeadlineTimer&,const Admission&a){
+        active(a);if(received)return std::exchange(received,std::nullopt).value();
+        require(nativeBrowse,"Original linked catalog retired");NativeCall call(a);mysync_folder_frame *out=nullptr;
+        const auto status=NativeFolder::api().folder_browse_catalog_next(nativeBrowse,call.cancel.token,&out);
+        return nativeFrame(status,out);
+    }
+    void send(const QJsonObject&header,QDeadlineTimer&,const Admission&a){
+        active(a);require(!received,"Unconsumed native linked receipt");auto &api=NativeFolder::api();
+        const auto k=header.value("kind").toString();
+        if(k=="catalog"&&!nativeClient){NativeCall call(a);nativeClient=std::make_unique<NativeFolder::Client>(call.cancel.token);}
+        NativeCall call(a);mysync_folder_frame *out=nullptr;mysync_status status=MYSYNC_INVALID;
+        if(k=="catalog"){
+            if(!nativeBrowse)status=api.folder_browse_open_v2(nativeClient->client,call.cancel.token,&nativeBrowse,&out);
+            else status=api.folder_browse_refresh(nativeBrowse,call.cancel.token,&out);
+        }else{
+            require(nativeBrowse,"Original linked browse retired");
+            if(k=="wake_device"){
+                const auto device=header.value("device_id").toString().toLatin1(),request=header.value("request_id").toString().toLatin1();
+                status=api.folder_browse_wake(nativeBrowse,call.cancel.token,NativeFolder::slice(device),NativeFolder::slice(request),&out);
+            }else if(k=="open"){
+                const auto operation=header.value("operation").toObject();
+                const auto selection=QJsonDocument(header.value("selection").toObject()).toJson(QJsonDocument::Compact);
+                const auto ns=operation.value("namespace").toString().toLatin1();
+                status=api.folder_browse_select(nativeBrowse,call.cancel.token,NativeFolder::slice(selection),NativeFolder::slice(ns),quint64(operation.value("sequence").toInteger()),&out);
+            }else if(k=="request"){
+                const auto outer=header.value("operation").toObject();const bool browse=outer.value("kind")=="browse";
+                const auto op=browse?outer.value("operation").toObject():outer;const auto type=op.value("kind").toString();
+                const auto h=op.value(type=="list"?"directory":type=="stat"||type=="open_copy"?"item":"token").toString().toUtf8(),cursor=op.value("cursor").toString().toUtf8();
+                const uint32_t which=type=="list"?MYSYNC_BROWSE_LIST:type=="stat"?MYSYNC_BROWSE_STAT:type=="open_copy"?MYSYNC_BROWSE_OPEN_COPY:
+                    type=="read_copy"?MYSYNC_BROWSE_READ_COPY:type=="finish_copy"?MYSYNC_BROWSE_FINISH_COPY:type=="close_copy"?MYSYNC_BROWSE_CLOSE_COPY:0;
+                require(which!=0,"Invalid native linked browse operation");
+                const mysync_folder_browse_query q{which,NativeFolder::slice(h),NativeFolder::slice(cursor),quint64(op.value("offset").toInteger()),uint32_t(op.value("length").toInteger())};
+                status=api.folder_browse_request(nativeBrowse,call.cancel.token,quint64(header.value("request_id").toInteger()),&q,&out);
+            }else if(k=="ack")status=api.folder_browse_ack(nativeBrowse,call.cancel.token,quint64(header.value("request_id").toInteger()),&out);
+            else if(k=="close"){
+                // Catalog-only native actor is retired by free, no network close.
+                if(state!=State::Open)return;
+                status=api.folder_browse_close(nativeBrowse,call.cancel.token,&out);
+            }else throw Error{"Native linked operation unavailable"};
+        }
+        received=nativeFrame(status,out);
+    }
+#endif
     static void empty(const Frame &f){require(f.raw.isEmpty(),"Unexpected linked browse payload");}
     std::pair<quint64,Frame> copyRequest(const QJsonObject &operation,const Admission&a){
         require(state==State::Open&&!pending&&next<=quint64(std::numeric_limits<qint64>::max()),"Linked copy requester busy or retired");
@@ -225,6 +327,7 @@ class Client final {
     // Cache the capability of the installed executable, not the state of a
     // remote service. Only an exact positive probe admits the new wire; a
     // missing/legacy probe can still use the old read-only catalog protocol.
+#ifdef MYFM_LINKED_WIRE_FIXTURE
     static int installedCatalogVersion(const QString&program,const Admission&a){
         struct Stamp{dev_t dev;ino_t ino;off_t size;time_t sec;long ns;bool operator==(const Stamp&)const=default;};
         // Static process-local cache; all panes share it, no disk writes. The
@@ -238,6 +341,7 @@ class Client final {
         if(probe.state()!=QProcess::NotRunning){probe.kill();probe.waitForFinished(1000);return 1;}
         active(a);version=probe.exitStatus()==QProcess::NormalExit&&probe.exitCode()==0&&probe.readAllStandardOutput()=="linked-browse-v2\n"?2:1;cached=now;return version;
     }
+#endif
     Catalog readCatalog(QDeadlineTimer &timer,const Admission&a){
         auto frame=receive(timer,a);empty(frame);auto h=frame.header;
         require(h.value("kind")=="catalog_begin"&&h.size()==4&&h.value("version").toInteger(-1)==protocolVersion,"Invalid linked catalog start");
@@ -252,8 +356,8 @@ class Client final {
                 require(rows.size()>0&&rows.size()<=16&&result.peers.size()+rows.size()<=2048,"Linked connection bound");
                 for(const auto row:rows){const auto r=row.toObject();const auto device=r.value("device_id").toString(),name=r.value("device_name").toString();
                     require(r.size()==(protocolVersion==2?4:3)&&LinkedRouteOwner::hex64(device)&&device!=result.localDevice&&visibleLabel(name)&&!peers.contains(device),"Invalid linked connection");
-                    const bool roots=boolean(r,"has_reviewed_roots");const auto readiness=protocolVersion==2?peerReadiness(r.value("readiness")):roots?PeerReadiness::Ready:PeerReadiness::Unknown;
-                    require((readiness==PeerReadiness::Ready)==roots,"Invalid linked peer readiness/root agreement");
+                    const bool roots=boolean(r,"has_reviewed_roots");const auto readiness=protocolVersion==2?peerReadiness(r.value("readiness")):PeerReadiness::Unknown;
+                    require(readiness!=PeerReadiness::Ready||roots,"Invalid linked peer readiness/root agreement");
                     peers.insert(device,result.peers.size());result.peers.append({device,name,roots,readiness});}
             }else if(kind=="catalog_page"){
                 rootPages=true;require(h.size()==2&&h.value("roots").isArray(),"Invalid linked roots");const auto rows=h.value("roots").toArray();
@@ -270,27 +374,42 @@ class Client final {
     }
 public:
     Client()=default;Client(const Client&)=delete;Client&operator=(const Client&)=delete;
-    ~Client(){if(owner==QThread::currentThread()&&state!=State::Retired&&process.state()!=QProcess::NotRunning)stopTransport();}
+    ~Client(){if(owner==QThread::currentThread()&&state!=State::Retired)stopTransport();}
+#ifdef MYFM_LINKED_WIRE_FIXTURE
     Catalog catalog(const Admission&a={},const QString &program=QStringLiteral("/usr/bin/centeral-folders"),const QStringList &arguments={},int requestedVersion=0){
         ownerOnly();require(state==State::Fresh||state==State::Catalog,"Linked catalog requires unopened requester");
         try{if(state==State::Fresh){protocolVersion=requestedVersion?requestedVersion:arguments.isEmpty()&&program==QStringLiteral("/usr/bin/centeral-folders")?installedCatalogVersion(program,a):1;
             require(protocolVersion==1||protocolVersion==2,"Invalid linked catalog protocol");process.setProgram(program);process.setArguments(arguments.isEmpty()?QStringList{protocolVersion==2?QStringLiteral("--linked-browse-v2"):QStringLiteral("--linked-browse-v1")}:arguments);process.setStandardErrorFile(QProcess::nullDevice());process.start();require(process.waitForStarted(3000),"Linked browse helper unavailable");}
             QDeadlineTimer timer(20000);send({{"kind","catalog"},{"version",protocolVersion}},timer,a);current=readCatalog(timer,a);state=State::Catalog;return current;
-        }catch(...){stopTransport();throw;}
+        }catch(const QString&e){stopTransport();throw Error{e};}catch(...){stopTransport();throw;}
     }
-    PeerReadiness wakePeer(const QString&device,const Admission&a={}){
+#else
+    Catalog catalog(const Admission&a={}){
+        ownerOnly();require(state==State::Fresh||state==State::Catalog,"Linked catalog requires unopened requester");
+        try{protocolVersion=2;QDeadlineTimer timer(20000);send({{"kind","catalog"},{"version",protocolVersion}},timer,a);
+            current=readCatalog(timer,a);state=State::Catalog;return current;
+        }catch(const QString&e){stopTransport();throw Error{e};}catch(...){stopTransport();throw;}
+    }
+#endif
+    WakeReceipt wakePeer(const QString&device,const Admission&a={}){
         ownerOnly();require(state==State::Catalog,"Wake requires current linked catalog");
         const auto peer=std::find_if(current.peers.cbegin(),current.peers.cend(),[&](const Peer&p){return p.id==device;});
-        require(peer!=current.peers.cend(),"Original linked peer is not currently connected");if(protocolVersion!=2)return peer->hasRoots?PeerReadiness::Ready:PeerReadiness::Unsupported;
+        require(peer!=current.peers.cend(),"Original linked peer is not currently connected");if(protocolVersion!=2)return {PeerReadiness::Unsupported,QStringLiteral("peer_unsupported")};
         // A persisted reviewed descriptor is not a live host lease. V2
         // selected-peer readiness must check even if roots are advertised.
         // Caller correlation only. Never reuse this request on uncertainty or
         // fall back to any other API. Root access still requires fresh catalog.
         const auto request=QUuid::createUuid().toString(QUuid::Id128);
         try{QDeadlineTimer timer(20000);send({{"kind","wake_device"},{"device_id",device},{"request_id",request}},timer,a);auto f=receive(timer,a);empty(f);
+#ifdef MYFM_LINKED_WIRE_FIXTURE
             require(f.header.size()==4&&f.header.value("kind")=="wake_result"&&f.header.value("device_id")==device&&f.header.value("request_id")==request,"Unexpected linked wake receipt");
-            return peerReadiness(f.header.value("state"),true);
-        }catch(...){stopTransport();throw;}
+#else
+            require(f.header.size()==5&&f.header.value("kind")=="wake_result"&&f.header.value("device_id")==device&&f.header.value("request_id")==request&&visibleLabel(f.header.value("reason").toString()),"Unexpected linked wake receipt");
+#endif
+            // The shared API already validated exact state/reason agreement
+            // against the original selected peer/request and retained owner.
+            return {peerReadiness(f.header.value("state"),true),f.header.value("reason").toString()};
+        }catch(const QString&e){stopTransport();throw Error{e};}catch(...){stopTransport();throw;}
     }
     DirectoryReceipt open(const Identity &previous,const std::function<QJsonObject()> &allocate,const Admission&a={}){
         ownerOnly();require(state==State::Catalog&&Identity::parse(previous.selection),"Linked root must be selected from a catalog");
@@ -301,7 +420,7 @@ public:
             auto f=receive(timer,a);empty(f);require(f.header.size()==5&&f.header.value("kind")=="opened"&&f.header.value("selection").toObject()==at->identity.selection&&f.header.value("operation").toObject()==operation,"Linked open receipt changed");
             session=f.header.value("session").toString();guard=f.header.value("guard").toObject();require(id(session)&&exactGuard(guard,at->identity,current,session,operation),"Invalid original linked session guard");selected=at->identity;originalOperation=operation;admittedDirectories.insert("root");state=State::Open;
             return {*selected,session,"root",guard};
-        }catch(...){stopTransport();throw;}
+        }catch(const QString&e){stopTransport();throw Error{e};}catch(...){stopTransport();throw;}
     }
     Page list(const DirectoryReceipt &directory,const QString &cursor={},const Admission&a={}){
         ownerOnly();require(state==State::Open&&selected&&directory.selection==*selected&&directory.session==session&&directory.guard==guard&&admittedDirectories.contains(directory.handle)&&!pending&&next<=quint64(std::numeric_limits<qint64>::max()),"Linked listing owner changed");
@@ -318,7 +437,7 @@ public:
                 for(const auto value:entries){const auto e=entryValue(value.toObject());require(!handles.contains(e.handle),"Duplicate linked entry");handles.insert(e.handle);page.entries.append(e);}
                 if(!r.value("next_cursor").isNull()){page.nextCursor=r.value("next_cursor").toString();require(id(page.nextCursor),"Invalid linked page cursor");}}
             pendingPage=page;return page;
-        }catch(...){stopTransport();throw;}
+        }catch(const QString&e){stopTransport();throw Error{e};}catch(...){stopTransport();throw;}
     }
     // Call only after exact accepted model/page consumption in matching tab
     // generation. A stale UI result retires the requester without ACK.
@@ -328,7 +447,7 @@ public:
             for(const auto &entry:pendingPage->entries){admittedEntries[pendingPage->directory.handle].insert(entry.handle,entry);if(entry.directory){admittedDirectories.insert(entry.handle);admittedChildren[pendingPage->directory.handle].insert(entry.handle);}}
             if(!pendingPage->nextCursor.isEmpty())admittedCursors[pendingPage->directory.handle].insert(pendingPage->nextCursor);
             pending=0;pendingPage.reset();
-        }catch(...){stopTransport();throw;}
+        }catch(const QString&e){stopTransport();throw Error{e};}catch(...){stopTransport();throw;}
     }
     StatReceipt stat(const DirectoryReceipt &parent,const QString &handle,const Admission&a={}){
         ownerOnly();require(state==State::Open&&selected&&parent.selection==*selected&&parent.session==session&&parent.guard==guard&&admittedDirectories.contains(parent.handle)&&!pending&&(handle==parent.handle||admittedEntries.value(parent.handle).contains(handle)),"Linked stat owner changed");
@@ -337,13 +456,13 @@ public:
             if(r.value("kind")=="failed"){require(r.size()==2&&visibleLabel(r.value("code").toString()),"Invalid linked stat failure");result.failure=r.value("code").toString();}
             else{require(r.size()==2&&r.value("kind")=="stat","Linked stat result changed");auto e=entryValue(r.value("entry").toObject());require(e.handle==handle,"Linked stat item changed");result.entry=e;}
             pendingStat=result;return result;
-        }catch(...){stopTransport();throw;}
+        }catch(const QString&e){stopTransport();throw Error{e};}catch(...){stopTransport();throw;}
     }
     void acknowledgeStat(quint64 request,const Admission&a={}){
         ownerOnly();require(state==State::Open&&pending==request&&pendingStat&&request==pendingStat->request,"Linked stat ACK owner changed");
         try{auto observed=std::exchange(pendingStat,std::nullopt);consumedCopy(request,a);
             if(observed->entry&&observed->entry->handle!=observed->parent.handle)admittedEntries[observed->parent.handle].insert(observed->entry->handle,*observed->entry);
-        }catch(...){stopTransport();throw;}
+        }catch(const QString&e){stopTransport();throw Error{e};}catch(...){stopTransport();throw;}
     }
     DirectoryReceipt child(const DirectoryReceipt &parent,const QString &handle)const{ownerOnly();require(state==State::Open&&selected&&parent.selection==*selected&&parent.session==session&&parent.guard==guard&&admittedDirectories.contains(parent.handle)&&admittedChildren.value(parent.handle).contains(handle),"Linked child owner changed");return {*selected,session,handle,guard};}
     // Cheap comparison against the original displayed clipboard receipt,
@@ -398,8 +517,12 @@ public:
         try{QDeadlineTimer timer(20000);send({{"kind","close"}},timer,a);bool settled=false;
             if(state==State::Open){auto f=receive(timer,a);empty(f);require(f.header.size()==3&&f.header.value("kind")=="closed"&&f.header.value("remote_settlement")=="unobserved","Linked close uncertain");settled=boolean(f.header,"local_closed");}
             else settled=true;
+#ifdef MYFM_LINKED_WIRE_FIXTURE
             process.closeWriteChannel();const bool exited=process.waitForFinished(1000)||process.state()==QProcess::NotRunning;
             const bool ok=settled&&exited&&process.exitStatus()==QProcess::NormalExit&&process.exitCode()==0;stopTransport();return ok;
+#else
+            stopTransport();return settled;
+#endif
         }catch(...){stopTransport();return false;}
     }
 };

@@ -7,6 +7,9 @@ core=pathlib.Path(os.environ.get("MYFM_CORE",root/"target/qa/myfm")).resolve()
 (root/".tmp").mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=root/".tmp",prefix="history-selection-") as directory:
     p=pathlib.Path(directory);fixture=p/"fixture";fixture.mkdir()
+    # Keep the deliberately selected sibling beyond the initial viewport too.
+    # The native fixture verifies actual nonzero scroll for each selection.
+    for i in range(30):(fixture/f"000-prefix-{i:03d}").mkdir()
     for i in range(240):(fixture/f"folder-{i:03d}").mkdir()
     for i in range(120):(fixture/"folder-180"/f"leaf-{i:03d}.txt").touch()
     (p/"home").mkdir();(p/"bin").mkdir();(p/"lib/myfm").mkdir(parents=True)

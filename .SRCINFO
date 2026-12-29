@@ -1,7 +1,7 @@
 pkgbase = itsmesamey.myfm
 	pkgdesc = Lightweight Linux file manager with Rust filesystem backend and Qt interface
 	pkgver = 0.1.0
-	pkgrel = 108
+	pkgrel = 109
 	url = https://github.com/ItsMeSamey/myfm
 	arch = x86_64
 	license = MIT
@@ -12,6 +12,13 @@ pkgbase = itsmesamey.myfm
 	makedepends = make
 	makedepends = binutils
 	makedepends = pkgconf
+	depends = libmysync>=1.0.0-3
+	depends = libmysync.so=1-64
+	depends = mysync-client-abi=1
+	depends = mysync-client-folder=1
+	depends = mysync-ore1-folder=1
+	depends = mysync-client-folder-wake=1
+	depends = mysync-ore1-folder-wake=1
 	depends = qt6-base
 	depends = qt6-svg
 	depends = libmtp
@@ -30,7 +37,6 @@ pkgbase = itsmesamey.myfm
 	depends = bzip2
 	depends = zstd
 	depends = hicolor-icon-theme
-	optdepends = smallthingz.centeral: linked-device identity and folder transport
 	optdepends = breeze-icons: KDE Breeze MIME and folder icons
 	optdepends = ffmpeg: video thumbnails
 	optdepends = poppler: PDF thumbnails
@@ -38,10 +44,10 @@ pkgbase = itsmesamey.myfm
 	optdepends = polkit: optional native administrator deletion authorization
 	optdepends = fuse3: optional archive drag streaming
 	conflicts = myfm
-	noextract = smallthingz-ui-db7559949722f06b06fc5b3ce5b9f47fb49b7f61.tar.gz
+	noextract = smallthingz-ui-e1bceae5ff80eed333489302e86b2757925b0acb.tar.gz
 	options = !debug
 	options = !lto
-	source = smallthingz-ui-db7559949722f06b06fc5b3ce5b9f47fb49b7f61.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/db7559949722f06b06fc5b3ce5b9f47fb49b7f61
-	sha256sums = a294abd80f87c4aae2638804529854476a68a253142879e2d9cec8f4ef4a80b9
+	source = smallthingz-ui-e1bceae5ff80eed333489302e86b2757925b0acb.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/e1bceae5ff80eed333489302e86b2757925b0acb
+	sha256sums = 1c1e17822fd16e73829bf960d1e5cae5a9789b4562f4060f2e51ff6d1f9cd007
 
 pkgname = itsmesamey.myfm

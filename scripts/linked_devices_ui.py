@@ -23,8 +23,11 @@ after('#include "directory_self_watch.hpp"', '''
 #include "remote_thumbnail_grid.hpp"
 #include "linked_route_owner.hpp"
 #include "retained_linked_pane.hpp"
-#include "typed_linked_listing.hpp"''')
-replace('int main(int argc,char**argv){', '''extern "C" Q_DECL_EXPORT int myfm_qt_main(int argc,char**argv){
+#include "typed_linked_listing.hpp"
+#include <QInputDialog>
+#include <QMessageBox>''')
+replace('int main(int argc,char**argv){', '''extern "C" Q_DECL_EXPORT int myfm_qt_main_v2(int argc,char**argv,LinkedDevices::CopyNamePlanner planner){
+ LinkedDevices::setCopyNamePlanner(planner);
  if (auto status = DesktopCli::dispatch(argc, argv)) return *status;''')
 after(' mutable QCache<QString,QPixmap> thumbnails{16384};', '\n RemoteThumbnailGrid *remoteThumbnails=nullptr;')
 after(' void setDirectory(QString p){','\n  if(remoteThumbnails)remoteThumbnails->setDirectory(p);')
@@ -45,6 +48,7 @@ replace(' void cancelScan(){retireReadWorker(std::exchange(scan,nullptr),this);}
 after('if(shuttingDown)return;setCloseAfterOperations(false);nativeDestinationGesture=false;clearDestinationDropFeedback();shuttingDown=true;', 'cancelDeviceListing();revokeTypedClipboardOnLastWindow();retireTypedPanes();')
 after('class Window:public QMainWindow{', '''
 #include "devices_ui.inc"
+#include "broad_devices_ui.inc"
 #include "typed_devices_ui.inc"
  QPointer<TrashDetails> trashReport;
  void showTrashDetails(){
@@ -67,7 +71,8 @@ replace('settings.value("selected").toString()});}\n  settings.endArray();if(set
 replace("value.tabs.append({sessionPath(t.path),std::move(history),t.pos,t.scroll,t.path.startsWith('/')?t.selected:QString()});", "value.tabs.append({sessionPath(t.path),std::move(history),t.pos,t.scroll,t.path.startsWith('/')?t.selected:QString(),t.linkedOwner&&t.linkedOwner->path==t.path?QJsonDocument(t.linkedOwner->persist()).toJson(QJsonDocument::Compact):QByteArray(),LinkedRouteOwner::persistHistory(t.linkedHistory,t.history)});")
 replace('settings.setValue("selected",t.selected);}', 'settings.setValue("selected",t.selected);if(t.linkedRoute.isEmpty())settings.remove("linkedRoute");else settings.setValue("linkedRoute",t.linkedRoute);if(t.linkedHistory.isEmpty())settings.remove("linkedHistory");else settings.setValue("linkedHistory",t.linkedHistory);}')
 replace('tabStates.append({p,h,cursor,settings.value("scroll",0).toInt(),settings.value("selected").toString()});', """const auto savedLinked=LinkedRouteOwner::BoundRoute::restore(QJsonDocument::fromJson(settings.value("linkedRoute").toByteArray()).object());
- if(LinkedDevices::inside(p)&&p!=LinkedDevices::root&&(!savedLinked||savedLinked->path!=p)){if(cursor>=0&&cursor<h.size()&&h[cursor]==p)h[cursor]=LinkedDevices::root;p=LinkedDevices::root;}
+ if(LinkedDevices::sharedInside(p)){if(cursor>=0&&cursor<h.size()&&h[cursor]==p)h[cursor]=LinkedDevices::root;p=LinkedDevices::root;}
+ if(LinkedDevices::reviewedInside(p)&&p!=LinkedDevices::root&&(!savedLinked||savedLinked->path!=p)){if(cursor>=0&&cursor<h.size()&&h[cursor]==p)h[cursor]=LinkedDevices::root;p=LinkedDevices::root;}
  tabStates.append({p,h,cursor,settings.value("scroll",0).toInt(),settings.value("selected").toString()});
  tabStates.last().linkedHistory=LinkedRouteOwner::restoreHistory(settings.value("linkedHistory").toByteArray(),h);
  if(savedLinked&&savedLinked->path==p){tabStates.last().linkedOwner=*savedLinked;if(cursor>=0)tabStates.last().linkedHistory.insert(cursor,*savedLinked);}""")
@@ -101,14 +106,14 @@ after('closedPanes.last().mtpHistoryTokens.value(closedPanes.last().pos)!="old-o
 # directory handle or operation receipt. A fresh nested root cannot safely
 # reconstruct an opaque descendant from display names.
 after('QHash<int,QString> mtpHistoryTokens;bool usage=false,partitionOnly=false;',
-      'std::optional<LinkedRouteOwner::BoundRoute> linkedOwner;QHash<int,std::optional<LinkedRouteOwner::BoundRoute>> linkedHistory;QHash<int,std::pair<QString,QString>> peerHistory;QString peerAlias,peerId;')
+      'std::optional<LinkedRouteOwner::BoundRoute> linkedOwner;QHash<int,std::optional<LinkedRouteOwner::BoundRoute>> linkedHistory;QHash<int,std::pair<QString,QString>> peerHistory;QString peerAlias,peerId;QHash<QString,LinkedDevices::Folder> broadFolders;')
 after('if(state.mtpHistoryTokens.contains(n+first))closed.mtpHistoryTokens.insert(n,state.mtpHistoryTokens.value(n+first));',
       'if(state.linkedHistory.contains(n+first))closed.linkedHistory.insert(n,state.linkedHistory.value(n+first));if(const auto typed=typedPanes.value(state.identity);typed&&typed->peerHistory.contains(n+first))closed.peerHistory.insert(n,typed->peerHistory.value(n+first));')
 after('closed.scroll=state.scroll;closed.selected=state.selected;closed.selectedReceipt=state.selectedReceipt;',
-      'if(state.linkedOwner&&state.linkedOwner->path==closed.path)closed.linkedOwner=state.linkedOwner;if(const auto typed=typedPanes.value(state.identity);typed&&typed->peerAlias==closed.path){closed.peerAlias=typed->peerAlias;closed.peerId=typed->peerId;}')
+      'if(state.linkedOwner&&state.linkedOwner->path==closed.path)closed.linkedOwner=state.linkedOwner;if(const auto typed=typedPanes.value(state.identity);typed&&typed->peerAlias==closed.path){closed.peerAlias=typed->peerAlias;closed.peerId=typed->peerId;}if(LinkedDevices::sharedInside(closed.path)){auto found=broadPanes.constFind(state.identity);if(found!=broadPanes.cend())closed.broadFolders=found->folders;}')
 after('if(closedPanes.size()>=20)closedPanes.removeFirst();', 'if(!closed.linkedOwner){if(const auto typed=typedPanes.value(state.identity);typed&&typed->pendingRoot&&typed->pendingRoot->first==closed.path)closed.linkedOwner=LinkedRouteOwner::BoundRoute::bind(typed->pendingRoot->second,closed.path,closed.path);}')
 after('state.historyViews=std::move(closed.historyViews);state.mtpHistoryTokens=std::move(closed.mtpHistoryTokens);',
-      'state.linkedOwner=std::move(closed.linkedOwner);state.linkedHistory=std::move(closed.linkedHistory);if(!closed.peerId.isEmpty()||!closed.peerHistory.isEmpty()){auto typed=typedPane(state.identity);typed->peerAlias=std::move(closed.peerAlias);typed->peerId=std::move(closed.peerId);typed->peerHistory=std::move(closed.peerHistory);}')
+      'state.linkedOwner=std::move(closed.linkedOwner);state.linkedHistory=std::move(closed.linkedHistory);if(!closed.peerId.isEmpty()||!closed.peerHistory.isEmpty()){auto typed=typedPane(state.identity);typed->peerAlias=std::move(closed.peerAlias);typed->peerId=std::move(closed.peerId);typed->peerHistory=std::move(closed.peerHistory);}if(!closed.broadFolders.isEmpty())broadPanes[state.identity].folders=std::move(closed.broadFolders);')
 
 # A new pane cannot borrow an opaque child handle from the active session.
 after('void addTab(QString p){', 'bool inheritedLinked=false;if(!typedExplicitRoot&&activeTab>=0&&activeTab<tabStates.size()){const auto owner=tabStates[activeTab].linkedOwner;if(owner&&owner->path==p){p=owner->root;typedExplicitRoot=std::make_pair(p,owner->owner);inheritedLinked=true;}}')
@@ -148,16 +153,16 @@ replace('else if(!archivePath(p)&&!trashBrowsePath(p))p=QDir::cleanPath(p);',
         'else if(LinkedDevices::inside(p)){if(!LinkedDevices::valid(p)){showOperationError("Invalid device path");return;}}else if(!archivePath(p)&&!trashBrowsePath(p))p=QDir::cleanPath(p);')
 replace('&&p!=trashPath)p=QDir(path).absoluteFilePath(p);','&&p!=trashPath&&!LinkedDevices::inside(p))p=QDir(path).absoluteFilePath(p);')
 after('status->setText(p==path?"Refreshing…":"Loading…");','if(LinkedDevices::inside(p)){listDevices(p,id,record,cursor,force);return;}')
-replace('auto label=p==trashPath?', 'auto label=p==LinkedDevices::root?QStringLiteral("Devices"):p==trashPath?')
+replace('auto label=p==trashPath?', 'auto label=p==LinkedDevices::sharedRoot?QStringLiteral("Device files"):p==LinkedDevices::root?QStringLiteral("Devices"):p==trashPath?')
 replace('}else if(p.startsWith("mtp:/")){bool first=true;', '''}else if(LinkedDevices::inside(p)){
-  auto route=LinkedDevices::root;
-  add("Devices",route);
+  auto route=LinkedDevices::routeRoot(p);
+  add("Devices",LinkedDevices::root);
   for(const auto &part:p.mid(route.size()).split('/',Qt::SkipEmptyParts)){
    route=LinkedDevices::child(route,part);separator();add(part,route);
   }
  }else if(p.startsWith("mtp:/")){bool first=true;''')
 after('if(activeUsage()&&path.isEmpty())return;if(path==trashPath)navigate(QDir::homePath());',
-      'else if(LinkedDevices::inside(path))navigate(LinkedDevices::up(path));')
+      "else if(LinkedDevices::sharedInside(path))broadUp();else if(LinkedDevices::inside(path))navigate(LinkedDevices::up(path));")
 after('void activate(QModelIndex i){if(!stableRows()||!i.isValid())return;',
       'if(LinkedDevices::inside(path)){activateDevice(i);return;}')
 after('void operation(QString op){if(!stableRows())return;if(!operationAvailableDuringMtp(op)){showOperationError("Finish the device transfer before changing files");return;}', '''
@@ -166,12 +171,12 @@ after('void operation(QString op){if(!stableRows())return;if(!operationAvailable
  }''')
 # A linked clipboard is a live original same-process object, not a local URI.
 replace('void pasteClipboard(){if(!stableRows()||trashBrowsePath(path))return;auto*m=QApplication::clipboard()->mimeData();if(!compatiblePaste(path,m))return;',
-        'void pasteClipboard(){if(!stableRows()||trashBrowsePath(path))return;auto*m=QApplication::clipboard()->mimeData();if(m&&m->hasFormat(typedClipboardMime)){typedPaste(m);return;}if(!compatiblePaste(path,m))return;')
+        'void pasteClipboard(){if(!stableRows()||trashBrowsePath(path))return;auto*m=QApplication::clipboard()->mimeData();if(m&&(m->hasFormat(broadClipboardMime)||LinkedDevices::sharedInside(path))){broadPaste(m);return;}if(m&&m->hasFormat(typedClipboardMime)){typedPaste(m);return;}if(!compatiblePaste(path,m))return;')
 # Both normal context menu occurrences can offer a linked clipboard only for
 # its exact current local target. No payload reads or external fake URI.
 anchor='if(contextPasteAvailable(path,QApplication::clipboard()->mimeData()))'
 if text.count(anchor)!=2:sys.exit('Review linked Copy context paste hooks')
-text=text.replace(anchor,'if(typedPasteAvailable(path,QApplication::clipboard()->mimeData())||contextPasteAvailable(path,QApplication::clipboard()->mimeData()))')
+text=text.replace(anchor,'if(broadPasteAvailable(path,QApplication::clipboard()->mimeData())||typedPasteAvailable(path,QApplication::clipboard()->mimeData())||contextPasteAvailable(path,QApplication::clipboard()->mimeData()))')
 # Let the installed UI run its existing identity probe and explicit permanent
 # deletion confirmation. Never turn a batch or a failed Trash job into a retry.
 replace('if(op=="trash")batch("trash","",paths);else confirmPermanentDelete(paths);', """
@@ -184,12 +189,36 @@ replace('if(path.startsWith(\'/\')||path.startsWith("mtp:/"))operation("mkdir");
 replace('path.startsWith("mtp:/")))operation("delete");',
         'path.startsWith("mtp:/")||LinkedDevices::inside(path)))operation("delete");')
 replace('if(trashBrowsePath(path)){if(item&&model.safe(index.row())){','''
- if(LinkedDevices::inside(path)){
+ if(LinkedDevices::sharedInside(path)){
+  if(const auto *state=broadPage()){
+   const auto &page=state->visible;const auto selected=broadSelection();
+   const auto originalTab=activeTabIdentity(),originalGen=generation;const auto originalPath=path;
+   auto action=[&](QString label,QString icon,QString key,QString op){add(&menu,label,icon,key,[this,op,originalTab,originalGen,originalPath,selected]{if(activeTabIdentity()==originalTab&&generation==originalGen&&path==originalPath&&(op=="paste"||op=="mkdir"||broadSelection()==selected))broadOperation(op);},MenuTransferAccess::Idle);};
+   if(item&&model.safe(index.row())){
+    const auto label=model.file(index.row());const auto route=LinkedDevices::child(path,label);
+    if(page.folders.contains(route)){add(&menu,"Open","folder-remote","",[this,label,originalTab,originalGen,originalPath]{if(activeTabIdentity()==originalTab&&generation==originalGen&&path==originalPath)activateBroadDevice(label);},MenuTransferAccess::Idle);add(&menu,"Open in New Tab","tab-new","",[this,label,originalTab,originalGen,originalPath]{if(activeTabIdentity()==originalTab&&generation==originalGen&&path==originalPath)activateBroadDevice(label,true);});}
+    if(page.mountable.contains(route))action("Mount","media-mount","","mount");
+    if(page.unmountable.contains(route))action("Unmount","media-eject","","unmount");
+    if(!selected.isEmpty()){
+     const auto all=[&](const QSet<QString>&allowed){return std::all_of(selected.begin(),selected.end(),[&](const QString&p){return allowed.contains(p);});};
+     if(!page.trash)action("Copy","edit-copy","Ctrl+C","copy");
+     if(!page.trash&&all(page.removable))action("Cut","edit-cut","Ctrl+X","cut");
+     if(!page.trash&&page.writable&&selected.size()==1&&all(page.removable))action("Rename","edit-rename","F2","rename");
+     if(page.trash&&all(page.removable))action("Restore","edit-undo","","restore");
+     if(!page.trash&&all(page.trashable))action("Move to Trash","user-trash","Del","trash");
+     if(all(page.removable))action("Delete permanently","edit-delete","Shift+Del","delete");
+    }
+   }
+   if(page.writable&&!page.trash){action("New Folder","folder-new","Ctrl+Shift+N","mkdir");if(broadPasteAvailable(path,QApplication::clipboard()->mimeData()))action("Paste","edit-paste","Ctrl+V","paste");}
+  }
+  add(&menu,"Refresh","view-refresh","F5",[this]{refresh(true);});execFileMenu();return;
+ }
+ if(LinkedDevices::reviewedInside(path)){
   if(item&&model.safe(index.row())){
    const auto label=model.file(index.row());const auto at=typedVisible.byName.constFind(label);
    if(at!=typedVisible.byName.cend()){
     const auto row=typedVisible.rows.value(*at);using K=TypedLinkedListing::Row::Kind;
-    if(row.kind==K::Peer||row.kind==K::Setup||row.kind==K::Export||row.kind==K::Directory){
+    if(row.kind==K::Peer||row.kind==K::Setup||row.kind==K::Export||row.kind==K::DeviceFiles||row.kind==K::Directory){
      add(&menu,"Open","folder-remote","",[this,label]{typedActivateRow(label);},MenuTransferAccess::Idle);
      if(row.kind!=K::Directory)add(&menu,"Open in New Tab","tab-new","",[this,label]{typedActivateRow(label,true);});
     }

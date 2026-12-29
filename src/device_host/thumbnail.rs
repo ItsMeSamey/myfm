@@ -1,7 +1,5 @@
 //! Exact bounded decoders on the pre-opened authorized file descriptor.
 use super::{Result, command, hash, hex, require};
-use base64::{Engine, engine::general_purpose::STANDARD};
-use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, Metadata},
@@ -48,7 +46,12 @@ pub(super) fn version(m: &Metadata) -> String {
         ns(m.ctime(), m.ctime_nsec())
     ))
 }
-pub(super) fn thumbnail(file: &File, info: &Metadata, name: &str, expected: &str) -> Result<Value> {
+pub(super) fn thumbnail(
+    file: &File,
+    info: &Metadata,
+    name: &str,
+    expected: &str,
+) -> Result<Vec<u8>> {
     require(supported(name) && version(info) == expected)?;
     let ext = extension(name);
     let data = if let Some(format) = video(&ext) {
@@ -122,7 +125,7 @@ pub(super) fn thumbnail(file: &File, info: &Metadata, name: &str, expected: &str
             }),
     )?;
     require(version(&file.metadata()?) == expected)?;
-    Ok(json!({"version":expected,"png":STANDARD.encode(data)}))
+    Ok(data)
 }
 pub(super) fn digest(file: &File, size: u64) -> Result<String> {
     let mut cmd = Command::new("/proc/self/exe");

@@ -21,14 +21,14 @@ class RemoteThumbnailGrid : public QObject {
     QString route;
     struct Target{QString id,version;};
     QHash<QString,Target> items;
-    struct Pending{QPersistentModelIndex index;std::shared_ptr<std::atomic_bool> canceled;};
+    struct Pending{QPersistentModelIndex index;std::shared_ptr<LinkedDevices::ListingRead> canceled;};
     QHash<QString,Pending> pending;
     QCache<QString,QPixmap> cache{4096};
     QThreadPool workers;
     int active=0;
     bool enabled=true,exposed=true,retired=false,listingReady=false;
     void cancel(){
-        for(auto &entry:pending)entry.canceled->store(true);
+        for(auto &entry:pending)entry.canceled->cancel();
         pending.clear();
     }
     bool visible(const QModelIndex&i)const {
@@ -41,7 +41,7 @@ public:
         workers.setMaxThreadCount(2);
         RemoteThumbnailPreference::instance().observe(this,[this](bool yes){setEnabled(yes);});
         auto prune=[this]{for(auto it=pending.begin();it!=pending.end();){
-            if(!visible(it->index)){it->canceled->store(true);it=pending.erase(it);}else ++it;
+            if(!visible(it->index)){it->canceled->cancel();it=pending.erase(it);}else ++it;
         }repaint();};
         connect(v->verticalScrollBar(),&QScrollBar::valueChanged,this,prune);
         connect(v->horizontalScrollBar(),&QScrollBar::valueChanged,this,prune);
@@ -78,7 +78,7 @@ public:
             QRect dest(QPoint(),sz);dest.moveCenter(rect.center());p->drawPixmap(dest,*pix);return true;
         }
         if(pending.contains(key)||active>=2)return false;
-        const auto flag=std::make_shared<std::atomic_bool>(false);
+        const auto flag=std::make_shared<LinkedDevices::ListingRead>();
         pending.insert(key,{QPersistentModelIndex(i),flag});++active;
         auto *watch=new QFutureWatcher<QImage>(this);
         connect(watch,&QFutureWatcherBase::finished,this,[this,watch,key,target,flag]{
@@ -87,7 +87,7 @@ public:
             if(it!=pending.end()&&it->canceled==flag){
                 const auto index=it->index;pending.erase(it);
                 const auto now=items.value(key);
-                if(!flag->load()&&visible(index)&&now.id==target.id&&now.version==target.version&&
+                if(flag->admitted()&&visible(index)&&now.id==target.id&&now.version==target.version&&
                    LinkedDevices::child(route,index.data().toString())==key)
                     cache.insert(key,new QPixmap(image.isNull()?QPixmap():QPixmap::fromImage(image)),
                         qMax(1,int(image.sizeInBytes()/1024)));
@@ -95,8 +95,8 @@ public:
             repaint();
         });
         watch->setFuture(QtConcurrent::run(&workers,[target,flag]{
-            auto bytes=LinkedDevices::thumbnail(target.id,target.version,[flag]{return !flag->load();});
-            return flag->load()?QImage():QImage::fromData(bytes,"PNG");
+            auto bytes=LinkedDevices::thumbnail(target.id,target.version,flag);
+            return !flag->admitted()?QImage():QImage::fromData(bytes.bytes,"PNG");
         }));
         return false;
     }

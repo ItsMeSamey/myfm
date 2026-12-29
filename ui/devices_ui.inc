@@ -10,12 +10,14 @@ void deviceMutationWorker(QString op, QString detail, Work work, Done done) {
   [this,done=std::move(done)](QString error){if(!shuttingDown)done(std::move(error));});
 }
 void cancelDeviceListing(){
+ cancelBroadListing();
  // The retained pane owns its source session, not this presentation scan.
  // Exact generation guards suppress stale UI commits; closing a tab retires
  // the original worker. No generic process or new request per visible row.
 }
 void listDevices(QString p,quint64 id,bool record,int cursor,bool force=false){
+ if(LinkedDevices::sharedInside(p)){listBroadDevices(std::move(p),id,record,cursor);return;}
  typedListDevices(std::move(p),id,record,cursor,force);
 }
-void activateDevice(QModelIndex i){if(model.safe(i.row()))typedActivateRow(model.file(i.row()));}
-void deviceOperation(QString op){if(op=="copy"){typedCopySelection();return;}status->setText("This reviewed shared folder supports reading and Copy to a local folder.");}
+void activateDevice(QModelIndex i){if(model.safe(i.row())){if(LinkedDevices::sharedInside(path))activateBroadDevice(model.file(i.row()));else typedActivateRow(model.file(i.row()));}}
+void deviceOperation(QString op){if(LinkedDevices::sharedInside(path)){broadOperation(op);return;}if(op=="copy"){typedCopySelection();return;}status->setText("This reviewed shared folder supports reading and Copy to a local folder.");}
