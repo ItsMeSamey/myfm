@@ -1,0 +1,39 @@
+package dev.myfm
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class FileOperationQueueTest {
+    @Test fun fifoKeepsEveryAdmittedRequestAndExactResultAcrossPauseAndCancel() {
+        val queue=FileOperationQueue()
+        val calls=mutableListOf<String>()
+        val a=queue.enqueue("first",{calls+="first"})
+        assertSame(a,queue.startNext())
+        val b=queue.enqueue("second",{calls+="second"})
+        val c=queue.enqueue("third",{calls+="third"})
+        val d=queue.enqueue("cancel",{calls+="cancel"})
+        assertNull(queue.startNext())
+        assertFalse(queue.pause(a.id));assertFalse(queue.cancel(a.id))
+        assertTrue(queue.pause(b.id));assertTrue(queue.cancel(d.id))
+        a.run();queue.finish(a)
+        assertSame(c,queue.startNext());c.run();queue.finish(c,"Source changed: owned")
+        assertNull(queue.startNext());assertTrue(queue.busy)
+        assertTrue(queue.resume(b.id));assertSame(b,queue.startNext());b.run();queue.finish(b)
+        assertFalse(queue.busy);assertEquals(listOf("first","third","second"),calls)
+        val states=queue.records().associateBy { it.label }
+        assertEquals(FileOperationQueue.State.COMPLETED,states.getValue("first").state)
+        assertEquals(FileOperationQueue.State.COMPLETED,states.getValue("second").state)
+        assertEquals(FileOperationQueue.State.FAILED,states.getValue("third").state)
+        assertEquals("Source changed: owned",states.getValue("third").error)
+        assertEquals(FileOperationQueue.State.CANCELLED,states.getValue("cancel").state)
+    }
+
+    @Test fun unpausedRequestsRunInFifoAndHistoryDoesNotRetainClosures() {
+        val queue=FileOperationQueue()
+        val jobs=(1..40).map { queue.enqueue("$it",{}) }
+        for (job in jobs) { assertSame(job,queue.startNext());queue.finish(job) }
+        assertNull(queue.startNext());assertFalse(queue.busy)
+        assertEquals(32,queue.records().size)
+        assertEquals("40",queue.records().first().label)
+    }
+}

@@ -473,7 +473,7 @@ class SelectionRangeDeviceTest {
     @Test fun physicalSingleSelectedRenameExtractAndDirectNew() {
         val root=ownedUiRoot();files(root);val dest=root.resolve("Other").apply{check(mkdir())};root.resolve("owned-test.apk").writeText("not an installable package")
         val activity=launch(root,dest)
-        fun settledWrite() {await("owned worker settled") {val writing=MainActivity::class.java.getDeclaredField("writing").apply{isAccessible=true}.getBoolean(activity);if(!writing && deck(activity).page.descendants.filterIsInstance<RecyclerView>().any{it.isEnabled}) true else null}}
+        fun settledWrite() {await("owned worker settled") {val writing=MainActivity::class.java.getDeclaredMethod("getWriting").apply{isAccessible=true}.invoke(activity) as Boolean;if(!writing && deck(activity).page.descendants.filterIsInstance<RecyclerView>().any{it.isEnabled}) true else null}}
         try {
             val alpha=row(activity,"alpha.txt");val amount=android.text.format.Formatter.formatShortFileSize(activity,5L)
             await("file size below name"){alpha.descendants.filterIsInstance<TextView>().firstOrNull{it.isShown&&it.text.toString()==amount}}

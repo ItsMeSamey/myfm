@@ -285,7 +285,9 @@ class MainActivity : ComponentActivity() {
     private var showThumbnails = true
     private var showRemoteThumbnails = true
     private var waiting = false
-    private var writing = false
+    private val operations = FileOperationQueue()
+    private var operationDrain: Job? = null
+    private val writing get() = operations.busy
     private val connected = mutableSetOf(Mode.Local).apply { if (dev.myfm.centeral.RootVolume.enabled) add(Mode.Root) }
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
     private fun size(n: Long) = Formatter.formatShortFileSize(this,n)
@@ -991,16 +993,16 @@ class MainActivity : ComponentActivity() {
 
     private fun Browser.createTarget(): Any? {
         val p = boundPane ?: return null
-        if (writing || !selectionReady || !list.isEnabled || !canCreate || p.mode != Mode.Local ||
+        if (!selectionReady || !list.isEnabled || !canCreate || p.mode != Mode.Local ||
             p.trash || p.apps || p.archive != null || p.androidFolder() != null) return null
-        return p.device?.current?.uri ?: p.dir.takeIf { localCreateReceipt != null }
+        return p.device?.current?.uri?.takeUnless { writing } ?: p.dir.takeIf { p.device == null && localCreateReceipt != null }
     }
 
     private fun Browser.updatePaste() {
         val eligible = clipboard?.let { pasteTarget(it) } != null
         val p = boundPane
         val emptyLocal = p != null && p.query.isBlank() && !searchOpen && rows.isEmpty() && createTarget() is File
-        val emptyTrash = p?.trash == true && selectionReady && list.isEnabled && !writing && !searchOpen
+        val emptyTrash = p?.trash == true && selectionReady && list.isEnabled && !searchOpen
         val width = if (header.width > 0) header.width else dp(resources.configuration.screenWidthDp)
         val both = width >= dp(410)
         pasteHeader.isVisible = eligible
@@ -1104,7 +1106,7 @@ class MainActivity : ComponentActivity() {
         val allTrash = trash.size == selected.size
         val allDocs = docs.size == selected.size
         val editableDocs = allDocs && docs.all { !it.trashed && it.flags and Doc.FLAG_SUPPORTS_DELETE != 0 }
-        val label = "${selected.size} items"
+        val label = if (selected.size == 1) selected.single().name else "${selected.size} items"
         if (checkedLocal || allTrash || editableDocs) options += Action(Icon.ContentCut,"Move",guarded {
             stageSelection(move=true)
         })
@@ -1114,12 +1116,12 @@ class MainActivity : ComponentActivity() {
                     write { Archives.compressGroup(local.map { it.file },format,local.map { requireNotNull(it.localReceipt) }) }
                 }) },anchor,origin)
             })
-            options += Action(Icon.Delete,"Move to Trash",guarded { write { validateLocal(local); groupWork(local) { SharedTrash.trash(this@MainActivity,it.file) } } })
-            options += permanentGroup("Delete permanently?",label) { if (stillCurrent()) write { validateLocal(local); groupWork(local) { FileOps.delete(it.file) } } }
+            options += Action(Icon.Delete,"Move to Trash",guarded { queueLocal("Trash $label") { validateLocal(local); groupWork(local) { validateLocal(listOf(it)); SharedTrash.trash(this@MainActivity,it.file) } } })
+            options += permanentGroup("Delete permanently?",label) { if (stillCurrent()) queueLocal("Delete $label") { validateLocal(local); groupWork(local) { validateLocal(listOf(it)); FileOps.delete(it.file) } } }
         }
         if (allTrash) {
-            options += Action(Icon.RestartAlt,"Restore",guarded { write { trash.forEach(SharedTrash::readable); groupWork(trash) { SharedTrash.restoreChecked(it) } } })
-            options += permanentGroup("Delete permanently?",label) { if (stillCurrent()) write { trash.forEach(SharedTrash::readable); groupWork(trash,SharedTrash::deleteChecked) } }
+            options += Action(Icon.RestartAlt,"Restore",guarded { queueLocal("Restore $label") { trash.forEach(SharedTrash::readable); groupWork(trash) { SharedTrash.restoreChecked(it) } } })
+            options += permanentGroup("Delete permanently?",label) { if (stillCurrent()) queueLocal("Delete $label") { trash.forEach(SharedTrash::readable); groupWork(trash,SharedTrash::deleteChecked) } }
         }
         if (editableDocs) {
             if (docs.all { it.trashable }) options += Action(Icon.Delete,"Move to Trash",guarded { write { groupWork(docs) { trashRequest("trash",it) } } })
@@ -1189,7 +1191,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun validateLocal(items: List<Entry>) {
-        check(items.all { it.localReceipt != null && LocalFileReceipt.read(it.file) == it.localReceipt }) { "Selected source changed" }
+        for (item in items) {
+            val expected = checkNotNull(item.localReceipt) { "Source unavailable: ${item.file.path}" }
+            check(LocalFileReceipt.read(item.file) == expected) { "Source changed: ${item.file.path}" }
+        }
     }
     private fun <T> groupWork(items: List<T>, action: (T)->Unit) {
         var completed = 0
@@ -1714,7 +1719,7 @@ class MainActivity : ComponentActivity() {
     /** All volumes and top-level receipts, even when invoked in a nested Trash folder. */
     private fun requestEmptyTrash() {
         val owner = browser; val pane = current
-        if (!pane.trash || !owner.selectionReady || deck.expanded || writing) return
+        if (!pane.trash || !owner.selectionReady || deck.expanded) return
         dismissModal(); emptyTrashLoad?.cancel()
         emptyTrashLoad = lifecycleScope.launch {
             try {
@@ -1727,8 +1732,10 @@ class MainActivity : ComponentActivity() {
                     "${snapshot.size} available items across Trash. Unavailable entries are retained.","Cancel","Empty Trash",true,
                     ::dismissModal,{
                         dismissModal()
-                        if (browser === owner && current === pane && !deck.expanded) write({ SharedTrash.emptyChecked(snapshot) }) {
-                            if (browser === owner && current === pane && pane.trashPath != null) panes[index] = Pane(home,trash=true)
+                        if (browser === owner && current === pane && !deck.expanded) queueLocal("Empty Trash",{ SharedTrash.emptyChecked(snapshot) }) {
+                            val stillOpen = browsers.indexOf(owner)
+                            if (stillOpen >= 0 && panes.getOrNull(stillOpen) === pane && pane.trashPath != null)
+                                panes[stillOpen] = Pane(home,trash=true)
                         }
                     })
                 modal = sheet; sheet.show()
@@ -1766,6 +1773,7 @@ class MainActivity : ComponentActivity() {
                 })
             }
         }
+        if (operations.records().isNotEmpty()) items += Action(Icon.Save,"File operations",::showOperations)
         items += Action(Icon.Settings,"Settings",::showPreferences)
         items += Action(Icon.Info,"How to use") { guide() }
         choose(items)
@@ -2066,21 +2074,22 @@ class MainActivity : ComponentActivity() {
         fun createObject(directory: Boolean) {
             if (!currentTarget()) return toast("Destination changed")
             ask(if (directory) "Folder" else "File") { name ->
-                if (!currentTarget()) toast("Destination changed") else write {
-                    when (target) {
-                        is File -> {
-                            val exact = requireNotNull(receipt)
-                            val observed = requireNotNull(LocalFileReceipt.read(target))
-                            check(exact.key == observed.key && observed.directory && target.canonicalFile == target.absoluteFile) { "Destination changed" }
+                if (!currentTarget()) return@ask toast("Destination changed")
+                when (target) {
+                    is File -> {
+                        val exact = requireNotNull(receipt)
+                        queueLocal("Create $name") {
+                            val observed = LocalFileReceipt.read(target)
+                            check(observed?.key == exact.key && observed.directory && target.canonicalFile == target.absoluteFile) { "Destination changed: ${target.path}" }
                             FileOps.create(target,name,directory)
                         }
-                        is Uri -> {
-                            val doc = remote.stat(target)
-                            check(doc.directory && doc.flags and Doc.FLAG_DIR_SUPPORTS_CREATE != 0) { "Destination changed" }
-                            remote.create(target,name,directory)
-                        }
-                        else -> error("Destination unavailable")
                     }
+                    is Uri -> write {
+                        val doc = remote.stat(target)
+                        check(doc.directory && doc.flags and Doc.FLAG_DIR_SUPPORTS_CREATE != 0) { "Destination changed" }
+                        remote.create(target,name,directory)
+                    }
+                    else -> error("Destination unavailable")
                 }
             }
         }
@@ -2286,10 +2295,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun permanent(name: String, remove: () -> Unit) = Action(Icon.Delete,"Delete permanently") {
+    private fun permanent(name: String, queue: Boolean = false, remove: () -> Unit) = Action(Icon.Delete,"Delete permanently") {
         dismissModal()
         val sheet = ReverbConfirmationSheet(deck,environment.theme,"Delete permanently?",name,"Cancel","Delete",true,
-            ::dismissModal,{ dismissModal(); write(remove) })
+            ::dismissModal,{ dismissModal(); if (queue) queueLocal("Delete $name",remove) else write(remove) })
         modal = sheet
         sheet.show()
     }
@@ -2323,8 +2332,8 @@ class MainActivity : ComponentActivity() {
         val actions = mutableListOf(
             Action(Icon.ContentCopy,"Copy") { clipboard = listOf(Clip(item,item.originalName,false)) },
             Action(Icon.ContentCut,"Move") { clipboard = listOf(Clip(item,item.originalName,true)) },
-            Action(Icon.RestartAlt,"Restore") { write { SharedTrash.restoreChecked(item) } },
-            permanent(item.originalName) { SharedTrash.deleteChecked(item) })
+            Action(Icon.RestartAlt,"Restore") { queueLocal("Restore ${item.originalName}") { SharedTrash.restoreChecked(item) } },
+            permanent(item.originalName,queue=true) { SharedTrash.deleteChecked(item) })
         if (item.file.isDirectory) actions += Action(Icon.Add,"Open in new pane") { enterTrash(item,true) }
         else actions += Action(Icon.Share,"Open with") { openTrash(item,true) }
         choose(actions,anchor)
@@ -2422,15 +2431,81 @@ class MainActivity : ComponentActivity() {
     private fun write(work: () -> Unit) = write(work,{})
     private fun write(work: () -> Unit, done: () -> Unit) = write(work,done,{})
     private fun write(work: () -> Unit, done: () -> Unit, settled: () -> Unit) {
+        // Legacy remote or foreground-owned operations retain their existing immediate admission.
         if (writing) return toast("Operation in progress")
-        writing = true
+        operations.enqueue("File operation",work,done,settled)
+        drainOperations()
+    }
+
+    private fun queueLocal(label: String, work: () -> Unit, done: () -> Unit) {
+        val queued = writing
+        operations.enqueue(label,work,done)
+        if (queued) toast("Queued: $label")
+        drainOperations()
+    }
+    private fun queueLocal(label: String, work: () -> Unit) = queueLocal(label,work,{})
+
+    private fun drainOperations() {
         browsers.forEach { it.updatePaste() }
-        progress.visibility = View.VISIBLE
-        lifecycleScope.launch {
-            try { withContext(Dispatchers.IO) { work() }; done() }
-            catch (e: Exception) { if (e !is CancellationException) toast(e.message ?: "Operation failed") }
-            finally { settled(); recent.clear(); expireSizes(); writing = false; if (!isDestroyed) { remember(); reloadAll() } }
+        if (operationDrain?.isActive == true) return
+        operationDrain = lifecycleScope.launch {
+            while (isActive && !isDestroyed) {
+                val task = operations.startNext() ?: break
+                val marker = progress
+                marker.visibility = View.VISIBLE
+                var failure: String? = null
+                try {
+                    withContext(Dispatchers.IO) { task.run() }
+                    task.done()
+                } catch (e: CancellationException) {
+                    failure = "Interrupted"
+                    throw e
+                } catch (e: Exception) {
+                    failure = e.message ?: e.javaClass.simpleName
+                    toast("${task.label}: $failure")
+                } finally {
+                    try { task.settled() }
+                    catch (e: Exception) { failure = failure ?: (e.message ?: e.javaClass.simpleName) }
+                    operations.finish(task,failure)
+                    marker.visibility = View.INVISIBLE
+                    recent.clear(); expireSizes()
+                    if (!isDestroyed) { remember(); reloadAll() }
+                }
+            }
+            browsers.forEach { it.updatePaste() }
         }
+    }
+
+    private fun showOperations() {
+        val records = operations.records()
+        if (records.isEmpty()) return
+        choose(records.map { task ->
+            val icon = when (task.state) {
+                FileOperationQueue.State.RUNNING, FileOperationQueue.State.QUEUED -> Icon.Save
+                FileOperationQueue.State.PAUSED -> Icon.Pause
+                FileOperationQueue.State.COMPLETED -> Icon.Check
+                FileOperationQueue.State.FAILED -> Icon.Info
+                FileOperationQueue.State.CANCELLED -> Icon.Close
+            }
+            Action(icon,"${task.label} · ${task.state.caption}") {
+                val currentRecord = operations.records().firstOrNull { it.id == task.id } ?: return@Action
+                var options = emptyList<Action>()
+                if (currentRecord.state == FileOperationQueue.State.QUEUED)
+                    options = listOf(Action(Icon.Pause,"Pause") { operations.pause(task.id); showOperations() })
+                if (currentRecord.state == FileOperationQueue.State.PAUSED)
+                    options = listOf(Action(Icon.PlayArrow,"Resume") { operations.resume(task.id); drainOperations(); showOperations() })
+                if (options.isNotEmpty()) {
+                    choose(options + Action(Icon.Close,"Cancel queued operation") {
+                        operations.cancel(task.id); drainOperations(); showOperations()
+                    })
+                } else {
+                    dismissModal()
+                    val detail = ReverbInformationDetailsSheet(deck,environment.theme,currentRecord.label,
+                        currentRecord.error ?: currentRecord.state.caption,"Close",::dismissModal)
+                    modal = detail; detail.show()
+                }
+            }
+        })
     }
     private fun scanDetails(message: String) {
         if(message.isBlank())return
@@ -2463,8 +2538,10 @@ class MainActivity : ComponentActivity() {
                     Action(Icon.Save,format) { write { Archives.compress(f,format) } }
                 },anchor)
             }
-            options += Action(Icon.Delete,"Move to Trash") { write { SharedTrash.trash(this,f) } }
-            options += permanent(f.name) { FileOps.delete(f) }
+            if (entry.localReceipt != null) {
+                options += Action(Icon.Delete,"Move to Trash") { queueLocal("Trash ${f.name}") { validateLocal(listOf(entry)); SharedTrash.trash(this,f) } }
+                options += permanent(f.name,queue=true) { validateLocal(listOf(entry)); FileOps.delete(f) }
+            }
         }
         if (entry.directory) options += Action(Icon.Add,"Open in new pane") { addPane(Pane(f,current.mode)) }
         else options += Action(Icon.Share,"Open with") { if (entry.document != null) openGranted(entry) else open(f,true,entry.reader) }

@@ -96,6 +96,149 @@ class SelectionModeActivityTest {
         assertFalse("Late pre-rebind callback cannot re-admit stale row",bound.getBoolean(holder))
     }}
 
+    private fun observedModal(activity:MainActivity)=MainActivity::class.java.getDeclaredField("modal").apply{isAccessible=true}.get(activity)
+    private fun queueMenuClick(menu:ViewGroup,label:String) {
+        val button=await("actual menu $label"){
+            menu.descendants.firstOrNull {
+                val node=it.createAccessibilityNodeInfo()
+                node?.text?.toString()==label || node?.contentDescription?.toString()==label
+            }?.let { target->generateSequence(target){it.parent as? View}.firstOrNull{it.isClickable&&it.isEnabled} }
+        }
+        assertTrue(button.performClick())
+    }
+    private fun confirmLocalDelete(activity:MainActivity,deck:Panes,name:String) {
+        fun action(label:String)=deck.page.descendants.firstOrNull { it.isShown&&it.contentDescription==label }
+        tap(row(deck,name),25f)
+        val more=requireNotNull(action("Selected actions"));assertTrue(more.performClick())
+        val menu=await("actual local actions"){observedModal(activity) as? ViewGroup};queueMenuClick(menu,"Delete")
+        val sheet=await("actual delete confirmation"){observedModal(activity) as? smallthingz.ui.reverb.ReverbConfirmationSheet}
+        val decor=requireNotNull(sheet.window).decorView
+        val info=await("attached confirmation"){org.robolectric.util.ReflectionHelpers.getField<Any?>(decor,"mAttachInfo")}
+        org.robolectric.util.ReflectionHelpers.setField(info,"mHasWindowFocus",true)
+        sheet.window?.callback?.onWindowFocusChanged(true)
+        await("shared confirmation admitted"){Unit.takeIf{sheet.canRespond}}
+        assertTrue(sheet.respond(true))
+        main.idleFor(Duration.ofMillis(100))
+        action("Clear selection")?.let{tap(it,it.width/2f)}
+    }
+
+    @Test fun confirmedLocalDeleteIsNotDroppedWhileAnotherWriteRuns() = scenario { activity,deck,root ->
+        row(deck,"alpha.txt")
+        val entered=java.util.concurrent.CountDownLatch(1);val release=java.util.concurrent.CountDownLatch(1)
+        val write=MainActivity::class.java.getDeclaredMethod("write",kotlin.jvm.functions.Function0::class.java).apply{isAccessible=true}
+        try {
+            val first:()->Unit={entered.countDown();check(release.await(15,java.util.concurrent.TimeUnit.SECONDS))}
+            write.invoke(activity,first)
+            assertTrue(entered.await(5,java.util.concurrent.TimeUnit.SECONDS))
+            confirmLocalDelete(activity,deck,"alpha.txt")
+            assertTrue(root.resolve("alpha.txt").exists())
+            release.countDown()
+            await("confirmed second deletion runs after first finishes"){Unit.takeIf{!root.resolve("alpha.txt").exists()}}
+        }finally{release.countDown()}
+    }
+
+    @Test fun localQueueKeepsConfirmedOperationsAcrossPanesAndRejectsReplacedSource() =
+        scenario(setup={ it.resolve("Download/marker.txt").writeText("marker") }) { activity,deck,root ->
+            val entered=java.util.concurrent.CountDownLatch(1);val release=java.util.concurrent.CountDownLatch(1)
+            val queueMethod=MainActivity::class.java.getDeclaredMethod("queueLocal",String::class.java,kotlin.jvm.functions.Function0::class.java).apply{isAccessible=true}
+            val queue=MainActivity::class.java.getDeclaredField("operations").apply{isAccessible=true}.get(activity) as FileOperationQueue
+            fun menu()=await("actual task menu"){observedModal(activity) as? ViewGroup}
+            try {
+                val first:()->Unit={entered.countDown();check(release.await(15,java.util.concurrent.TimeUnit.SECONDS))}
+                queueMethod.invoke(activity,"Owned blocker",first)
+                assertTrue(entered.await(5,java.util.concurrent.TimeUnit.SECONDS))
+                confirmLocalDelete(activity,deck,"alpha.txt")
+                deck.onSwitch(1);main.idleFor(Duration.ofMillis(650))
+                confirmLocalDelete(activity,deck,"marker.txt")
+                val before=queue.records()
+                assertEquals(listOf("Owned blocker","Delete alpha.txt","Delete marker.txt"),before.map{it.label})
+                assertEquals(listOf(FileOperationQueue.State.RUNNING,FileOperationQueue.State.QUEUED,FileOperationQueue.State.QUEUED),before.map{it.state})
+                var cancelledRan=false
+                val pending:()->Unit={cancelledRan=true}
+                queueMethod.invoke(activity,"Owned cancel",pending)
+                val more=deck.page.descendants.first{it.isShown&&it.contentDescription=="More options"}
+                assertTrue(more.performClick());queueMenuClick(menu(),"File operations")
+                queueMenuClick(menu(),"Owned blocker · Running")
+                await("active operation shows information, not pause/cancel controls"){
+                    observedModal(activity) as? smallthingz.ui.reverb.ReverbInformationDetailsSheet
+                }
+                MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity)
+                main.idleFor(Duration.ofMillis(100))
+                assertTrue(more.performClick());queueMenuClick(menu(),"File operations")
+                queueMenuClick(menu(),"Delete alpha.txt · Queued");queueMenuClick(menu(),"Pause")
+                assertEquals(FileOperationQueue.State.PAUSED,queue.records().single{it.label=="Delete alpha.txt"}.state)
+                queueMenuClick(menu(),"Delete alpha.txt · Paused");queueMenuClick(menu(),"Resume")
+                assertEquals(FileOperationQueue.State.QUEUED,queue.records().single{it.label=="Delete alpha.txt"}.state)
+                queueMenuClick(menu(),"Owned cancel · Queued");queueMenuClick(menu(),"Cancel queued operation")
+                assertEquals(FileOperationQueue.State.CANCELLED,queue.records().single{it.label=="Owned cancel"}.state)
+                MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity)
+                main.idleFor(Duration.ofMillis(200))
+                // Close the first pane; its admitted immutable operation belongs to the task queue.
+                MainActivity::class.java.getDeclaredMethod("closePane",Int::class.javaPrimitiveType).apply{isAccessible=true}.invoke(activity,0)
+                assertEquals(FileOperationQueue.State.QUEUED,queue.records().single{it.label=="Delete alpha.txt"}.state)
+                assertTrue(root.resolve("alpha.txt").renameTo(root.resolve("original-alpha.txt")))
+                root.resolve("alpha.txt").writeText("replacement")
+                release.countDown()
+                await("all admitted operations settle"){Unit.takeIf{!queue.busy}}
+                assertEquals("replacement",root.resolve("alpha.txt").readText())
+                assertEquals("alpha",root.resolve("original-alpha.txt").readText())
+                assertFalse(root.resolve("Download/marker.txt").exists())
+                assertFalse(cancelledRan)
+                val records=queue.records().associateBy{it.label}
+                assertEquals(FileOperationQueue.State.COMPLETED,records.getValue("Owned blocker").state)
+                assertEquals(FileOperationQueue.State.FAILED,records.getValue("Delete alpha.txt").state)
+                assertTrue(records.getValue("Delete alpha.txt").error.orEmpty().contains(root.resolve("alpha.txt").path))
+                assertEquals(FileOperationQueue.State.COMPLETED,records.getValue("Delete marker.txt").state)
+            } finally {release.countDown()}
+        }
+
+    @Test fun queuedLocalCreateRechecksDisplayedDestinationIdentity() = scenario { activity,deck,root ->
+        row(deck,"alpha.txt")
+        val started=java.util.concurrent.CountDownLatch(1);val release=java.util.concurrent.CountDownLatch(1)
+        val write=MainActivity::class.java.getDeclaredMethod("write",kotlin.jvm.functions.Function0::class.java).apply{isAccessible=true}
+        val queue=MainActivity::class.java.getDeclaredField("operations").apply{isAccessible=true}.get(activity) as FileOperationQueue
+        fun action(label:String)=deck.page.descendants.firstOrNull { it.isShown&&it.contentDescription==label }
+        fun create(name:String) {
+            val direct=action("New")
+            if(direct!=null) assertTrue(direct.performClick()) else {
+                assertTrue(requireNotNull(action("More options")).performClick())
+                queueMenuClick(await("normal overflow"){observedModal(activity) as? ViewGroup},"New")
+            }
+            queueMenuClick(await("new menu"){observedModal(activity) as? ViewGroup},"File")
+            val sheet=await("actual file name sheet"){observedModal(activity) as? smallthingz.ui.reverb.ReverbRecordingRenameSheet}
+            fun field(name:String)=sheet.javaClass.getDeclaredField(name).apply{isAccessible=true}.get(sheet)
+            val dialog=field("dialog") as android.app.Dialog
+            val decor=requireNotNull(dialog.window).decorView
+            val attach=await("attached name sheet"){org.robolectric.util.ReflectionHelpers.getField<Any?>(decor,"mAttachInfo")}
+            org.robolectric.util.ReflectionHelpers.setField(attach,"mHasWindowFocus",true)
+            dialog.onWindowFocusChanged(true)
+            val fieldView=field("field")
+            val editor=fieldView.javaClass.getDeclaredField("editor").apply{isAccessible=true}.get(fieldView)
+                as smallthingz.ui.reverb.ReverbSingleLineInputView
+            assertTrue(editor.setTextFromSemantics(name))
+            val confirm=(field("confirm") as smallthingz.ui.reverb.ReverbSheetButton).accessibilitySemanticView
+            assertTrue(confirm.performClick())
+            await("new operation admitted"){Unit.takeIf{queue.records().any{it.label=="Create $name"} }}
+        }
+        try {
+            val blocker:()->Unit={started.countDown();check(release.await(15,java.util.concurrent.TimeUnit.SECONDS))}
+            write.invoke(activity,blocker);assertTrue(started.await(5,java.util.concurrent.TimeUnit.SECONDS))
+            create("queued-root.txt")
+            deck.onSwitch(1);main.idleFor(Duration.ofMillis(650))
+            create("queued-download.txt")
+            val download=root.resolve("Download");val original=root.resolve("old-download")
+            assertTrue(download.renameTo(original));assertTrue(download.mkdir())
+            release.countDown()
+            await("queued creates settle"){Unit.takeIf{!queue.busy}}
+            assertTrue(root.resolve("queued-root.txt").isFile)
+            assertFalse(download.resolve("queued-download.txt").exists());assertFalse(original.resolve("queued-download.txt").exists())
+            val records=queue.records().associateBy{it.label}
+            assertEquals(FileOperationQueue.State.COMPLETED,records.getValue("Create queued-root.txt").state)
+            assertEquals(FileOperationQueue.State.FAILED,records.getValue("Create queued-download.txt").state)
+            assertTrue(records.getValue("Create queued-download.txt").error.orEmpty().contains(download.path))
+        } finally {release.countDown()}
+    }
+
     @Test fun selectedBodyDoesNotNavigateOrOpen(){scenario{activity,deck,root->
         val alpha=row(deck,"alpha.txt");tap(alpha,25f);assertTrue(alpha.isSelected)
         val folder=row(deck,"Folder");tap(folder,140f)
