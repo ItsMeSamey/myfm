@@ -106,13 +106,7 @@ pub(super) fn identity(m: &Metadata) -> (u64, u64) {
     (m.dev(), m.ino())
 }
 pub(super) fn mount(file: &File) -> Result<u64> {
-    let raw = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
-    raw.lines()
-        .find_map(|line| {
-            line.strip_prefix("mnt_id:")
-                .and_then(|v| v.trim().parse().ok())
-        })
-        .ok_or_else(denied)
+    crate::mount_id::mount_id(file)?.ok_or_else(denied)
 }
 fn c_name(name: &std::ffi::OsStr) -> Result<std::ffi::CString> {
     std::ffi::CString::new(name.as_bytes()).map_err(|_| denied())

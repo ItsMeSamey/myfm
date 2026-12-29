@@ -1,6 +1,7 @@
 #[cfg(all(feature="native-qa",not(debug_assertions)))]
 compile_error!("native-qa is forbidden in the normal release profile");
 mod access;
+mod mount_id;
 mod device_host;
 mod gui;
 mod properties;

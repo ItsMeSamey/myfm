@@ -212,9 +212,7 @@ pub(super) struct VirtualDestination {
     mount:u64,
 }
 pub(super) fn virtual_mount_id(file:&fs::File)->Result<u64,String>{
-    use std::os::fd::AsRawFd;
-    let text=fs::read_to_string(format!("/proc/self/fdinfo/{}",file.as_raw_fd())).map_err(|e|e.to_string())?;
-    text.lines().find_map(|l|l.strip_prefix("mnt_id:")).and_then(|v|v.trim().parse().ok()).ok_or("Cannot identify drop mount".into())
+    crate::mount_id::mount_id(file).map_err(|e|e.to_string())?.ok_or("Cannot identify drop mount".into())
 }
 fn open_virtual_directory(path:&Path)->Result<fs::File,String>{
     use std::os::unix::fs::OpenOptionsExt;

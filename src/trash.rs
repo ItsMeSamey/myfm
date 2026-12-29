@@ -14,9 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 fn mount_id(file:&fs::File)->Result<u64,String>{
-    use std::os::fd::AsRawFd;
-    let text=fs::read_to_string(format!("/proc/self/fdinfo/{}",file.as_raw_fd())).map_err(|e|e.to_string())?;
-    text.lines().find_map(|l|l.strip_prefix("mnt_id:")).and_then(|v|v.trim().parse().ok()).ok_or_else(||"Cannot identify Trash mount".into())
+    crate::mount_id::mount_id(file).map_err(|e|e.to_string())?.ok_or_else(||"Cannot identify Trash mount".into())
 }
 fn mounts()->Result<HashMap<u64,PathBuf>,String>{
     let data=fs::read("/proc/self/mountinfo").map_err(|e|e.to_string())?;
