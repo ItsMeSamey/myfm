@@ -1200,20 +1200,35 @@ struct Entry {
     meta: Meta,
 }
 // Error evidence is allocated only on failure, never in packed ordinary entries.
-// One representative operation per failing directory keeps the scan useful even
-// for very large inaccessible trees. Exact error counts remain in Totals.
+// Retain exact bounded representatives by operation and actual cause. Serious
+// aggregate status lives in the exact sparse generation ledger, not in this pool.
 const MAX_ERROR_SAMPLES: usize = 256;
 const MAX_VISIBLE_ERRORS: usize = 8;
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum DiagnosticCode { Os(i32), Other(String) }
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DiagnosticClass { operation: &'static str, code: DiagnosticCode }
 #[derive(Clone)]
-struct ScanDiagnostic { message: String, severe: bool }
-fn scan_error(operation: &str, path: &Path, error: &io::Error) -> ScanDiagnostic {
+struct ScanDiagnostic { message: String, severe: bool, class: DiagnosticClass }
+impl ScanDiagnostic {
+    fn structural(operation: &'static str, reason: &'static str, path: &Path, severe: bool) -> Self {
+        Self { message: format!("{operation} {path:?}: {reason}"), severe,
+            class: DiagnosticClass { operation, code: DiagnosticCode::Other(reason.into()) } }
+    }
+}
+fn scan_error(operation: &'static str, path: &Path, error: &io::Error) -> ScanDiagnostic {
     ScanDiagnostic {
         message: format!("{operation} {path:?}: {error} [{:?}]", error.kind()),
         severe: !matches!(error.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound | io::ErrorKind::NotADirectory),
+        class: DiagnosticClass { operation, code: error.raw_os_error().map_or_else(
+            || DiagnosticCode::Other(format!("{:?}: {error}", error.kind())), DiagnosticCode::Os) },
     }
 }
 fn scan_changed(path: &Path) -> ScanDiagnostic {
-    ScanDiagnostic { message: format!("Recheck {path:?}: directory identity changed during scan"), severe: false }
+    ScanDiagnostic::structural("Recheck", "directory identity changed during scan", path, false)
+}
+fn remember_chunk_diagnostic(samples: &mut Vec<ScanDiagnostic>, diagnostic: ScanDiagnostic) {
+    if !samples.iter().any(|old| old.class == diagnostic.class) { samples.push(diagnostic); }
 }
 struct ListingChunk {
     names: Vec<u8>,
@@ -1222,7 +1237,7 @@ struct ListingChunk {
     cursor: Option<DirectoryCursor>,
     finished: bool,
     fatal: Option<String>,
-    diagnostic: Option<ScanDiagnostic>,
+    diagnostics: Vec<ScanDiagnostic>,
     directory_meta: Option<Meta>,
     opened_membership: Option<Membership>,
 }
@@ -1382,7 +1397,7 @@ fn enumerate(path: &Path, key: Key, cursor: Option<DirectoryCursor>) -> ListingC
         errors: 0,
         cursor: None,
         finished: false,
-        fatal: None, diagnostic: None,
+        fatal: None, diagnostics: Vec::new(),
         directory_meta: None,
         opened_membership: None,
     };
@@ -1417,7 +1432,7 @@ fn enumerate(path: &Path, key: Key, cursor: Option<DirectoryCursor>) -> ListingC
             let diagnostic = scan_error(operation, path, &e);
             r.errors = r.errors.saturating_add(1);
             r.fatal = Some(diagnostic.message.clone());
-            r.diagnostic = Some(diagnostic);
+            remember_chunk_diagnostic(&mut r.diagnostics, diagnostic);
             return r;
         }
     };
@@ -1434,13 +1449,13 @@ fn enumerate(path: &Path, key: Key, cursor: Option<DirectoryCursor>) -> ListingC
         });
         #[cfg(not(target_os = "linux"))]
         let next = match it.next_record() {
-            Ok(next) => next,
+            Ok(next) => next.map(|record| record.map_err(|(name,error)| scan_error("Inspect entry metadata", &path.join(name), &error))),
             Err(error) => {
                 r.finished = true;
                 let diagnostic = scan_error("Read directory entry", path, &error);
                 r.errors = r.errors.saturating_add(1);
                 r.fatal = Some(diagnostic.message.clone());
-                r.diagnostic = Some(diagnostic);
+                remember_chunk_diagnostic(&mut r.diagnostics, diagnostic);
                 return r;
             }
         };
@@ -1456,26 +1471,24 @@ fn enumerate(path: &Path, key: Key, cursor: Option<DirectoryCursor>) -> ListingC
                     Ok(m) if m.key == key => r.directory_meta = Some(m),
                     Ok(_) => {
                         let d = scan_changed(path);
-                        r.errors = r.errors.saturating_add(1); r.fatal = Some(d.message.clone()); r.diagnostic = Some(d);
+                        r.errors = r.errors.saturating_add(1); r.fatal = Some(d.message.clone()); remember_chunk_diagnostic(&mut r.diagnostics, d);
                     }
                     Err(error) => {
                         let d = scan_error("Recheck directory", path, &error);
-                        r.errors = r.errors.saturating_add(1); r.fatal = Some(d.message.clone()); r.diagnostic = Some(d);
+                        r.errors = r.errors.saturating_add(1); r.fatal = Some(d.message.clone()); remember_chunk_diagnostic(&mut r.diagnostics, d);
                     }
                 }
                 return r;
             }
             Some(Err(error)) => {
-                #[cfg(not(target_os = "linux"))]
-                let error = scan_error("Inspect entry metadata", path, &error);
                 r.errors += 1;
-                if r.diagnostic.as_ref().is_none_or(|old| error.severe && !old.severe) { r.diagnostic = Some(error); }
+                remember_chunk_diagnostic(&mut r.diagnostics, error);
             }
             Some(Ok((name, meta))) => {
                 let bytes = name.as_bytes();
                 if bytes.len() > 255 {
                     r.errors += 1;
-                    if r.diagnostic.is_none() { r.diagnostic = Some(ScanDiagnostic { message: format!("Index entry {:?}: filename exceeds packed index capacity", path.join(&name)), severe: true }); }
+                    remember_chunk_diagnostic(&mut r.diagnostics, ScanDiagnostic::structural("Index entry", "filename exceeds packed index capacity", &path.join(&name), true));
                     continue;
                 }
                 let offset = r.names.len() as u32;
@@ -1540,7 +1553,11 @@ struct Engine {
     inflight: usize,
     removals: Vec<(u64, u64)>,
     dirty: bool,
-    fatal: HashMap<u64, (u64, ScanDiagnostic)>,
+    fatal: HashMap<u64, (u64, Vec<ScanDiagnostic>)>,
+    fatal_count: usize,
+    // Exact generation-fenced ledger only for directories with serious
+    // failures. No size increase to ordinary Node, Directory or Totals.
+    serious: HashMap<u64, u64>,
     #[cfg(test)]
     traversal_fail_depth:Option<usize>,
 }
@@ -1563,6 +1580,8 @@ impl Engine {
             removals: Vec::new(),
             dirty: false,
             fatal: HashMap::new(),
+            fatal_count: 0,
+            serious: HashMap::new(),
             #[cfg(test)]
             traversal_fail_depth:None,
         }
@@ -1950,7 +1969,8 @@ impl Engine {
                 continue;
             }
             if self.arena.directory(id).state == Listing::Unknown {
-                self.fatal.remove(&token);
+                self.remove_diagnostics(token);
+                self.serious.remove(&token);
             }
             self.arena.prepare(id);
             self.work.insert(token);
@@ -2017,7 +2037,7 @@ impl Engine {
         let before = self.arena.totals(id);
         self.arena.batch = Some(id);
         let mut failed = result.fatal;
-        let mut diagnostic = result.diagnostic;
+        let mut diagnostics = result.diagnostics;
         let mut errors = self
             .arena
             .directory(id)
@@ -2055,9 +2075,9 @@ impl Engine {
             match item {
                 Ok(child) => {
                     if self.arena.node(child).dir() {
-                        if self.arena.node(child).flags & CYCLE != 0 && self.fatal.len() < MAX_ERROR_SAMPLES {
+                        if self.arena.node(child).flags & CYCLE != 0 {
                             let token=self.arena.token(child); let generation=self.arena.directory(child).generation;
-                            self.fatal.entry(token).or_insert_with(|| (generation, ScanDiagnostic { message: format!("Skip {:?}: directory identity already occurs in ancestor chain", self.arena.path(child)), severe:false }));
+                            self.remember_diagnostic(token, generation, ScanDiagnostic::structural("Skip", "directory identity already occurs in ancestor chain", &self.arena.path(child), false));
                         }
                         self.queue(child)?;
                     }
@@ -2066,7 +2086,7 @@ impl Engine {
                     if self.arena.retirement_failed { return Ok(()); }
                     let d = scan_error("Index entry", &self.arena.path(id).join(OsStr::from_bytes(name)), &e);
                     failed = Some(d.message.clone());
-                    diagnostic = Some(d);
+                    remember_chunk_diagnostic(&mut diagnostics, d);
                     errors = errors.saturating_add(1);
                     break;
                 }
@@ -2074,14 +2094,11 @@ impl Engine {
         }
         self.arena.batch = None;
         self.arena.change(id, before, self.arena.totals(id));
-        if let Some(diagnostic) = diagnostic {
-            // Keep an existing severe representative over a routine skip. Do
-            // not retain stale reports from a previous directory generation.
-            if let Some((old_generation, old)) = self.fatal.get_mut(&token) {
-                if *old_generation != generation || (diagnostic.severe && !old.severe) { *old_generation = generation; *old = diagnostic; }
-            } else if self.fatal.len() < MAX_ERROR_SAMPLES {
-                self.fatal.insert(token, (generation, diagnostic));
-            }
+        let was_severe = self.serious.get(&token) == Some(&generation);
+        let severe = was_severe || diagnostics.iter().any(|sample| sample.severe);
+        if severe && !was_severe {
+            if !self.serious.contains_key(&token) { self.serious.try_reserve(1).map_err(|_|io::Error::other("Usage serious-error ledger allocation failed; scanner retired"))?; }
+            self.serious.insert(token,generation);
         }
         if failed.is_some() || result.finished && errors != 0 {
             let before=self.arena.totals(id);
@@ -2113,7 +2130,7 @@ impl Engine {
             self.arena.set_state(id, Listing::Done, errors);
         } else {
             self.arena.edit_directory(id, |d| d.work.as_mut().unwrap().cursor = result.cursor);
-            if errors != self.arena.directory(id).errors {
+            if errors != self.arena.directory(id).errors || severe != was_severe {
                 self.arena.set_state(id, Listing::Reading, errors);
             }
             // Continue this cursor before opening more sibling cursors.
@@ -2121,6 +2138,9 @@ impl Engine {
                 self.enqueue_frontier(id,true)?;
             }
         }
+        // Set exact own error/severity totals before sample admission so
+        // pruning cannot retire the first sample of this same chunk.
+        for diagnostic in diagnostics { self.remember_diagnostic(token, generation, diagnostic); }
         if !self.demand(id) {
             self.trim_cursors();
         }
@@ -2304,6 +2324,8 @@ impl Engine {
                     self.resolves=VecDeque::new();
                     self.removals=Vec::new();
                     self.fatal=HashMap::new();
+                    self.fatal_count=0;
+                    self.serious=HashMap::new();
                 }
             }
             "invalidate" => {
@@ -2528,20 +2550,71 @@ impl Engine {
     // Export one settled view directly from the scheduler's existing arena.
     // The CLI uses a dedicated session for export; output backpressure bounds
     // memory, and dropping the session closes the event queue immediately.
+    fn remove_diagnostics(&mut self, token: u64) {
+        if let Some((_, samples)) = self.fatal.remove(&token) { self.fatal_count -= samples.len(); }
+    }
+    fn prune_diagnostics(&mut self) {
+        self.fatal.retain(|&t, (generation, _)| self.arena.live(t).is_some_and(|id| { let d=self.arena.directory(id); d.generation==*generation && d.errors!=0 }));
+        self.fatal_count=self.fatal.values().map(|(_, samples)|samples.len()).sum();
+    }
+    fn remember_diagnostic(&mut self, token: u64, generation: u64, diagnostic: ScanDiagnostic) {
+        if let Some((old_generation, samples)) = self.fatal.get(&token) {
+            if *old_generation != generation { self.remove_diagnostics(token); }
+            else if samples.iter().any(|old| old.class == diagnostic.class) { return; }
+        }
+        if self.fatal_count >= MAX_ERROR_SAMPLES {
+            // At saturation a repeated cause normally finds an existing
+            // live representative immediately, without allocating a map or
+            // walking the tree (important for millions of denied paths).
+            if self.fatal.iter().any(|(&t, (g, samples))| samples.iter().any(|sample| sample.class == diagnostic.class) && self.arena.live(t).is_some_and(|id| self.arena.directory(id).generation == *g)) { return; }
+            // Prefer exact new causes to duplicate paths; a serious cause
+            // can displace a routine sample, but never vice versa.
+            self.prune_diagnostics();
+            if self.fatal_count >= MAX_ERROR_SAMPLES {
+                let mut frequencies = HashMap::<&DiagnosticClass, usize>::new();
+                for (_, samples) in self.fatal.values() { for sample in samples { *frequencies.entry(&sample.class).or_default() += 1; } }
+                let victim = self.fatal.iter().flat_map(|(&t, (_, samples))| samples.iter().enumerate().map(move |(i, sample)| (t, i, sample)))
+                    .filter(|(_, _, sample)| !sample.severe || diagnostic.severe)
+                    .filter(|(_, _, sample)| frequencies[&sample.class] > 1 || (diagnostic.severe && !sample.severe))
+                    .min_by_key(|(t, i, sample)| (sample.severe, frequencies[&sample.class] <= 1, *t, *i))
+                    .map(|(t,i,_)| (t,i));
+                drop(frequencies);
+                let Some((victim, index)) = victim else { return; };
+                let samples = &mut self.fatal.get_mut(&victim).unwrap().1;
+                samples.remove(index);
+                self.fatal_count -= 1;
+                if samples.is_empty() { self.fatal.remove(&victim); }
+            }
+        }
+        use std::collections::hash_map::Entry;
+        match self.fatal.entry(token) {
+            Entry::Occupied(mut existing) => existing.get_mut().1.push(diagnostic),
+            Entry::Vacant(empty) => { empty.insert((generation, vec![diagnostic])); }
+        }
+        self.fatal_count += 1;
+    }
     fn error_summary(&self, root: Id, cross: bool, errors: u32) -> (bool, Option<String>, Value) {
         if errors == 0 { return (false, None, json!([])); }
-        let mut severe = self.arena.directory(root).state == Listing::Error;
+        let severe = self.arena.directory(root).state == Listing::Error || self.serious.iter().any(|(&token,&generation)| {
+            self.arena.live(token).is_some_and(|id| { let dir=self.arena.directory(id);
+                dir.generation==generation && dir.errors!=0 && self.arena.contains_observed(root,id,cross) })
+        });
         let mut samples = Vec::new();
         let mut rows = BTreeMap::<u64, Vec<String>>::new();
-        let mut scoped = self.fatal.iter().filter_map(|(&token, (generation, diagnostic))| {
+        let mut scoped = self.fatal.iter().filter_map(|(&token, (generation, diagnostics))| {
             let id = self.arena.live(token)?;
             let dir = self.arena.directory(id);
-            (dir.generation == *generation && dir.errors != 0 && self.arena.contains_observed(root, id, cross)).then_some((id, token, diagnostic))
-        }).collect::<Vec<_>>();
+            (dir.generation == *generation && dir.errors != 0 && self.arena.contains_observed(root, id, cross)).then_some((id, token, diagnostics))
+        }).flat_map(|(id, token, diagnostics)| diagnostics.iter().map(move |diagnostic| (id, token, diagnostic))).collect::<Vec<_>>();
         scoped.sort_by_key(|(_, token, d)| (!d.severe, *token));
+        // Show distinct actual causes before repeating identical causes on
+        // different paths; the omitted count remains exact.
+        let mut classes = HashSet::new();
+        for (_, _, diagnostic) in &scoped {
+            if samples.len() < MAX_VISIBLE_ERRORS && classes.insert(&diagnostic.class) { samples.push(diagnostic.message.clone()); }
+        }
         for (id, _, diagnostic) in scoped {
-            severe |= diagnostic.severe;
-            if samples.len() < MAX_VISIBLE_ERRORS { samples.push(diagnostic.message.clone()); }
+            if samples.len() < MAX_VISIBLE_ERRORS && !samples.contains(&diagnostic.message) { samples.push(diagnostic.message.clone()); }
             if id != root {
                 let mut child = id;
                 while self.arena.node(child).parent != root { child = self.arena.node(child).parent; }
@@ -2830,7 +2903,8 @@ impl Engine {
             s.status = status;
         }
         self.removals.clear();
-        self.fatal.retain(|&t, (generation, _)| self.arena.live(t).is_some_and(|id| { let d=self.arena.directory(id); d.generation==*generation && d.errors!=0 }));
+        self.prune_diagnostics();
+        self.serious.retain(|&token,generation| self.arena.live(token).is_some_and(|id| { let dir=self.arena.directory(id); dir.generation==*generation && dir.errors!=0 }));
         self.dirty = false;
         out.flush()
     }
@@ -3829,9 +3903,57 @@ mod tests {
         // is a fault-injection test, not evidence of a physical drive fault.
         let mut h=Harness::new(MAX_CACHE); h.subscribe(1,&root,false,1); assert!(h.step());
         h.e.claim(&h.tx); let Job::Scan{token,generation,..}=h.rx.try_recv().unwrap() else {panic!("scan job")}; h.e.inflight-=1;
-        h.e.merge(token,generation,ListingChunk{names:vec![],entries:vec![],errors:1,cursor:None,finished:true,fatal:Some(detail.message.clone()),diagnostic:Some(detail),directory_meta:None,opened_membership:None}).unwrap();
+        h.e.merge(token,generation,ListingChunk{names:vec![],entries:vec![],errors:1,cursor:None,finished:true,fatal:Some(detail.message.clone()),diagnostics:vec![detail],directory_meta:None,opened_membership:None}).unwrap();
         h.e.publish(&mut h.out).unwrap(); assert_eq!(h.state(1),"error");
         assert!(h.events().iter().any(|v|v["type"]=="state"&&v["message"].as_str().is_some_and(|m|m.contains("os error 5"))));
+    }
+
+    #[test]
+    fn saturated_permission_samples_cannot_hide_later_serious_errno_or_scope() {
+        let mut e=Engine::new(MAX_CACHE,1);
+        let root=e.arena.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap(); e.arena.root=Some(root);
+        for n in 0..MAX_ERROR_SAMPLES {
+            let name=format!("denied-{n:03}");
+            let id=e.arena.allocate(root,name.as_bytes(),fake_meta(1,2+n as u64,true,false,1)).unwrap();
+            e.arena.add_child(root,id,false); e.arena.set_state(id,Listing::Error,1);
+            let path=e.arena.path(id); let token=e.arena.token(id); let generation=e.arena.directory(id).generation;
+            e.remember_diagnostic(token,generation,scan_error("Read directory",&path,&io::Error::from_raw_os_error(libc::EACCES)));
+        }
+        assert_eq!(e.fatal.values().map(|(_, s)|s.len()).sum::<usize>(),MAX_ERROR_SAMPLES);
+        let other=e.arena.allocate(root,b"vanished",fake_meta(1,1000,true,false,1)).unwrap(); e.arena.add_child(root,other,false); e.arena.set_state(other,Listing::Error,1);
+        e.remember_diagnostic(e.arena.token(other),e.arena.directory(other).generation,scan_error("Open directory",&e.arena.path(other),&io::Error::from_raw_os_error(libc::ENOENT)));
+        let fault=e.arena.allocate(root,b"faulted-mount",fake_meta(2,1001,true,false,1)).unwrap(); e.arena.add_child(root,fault,false);
+        e.arena.set_state(root,Listing::Done,0); e.arena.prepare(fault);
+        let token=e.arena.token(fault); let generation=e.arena.directory(fault).generation;
+        e.arena.directory_mut(fault).inflight=true; e.work.insert(token); e.inflight=1;
+        let actual=scan_error("Read directory",&e.arena.path(fault),&io::Error::from_raw_os_error(libc::EIO));
+        let second=scan_error("Index entry",&e.arena.path(fault).join("not-indexed"),&io::Error::other("usage scan could not safely grow its cache with available memory"));
+        // Inject two distinct serious worker failures after the bounded
+        // permission sample pool is full; counts do not depend on sampling.
+        e.merge(token,generation,ListingChunk{names:vec![],entries:vec![],errors:2,cursor:None,finished:true,fatal:Some(second.message.clone()),diagnostics:vec![actual,second],directory_meta:None,opened_membership:None}).unwrap();
+        let (same,all)=e.arena.totals(root);
+        assert_eq!(same.errors,MAX_ERROR_SAMPLES as u32+1);
+        assert_eq!(all.errors,MAX_ERROR_SAMPLES as u32+3);
+        assert_eq!(e.serious.get(&token),Some(&generation));
+        assert_eq!(std::mem::size_of::<Node>(),36);assert_eq!(std::mem::size_of::<Totals>(),32);
+        let (severe,message,_)=e.error_summary(root,true,all.errors); let message=message.unwrap();
+        assert!(severe && message.contains("faulted-mount") && message.contains("os error 5") && message.contains("available memory") && message.contains("os error 13") && message.contains("os error 2"),"{message}");
+        assert_eq!(e.fatal.values().map(|(_,s)|s.len()).sum::<usize>(),MAX_ERROR_SAMPLES);
+        e.subs.insert(1,Subscription{epoch:1,request:1,resolving:false,path:"/owned-synthetic".into(),root:Some(e.arena.token(root)),expected:None,cross:true,summary_only:false,force_pending:false,mode:Mode::Active,revision:0,status:"scanning",reset:true});
+        let mut out=Vec::new(); e.publish(&mut out).unwrap();
+        let state=String::from_utf8(out).unwrap().lines().map(|line|serde_json::from_str::<Value>(line).unwrap()).find(|v|v["type"]=="state").unwrap();
+        assert_eq!(state["status"],"error"); assert_eq!(state["errors"],all.errors);
+        let fault_row=state["diagnostics"].as_array().unwrap().iter().find(|d|d["node"]==token).unwrap();
+        assert!(fault_row["message"].as_str().unwrap().contains("os error 5")&&fault_row["message"].as_str().unwrap().contains("available memory"));
+        println!("USAGE_DIAGNOSTIC_UI_STATE {state}");
+        let (severe,message,_)=e.error_summary(root,false,same.errors); let message=message.unwrap();
+        assert!(!severe && !message.contains("os error 5") && message.contains("os error 2"),"{message}");
+        // Losing textual evidence cannot downgrade a severe result; reset
+        // correctly removes aggregate severity when the directory recovers.
+        e.remove_diagnostics(token); assert!(e.error_summary(root,true,all.errors).0);
+        e.arena.reset_listing(fault); e.arena.set_state(fault,Listing::Done,0);
+        assert!(!e.error_summary(root,true,e.arena.totals(root).1.errors).0);
+        e.publish(&mut Vec::new()).unwrap(); assert!(e.serious.is_empty());
     }
 
     #[test]
@@ -4806,17 +4928,19 @@ mod tests {
         let Job::Scan{token,generation,..}=rx.try_recv().unwrap()else{panic!("expected old worker")};
         e.arena.names.reserve_exact(25*1024*1024);
         e.frontier.reserve(32768);e.work.reserve(32768);e.resolves.reserve(128);
-        e.removals.reserve(32768);e.fatal.reserve(32768);
+        e.removals.reserve(32768);e.fatal.reserve(32768);e.serious.reserve(32768);
+        e.remember_diagnostic(token,generation,scan_error("Read directory",Path::new("/owned-synthetic"),&io::Error::from_raw_os_error(libc::EIO)));
+        e.serious.insert(token,generation);
         assert!(e.arena.estimate()>24*1024*1024);
-        assert!(e.frontier.capacity()>0&&e.work.capacity()>0&&e.resolves.capacity()>0&&e.removals.capacity()>0&&e.fatal.capacity()>0);
+        assert_eq!(e.fatal_count,1);assert!(e.frontier.capacity()>0&&e.work.capacity()>0&&e.resolves.capacity()>0&&e.removals.capacity()>0&&e.fatal.capacity()>0&&e.serious.capacity()>0);
         let mut out=Vec::new();e.command(json!({"op":"unsubscribe","id":1,"request":1}),&mut out).unwrap();
         assert!(e.arena.root.is_none());assert_eq!(e.inflight,1);
-        assert_eq!((e.frontier.capacity(),e.work.capacity(),e.resolves.capacity(),e.removals.capacity(),e.fatal.capacity()),(0,0,0,0,0));
+        assert_eq!((e.frontier.capacity(),e.work.capacity(),e.resolves.capacity(),e.removals.capacity(),e.fatal.capacity(),e.serious.capacity(),e.fatal_count),(0,0,0,0,0,0,0));
         let new=e.arena.allocate(NONE,b"",fake_meta(1,9,true,false,1)).unwrap();e.arena.root=Some(new);
         assert_ne!(e.arena.token(new),token);
         e.inflight-=1;
         e.merge(token,generation,ListingChunk{names:b"stale".to_vec(),entries:vec![Entry{offset:0,len:5,
-            meta:fake_meta(1,10,false,false,3)}],errors:0,cursor:None,finished:true,fatal: None, diagnostic: None,
+            meta:fake_meta(1,10,false,false,3)}],errors:0,cursor:None,finished:true,fatal: None, diagnostics: Vec::new(),
             directory_meta:None,opened_membership:None}).unwrap();
         assert!(e.arena.find(new,b"stale").is_none());
     }
@@ -4853,7 +4977,7 @@ mod tests {
         // claim must remain owned until worker admission.
         let stale=ListingChunk{names:b"stale".to_vec(),entries:vec![Entry{offset:0,len:5,
             meta:fake_meta(1,10_000,false,false,7)}],errors:0,cursor:None,finished:true,
-            fatal: None, diagnostic: None,directory_meta:None,opened_membership:None};
+            fatal: None, diagnostics: Vec::new(),directory_meta:None,opened_membership:None};
         e.inflight-=1;e.merge(root_token,generation,stale).unwrap();
         assert!(e.arena.find(root,b"stale").is_none());
         assert!(e.arena.directory(root).queued);assert_eq!(e.arena.directory(root).generation,current_generation);
@@ -4869,7 +4993,7 @@ mod tests {
                 break;
             }
             e.inflight-=1;e.merge(token,generation,ListingChunk{names:vec![],entries:vec![],
-                errors:0,cursor:None,finished:true,fatal: None, diagnostic: None,directory_meta:None,opened_membership:None}).unwrap();
+                errors:0,cursor:None,finished:true,fatal: None, diagnostics: Vec::new(),directory_meta:None,opened_membership:None}).unwrap();
         }
         assert_eq!(claimed,initial);
     }
@@ -5132,7 +5256,7 @@ mod tests {
         // Invalid/replaced slot must not enter reclamation/alter unrelated cold cache.
         assert!(e.replace_listed(active,old,Some(999),b"target",meta).is_err());
         assert!(cold_leaves.iter().all(|&t|e.arena.live(t).is_some()));
-        e.merge(token,generation,ListingChunk{names:b"target".to_vec(),entries:vec![Entry{offset:0,len:6,meta}],errors:0,cursor:None,finished:true,fatal: None, diagnostic: None,directory_meta:None,opened_membership:None}).unwrap();
+        e.merge(token,generation,ListingChunk{names:b"target".to_vec(),entries:vec![Entry{offset:0,len:6,meta}],errors:0,cursor:None,finished:true,fatal: None, diagnostics: Vec::new(),directory_meta:None,opened_membership:None}).unwrap();
         assert_eq!(e.arena.directory(active).state,Listing::Done);
         assert!(e.arena.live(old_token).is_none());
         let replacement=e.arena.directory(active).children[0];
@@ -5171,7 +5295,7 @@ mod tests {
                 entries.push(Entry { offset, len:name.len() as u16,
                     meta: fake_meta(1, inode, dirs, false, 1) });
             }
-            ListingChunk { names, entries, errors: 0, cursor: None, finished, fatal: None, diagnostic: None,
+            ListingChunk { names, entries, errors: 0, cursor: None, finished, fatal: None, diagnostics: Vec::new(),
                 directory_meta: None, opened_membership: None }
         }
         let generation = e.arena.directory(root).generation;
@@ -5300,7 +5424,7 @@ mod tests {
         assert_ne!(generation, e.arena.directory(root).generation);
         e.merge(token, generation, ListingChunk {
             names: vec![], entries: vec![], errors: 0, cursor: None,
-            finished: true, fatal: None, diagnostic: None, directory_meta: None, opened_membership: None,
+            finished: true, fatal: None, diagnostics: Vec::new(), directory_meta: None, opened_membership: None,
         }).unwrap();
         assert_eq!(e.root(&e.subs[&2]), Some(child));
         assert!(e.work.contains(&e.arena.token(child)));
@@ -5459,7 +5583,7 @@ mod tests {
                 names.extend_from_slice(name);
             }
             e.merge(token,generation,ListingChunk{names,entries:batch,errors:0,cursor:None,finished:true,
-                fatal: None, diagnostic: None,directory_meta:None,opened_membership:None}).unwrap();
+                fatal: None, diagnostics: Vec::new(),directory_meta:None,opened_membership:None}).unwrap();
             e.publish(&mut out).unwrap();
         }
         assert_eq!(opened,HashMap::from([(pending,1),(mount,1),(nested,1)]));

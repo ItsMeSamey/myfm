@@ -98,7 +98,7 @@ impl DirectoryCursor {
         Dir::new(fd).map(Self).map_err(io::Error::from)
     }
 
-    pub(super) fn next_record(&mut self) -> io::Result<Option<io::Result<(OsString, Meta)>>> {
+    pub(super) fn next_record(&mut self) -> io::Result<Option<Result<(OsString, Meta), (OsString, io::Error)>>> {
         loop {
             let Some(entry) = self.0.read() else {
                 return Ok(None);
@@ -116,7 +116,8 @@ impl DirectoryCursor {
             // metadata error; allow the remaining entries to be scanned.
             return Ok(Some(
                 retry(|| statat(fd, name, AtFlags::SYMLINK_NOFOLLOW))
-                    .map(|stat| (name.to_os_string(), from_stat(stat))),
+                    .map(|stat| (name.to_os_string(), from_stat(stat)))
+                    .map_err(|error| (name.to_os_string(), error)),
             ));
         }
     }
