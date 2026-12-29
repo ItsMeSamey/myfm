@@ -49,7 +49,6 @@ const NONE: Id = u32::MAX;
 #[cfg(test)]
 const MAX_CACHE: usize = 64 * 1024 * 1024;
 const MAX_SUBS: usize = 64;
-const MAX_DEPTH: usize = 256;
 const CHUNK: usize = 256;
 const PROTOCOL: u64 = 1;
 const ROW_BATCH: usize = 256;
@@ -391,6 +390,9 @@ struct Arena {
     changed: Vec<u64>,
     batch: Option<Id>,
     retirement_failed: bool,
+    change_fault: Option<&'static str>,
+    #[cfg(test)]
+    fail_change_reserve: bool,
     #[cfg(test)]
     hardlink_fail_allocation:Option<HardlinkAllocation>,
     #[cfg(test)]
@@ -418,6 +420,9 @@ impl Arena {
             changed: Vec::new(),
             batch: None,
             retirement_failed: false,
+            change_fault: None,
+            #[cfg(test)]
+            fail_change_reserve: false,
             #[cfg(test)]
             hardlink_fail_allocation:None,
             #[cfg(test)]
@@ -425,6 +430,7 @@ impl Arena {
         }
     }
     fn check_retirement(&self) -> io::Result<()> {
+        if let Some(cause) = self.change_fault { return Err(io::Error::other(cause)); }
         if self.retirement_failed { Err(io::Error::other("Invalid usage subtree; scanner cache retired")) } else { Ok(()) }
     }
     fn failed_retirement(&mut self) -> io::Error {
@@ -531,7 +537,66 @@ impl Arena {
             .saturating_add(self.free_names.iter().map(spare).sum::<usize>())
             .saturating_add(self.directory_slack)
     }
-    fn room(&mut self, parent: Id, name: &[u8], dir: bool, full_key: bool, wide: bool, add_child: bool) -> io::Result<()> {
+    // Walk exactly the ancestors that change() can notify. The current
+    // listing batch stops before its parent, so ordinary file insertion
+    // in a scan needs only a single token, independent of path depth.
+    // The bound is the live arena's actual slots, not an arbitrary depth.
+    fn dirty_slots(&self, mut id: Id) -> Result<usize, &'static str> {
+        const INVALID: &str = "Invalid usage notification ancestor chain; scanner cache retired";
+        let mut slots=0usize;
+        let mut remaining=self.nodes.len();
+        loop {
+            remaining=remaining.checked_sub(1).ok_or(INVALID)?;
+            let n=self.nodes.get(id as usize).filter(|n| n.live()).ok_or(INVALID)?;
+            if n.flags & CHANGED == 0 { slots=slots.checked_add(1).ok_or(INVALID)?; }
+            let parent=n.parent;
+            if parent==NONE || n.flags & UNOBSERVED != 0 || self.batch==Some(parent) { return Ok(slots); }
+            if !self.nodes.get(parent as usize).is_some_and(|p| p.live() && p.dir()) { return Err(INVALID); }
+            id=parent;
+        }
+    }
+    fn new_dirty_slots(&self, parent: Id, replaced: Option<Id>) -> Result<usize, &'static str> {
+        // A new token always needs a slot. A replacement's old token
+        // needs one only if it has not already been recorded this cycle.
+        // The ancestor chain is shared, not two full chains.
+        let retired=match replaced{
+            None=>0usize,
+            Some(id)=>{
+                let old=self.nodes.get(id as usize).filter(|n|n.live()&&n.parent==parent)
+                    .ok_or("Invalid usage replacement notification owner; scanner cache retired")?;
+                usize::from(old.flags&CHANGED==0)
+            }
+        };
+        let own=1usize.checked_add(retired).ok_or("Usage notification address space exhausted")?;
+        let ancestors=if parent==NONE || self.batch==Some(parent) {0}else{self.dirty_slots(parent)?};
+        own.checked_add(ancestors).ok_or("Usage notification address space exhausted")
+    }
+    fn reserve_dirty(&mut self, id: Id) -> bool {
+        if self.change_fault.is_some() || self.retirement_failed { return false; }
+        let need=match self.dirty_slots(id) {
+            Ok(n)=>n,
+            Err(cause)=>{self.change_fault=Some(cause);return false;}
+        };
+        let shortfall=need.saturating_sub(self.changed.capacity()-self.changed.len());
+        if shortfall==0 {return true}
+        let bytes=match shortfall.checked_mul(std::mem::size_of::<u64>()){
+            Some(n)=>n,None=>{self.change_fault=Some("Usage notification address space exhausted; scanner cache retired");return false;}
+        };
+        let current=self.estimate();let slack=self.slack();
+        if !self.budget.admit(current,bytes,slack) {
+            self.change_fault=Some("Usage notification cache cannot grow with available memory; scanner cache retired");return false;
+        }
+        // Only actual additional capacity is reserved; no fixed 257-token
+        // minimum. Inject a real checked capacity overflow in tests only.
+        let additional=need;
+        #[cfg(test)] let additional=if self.fail_change_reserve {usize::MAX}else{additional};
+        if self.changed.try_reserve_exact(additional).is_err(){
+            self.change_fault=Some("Usage notification allocation failed; scanner cache retired");return false;
+        }
+        true
+    }
+    fn room(&mut self, parent: Id, name: &[u8], dir: bool, full_key: bool, wide: bool, replaced: Option<Id>) -> io::Result<()> {
+        let add_child=replaced.is_none();
         if name.len() > 255 {
             return Err(io::Error::other("directory entry name too long"));
         }
@@ -550,14 +615,19 @@ impl Arena {
         let grow_s = new_name && self.names.capacity() - self.names.len() < name.len();
         let child_cap = (parent != NONE).then(|| self.directory(parent).children.capacity()).unwrap_or(0);
         let grow_c = add_child && parent != NONE && self.directory(parent).children.len() == child_cap;
-        let grow_ch = self.changed.capacity() - self.changed.len() < MAX_DEPTH + 1;
+        let needed = match self.new_dirty_slots(parent,replaced) {
+            Ok(n)=>n,
+            Err(cause)=>{self.change_fault=Some(cause);return Err(io::Error::other(cause));}
+        };
+        let changed_shortfall=needed.saturating_sub(self.changed.capacity()-self.changed.len());
+        let grow_ch=changed_shortfall!=0;
         let growth = |cap: usize, minimum: usize, need: bool| if need { (cap / 2).max(minimum) } else { 0 };
         let planned = |small: bool| {
             let amount = |cap, minimum, need| if small { minimum * usize::from(need) } else { growth(cap, minimum, need) };
             [amount(self.nodes.capacity(),64,grow_n), amount(self.dirs.capacity(),64,grow_d),
              amount(self.keys.capacity(),64,grow_k), amount(self.wide_inodes.capacity(),64,grow_w),
              amount(self.names.capacity(),4096,grow_s), amount(child_cap,4,grow_c),
-             amount(self.changed.capacity(),MAX_DEPTH+1,grow_ch)]
+             amount(self.changed.capacity(),changed_shortfall,grow_ch)]
         };
         let cost = |v: [usize;7]| {
             v[0].saturating_mul(std::mem::size_of::<Node>())
@@ -584,7 +654,7 @@ impl Arena {
                     usize::from(grow_k), usize::from(grow_w),
                     if new_name { name.len().saturating_sub(self.names.capacity()-self.names.len()) } else { 0 },
                     usize::from(grow_c),
-                    (MAX_DEPTH+1).saturating_sub(self.changed.capacity()-self.changed.len()),
+                    changed_shortfall,
                 ];
                 if !self.budget.admit(current, cost(plan), slack) {
                     return Err(io::Error::other("usage scan could not safely grow its cache with available memory"));
@@ -667,9 +737,9 @@ impl Arena {
         false
     }
     fn allocate(&mut self, parent: Id, name: &[u8], meta: Meta) -> io::Result<Id> {
-        self.allocate_slot(parent, name, meta, true)
+        self.allocate_slot(parent, name, meta, None)
     }
-    fn allocate_slot(&mut self, parent: Id, name: &[u8], meta: Meta, add_child: bool) -> io::Result<Id> {
+    fn allocate_slot(&mut self, parent: Id, name: &[u8], meta: Meta, replaced: Option<Id>) -> io::Result<Id> {
         self.check_retirement()?;
         // Same-device links and ordinary files share the parent's device.
         // Only wider inodes need a single u64 side entry; a full Key is
@@ -677,7 +747,7 @@ impl Arena {
         // uses the exact original (device,inode) pair.
         let full_key = !meta.dir && self.directory(parent).key.dev != meta.key.dev;
         let wide = !meta.dir && !full_key && meta.key.ino > u32::MAX as u64;
-        self.room(parent, name, meta.dir, full_key, wide, add_child)?;
+        self.room(parent, name, meta.dir, full_key, wide, replaced)?;
         let cycle = meta.dir && self.cycle(parent, meta.key);
         let mut flags = SEEN
             | if meta.dir { DIR } else { 0 }
@@ -753,14 +823,21 @@ impl Arena {
     }
     fn change(&mut self, mut id: Id, mut old: (Totals, Totals), mut new: (Totals, Totals)) {
         // Update ancestors by deltas, never walk whole sibling lists.
+        // Reserve the entire live chain before changing flags/totals; a
+        // failure retires the worker before any incomplete publication.
+        if !self.reserve_dirty(id) { return; }
         let rev = self.tick();
         loop {
             if self.node(id).dir() {
                 self.directory_mut(id).rev = rev;
             }
             if self.node(id).flags & CHANGED == 0 {
+                let token=self.token(id);
+                if self.changed.len()==self.changed.capacity(){
+                    self.change_fault=Some("Usage notification reservation mismatch; scanner cache retired");return;
+                }
+                self.changed.push(token); // no growth after exact preflight
                 self.nodes[id as usize].flags |= CHANGED;
-                self.changed.push(self.token(id));
             }
             let parent = self.node(id).parent;
             if parent == NONE || self.node(id).flags & UNOBSERVED != 0 {
@@ -1089,7 +1166,7 @@ impl Arena {
             None => d.children.iter().position(|&x| x == old),
         }.filter(|_| self.node(old).live() && self.name(old) == name)
             .ok_or_else(|| io::Error::other("usage replacement listing changed"))?;
-        let new = self.allocate_slot(parent, name, meta, false)?;
+        let new = self.allocate_slot(parent, name, meta, Some(old))?;
         let old_token = self.token(old);
         self.change(
             old,
@@ -1359,17 +1436,25 @@ fn resolve(path: PathBuf, expected: Option<Key>) -> io::Result<(PathBuf, Vec<(Os
         fs::canonicalize(&path).map_err(|e| io::Error::new(e.kind(), scan_error("Resolve", &path, &e).message))?
     };
     let mut p = PathBuf::from("/");
-    let mut parts = vec![(OsString::new(), Meta::from(open_directory(&p)?.metadata()?))];
+    let mut parts = Vec::new();
+    let err=|_|io::Error::other("Usage root path metadata allocation failed");
+    parts.try_reserve(1).map_err(err)?;
+    parts.push((OsString::new(),Meta::from(open_directory(&p)?.metadata()?)));
     for c in path.components() {
         match c {
             Component::RootDir => {}
             Component::Normal(n) => {
-                if parts.len() >= MAX_DEPTH {
-                    return Err(io::Error::other("usage path nesting limit"));
-                }
+                // The OS enforces real component/path limits. Preserve
+                // no-follow validation of every component, with fallible
+                // storage rather than rejecting a valid 256+ level path.
+                p.try_reserve(n.len().checked_add(1).ok_or_else(||io::Error::other("Usage path length overflow"))?).map_err(err)?;
                 p.push(n);
                 let m = Meta::from(open_directory(&p).and_then(|f| f.metadata()).map_err(|e| io::Error::new(e.kind(), scan_error("Open root component", &p, &e).message))?);
-                parts.push((n.to_owned(), m));
+                let mut name=OsString::new();
+                name.try_reserve_exact(n.len()).map_err(err)?;
+                name.push(n);
+                parts.try_reserve(1).map_err(err)?;
+                parts.push((name,m));
             }
             _ => return Err(io::Error::other("checked usage path must be canonical")),
         }
@@ -1973,6 +2058,7 @@ impl Engine {
                 self.serious.remove(&token);
             }
             self.arena.prepare(id);
+            if self.arena.check_retirement().is_err(){return}
             self.work.insert(token);
             let path = self.arena.path(id);
             let job = self.arena.edit_directory(id, |d| {
@@ -2310,6 +2396,7 @@ impl Engine {
                     .retain(|j| !matches!(j,Job::Resolve{id,..} if *id==view));
                 self.cancel_unused(None);
                 self.trim_cursors();
+                self.arena.check_retirement()?;
                 if self.subs.is_empty() && self.arena.estimate() > 24 * 1024 * 1024 {
                     let serial = self.arena.serial;
                     let budget = self.arena.budget.fresh();
@@ -2630,6 +2717,7 @@ impl Engine {
         (severe, Some(message), json!(details))
     }
     fn export(&self, view: u64, request: u64, out: &mut impl EventSink) -> io::Result<()> {
+        self.arena.check_retirement()?;
         let Some(sub) = self
             .subs
             .get(&view)
@@ -2674,7 +2762,7 @@ impl Engine {
             &json!({"progname":"ldu","progver":env!("CARGO_PKG_VERSION"),"timestamp":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()}),
         )?;
         writer.write_all(b",")?;
-        // One frame per directory, bounded by the scanner's maximum depth.
+        // One frame per directory, bounded by the actual traversal depth.
         // Never materialize an entire directory or allocate a recursive JSON tree.
         let mut frames = Vec::<(Id, usize)>::new();
         let mut current = Some(root);
@@ -3134,6 +3222,7 @@ fn run_engine_from(
             return Ok(());
         }
         engine.claim(&jobs);
+        engine.arena.check_retirement()?;
         let msg = if engine.dirty {
             rx.recv_timeout(Duration::from_millis(80).saturating_sub(last.elapsed()))
         } else {
@@ -3143,6 +3232,7 @@ fn run_engine_from(
             Ok(Message::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Ok(Message::Command(v)) => {
                 engine.command(v, out)?;
+                engine.arena.check_retirement()?;
                 out.flush()?;
             }
             Ok(Message::Native(Request::Export { view, request })) => {
@@ -3153,6 +3243,7 @@ fn run_engine_from(
                 out.command_space()?;
                 let (command, path, expected) = request.into_command();
                 engine.command_path(command, path, expected, out)?;
+                engine.arena.check_retirement()?;
                 out.flush()?;
             }
             Ok(Message::Resolved { id, epoch, result }) => {
@@ -4729,6 +4820,91 @@ mod tests {
         assert!(matches!(event_rx.try_recv(),Err(mpsc::TryRecvError::Disconnected)));
     }
     #[test]
+    fn exact_dirty_reservation_scales_to_the_live_chain_not_a_fixed_depth() {
+        let mut a=Arena::new(Budget::fixed(MAX_CACHE));
+        let root=a.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();a.root=Some(root);
+        let first=a.allocate(root,b"d",fake_meta(1,2,true,false,1)).unwrap();a.add_child(root,first,false);
+        // Shallow allocation has no mandatory 257-token reserve.
+        assert!(a.changed.capacity()<257);
+        let mut parent=first;
+        for n in 0..299u64 {
+            let child=a.allocate(parent,b"d",fake_meta(1,3+n,true,false,1)).unwrap();
+            a.add_child(parent,child,false);parent=child;
+        }
+        let leaf=a.allocate(parent,b"file",fake_meta(1,1000,false,false,3)).unwrap();
+        a.add_child(parent,leaf,false);
+        let _=a.take_changes(&HashSet::new());a.changed.shrink_to_fit();
+        assert_eq!(a.changed.capacity(),0);
+        let need=a.dirty_slots(leaf).unwrap();assert_eq!(need,302);
+        assert_eq!(a.new_dirty_slots(parent,Some(leaf)).unwrap(),need+1);
+        assert!(a.new_dirty_slots(root,Some(leaf)).is_err());
+        assert!(a.new_dirty_slots(parent,Some(NONE)).is_err());
+        // Exact capacity only: no artificial geometric or fixed-depth
+        // reserve may reject an update when the actual chain fits.
+        let limit=a.estimate()+need*std::mem::size_of::<u64>();
+        a.budget=Budget::fixed(limit);
+        let before=a.totals(root);
+        a.update_meta(leaf,fake_meta(1,1000,false,false,8));
+        a.check_retirement().unwrap();
+        assert_eq!(a.changed.len(),need);
+        assert_eq!(a.changed.first(),Some(&a.token(leaf)));
+        assert_eq!(a.changed.last(),Some(&a.token(root)));
+        assert_eq!(a.new_dirty_slots(parent,Some(leaf)).unwrap(),1);
+        assert_eq!(a.totals(root).0.allocated,before.0.allocated+5);
+        assert!(a.estimate()<=limit);
+        let _=a.take_changes(&HashSet::new());
+        assert!(a.nodes.iter().filter(|n|n.live()).all(|n|n.flags&CHANGED==0));
+    }
+    #[test]
+    fn dirty_reservation_failure_retires_before_any_projection_or_job() {
+        let mut e=Engine::new(MAX_CACHE,1);
+        let root=e.arena.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();e.arena.root=Some(root);
+        let leaf=e.arena.allocate(root,b"file",fake_meta(1,2,false,false,3)).unwrap();e.arena.add_child(root,leaf,false);
+        e.arena.set_state(root,Listing::Done,0);
+        e.subs.insert(1,Subscription{epoch:1,request:1,resolving:false,path:"/synthetic".into(),
+            root:Some(e.arena.token(root)),expected:None,cross:false,summary_only:false,force_pending:false,
+            mode:Mode::Active,revision:0,status:"scanning",reset:true});
+        let _=e.arena.take_changes(&HashSet::new());e.arena.changed.shrink_to_fit();
+        e.arena.fail_change_reserve=true;
+        // Invoke the real fallible Vec with a checked capacity overflow;
+        // never allocate huge memory or publish partial total mutations.
+        e.arena.update_meta(leaf,fake_meta(1,2,false,false,9));
+        assert!(e.arena.check_retirement().unwrap_err().to_string().contains("notification allocation failed"));
+        assert!(e.arena.changed.is_empty());
+        assert!(e.arena.nodes.iter().filter(|n|n.live()).all(|n|n.flags&CHANGED==0));
+        let mut out=Vec::new();assert!(e.publish(&mut out).is_err());assert!(out.is_empty());
+        assert!(e.export(1,1,&mut out).is_err());assert!(out.is_empty());
+        let (_send,rx)=mpsc::channel();let (jobs,job_rx)=mpsc::sync_channel(1);
+        assert!(run_engine_from(e,rx,jobs,&mut out,None).is_err());
+        assert!(out.is_empty());assert!(job_rx.try_recv().is_err());
+    }
+    #[test]
+    fn actual_three_hundred_short_components_scan_and_navigate_without_depth_cap() {
+        let f=Fixture::new();let root=fs::canonicalize(&f.0).unwrap();let mut deep=root.clone();
+        for _ in 0..300 {
+            deep.push("d");fs::create_dir(&deep).unwrap();
+        }
+        fs::write(deep.join("owned.bin"),b"exact owned deep path").unwrap();
+        let key=Meta::from(fs::metadata(&deep).unwrap()).key;
+        let (resolved,parts)=resolve(deep.clone(),Some(key)).unwrap();
+        assert_eq!(resolved,deep);assert!(parts.len()>300);
+        assert_eq!(parts.last().unwrap().1.key,key);
+        verify_directory_identity(&deep,key.dev,key.ino).unwrap();
+        let mut h=Harness::new(MAX_CACHE);
+        h.subscribe(1,&root,false,1);h.drain();
+        assert_eq!(h.state(1),"complete");
+        assert_eq!(h.rows(1)["d"]["errors"],0);
+        assert!(h.rows(1)["d"]["apparent"].as_u64().unwrap()>=21);
+        h.subscribe(2,&deep,false,2);h.drain();
+        assert_eq!(h.state(2),"complete");
+        assert_eq!(h.rows(2)["owned.bin"]["apparent"],21);
+        // A formerly valid deep route must still reject a replacement
+        // symlink rather than silently following the changed component.
+        let target=deep.with_file_name("replacement");fs::rename(&deep,&target).unwrap();
+        std::os::unix::fs::symlink(&target,&deep).unwrap();
+        assert!(verify_directory_identity(&deep,key.dev,key.ino).is_err());
+    }
+    #[test]
     fn pressure_growth_admits_exact_slots_when_block_reserves_do_not_fit() {
         for enough in [false,true] {
             let mut a=Arena::new(Budget::fixed(MAX_CACHE));
@@ -4744,7 +4920,7 @@ mod tests {
             assert_eq!(a.directory(root).children.capacity(),a.directory(root).children.len());
             let name=b"last";
             let needed=std::mem::size_of::<Node>()+name.len()+std::mem::size_of::<Id>()
-                +(MAX_DEPTH+1).saturating_sub(a.changed.capacity()-a.changed.len())*std::mem::size_of::<u64>();
+                +a.new_dirty_slots(root,None).unwrap().saturating_sub(a.changed.capacity()-a.changed.len())*std::mem::size_of::<u64>();
             assert!(needed < 64*std::mem::size_of::<Node>()+4096+4*std::mem::size_of::<Id>());
             let current=a.estimate();let exact_limit=current+needed-usize::from(!enough);
             a.budget=Budget::fixed(exact_limit);
@@ -5222,9 +5398,10 @@ mod tests {
         a.budget=Budget::fixed(a.estimate());
         // Baseline reserve assumed a fifth child although replacement only
         // edits an existing slot. Exact fixed budget rejects that growth.
-        assert!(a.room(root,b"file0",false,false,false,true).is_err());
+        assert!(a.room(root,b"file0",false,false,false,None).is_err());
         let (new,removed)=a.replace_child(root,old,slot,b"file0",fake_meta(1,100,false,false,9)).unwrap();
         assert_eq!(removed,token);assert!(a.live(token).is_none());
+        assert!(a.new_dirty_slots(root,Some(old)).is_err());
         assert_eq!(a.find_listed(root,b"file0"),Some((new,slot)));
         assert_eq!(a.directory(root).children.capacity(),cap);
         assert_eq!(a.totals(root).0.allocated,before+6);
