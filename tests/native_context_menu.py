@@ -4,7 +4,7 @@ The package GUI is real. Its existing private geometry hook only identifies
 viewport coordinates; every menu invocation/dismissal and navigation uses real
 Wayland pointer/key events. No real device, host bus, user files or picker.
 """
-import argparse,json,os,pathlib,re,shlex,stat,subprocess,time,urllib.parse
+import argparse,json,os,pathlib,re,shlex,stat,subprocess,time,urllib.parse,zipfile
 from native_myfm_dnd import Desktop,wait,WORKER
 
 
@@ -50,7 +50,7 @@ if args==['usage-session']:
 os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'],*args])
 ''');worker.chmod(0o700)
  d=Desktop(root,a.wm,str(a.weston),a.parent_pid,a.parent_mnt,use_portal=False)
- def client(tag,route,names=(),mtp=False,trash=False,usage_observe=False):
+ def client(tag,route,names=(),mtp=False,trash=False,usage_observe=False,sidebar=False):
   base=root/tag;base.mkdir(mode=0o700);env=dict(d.env,WAYLAND_DEBUG='client',QT_QPA_PLATFORMTHEME='xdgdesktopportal',GDK_BACKEND='wayland',MYFM_PRIVATE_DRAG_TEST='1',MYFM_PRIVATE_DND_ROOT=str(root),MYFM_TEST_TRASH_HOME_ONLY='1',MYFM_MENU_MTP='1' if mtp else '0',MYFM_MENU_WORKER=str(WORKER),MYFM_MTP_RW_REAL_CORE=str(a.core),MYFM_MTP_RW_TEST_DIR=str(base),MYFM_MTP_RW_AUDIT=str(base/'mtp-audit.jsonl'),MYFM_MTP_READONLY_EMPTY='1',MYFM_MENU_LOCAL_AUDIT=str(base/'local-audit.jsonl'),MYFM_MENU_USAGE_COMMANDS=str(base/'usage-commands.jsonl'),MYFM_MENU_USAGE_EVENTS=str(base/'usage-events.jsonl'),MYFM_MENU_USAGE_GATE=str(base/'usage-gate'))
   env['QT_SCALE_FACTOR']=str(a.client_scale)
   for key,name in (('HOME','home'),('XDG_CONFIG_HOME','config'),('XDG_DATA_HOME','data'),('XDG_CACHE_HOME','cache'),('XDG_STATE_HOME','state'),('TMPDIR','tmp')):
@@ -58,6 +58,7 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
   if trash:
    folder=base/'data/Trash/files/empty';folder.mkdir(parents=True);info=base/'data/Trash/info';info.mkdir();origin=base/'original/empty';(info/'empty.trashinfo').write_text('[Trash Info]\nPath='+urllib.parse.quote(str(origin))+'\nDeletionDate=2026-12-24T00:00:00\n')
   plan=dict(ready=str(base/'points.json'),kind='folder' if tag in ('reentry-second-folder','reentry-inside-menu') or usage_observe else 'blank',label='other' if tag=='reentry-inside-menu' else 'folder',tag=tag,names=list(names))
+  if sidebar:plan.update(kind='sidebar',destination=env['HOME'])
   if usage_observe:plan.update(usageObservation=str(base/'usage-observation.json'),usageNames=['target.txt','keep.txt','folder'])
   c=d.client(exe,str(route),env,plan)
   if a.client_scale==2:
@@ -288,6 +289,100 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
     for i in range(1,8):move((blank[0]+(point[0]-blank[0])*i//7,blank[1]+(point[1]-blank[1])*i//7))
    finally:button(272,False)
    escape(tag,open_at(tag,point,'folder context after physical selection band'));escape(tag,open_at(tag,blank,'blank context after physical selection band'));d.stop(c)
+  if 'ime-repro' in a.cases or 'ime-fixed' in a.cases:
+   assert os.environ.get('MYFM_PRIVATE_IME')=='1'
+   hidden=[]
+   for n in range(3):
+    d.ipc('workspace',bank='normal',slot=n+2);route=root/f'ime-hidden-{n}-route';route.mkdir();hidden.append(client(f'ime-hidden-{n}',route))
+   d.ipc('workspace',bank='normal',slot=1);tag='ime-repro';route=root/(tag+'-route');route.mkdir();(route/'folder').mkdir();(route/'other').mkdir();(route/'file.txt').write_text('owned')
+   c=client(tag,route,['folder']);out=d.ipc('outputs')[0];wait(lambda:ws if (ws:=d.windows()) and c[1] in ws and ws[c[1]]['rect']==out['rect'] else None,'actual full tile',5);d.ipc('focus',id=c[1]);point=geometry(c,'source');edge=geometry(c,'target');blank=(edge[0]-240,edge[1]-240);move(point)
+   def ime_active():
+    wire=(root/'provider.log').read_text(errors='replace');activation=list(re.finditer(r'zwp_input_method_v2#\d+\.(activate|deactivate)\(',wire));return bool(activation and activation[-1].group(1)=='activate' and re.search(r'zwp_input_method_v2#\d+\.grab_keyboard\(',wire) and re.search(r'zwp_text_input_v3#\d+\.enable\(',log(tag)))
+   wait(ime_active,'actual current MyFM input method activate/grab',8);print('ACTUAL_MYFM_IME_ACTIVE',flush=True)
+   if 'ime-fixed' in a.cases:
+    def settled(start,role):
+     time.sleep(.28);wire=log(tag)[start:];assert not re.search(r'xdg_popup[#@]'+role+r'\.popup_done\(',wire),wire
+    start=len(log(tag));role=open_at(tag,point,'active IME first');settled(start,role)
+    for n in range(2):
+     start=len(log(tag));click();wait(lambda:destroyed(tag,start,role),'prior active IME popup retired',3);role=popup(tag,start,f'active IME stationary {n+2}');settled(start,role)
+    escape(tag,role);move(blank);wait(ime_active,'actual IME active before blank',4)
+    for n in range(2):
+     start=len(log(tag));role=open_at(tag,blank,f'active IME interior blank {n}');settled(start,role);escape(tag,role)
+    print('ACTUAL_MYFM_IME_RIGHT_FIXED five retained menus',flush=True)
+   else:
+    results=[]
+    for target in (point,point,point,blank,blank):
+     move(target);wait(ime_active,'current input method active before real press',4);start=len(log(tag));click();time.sleep(.35);wire=log(tag)[start:];mapped=list(re.findall(r'get_popup\(new id xdg_popup[#@](\d+)',wire));done=list(re.findall(r'xdg_popup[#@](\d+)\.popup_done\(',wire));results.append(dict(target=target,mapped=mapped,done=done));
+    print('ACTUAL_MYFM_IME_RIGHT',json.dumps(results),flush=True)
+   key(1);time.sleep(.2);move(point);wait(ime_active,'current input method active before Super',4);initial=d.windows()[c[1]];start=len(log(tag));d.ipc('key',code=125,pressed=True);button(272,True)
+   try:
+    for j in range(1,7):move((point[0]+j*20,point[1]+j*10))
+    key(3);time.sleep(.25)
+   finally:button(272,False);d.ipc('key',code=125,pressed=False)
+   moved=next(w for w in d.ipc('windows') if w['id']==c[1]);wire=log(tag)[start:];print('ACTUAL_MYFM_IME_SUPER',json.dumps(dict(before=initial,after=moved,client_buttons=len(re.findall(r'wl_pointer[#@]\d+\.button\(',wire)))),flush=True)
+   if 'ime-fixed' in a.cases:assert moved['slot']==2 and not re.search(r'wl_pointer[#@]\d+\.button\(',wire),(initial,moved,wire)
+   d.stop(c,*hidden)
+  if 'edge-matrix' in a.cases:
+   tag='edge-matrix';route=root/(tag+'-route');route.mkdir();(route/'folder').mkdir();(route/'other').mkdir();(route/'file.txt').write_text('owned')
+   c=client(tag,route,['folder']);out=d.ipc('outputs')[0];wait(lambda:ws if (ws:=d.windows()) and c[1] in ws and ws[c[1]]['rect']==out['rect'] else None,'full tile mapped',5);d.ipc('focus',id=c[1]);point=geometry(c,'source');edge=geometry(c,'target')
+   results=[]
+   for offset in (0,12,40,120,240,480):
+    for hold in (.025,.16):
+     blank=(edge[0]-offset,edge[1]-offset)
+     role=open_at(tag,point,f'prior item offset={offset} hold={hold}');start=len(log(tag));move(blank);button(273,True);time.sleep(hold);button(273,False)
+     wait(lambda:destroyed(tag,start,role),'old popup retired',3)
+     try:
+      replacement=popup(tag,start,f'blank offset={offset} hold={hold}');escape(tag,replacement);ok=True
+     except AssertionError:
+      ok=False;key(1);time.sleep(.1)
+     wire=log(tag)[start:];down=list(re.finditer(r'wl_pointer[#@]\d+\.button\((\d+), [^,]+, 273, 1\)',wire));up=list(re.finditer(r'wl_pointer[#@]\d+\.button\((\d+), [^,]+, 273, 0\)',wire))
+     assert len(down)==len(up)==1,(offset,hold,wire)
+     results.append(dict(offset=offset,hold=hold,popup=ok,down=down[0].group(1),up=up[0].group(1)))
+   events=[json.loads(line) for line in (root/tag/'local-audit.jsonl').read_text().splitlines()];assert not any(e[0]=='scan' and e[1]!=str(route) for e in events),events
+   print('ACTUAL_EDGE_MATRIX',json.dumps(results),flush=True);assert all(row['popup'] for row in results),results;d.stop(c)
+  if 'live-topology' in a.cases:
+   # Real compositor output scale2, one visible full tile, three hidden
+   # actual clients on other workspaces. No QT_SCALE_FACTOR spoof.
+   hidden=[]
+   for n in range(3):
+    d.ipc('workspace',bank='normal',slot=n+2);route=root/f'hidden-{n}-route';route.mkdir();hidden.append(client(f'hidden-{n}',route))
+   d.ipc('workspace',bank='normal',slot=1);tag='live-topology';route=root/(tag+'-route');route.mkdir();(route/'folder').mkdir();(route/'other').mkdir();(route/'file.txt').write_text('owned synthetic')
+   c=client(tag,route,['folder','other','file.txt']);out=d.ipc('outputs')[0];visible=wait(lambda:ws if (ws:=d.windows()) and c[1] in ws and ws[c[1]]['rect']==out['rect'] else None,'actual full tile mapped',5);d.ipc('focus',id=c[1]);visible=d.windows();print('ACTUAL_PRIVATE_TOPOLOGY',out,[(x,w['rect'],w['slot']) for x,w in visible.items()],flush=True)
+   assert len(visible)==1 and visible[c[1]]['rect']==out['rect'] and visible[c[1]]['slot']==1,(visible,out)
+   point=geometry(c,'source');edge=geometry(c,'target');blank=(edge[0]-240,edge[1]-240);move(point)
+   print('ACTUAL_BLANK_POINTS',edge,blank,flush=True)
+   # Repeat at original anchor without Escape, then move to empty-space
+   # while menu still open; capture exact Wayland button/grab serials.
+   role=open_at(tag,point,'single full tile first',True)
+   for n in range(2):
+    start=len(log(tag));click();wait(lambda:destroyed(tag,start,role),'old popup retired on repeat',3);role=popup(tag,start,f'single full tile stationary {n+2}')
+    wire=log(tag)[start:];press=re.search(r'wl_pointer[#@]\d+\.button\((\d+), [^,]+, 273, 1\)',wire);assert press and re.search(r'xdg_popup[#@]'+role+r'\.grab\([^,]+, '+press.group(1)+r'\)',wire),wire
+   start=len(log(tag));move(blank);click();wait(lambda:destroyed(tag,start,role),'old popup retired on blank',3);role=popup(tag,start,'true empty space while prior popup open');escape(tag,role)
+   repeat_blank(tag,blank)
+   for interior in ((blank[0]-200,blank[1]-120),(blank[0]-420,blank[1]-220)):
+    escape(tag,open_at(tag,interior,'additional interior blank'))
+   # Mouse down on actual file item with Super already held, then move
+   # to a different normal workspace via Super+2 while still held.
+   move(point);initial=d.windows()[c[1]];start=len(log(tag));d.ipc('key',code=125,pressed=True);button(272,True)
+   try:
+    for j in range(1,7):move((point[0]+j*20,point[1]+j*10))
+    key(3);time.sleep(.25)
+   finally:button(272,False);d.ipc('key',code=125,pressed=False)
+   print('ACTUAL_PRIVATE_SUPER',initial,d.ipc('windows'),flush=True)
+   moved=next(w for w in d.ipc('windows') if w['id']==c[1]);assert moved['slot']==2,(initial,moved,log(tag)[start:]);assert not re.search(r'wl_data_device[#@]\d+\.start_drag',log(tag)[start:]),'file drag incorrectly started'
+   d.stop(c,*hidden)
+  if 'sidebar-archive' in a.cases:
+   tag='sidebar-archive';route=root/(tag+'-route');route.mkdir();archive=route/'owned.zip'
+   with zipfile.ZipFile(archive,'w') as z:z.writestr('file.txt','owned bytes');z.writestr('folder/child.txt','owned child')
+   original=archive.read_bytes();c=client(tag,'archive:/'+urllib.parse.quote(str(archive),safe='')+'!/', ['file.txt'],sidebar=True)
+   d.ipc('focus',id=c[1]);point=geometry(c,'source');side=geometry(c,'target')
+   role=open_at(tag,point,'archive item first')
+   for n in range(2):
+    start=len(log(tag));click();wait(lambda:destroyed(tag,start,role),'archive prior popup retired',3);role=popup(tag,start,f'archive stationary {n+2}')
+   start=len(log(tag));move(side);click();wait(lambda:destroyed(tag,start,role),'archive popup retired at sidebar',3);role=popup(tag,start,'Home sidebar from archive')
+   for n in range(2):
+    start=len(log(tag));click();wait(lambda:destroyed(tag,start,role),'sidebar prior popup retired',3);role=popup(tag,start,f'sidebar stationary {n+2}')
+   escape(tag,role);assert archive.read_bytes()==original;d.stop(c)
   if 'local' in a.cases:
    for tag,isfolder in (('folder',True),('file',False)):
     route=root/(tag+'-route');route.mkdir();item=route/('folder' if isfolder else 'file.txt');item.mkdir() if isfolder else item.write_text('generated')
@@ -332,7 +427,7 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
      # making it a real menu action rather than a non-action anchor).
      if where=='blank':escape(tag,current)
      else:
-      start=len(log(tag));click();assert destroyed(tag,start,current),'second popup not retired'
+      start=len(log(tag));click();wait(lambda:destroyed(tag,start,current),'second popup retired after actual third right',3)
       escape(tag,fresh(start,'third real stationary right'))
     escape(tag,open_at(tag,point,'post-dismiss control'))
     move(point);click(272);click(272)
@@ -625,4 +720,4 @@ if __name__=='__main__':
  p=argparse.ArgumentParser()
  for name in ('root','gui','core','wm','weston'):p.add_argument('--'+name,type=pathlib.Path,required=True)
  for name in ('pid','mnt','net'):p.add_argument('--parent-'+name,required=True)
- p.add_argument('--client-scale',type=int,choices=(1,2),default=1);p.add_argument('--cases',nargs='+',choices=('jitter','first-stalled-client','outside-stalled-client','prolonged','after-band','mixed-left-release','keyboard-action','fast-right','held-right-release','right-submenu','right-edge-repeat','right-action','local','empty','trash','mtp','usage','usage-refresh','usage-refresh-scroll','usage-selection','usage-hardlinks','cross','reentry'),default=['jitter','prolonged','first-stalled-client','outside-stalled-client','local','empty','trash','mtp','usage','cross','reentry','right-action','right-submenu','held-right-release','fast-right','right-edge-repeat','keyboard-action','mixed-left-release','after-band']);run(p.parse_args())
+ p.add_argument('--client-scale',type=int,choices=(1,2),default=1);p.add_argument('--cases',nargs='+',choices=('sidebar-archive','ime-fixed','ime-repro','edge-matrix','live-topology','jitter','first-stalled-client','outside-stalled-client','prolonged','after-band','mixed-left-release','keyboard-action','fast-right','held-right-release','right-submenu','right-edge-repeat','right-action','local','empty','trash','mtp','usage','usage-refresh','usage-refresh-scroll','usage-selection','usage-hardlinks','cross','reentry'),default=['jitter','prolonged','first-stalled-client','outside-stalled-client','local','empty','trash','mtp','usage','cross','reentry','right-action','right-submenu','held-right-release','fast-right','right-edge-repeat','keyboard-action','mixed-left-release','after-band']);run(p.parse_args())

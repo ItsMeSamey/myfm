@@ -43,6 +43,9 @@ class Desktop:
         home = root / "wm-home"
         for p in (self.runtime, home, root/"config", root/"cache", root/"state", root/"data"):
             p.mkdir(mode=0o700,exist_ok=True)
+        self.live_topology=os.environ.get("MYFM_PRIVATE_LIVE_TOPOLOGY")=="1"
+        if self.live_topology:(root/"config/mywm").mkdir(mode=0o700)
+        if self.live_topology:(root/"config/mywm/input.conf").write_text("mouse_sensitivity = -0.5\ntouchpad_sensitivity = -0.5\ndrag_lock = true\nrepeat_rate = 40\nrepeat_delay = 190\n")
         self.env = dict(os.environ, HOME=str(home), XDG_RUNTIME_DIR=str(self.runtime),
                         XDG_CONFIG_HOME=str(root/"config"), XDG_CACHE_HOME=str(root/"cache"),
                         XDG_STATE_HOME=str(root/"state"), XDG_DATA_HOME=str(root/"data"),
@@ -72,10 +75,12 @@ class Desktop:
                 weston_bin = shutil.which("weston")
             assert weston_bin
             self.launch([weston_bin,"--backend=headless","--renderer=pixman","--shell=kiosk",
-                         "--socket=dnd-parent","--width=1600","--height=900","--no-config","--idle-time=0",
+                         "--socket=dnd-parent",*(["--width=1920","--height=1080","--scale=2"] if self.live_topology else ["--width=1600","--height=900"]),"--no-config","--idle-time=0",
                          f"--log={root}/weston.log"],weston_env,"weston-start")
             wait(lambda:(self.runtime/"dnd-parent").is_socket(),"private Weston socket")
-            self.launch([wm],dict(self.env,WAYLAND_DISPLAY="dnd-parent"),"mywm")
+            wm_env=dict(self.env,WAYLAND_DISPLAY="dnd-parent")
+            if os.environ.get("MYFM_PRIVATE_IME")=="1":wm_env.update(WAYLAND_DEBUG="client")
+            self.launch([wm],wm_env,"mywm")
             def ctl_ready():
                 m = re.search(r"mywm nested socket: ([^\s]+)",(root/"mywm.log").read_text(errors="replace"))
                 return m.group(1) if m and (self.runtime/f"mywm-{m.group(1)}.ctl").is_socket() else None
@@ -83,6 +88,12 @@ class Desktop:
             self.ctl = self.runtime/f"mywm-{display}.ctl"
             self.stats_socket=self.runtime/f"mywm-{display}.stats"
             wait(lambda:self.stats_socket.is_socket(),"private MyWM statistics")
+            # Wait for the real parent output configure; initial winit
+            # observation can precede the actual scale event.
+            if self.live_topology:
+                outputs=wait(lambda:rows if (rows:=self.ipc("outputs")) and len(rows)==1 and rows[0]["scale"]==2.0 and rows[0]["rect"]==[0,0,1920,1080] else None,"actual scale2 logical1920x1080",5)
+                print("ACTUAL_PRIVATE_OUTPUT",outputs,flush=True)
+                self.ipc("workspace",bank="normal",slot=1)
             self.env.update(WAYLAND_DISPLAY=display,QT_QPA_PLATFORM="wayland",
                             QT_WAYLAND_DISABLE_WINDOWDECORATION="1")
 
@@ -91,6 +102,15 @@ class Desktop:
             raise
 
     def launch(self, args, env, tag):
+        if tag=="mywm" and os.environ.get("MYFM_PRIVATE_IME")=="1":
+            server,provider=socket.socketpair();control,endpoint=socket.socketpair(socket.AF_UNIX,socket.SOCK_DGRAM)
+            env=dict(env,WAYLAND_DEBUG='client',MYWM_PRIVATE_IME_FIXTURE='1',MYWM_PRIVATE_IME_SERVER_FD=str(server.fileno()));env.pop('MYWM_IME_EXEC',None)
+            with (self.root/'mywm.log').open('wb') as log:proc=subprocess.Popen([*args,'--test-ime-private'],env=env,stdout=log,stderr=subprocess.STDOUT,pass_fds=(server.fileno(),))
+            self.procs.append(proc);server.close()
+            pe=dict(env,WAYLAND_SOCKET=str(provider.fileno()),MYWM_DICTATION='1');pe.pop('WAYLAND_DISPLAY',None);pe.pop('MYWM_PRIVATE_IME_SERVER_FD',None)
+            with (self.root/'provider.log').open('wb') as log:pp=subprocess.Popen(['/inputs/mykb/mykb-ime'],env=pe,stdin=endpoint,stdout=log,stderr=subprocess.STDOUT,pass_fds=(provider.fileno(),))
+            self.procs.append(pp);provider.close();endpoint.close();self.control=control
+            return proc
         with (self.root/(tag+".log")).open("wb") as log:
             proc = subprocess.Popen(args,env=env,stdout=log,stderr=subprocess.STDOUT)
         self.procs.append(proc)
