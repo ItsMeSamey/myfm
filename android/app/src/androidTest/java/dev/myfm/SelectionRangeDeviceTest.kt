@@ -154,6 +154,28 @@ class SelectionRangeDeviceTest {
         }finally{runner.runOnMainSync{activity.finish()};settle();prefs.edit().clear().commit();root.deleteRecursively()}
     }
 
+    @Test fun physicalSizeViewRefreshInvalidatesTheNativeScan(){
+        val root=ownedUiRoot();files(root);val activity=launch(root,root.resolve("Other").apply{mkdir()})
+        fun field(o:Any,name:String)=o.javaClass.getDeclaredField(name).apply{isAccessible=true}.get(o)
+        fun measuredFolder():Long?{
+            val owner=(field(activity,"browsers") as List<*>).first() ?: return null
+            if(field(owner,"selectionReady")!=true || field(owner,"scanStatus")!="complete") return null
+            val row=(field(owner,"rows") as List<*>).filterNotNull().firstOrNull{field(it,"name")=="Folder"}?:return null
+            return (field(row,"bytes") as Long).takeIf{it>=0}
+        }
+        try{
+            row(activity,"Folder");hit(toolbar(activity,"More options"));menu("Scan sizes")
+            val first=await("initial real native folder scan"){measuredFolder()}
+            val file=root.resolve("Folder/inside.txt");val old=file.length();val replacement=65536
+            file.writeBytes(ByteArray(replacement){(it%251).toByte()})
+            val start=SystemClock.elapsedRealtime()
+            pull(activeRefresh(activity))
+            val next=await("refreshed real native folder scan"){measuredFolder()?.takeIf{it!=first}}
+            assertEquals("Apparent-size delta from actual native scanner",replacement-old,next-first)
+            android.util.Log.i("MyFMOwnedSelection","Native usage pull-to-complete including gesture ${SystemClock.elapsedRealtime()-start}ms, exact delta ${next-first}")
+        }finally{runner.runOnMainSync{activity.finish()};settle();root.deleteRecursively()}
+    }
+
     @Test fun physicalSelectionOverflowAndLongPressShareMenuAndAnchor(){
         val root=ownedUiRoot();files(root);val activity=launch(root,root.resolve("Other").apply{mkdir()})
         fun popup():View=await("actual popup"){(modal(activity) as? View)?.takeIf{it.isAttachedToWindow&&it.width>0&&it.height>0}}
