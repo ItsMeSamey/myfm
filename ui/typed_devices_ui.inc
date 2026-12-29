@@ -62,11 +62,11 @@ void typedComplete(const std::shared_ptr<TypedPaneState>&state){
  if(typedCurrent(*queued))startTypedNavigation(state,*queued);
 }
 void typedCommit(const TypedNavigation&r,QString canonical,TypedLinkedListing::Listing listing,const std::shared_ptr<TypedPaneState>&state,
-                 std::optional<RetainedLinkedBrowse::DirectoryReceipt> directory={}){
- if(!typedCurrent(r)){typedComplete(state);return;}
- QPointer<Window> self(this);auto receipt=std::make_shared<TypedLinkedListing::Listing>(std::move(listing));
- model.load(receipt->packet,[self,r,canonical=std::move(canonical),receipt,state,directory](bool ok){
-  if(!self)return;if(!self->typedCurrent(r)){self->typedComplete(state);return;}
+                 std::optional<RetainedLinkedBrowse::DirectoryReceipt> directory={},bool uncommitted=false){
+ if(!typedCurrent(r)){if(uncommitted&&state->pane)retireUncommittedTypedRoot(state,state->pane);else typedComplete(state);return;}
+ QPointer<Window> self(this);auto pane=state->pane;auto receipt=std::make_shared<TypedLinkedListing::Listing>(std::move(listing));
+ model.load(receipt->packet,[self,r,canonical=std::move(canonical),receipt,state,pane,directory,uncommitted](bool ok){
+  if(!self)return;if(!self->typedCurrent(r)){if(uncommitted&&pane)self->retireUncommittedTypedRoot(state,pane);else self->typedComplete(state);return;}
   if(!ok){self->typedFailure(r,"Invalid linked directory model");self->typedComplete(state);return;}
   // Only an accepted current navigation may rewrite that same historical
   // slot's presentation alias. Unknown legacy history never binds by name.
@@ -84,31 +84,38 @@ void typedCommit(const TypedNavigation&r,QString canonical,TypedLinkedListing::L
  });
 }
 void typedListPage(const std::shared_ptr<TypedPaneState>&state,const TypedNavigation&r,const QString&canonical,
-                   const std::shared_ptr<TypedLinkedListing::PageAccumulator>&pages,QString cursor={}){
+                   const std::shared_ptr<TypedLinkedListing::PageAccumulator>&pages,QString cursor={},bool uncommitted=false){
  QPointer<Window> self(this);auto pane=state->pane;
- pane->list(pages->directory,cursor,[self,state,r,canonical,pages,pane](auto result){
+ pane->list(pages->directory,cursor,[self,state,r,canonical,pages,pane,uncommitted](auto result){
   if(!self||self->shuttingDown||self->typedPanes.value(r.tab)!=state||state->pane!=pane)return;
   if(auto error=std::get_if<QString>(&result)){self->typedFailure(r,*error);pane->retire();state->pane.reset();state->directories.clear();state->history.clear();self->typedComplete(state);return;}
   auto page=std::get<RetainedLinkedBrowse::Page>(std::move(result));
   // The pane-owned accumulator consumes the exact page even if the visible
   // navigation was superseded; never commit stale rows to another view.
   const bool failed=!page.failure.isEmpty();if(!failed&&!pages->consume(page)){self->typedFailure(r,"Invalid linked page ownership");pane->retire();state->pane.reset();state->directories.clear();state->history.clear();self->typedComplete(state);return;}
-  pane->consumePage(page.request,[self,state,r,canonical,pages,pane,failed,error=page.failure](auto ack){
+  pane->consumePage(page.request,[self,state,r,canonical,pages,pane,failed,error=page.failure,uncommitted](auto ack){
    if(!self||self->shuttingDown||self->typedPanes.value(r.tab)!=state||state->pane!=pane)return;
    if(auto failure=std::get_if<QString>(&ack)){self->typedFailure(r,*failure);pane->retire();state->pane.reset();state->directories.clear();state->history.clear();self->typedComplete(state);return;}
+   if(uncommitted&&!self->typedCurrent(r)){self->retireUncommittedTypedRoot(state,pane);return;}
    if(failed){self->typedFailure(r,error);if(error=="permission_lost"||error=="changed"||error=="unavailable"){pane->retire();state->pane.reset();state->directories.clear();state->history.clear();}self->typedComplete(state);return;}
    if(!self->typedCurrent(r)){self->typedComplete(state);return;}
-   if(!pages->nextCursor.isEmpty()){self->typedListPage(state,r,canonical,pages,pages->nextCursor);return;}
-   try{self->typedCommit(r,canonical,TypedLinkedListing::page(canonical,pages->snapshot()),state,pages->directory);}
+   if(!pages->nextCursor.isEmpty()){self->typedListPage(state,r,canonical,pages,pages->nextCursor,uncommitted);return;}
+   try{self->typedCommit(r,canonical,TypedLinkedListing::page(canonical,pages->snapshot()),state,pages->directory,uncommitted);}
    catch(const RetainedLinkedBrowse::Error&e){self->typedFailure(r,e.message);self->typedComplete(state);}
   });
  });
+}
+// An unopened/recently opened root belongs to the original navigation until
+// its first page is accepted. Supersession must not dispatch the next stage.
+void retireUncommittedTypedRoot(const std::shared_ptr<TypedPaneState>&state,std::shared_ptr<RetainedLinkedBrowse::Pane> pane){
+ if(state->pane!=pane)return;pane->retire();state->pane.reset();state->owner.reset();state->rootAlias.clear();state->directories.clear();state->history.clear();typedComplete(state);
 }
 void typedOpenRoot(const std::shared_ptr<TypedPaneState>&state,const TypedNavigation&r,const RetainedLinkedBrowse::Identity&owner){
  if(state->pane)state->pane->retire();state->pane=std::make_shared<RetainedLinkedBrowse::Pane>();state->directories.clear();state->history.clear();state->owner.reset();state->rootAlias.clear();
  auto pane=state->pane;QPointer<Window> self(this);const auto epoch=++typedCatalogEpoch;
  typedCatalogRequest(pane,[self,state,r,owner,pane,epoch](auto result){
   if(!self||self->shuttingDown||self->typedPanes.value(r.tab)!=state||state->pane!=pane)return;
+  if(!self->typedCurrent(r)){self->retireUncommittedTypedRoot(state,pane);return;}
   if(auto error=std::get_if<QString>(&result)){self->typedFailure(r,*error);self->typedComplete(state);return;}
   try{auto catalog=TypedLinkedListing::CatalogRoutes::project(std::get<RetainedLinkedBrowse::Catalog>(std::move(result)));auto alias=catalog.currentAlias(owner);
    if(!alias){self->typedFailure(r,"Reviewed linked folder changed. Select it again.");self->typedComplete(state);return;}
@@ -116,11 +123,12 @@ void typedOpenRoot(const std::shared_ptr<TypedPaneState>&state,const TypedNaviga
    const auto current=catalog.roots.value(*alias).identity;
    pane->open(current,self->typedOperationState(),[self,state,r,pane,alias=*alias](auto opened){
     if(!self||self->shuttingDown||self->typedPanes.value(r.tab)!=state||state->pane!=pane)return;
+    if(!self->typedCurrent(r)){self->retireUncommittedTypedRoot(state,pane);return;}
     if(auto error=std::get_if<QString>(&opened)){self->typedFailure(r,*error);self->typedComplete(state);return;}
     auto root=std::get<RetainedLinkedBrowse::DirectoryReceipt>(std::move(opened));state->owner=root.selection;state->rootAlias=alias;state->openedSerial=++self->typedOpenSerial;state->directories.insert(alias,root);
     // New session handles belong only to this export root. Never reconstruct
     // a saved nested route by its historical display names.
-    self->typedListPage(state,r,alias,std::make_shared<TypedLinkedListing::PageAccumulator>(TypedLinkedListing::PageAccumulator{root}));
+    self->typedListPage(state,r,alias,std::make_shared<TypedLinkedListing::PageAccumulator>(TypedLinkedListing::PageAccumulator{root}),{},true);
    });
   }catch(const RetainedLinkedBrowse::Error&e){self->typedFailure(r,e.message);self->typedComplete(state);}
  });
