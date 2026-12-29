@@ -42,13 +42,54 @@ class SelectionRangeDeviceTest {
     }
     private fun pane(file:File,trash:Boolean=false)=JSONObject().put("dir",file.path).put("mode","Local").put("apps",false).put("q","").put("scroll",0).put("sort",0).put("trash",trash)
     private fun launch(first:File,second:File,trash:Boolean=false):Activity = launchPanes(listOf(pane(first,trash),pane(second)))
-    private fun launchPanes(panes:List<JSONObject>):Activity {
+    private fun launchPanes(panes:List<JSONObject>,nativeOpen:Boolean=false):Activity {
         app.getSharedPreferences("browser",0).edit().clear().putInt("intro",3).putBoolean("thumbnails",false)
             .putBoolean("remoteThumbnails",false).putString("panes",JSONArray(panes).toString()).putInt("index",0).commit()
         val activity=runner.startActivitySync(Intent().setClassName(app.packageName,"dev.myfm.MainActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
-        activeActivity=activity;settle();runner.runOnMainSync{activity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);deck(activity).show(false)};settle();return activity
+        activeActivity=activity;settle();runner.runOnMainSync{activity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)}
+        if(nativeOpen){
+            // Cold-start onboarding/overview must be genuinely attached and focused before any
+            // user gesture. Do not bypass card selection with deck.show(false).
+            val preview=awaitVisibleStage(activity,"focused initial overview card"){
+                if(!activity.hasWindowFocus()||!deck(activity).expanded) null else
+                    deck(activity).overview.descendants.firstOrNull{it.contentDescription=="Preview 1"&&visible(it)}
+            }
+            val location=IntArray(2);val local=Rect()
+            runner.runOnMainSync{check(preview.getLocalVisibleRect(local));preview.getLocationOnScreen(location)}
+            touch(location[0]+local.exactCenterX(),location[1]+local.exactCenterY())
+            awaitVisibleStage(activity,"settled visible first listing"){
+                if(deck(activity).expanded||!activity.hasWindowFocus()) null else
+                    deck(activity).page.descendants.filterIsInstance<FilePullRefresh>().firstOrNull{visible(it)}
+            }
+            SystemClock.sleep(350);settle()
+        }else{runner.runOnMainSync{deck(activity).show(false)};settle()}
+        return activity
     }
     private fun deck(activity:Activity)=activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as Panes
+    private fun visible(view:View):Boolean {
+        val rect=Rect()
+        return view.isAttachedToWindow&&view.isShown&&view.width>0&&view.height>0&&view.getGlobalVisibleRect(rect)&&rect.width()>0&&rect.height()>0
+    }
+    private fun <T:Any> awaitVisibleStage(activity:Activity,label:String,block:()->T?):T {
+        try{return await(label,block)}catch(failure:IllegalStateException){
+            var state=""
+            runner.runOnMainSync{
+                fun viewState(v:View):String= "${v.javaClass.simpleName}:${v.visibility}:${v.width}x${v.height}:attached=${v.isAttachedToWindow}:shown=${v.isShown}:global=${visible(v)}"
+                val pane=deck(activity)
+                val listing=pane.page.descendants.filterIsInstance<FilePullRefresh>().firstOrNull()
+                val chain=generateSequence(listing as View?){it.parent as? View}.joinToString(" -> ",transform=::viewState)
+                state="focus=${activity.hasWindowFocus()}, windowVisibility=${activity.window.decorView.windowVisibility}, expanded=${pane.expanded}, page=${viewState(pane.page)}, overview=${viewState(pane.overview)}, listing=$chain"
+            }
+            error("$label visibility/state failure: $state; ${failure.message}")
+        }
+    }
+    private fun visibleRow(activity:Activity,name:String):ViewGroup=awaitVisibleStage(activity,"visible row $name"){
+        val list=deck(activity).page.descendants.filterIsInstance<RecyclerView>().firstOrNull{it.isEnabled&&visible(it)}
+        list?.let{l->(0 until l.childCount).asSequence().map{l.getChildAt(it)}.filterIsInstance<ViewGroup>().firstOrNull{r->visible(r)&&r.descendants.filterIsInstance<TextView>().any{it.text.toString()==name}}}
+    }
+    private fun visibleRefresh(activity:Activity,label:String):FilePullRefresh=awaitVisibleStage(activity,label){
+        if(!activity.hasWindowFocus()||deck(activity).expanded)null else deck(activity).page.descendants.filterIsInstance<FilePullRefresh>().firstOrNull{visible(it)}
+    }
     private fun row(activity:Activity,name:String):ViewGroup=await(name){
         val list=deck(activity).page.descendants.filterIsInstance<RecyclerView>().firstOrNull{it.isEnabled}
         list?.let{l->(0 until l.childCount).asSequence().map{l.getChildAt(it)}.filterIsInstance<ViewGroup>().firstOrNull{r->r.descendants.filterIsInstance<TextView>().any{it.text.toString()==name}}}
@@ -127,29 +168,29 @@ class SelectionRangeDeviceTest {
         send(MotionEvent.ACTION_UP,1f);SystemClock.sleep(350);settle()
     }
     @Test fun physicalRefreshLocalSearchArchiveAndTrash(){
-        val root=ownedUiRoot();files(root);val empty=root.resolve("Empty").apply{mkdir()};val activity=launch(root,empty)
+        val root=ownedUiRoot();files(root);val empty=root.resolve("Empty").apply{mkdir()};val activity=launchPanes(listOf(pane(root),pane(empty)),nativeOpen=true)
         val prefs=app.getSharedPreferences("owned-fixture",0)
         try {
-            row(activity,"alpha.txt")
+            visibleRow(activity,"alpha.txt")
             root.resolve("new-local.txt").writeText("local")
-            pull(activeRefresh(activity));row(activity,"new-local.txt")
+            pull(visibleRefresh(activity,"ordinary local refresh"));visibleRow(activity,"new-local.txt")
             // Refresh a genuinely empty second pane, not just a RecyclerView row.
-            swipe(activity,1);await("empty mounted list"){deck(activity).page.descendants.filterIsInstance<RecyclerView>().firstOrNull{it.isEnabled&&it.adapter?.itemCount==0}}
+            swipe(activity,1);await("empty mounted list"){deck(activity).page.descendants.filterIsInstance<RecyclerView>().firstOrNull{it.isEnabled&&visible(it)&&it.adapter?.itemCount==0}}
             empty.resolve("first.txt").writeText("empty refreshed")
-            pull(activeRefresh(activity));row(activity,"first.txt")
+            pull(visibleRefresh(activity,"empty pane refresh"));visibleRow(activity,"first.txt")
             swipe(activity,-1);hit(toolbar(activity,"Search"))
             val field=await("search field"){deck(activity).page.descendants.filterIsInstance<android.widget.EditText>().firstOrNull{it.isShown}}
             runner.runOnMainSync{field.setText("new-");field.clearFocus();activity.window.decorView.windowInsetsController?.hide(android.view.WindowInsets.Type.ime())};settle()
-            row(activity,"new-local.txt");root.resolve("new-filtered.txt").writeText("search refreshed")
-            pull(activeRefresh(activity));row(activity,"new-filtered.txt");assertEquals("new-",field.text.toString())
-            hit(toolbar(activity,"Close search"));hit(row(activity,"bundle.zip"));row(activity,"inside.txt")
+            visibleRow(activity,"new-local.txt");root.resolve("new-filtered.txt").writeText("search refreshed")
+            pull(visibleRefresh(activity,"search refresh"));visibleRow(activity,"new-filtered.txt");assertEquals("new-",field.text.toString())
+            hit(toolbar(activity,"Close search"));hit(visibleRow(activity,"bundle.zip"));visibleRow(activity,"inside.txt")
             ZipOutputStream(root.resolve("bundle.zip").outputStream()).use{z->z.putNextEntry(ZipEntry("changed.txt"));z.write("archive refreshed".toByteArray());z.closeEntry()}
-            pull(activeRefresh(activity));row(activity,"changed.txt")
+            pull(visibleRefresh(activity,"archive refresh"));visibleRow(activity,"changed.txt")
             runner.runOnMainSync{activity.finish()};settle()
             // A separate owned Trash route exercises true trash metadata reloading.
             prefs.edit().putString("root",root.path).commit();SharedTrash.put(root,root.resolve("alpha.txt"))
-            val trash=launch(root,empty,true)
-            try{row(trash,"alpha.txt");SharedTrash.put(root,root.resolve("zeta.txt"));pull(activeRefresh(trash));row(trash,"zeta.txt")}
+            val trash=launchPanes(listOf(pane(root,true),pane(empty)),nativeOpen=true)
+            try{visibleRow(trash,"alpha.txt");SharedTrash.put(root,root.resolve("zeta.txt"));pull(visibleRefresh(trash,"trash refresh"));visibleRow(trash,"zeta.txt")}
             finally{runner.runOnMainSync{trash.finish()};settle()}
         }finally{runner.runOnMainSync{activity.finish()};settle();prefs.edit().clear().commit();root.deleteRecursively()}
     }
