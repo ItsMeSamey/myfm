@@ -124,6 +124,71 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
  def repeat_blank(tag,point):
   for n in range(3):escape(tag,open_at(tag,point,'blank-'+str(n),stationary=n>0))
  try:
+  if 'right-action' in a.cases:
+   tag='right-action';route=root/(tag+'-route');route.mkdir();(route/'folder').mkdir();(route/'other').mkdir()
+   c=client(tag,route,['folder']);d.ipc('focus',id=c[1]);point=geometry(c,'source');start=len(log(tag));role=open_at(tag,point,'original folder')
+   wire=log(tag)[start:];cfg=re.findall(r'xdg_popup[#@]'+role+r'\.configure\((-?\d+), (-?\d+), (\d+), (\d+)\)',wire);assert cfg,wire
+   px,py,pw,ph=map(int,cfg[-1]);rx,ry,_,_=d.windows()[c[1]]['rect'];action_point=(rx+px+pw//2,ry+py+12)
+   start=len(log(tag));move(action_point);time.sleep(.12);click(273);time.sleep(.5)
+   audit=root/tag/'local-audit.jsonl';events=[json.loads(line) for line in audit.read_text().splitlines()];print('RIGHT_ACTION_AUDIT',events,flush=True)
+   assert not any(e[:2]==['scan',str(route/'folder')] for e in events),('right click on real open-in-new-tab action navigated',events)
+   assert not destroyed(tag,start,role),'secondary click on action dismissed current context';escape(tag,role)
+   blank=geometry(c,'target');escape(tag,open_at(tag,blank,'post secondary blank'));start=len(log(tag));role=open_at(tag,point,'post secondary folder');wire=log(tag)[start:];cfg=re.findall(r'xdg_popup[#@]'+role+r'\.configure\((-?\d+), (-?\d+), (\d+), (\d+)\)',wire);assert cfg
+   px,py,pw,ph=map(int,cfg[-1]);rx,ry,_,_=d.windows()[c[1]]['rect'];move((rx+px+pw//2,ry+py+12));click(272)
+   wait(lambda:any(json.loads(line)[:2]==['scan',str(route/'folder')] for line in audit.read_text().splitlines()),'ordinary primary menu action opens exact folder tab',5);d.stop(c)
+  if 'right-edge-repeat' in a.cases:
+   tag='right-edge-repeat';route=root/(tag+'-route');route.mkdir();c=client(tag,route);d.ipc('focus',id=c[1]);x,y=geometry(c,'target');point=(x-100,y-100);original=open_at(tag,point,'blank constrained');start=len(log(tag));click();time.sleep(.4);wire=log(tag)[start:]
+   assert destroyed(tag,start,original),'first blank popup not retired';role=popup(tag,start,'second constrained blank');escape(tag,role);d.stop(c)
+  if 'right-submenu' in a.cases:
+   tag='right-submenu';route=root/(tag+'-route');route.mkdir();(route/'folder').mkdir();c=client(tag,route,['folder']);d.ipc('focus',id=c[1]);point=geometry(c,'source');start=len(log(tag));role=open_at(tag,point,'folder root menu');wire=log(tag)[start:];cfg=re.findall(r'xdg_popup[#@]'+role+r'\.configure\((-?\d+), (-?\d+), (\d+), (\d+)\)',wire);assert cfg
+   px,py,pw,ph=map(int,cfg[-1]);start=len(log(tag))
+   for _ in range(8):key(108)
+   key(106);child=popup(tag,start,'Folder Color submenu after real keyboard');wire=log(tag)[start:];cfg=re.findall(r'xdg_popup[#@]'+child+r'\.configure\((-?\d+), (-?\d+), (\d+), (\d+)\)',wire);assert cfg,wire
+   cx,cy,cw,ch=map(int,cfg[-1]);rx,ry,_,_=d.windows()[c[1]]['rect'];start=len(log(tag));move((rx+px+cx+cw//2,ry+py+cy+12));time.sleep(.12);click(273);time.sleep(.4)
+   events=[json.loads(line) for line in (root/tag/'local-audit.jsonl').read_text().splitlines()];print('RIGHT_SUBMENU_AUDIT',events,flush=True)
+   assert not any(e[0]=='folder-color' for e in events),('right click on real Folder Color action executed',events)
+   assert not destroyed(tag,start,role) and not destroyed(tag,start,child),'secondary click dismissed existing submenu';start=len(log(tag));click(272)
+   audit=root/tag/'local-audit.jsonl';wait(lambda:any(json.loads(line)==['folder-color',str(route/'folder'),'folder'] for line in audit.read_text().splitlines()),'ordinary primary submenu action executes exact chosen row',5)
+   wait(lambda:destroyed(tag,start,role) and destroyed(tag,start,child),'primary submenu action retires full popup chain',3)
+   assert sum(json.loads(line)[0]=='folder-color' for line in audit.read_text().splitlines())==1
+   escape(tag,open_at(tag,point,'post submenu secondary'));d.stop(c)
+  if 'held-right-release' in a.cases:
+   tag='held-right-release';route=root/(tag+'-route');route.mkdir();(route/'folder').mkdir();c=client(tag,route,['folder']);d.ipc('focus',id=c[1]);point=geometry(c,'source');move(point);start=len(log(tag));button(273,True)
+   try:
+    role=popup(tag,start,'folder popup while right held');wire=log(tag)[start:];cfg=re.findall(r'xdg_popup[#@]'+role+r'\.configure\((-?\d+), (-?\d+), (\d+), (\d+)\)',wire);assert cfg
+    px,py,pw,ph=map(int,cfg[-1]);rx,ry,_,_=d.windows()[c[1]]['rect'];move((rx+px+pw//2,ry+py+12));time.sleep(.12)
+   finally:button(273,False)
+   time.sleep(.4);events=[json.loads(line) for line in (root/tag/'local-audit.jsonl').read_text().splitlines()];print('HELD_RIGHT_AUDIT',events,flush=True)
+   assert not any(e[:2]==['scan',str(route/'folder')] for e in events),('opening right-release executed action',events)
+   assert not destroyed(tag,start,role),'opening right release dismissed current context';escape(tag,role)
+   escape(tag,open_at(tag,point,'new context after held release'));d.stop(c)
+  if 'fast-right' in a.cases:
+   tag='fast-right';route=root/(tag+'-route');route.mkdir();(route/'folder').mkdir();c=client(tag,route,['folder']);d.ipc('focus',id=c[1]);point=geometry(c,'source');blank=geometry(c,'target')
+   for pos in (point,point,blank,blank,point):
+    move(pos);start=len(log(tag));button(273,True);button(273,False);role=popup(tag,start,'immediate physical right pair');time.sleep(.08);assert not destroyed(tag,start,role),'right pair unexpectedly closes menu';escape(tag,role)
+   d.stop(c)
+  if 'keyboard-action' in a.cases:
+   tag='keyboard-action';route=root/(tag+'-route');route.mkdir();(route/'folder').mkdir();c=client(tag,route,['folder']);d.ipc('focus',id=c[1]);point=geometry(c,'source');role=open_at(tag,point,'keyboard control menu');start=len(log(tag));key(108);key(28)
+   audit=root/tag/'local-audit.jsonl';wait(lambda:any(json.loads(line)[:2]==['scan',str(route/'folder')] for line in audit.read_text().splitlines()),'ordinary keyboard menu action opens exact folder tab',5);wait(lambda:destroyed(tag,start,role),'activated popup retired',3);d.stop(c)
+  if 'mixed-left-release' in a.cases:
+   tag='mixed-left-release';route=root/(tag+'-route');route.mkdir();(route/'folder').mkdir();c=client(tag,route,['folder']);d.ipc('focus',id=c[1]);point=geometry(c,'source');move(point);start=len(log(tag));button(272,True)
+   try:
+    click(273);role=popup(tag,start,'right context with earlier left held');wire=log(tag)[start:];cfg=re.findall(r'xdg_popup[#@]'+role+r'\.configure\((-?\d+), (-?\d+), (\d+), (\d+)\)',wire);assert cfg
+    px,py,pw,ph=map(int,cfg[-1]);rx,ry,_,_=d.windows()[c[1]]['rect'];move((rx+px+pw//2,ry+py+12));time.sleep(.12)
+   finally:button(272,False)
+   time.sleep(.4);events=[json.loads(line) for line in (root/tag/'local-audit.jsonl').read_text().splitlines()];print('MIXED_LEFT_AUDIT',events,flush=True)
+   assert not any(e[:2]==['scan',str(route/'folder')] for e in events),('left-up from before popup activated unexpectedly',events)
+   assert not destroyed(tag,start,role),'earlier unadmitted left release dismissed popup';escape(tag,role)
+   start=len(log(tag));role=open_at(tag,point,'new context after mixed click');wire=log(tag)[start:];cfg=re.findall(r'xdg_popup[#@]'+role+r'\.configure\((-?\d+), (-?\d+), (\d+), (\d+)\)',wire);assert cfg
+   px,py,pw,ph=map(int,cfg[-1]);rx,ry,_,_=d.windows()[c[1]]['rect'];move((rx+px+pw//2,ry+py+12));click(272);audit=root/tag/'local-audit.jsonl'
+   wait(lambda:any(json.loads(line)[:2]==['scan',str(route/'folder')] for line in audit.read_text().splitlines()),'fresh actual primary menu gesture after mixed release',5);d.stop(c)
+  if 'after-band' in a.cases:
+   tag='after-band';route=root/(tag+'-route');route.mkdir();(route/'folder').mkdir();(route/'file.txt').write_text('owned');c=client(tag,route,['folder']);d.ipc('focus',id=c[1]);point=geometry(c,'source');blank=geometry(c,'target')
+   move(blank);button(272,True)
+   try:
+    for i in range(1,8):move((blank[0]+(point[0]-blank[0])*i//7,blank[1]+(point[1]-blank[1])*i//7))
+   finally:button(272,False)
+   escape(tag,open_at(tag,point,'folder context after physical selection band'));escape(tag,open_at(tag,blank,'blank context after physical selection band'));d.stop(c)
   if 'local' in a.cases:
    for tag,isfolder in (('folder',True),('file',False)):
     route=root/(tag+'-route');route.mkdir();item=route/('folder' if isfolder else 'file.txt');item.mkdir() if isfolder else item.write_text('generated')
@@ -459,4 +524,4 @@ if __name__=='__main__':
  p=argparse.ArgumentParser()
  for name in ('root','gui','core','wm','weston'):p.add_argument('--'+name,type=pathlib.Path,required=True)
  for name in ('pid','mnt','net'):p.add_argument('--parent-'+name,required=True)
- p.add_argument('--client-scale',type=int,choices=(1,2),default=1);p.add_argument('--cases',nargs='+',choices=('local','empty','trash','mtp','usage','usage-refresh','usage-refresh-scroll','usage-selection','usage-hardlinks','cross','reentry'),default=['local','empty','trash','mtp','usage','cross','reentry']);run(p.parse_args())
+ p.add_argument('--client-scale',type=int,choices=(1,2),default=1);p.add_argument('--cases',nargs='+',choices=('after-band','mixed-left-release','keyboard-action','fast-right','held-right-release','right-submenu','right-edge-repeat','right-action','local','empty','trash','mtp','usage','usage-refresh','usage-refresh-scroll','usage-selection','usage-hardlinks','cross','reentry'),default=['local','empty','trash','mtp','usage','cross','reentry','right-action','right-submenu','held-right-release','fast-right','right-edge-repeat','keyboard-action','mixed-left-release','after-band']);run(p.parse_args())
