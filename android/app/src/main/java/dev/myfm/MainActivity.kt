@@ -371,7 +371,7 @@ class MainActivity : ComponentActivity() {
             switch(destination(index,panes.size,offset))
             help?.let { if (it.page == 2 || it.page == 3 && kotlin.math.abs(offset)>1) it.advance() }
         }
-        deck.onPinchOpened = { help?.let { if (it.page == 1) it.advance() } }
+        deck.onInteractiveOpened = { help?.let { if (it.page == 1) it.advance() } }
         deck.onOpened = { syncBack(); browser.list.post { browser.adapter.remoteVisible(browser.list) }; syncGuideSurface() }
         deck.onBrowserSettled = { syncBack(); browser.scheduleFolderCounts(); browser.list.post { browser.adapter.remoteVisible(browser.list) }; syncGuideSurface() }
         deck.onFocus = { select(it) }
@@ -537,7 +537,7 @@ class MainActivity : ComponentActivity() {
     private fun syncGuideSurface() {
         val step = help?.page ?: return
         val overview = step == 0
-        if (deck.expanded != overview) deck.show(overview)
+        if (deck.expanded != overview) deck.show(overview,interactive=false)
     }
 
     private fun filesAllowed() = if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager(home)

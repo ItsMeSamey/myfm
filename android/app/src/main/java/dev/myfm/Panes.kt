@@ -215,7 +215,7 @@ class Panes(context: Context) : FrameLayout(context) {
         private set
     var onOverview: () -> Unit = {}
     var onOpened: () -> Unit = {}
-    var onPinchOpened: () -> Unit = {}
+    var onInteractiveOpened: () -> Unit = {}
     var onBrowserSettled: () -> Unit = {}
     var onSwitch: (Int) -> Unit = {}
     var onFocus: (Int) -> Unit = {}
@@ -359,12 +359,12 @@ class Panes(context: Context) : FrameLayout(context) {
         settle(if (commit) !expanded else expanded,commit)
     }
 
-    fun show(open: Boolean) {
+    fun show(open: Boolean, interactive: Boolean = true) {
         if (settling || backFocus >= 0 || count == 0) return
-        settle(open,true)
+        settle(open,true,interactiveOpened=open && interactive && !expanded)
     }
 
-    private fun settle(open: Boolean, notify: Boolean, pinchOpened: Boolean = false) {
+    private fun settle(open: Boolean, notify: Boolean, interactiveOpened: Boolean = false) {
         if (open && overview.visibility != VISIBLE) prepare()
         val end = if (open) 1f else 0f
         expanded = open
@@ -381,7 +381,7 @@ class Panes(context: Context) : FrameLayout(context) {
                     backFocus = -1
                     if (open) {
                         render(1f)
-                        if (pinchOpened) onPinchOpened()
+                        if (interactiveOpened) onInteractiveOpened()
                         if (notify) onOpened()
                     } else {
                         overview.visibility = INVISIBLE
@@ -463,7 +463,7 @@ class Panes(context: Context) : FrameLayout(context) {
             if (cancel || e.actionMasked == MotionEvent.ACTION_POINTER_UP || e.actionMasked == MotionEvent.ACTION_UP) {
                 pinching = false
                 val open = if (cancel) expanded else progress > .40f
-                settle(open,true,pinchOpened = !cancel && !expanded && open)
+                settle(open,true,interactiveOpened = !cancel && !expanded && open)
             }
         } else if (sliding) {
             if (e.actionMasked == MotionEvent.ACTION_MOVE) drag(e)
