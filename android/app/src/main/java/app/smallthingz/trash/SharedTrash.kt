@@ -17,7 +17,28 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 data class TrashItem(val id: String, val file: File, val originalName: String, val trashedAt: Long,
-                     val original: File, val volume: File)
+                     val original: File, val volume: File, val relative: String = "",
+                     val receipt: TrashReceipt? = null, val rootOriginal: File = original)
+
+/** Route labels carry no mutation authority. Each fresh list obtains exact receipts. */
+data class TrashPath(val volume: File, val id: String, val relative: String = "", val rootName: String = "Trash folder") {
+    fun encode() = org.json.JSONArray().put(volume.path).put(id).put(relative).put(rootName)
+    companion object {
+        fun decode(json: org.json.JSONArray?): TrashPath? = json?.let {
+            runCatching { require(it.length()==4); TrashPath(File(it.getString(0)),it.getString(1),it.getString(2),it.getString(3)) }.getOrNull()
+        }
+    }
+    fun parent() = if (relative.isEmpty()) null else copy(relative=relative.substringBeforeLast('/',""))
+}
+data class TrashReceipt(val root: String, val info: String, val infoText: String, val leaf: String)
+
+internal object TrashNative {
+    init { System.loadLibrary("myfm_android") }
+    @JvmStatic external fun stamp(path: String): String
+    @JvmStatic external fun operate(kind: String, source: String, payload: String, meta: String, target: String,
+        rootStamp: String, infoStamp: String, infoText: String, leafStamp: String): String
+}
+
 
 object SharedTrash {
     private const val BIN = ".MyFM-Trash"
@@ -78,7 +99,8 @@ object SharedTrash {
                 require(UUID.fromString(record.name).toString() == record.name && record.canonicalFile == record)
                 val meta = record.resolve("info.json")
                 require(meta.canonicalFile == meta && meta.isFile && meta.length() in 1..16384)
-                val info = JSONObject(meta.readText())
+                val raw = meta.readText()
+                val info = JSONObject(raw)
                 val original = location(root, info.getString("path"))
                 val file = record.resolve("data").resolve(original.name)
                 require(file.canonicalFile == file && (file.isDirectory || file.isFile))
@@ -89,6 +111,68 @@ object SharedTrash {
 
     fun list(context: Context) = roots(context).flatMap { runCatching { items(it) }.getOrDefault(emptyList()) }
         .sortedByDescending { it.trashedAt }
+
+    private fun rootRecord(item: TrashItem): File = item.volume.resolve(BIN).resolve(item.id)
+    private fun payload(item: TrashItem): File = rootRecord(item).resolve("data").resolve(item.rootOriginal.name)
+    private fun capture(item: TrashItem): TrashItem {
+        val source = payload(item)
+        val meta = rootRecord(item).resolve("info.json")
+        val info = TrashNative.stamp(meta.path)
+        val text = meta.readText()
+        val original = location(item.volume,JSONObject(text).getString("path"))
+        require(original == item.rootOriginal && (if(item.relative.isEmpty()) original else location(original,item.relative)) == item.original) { "Trash metadata changed" }
+        val stamp = TrashNative.stamp(source.path).substringBefore('|')
+        val leaf = TrashNative.stamp(item.file.path)
+        check(info == TrashNative.stamp(meta.path)) { "Trash metadata changed" }
+        return item.copy(receipt=TrashReceipt(stamp,info,text,leaf))
+    }
+    internal fun displayed(root: File): List<TrashItem> = items(root).map { runCatching { capture(it) }.getOrDefault(it) }
+    fun displayed(context: Context) = roots(context).flatMap { displayed(it) }.sortedByDescending { it.trashedAt }
+    internal fun children(root: File, path: TrashPath): List<TrashItem> {
+        require(root == path.volume)
+        val item = items(root).singleOrNull { it.id == path.id } ?: error("Trash folder unavailable")
+        val folder = if (path.relative.isEmpty()) item.file else location(item.file,path.relative)
+        require(folder.canonicalFile == folder && folder.isDirectory) { "Trash folder unavailable" }
+        val children = folder.listFiles() ?: error("Cannot read Trash folder")
+        return children.mapNotNull { child -> runCatching {
+            val relative = child.relativeTo(item.file).invariantSeparatorsPath
+            require(location(item.file,relative) == child && (child.isDirectory || child.isFile))
+            val row = item.copy(file=child,originalName=child.name,original=location(item.original,relative),relative=relative)
+            runCatching { capture(row) }.getOrDefault(row)
+        }.getOrNull() }.sortedWith(compareByDescending<TrashItem> { it.file.isDirectory }.thenBy { it.originalName.lowercase() })
+    }
+    fun children(context: Context, path: TrashPath): List<TrashItem> {
+        val root = roots(context).singleOrNull { it == path.volume } ?: error("Trash storage unavailable")
+        return children(root,path)
+    }
+    private fun checked(item: TrashItem): TrashReceipt {
+        val expected = requireNotNull(item.receipt) { "Refresh Trash" }
+        check(capture(item).receipt == expected) { "Trash item changed; refresh" }
+        return expected
+    }
+    fun readable(item: TrashItem): File { checked(item); return item.file }
+    fun restoreChecked(item: TrashItem): File {
+        val r = checked(item)
+        TrashNative.operate("restore",item.file.path,payload(item).path,rootRecord(item).resolve("info.json").path,item.original.path,r.root,r.info,r.infoText,r.leaf)
+        return item.original
+    }
+    fun moveChecked(item: TrashItem, target: File): File {
+        val r = checked(item)
+        val dest = target.resolve(item.originalName)
+        TrashNative.operate("move",item.file.path,payload(item).path,rootRecord(item).resolve("info.json").path,dest.path,r.root,r.info,r.infoText,r.leaf)
+        return dest
+    }
+    fun deleteChecked(item: TrashItem) {
+        val r = checked(item)
+        TrashNative.operate("delete",item.file.path,payload(item).path,rootRecord(item).resolve("info.json").path,"",r.root,r.info,r.infoText,r.leaf)
+    }
+    /** Snapshot before confirmation; never re-enumerate newly arrived items for deletion. */
+    fun emptyChecked(snapshot: List<TrashItem>) {
+        require(snapshot.all { it.relative.isEmpty() } && snapshot.map { it.volume to it.id }.distinct().size==snapshot.size)
+        snapshot.forEach(::checked)
+        var done = 0
+        try { snapshot.forEach { deleteChecked(it); done++ } } catch (e: Exception) { throw IOException("Deleted $done of ${snapshot.size}: ${e.message}",e) }
+    }
 
     private fun cleanup(item: TrashItem) {
         val data = requireNotNull(item.file.parentFile)

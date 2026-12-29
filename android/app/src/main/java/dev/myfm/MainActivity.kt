@@ -3,6 +3,7 @@ package dev.myfm
 import android.Manifest
 import app.smallthingz.trash.SharedTrash
 import app.smallthingz.trash.TrashItem
+import app.smallthingz.trash.TrashPath
 import smallthingz.ui.dsl.SettingsSection
 import smallthingz.ui.components.NativeToggleRow
 import smallthingz.ui.components.NativeScreenTransition
@@ -66,7 +67,7 @@ object Scanner {
 
 private data class Pane(var dir: File, var mode: Mode = Mode.Local, var apps: Boolean = false,
                         var query: String = "", var scroll: Int = 0, var sort: Int = 0, var offset: Int = 0, var analysis: Boolean = false, val device: DevicePath? = null,
-                        val archive: ArchiveLocation? = null, val previous: Pane? = null, val trash: Boolean = false)
+                        val archive: ArchiveLocation? = null, val previous: Pane? = null, val trash: Boolean = false, val trashPath: TrashPath? = null)
 private data class Row(val name: String, val info: String, val bytes: Long, val icon: Icon,
                        val entry: Entry? = null, val app: AppUsage? = null, val remote: RemoteEntry? = null, val discarded: TrashItem? = null, val folder: Boolean = false, val partial: Boolean = false)
 private typealias Action = Triple<Icon,String,()->Unit>
@@ -125,6 +126,10 @@ class MainActivity : ComponentActivity() {
         var boundPane: Pane? = null
         val selection = PaneSelection<Pane,FileSelectionKey,Row> { p,row -> row.copyKind(p) != null }
         var selectionReady = false
+        var searchOpen = false
+        var headerEditor = false
+        val selectionMore = this@MainActivity.iconAction(requireNotNull(getDrawable(R.drawable.more)),"Selected actions",ink) { groupActions(selectionMoreAnchor()) }
+        private fun selectionMoreAnchor(): View = selectionBar
         val selectionCopy = this@MainActivity.iconAction(Icon.ContentCopy,"Copy selected",ink) {
             copySelection()
         }
@@ -136,7 +141,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         val selectionBar = ReverbSelectionToolbar(this@MainActivity,environment.theme,
-            selectionClear,listOf(selectionCopy)).apply { isVisible = false }
+            selectionClear,listOf(selectionCopy,selectionMore)).apply { isVisible = false }
         var canCreate = false
         var hasSizes = false
         var load: Job? = null
@@ -170,8 +175,8 @@ class MainActivity : ComponentActivity() {
             screen.addView(FrameLayout(this@MainActivity).apply {
                 addView(top)
                 addView(searchHeader)
+                addView(selectionBar,FrameLayout.LayoutParams(-1,-1))
             },-1,ReverbLibraryLayout.headerHeightPx(density))
-            screen.addView(selectionBar,-1,-2)
             search.apply {
                 contentDescription = "Search"
                 setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.search,0,0,0)
@@ -221,7 +226,7 @@ class MainActivity : ComponentActivity() {
             bindAction(density,48f,muted,click)
         },side,side)
     }
-    private data class Clip(val source: Any, val name: String, val move: Boolean)
+    private data class Clip(val source: Any, val name: String, val move: Boolean, val receipt: LocalFileReceipt? = null)
     private var clipboard: List<Clip>? = null
     private val remote by lazy { RemoteFiles(contentResolver,centeralAuthority=packageName+".centeral") }
     private val catalog by lazy { DeviceCatalog(this) }
@@ -260,12 +265,12 @@ class MainActivity : ComponentActivity() {
         if (orientation == LinearLayout.HORIZONTAL) 0 else -1,
         if (orientation == LinearLayout.HORIZONTAL) -1 else 0, 1f))
     private fun Pane.androidFolder() = if (mode == Mode.Local && device == null && archive == null && !apps && !trash && Build.VERSION.SDK_INT >= 30) AndroidFolder.find(home,dir) else null
-    private fun Pane.name() = archive?.name ?: device?.current?.name ?: if (trash) "Trash" else if (apps) "Apps" else if (analysis && dir == home) "Disk usage" else if (dir == home) "Internal storage" else dir.name.ifEmpty { "/" }
+    private fun Pane.name() = archive?.name ?: device?.current?.name ?: if (trash) trashPath?.relative?.substringAfterLast('/')?.takeIf { it.isNotEmpty() } ?: trashPath?.rootName ?: "Trash" else if (apps) "Apps" else if (analysis && dir == home) "Disk usage" else if (dir == home) "Internal storage" else dir.name.ifEmpty { "/" }
     private fun Pane.path() = when {
         archive != null -> if (archive.folder.isEmpty() && archive.source.outer == null) dir.path
             else (archive.source.label() + "/" + archive.folder).trimEnd('/').substringBeforeLast('/')
         device != null -> device.path.dropLast(1).joinToString(" / ") { it.name }.ifEmpty { "Devices" }
-        trash -> "30 days"
+        trash -> trashPath?.let { "Trash / ${it.rootName}/${it.relative.substringBeforeLast('/',"")}".trimEnd('/',' ') } ?: "30 days"
         apps -> ""
         mode != Mode.Local -> "$mode  ·  $dir"
         dir == home -> home.path
@@ -288,7 +293,7 @@ class MainActivity : ComponentActivity() {
         repeat(saved.length()) {
             val p = saved.getJSONObject(it)
             panes += Pane(File(p.getString("dir")),Mode.valueOf(p.getString("mode")),
-                p.getBoolean("apps"),p.getString("q"),p.getInt("scroll"),p.optInt("sort"),p.optInt("offset"),p.optBoolean("analysis"),DevicePath.decode(p.optJSONArray("device") ?: p.optJSONArray("mount")),ArchiveLocation.decode(p.optJSONArray("archive")),trash=p.optBoolean("trash"))
+                p.getBoolean("apps"),p.getString("q"),p.getInt("scroll"),p.optInt("sort"),p.optInt("offset"),p.optBoolean("analysis"),DevicePath.decode(p.optJSONArray("device") ?: p.optJSONArray("mount")),ArchiveLocation.decode(p.optJSONArray("archive")),trash=p.optBoolean("trash"),trashPath=TrashPath.decode(p.optJSONArray("trashPath")))
         }
         if (panes.isEmpty()) panes.addAll(listOf(Pane(home),Pane(File(home,"Download"))))
         index = prefs.getInt("index",0).coerceIn(panes.indices)
@@ -340,6 +345,7 @@ class MainActivity : ComponentActivity() {
             modal != null -> dismissModal()
             preferences != null -> hidePreferences()
             deck.expanded -> if (fromBrowser) switch(deck.recents.centered) else finish()
+            browser.selection.size > 0 -> browser.clearSelection()
             searchHeader.isVisible -> closeSearch()
             else -> up()
         }
@@ -364,6 +370,13 @@ class MainActivity : ComponentActivity() {
                 transitions.backMotion() else null
         }
         if (!deck.expanded) {
+            if (browser.selection.size > 0) {
+                val owner = browser
+                return BackMotion({ owner.selectionBar.previewSelectionBack(it,1f) }) { commit ->
+                    owner.selectionBar.previewSelectionBack(0f,1f)
+                    if (commit && owner === browser) owner.clearSelection()
+                }
+            }
             if (searchHeader.isVisible) {
                 header.isVisible = true
                 searchHeader.background = ReverbDesign.windowBackdrop(colors)
@@ -393,6 +406,7 @@ class MainActivity : ComponentActivity() {
         pane.archive?.let { return pane.previous ?: Pane(pane.dir,archive=it.parent()) }
         pane.previous?.let { return it }
         if (pane.device != null) return pane.device.parent()?.let { Pane(home,device=it) }
+        pane.trashPath?.let { val parent = it.parent(); return Pane(if (parent == null) home else pane.dir.parentFile ?: home,trash=true,trashPath=parent) }
         if (pane.trash || pane.apps || pane.dir == home && pane.mode == Mode.Local) return null
         return pane.dir.parentFile?.let { Pane(it,pane.mode,analysis=pane.analysis && (it.startsWith(home) || it.path.startsWith("/storage/"))) }
     }
@@ -516,7 +530,7 @@ class MainActivity : ComponentActivity() {
     private fun save() {
         val state = JSONArray()
         for (p in panes) state.put(JSONObject().put("dir",p.dir.path).put("mode",p.mode.name)
-            .put("trash",p.trash).put("apps",p.apps).put("q",p.query).put("scroll",p.scroll).put("sort",p.sort).put("offset",p.offset).put("analysis",p.analysis).put("device",p.device?.encode()).put("archive",p.archive?.encode()))
+            .put("trash",p.trash).put("trashPath",p.trashPath?.encode()).put("apps",p.apps).put("q",p.query).put("scroll",p.scroll).put("sort",p.sort).put("offset",p.offset).put("analysis",p.analysis).put("device",p.device?.encode()).put("archive",p.archive?.encode()))
         prefs.edit().putString("panes",state.toString()).putInt("index",index).apply()
     }
     override fun onStop() { stopped = true; browsers.forEach { it.adapter.stopRemote(it.list) }; recent.clear(); super.onStop() }
@@ -631,6 +645,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun Browser.bindFolder(p: Pane, scan: Boolean, token: AtomicBoolean) {
+        if (boundPane !== p) searchOpen = p.query.isNotEmpty()
         boundPane = p
         selection.bind(p)
         selectionReady = false
@@ -640,8 +655,7 @@ class MainActivity : ComponentActivity() {
         if (search.text.toString() != p.query) search.setText(p.query)
         search.clearFocus()
         search.isEnabled = false
-        header.isVisible = p.query.isEmpty()
-        searchHeader.isVisible = !header.isVisible
+        renderHeader()
         rows = emptyList()
         canCreate = false
         hasSizes = false
@@ -722,10 +736,10 @@ class MainActivity : ComponentActivity() {
                                  preview: suspend (List<Row>) -> Unit): List<Row> {
         if (p.trash) {
             val dates = java.text.DateFormat.getDateTimeInstance(2,3)
-            return SharedTrash.list(this).map {
+            return (p.trashPath?.let { SharedTrash.children(this,it) } ?: SharedTrash.displayed(this)).map {
                 val dir = it.file.isDirectory
-                Row(it.originalName,dates.format(java.util.Date(it.trashedAt)),if (dir) -1 else it.file.length(),
-                    Icon.Delete,discarded=it,folder=dir)
+                Row(it.originalName,if(it.receipt == null) "Unavailable" else dates.format(java.util.Date(it.trashedAt)),if (dir) -1 else it.file.length(),
+                    if (dir) Icon.Folder else Icon.Delete,discarded=it,folder=dir)
             }
         }
         if (p.apps) {
@@ -817,22 +831,25 @@ class MainActivity : ComponentActivity() {
         ?: glyph(icon,colors.primary)
 
     private fun Row.selectionKey(): FileSelectionKey? = when {
-        discarded != null -> FileSelectionKey("trash",discarded.id,folder)
+        discarded != null && discarded.receipt != null -> discarded.receipt.let { r ->
+            FileSelectionKey("trash", "${discarded.volume.path}/${discarded.id}/${discarded.relative}",folder,"${r.root}\u0000${r.info}\u0000${r.leaf}")
+        }
         remote != null && remote.partition == null && !remote.bin ->
             FileSelectionKey("remote",remote.uri.toString(),remote.directory)
         entry != null -> FileSelectionKey(
             if (entry.document == null) "file:${entry.reader}" else "document",
-            entry.document?.toString() ?: entry.file.absolutePath,entry.directory)
+            entry.document?.toString() ?: entry.file.absolutePath,entry.directory,entry.localReceipt?.key)
         else -> null
     }
 
-    private enum class CopyKind { REMOTE, ARCHIVE, LOCAL }
+    private enum class CopyKind { REMOTE, ARCHIVE, LOCAL, TRASH }
 
     /** Same compatibility rules for the toolbar and actual Copy, without allocating any clips. */
     private fun Row.copyKind(p: Pane): CopyKind? {
         val doc = remote
         val e = entry
         return when {
+            discarded != null && discarded.receipt != null -> CopyKind.TRASH
             doc != null && !doc.trashed && !doc.bin && doc.partition == null -> CopyKind.REMOTE
             e != null && p.archive != null -> CopyKind.ARCHIVE
             e != null && p.mode == Mode.Local && e.reader == Mode.Local && e.document == null -> CopyKind.LOCAL
@@ -841,11 +858,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun Row.copyClip(p: Pane): Clip? = when (copyKind(p)) {
+        CopyKind.TRASH -> requireNotNull(discarded).let { Clip(it,it.originalName,false) }
         CopyKind.REMOTE -> requireNotNull(remote).let { Clip(it.uri,it.name,false) }
         CopyKind.ARCHIVE -> requireNotNull(entry).let {
             Clip(ArchiveLocation(requireNotNull(p.archive).source,it.file.path),it.file.name,false)
         }
-        CopyKind.LOCAL -> requireNotNull(entry).let { Clip(it.file,it.file.name,false) }
+        CopyKind.LOCAL -> requireNotNull(entry).let { Clip(it.file,it.file.name,false,it.localReceipt) }
         null -> null
     }
 
@@ -860,9 +878,27 @@ class MainActivity : ComponentActivity() {
         return selection.mapAvailable(p) { it.copyClip(p) }
     }
 
+    private fun Browser.renderHeader() {
+        val selected = selection.size > 0
+        header.isVisible = !headerEditor && !selected && !searchOpen
+        searchHeader.isVisible = !headerEditor && !selected && searchOpen
+        selectionBar.isVisible = !headerEditor && selected
+        if (selected && search.hasFocus()) {
+            search.clearFocus()
+            WindowInsetsControllerCompat(window,search).hide(WindowInsetsCompat.Type.ime())
+        }
+    }
+
+    private fun Browser.clearSelection() {
+        boundPane?.let(selection::clear)
+        adapter.notifyDataSetChanged()
+        updateSelection()
+    }
+
     private fun Browser.updateSelection() {
         val n = selection.size
-        selectionBar.isVisible = n > 0
+        renderHeader()
+        selectionMore.isEnabled = selectionReady && list.isEnabled
         if (n > 0) selectionBar.bindSelectionToolbar(environment.theme,"$n selected")
         selectionCopy.isEnabled = canCopySelection()
         selectionCopy.alpha = if (selectionCopy.isEnabled) 1f else .4f
@@ -873,6 +909,61 @@ class MainActivity : ComponentActivity() {
         val clips = selectedClips() ?: return
         clipboard = clips
         toast(if (clips.size == 1) "Copied ${clips.first().name}" else "Copied ${clips.size} items")
+    }
+
+    private fun Browser.groupActions(anchor: View) {
+        val p = boundPane ?: return
+        if (this !== browser || p !== current || !selectionReady || !list.isEnabled || deck.expanded) return
+        val selected = selection.available(p) ?: return toast("Refresh selection")
+        val revision = selection.revision
+        fun stillCurrent() = this === browser && p === current && selectionReady && list.isEnabled && !deck.expanded && selection.revision == revision
+        fun guarded(block: () -> Unit): () -> Unit = { if (stillCurrent()) block() else toast("Selection changed") }
+        val options = mutableListOf<Action>()
+        val clips = selected.mapNotNull { it.copyClip(p) }
+        if (clips.size == selected.size) options += Action(Icon.ContentCopy,"Copy",guarded { copySelection() })
+        val local = selected.mapNotNull { r -> r.entry?.takeIf { p.archive == null && p.mode == Mode.Local && it.reader == Mode.Local && it.document == null } }
+        val trash = selected.mapNotNull { it.discarded?.takeIf { item -> item.receipt != null } }
+        val docs = selected.mapNotNull { it.remote?.takeIf { d -> !d.bin && d.partition == null } }
+        val allLocal = local.size == selected.size
+        val checkedLocal = allLocal && local.all { it.localReceipt != null }
+        val allTrash = trash.size == selected.size
+        val allDocs = docs.size == selected.size
+        val editableDocs = allDocs && docs.all { !it.trashed && it.flags and Doc.FLAG_SUPPORTS_DELETE != 0 }
+        val label = "${selected.size} items"
+        if (checkedLocal || allTrash || editableDocs) options += Action(Icon.ContentCut,"Move",guarded {
+            clipboard = clips.map { it.copy(move=true) }; toast("Selected $label to move")
+        })
+        if (checkedLocal) {
+            options += Action(Icon.Save,"Compress",guarded {
+                choose(Archives.writers.map { format -> Action(Icon.Save,format,guarded {
+                    write { Archives.compressGroup(local.map { it.file },format,local.map { requireNotNull(it.localReceipt) }) }
+                }) },anchor)
+            })
+            options += Action(Icon.Delete,"Move to Trash",guarded { write { validateLocal(local); groupWork(local) { SharedTrash.trash(this@MainActivity,it.file) } } })
+            options += permanentGroup("Delete permanently?",label) { if (stillCurrent()) write { validateLocal(local); groupWork(local) { FileOps.delete(it.file) } } }
+        }
+        if (allTrash) {
+            options += Action(Icon.RestartAlt,"Restore",guarded { write { trash.forEach(SharedTrash::readable); groupWork(trash) { SharedTrash.restoreChecked(it) } } })
+            options += permanentGroup("Delete permanently?",label) { if (stillCurrent()) write { trash.forEach(SharedTrash::readable); groupWork(trash,SharedTrash::deleteChecked) } }
+        }
+        if (editableDocs) {
+            if (docs.all { it.trashable }) options += Action(Icon.Delete,"Move to Trash",guarded { write { groupWork(docs) { trashRequest("trash",it) } } })
+            options += permanentGroup("Delete permanently?",label) { if (stillCurrent()) write { groupWork(docs) { remote.delete(it.uri) } } }
+        }
+        if (allDocs && docs.all { it.trashed }) {
+            options += Action(Icon.RestartAlt,"Restore",guarded { write { groupWork(docs) { trashRequest("restore",it) } } })
+            options += permanentGroup("Delete permanently?",label) { if (stillCurrent()) write { groupWork(docs) { trashRequest("delete",it) } } }
+        }
+        if (options.isEmpty()) toast("No common actions") else choose(options,anchor)
+    }
+
+    private fun validateLocal(items: List<Entry>) {
+        check(items.all { it.localReceipt != null && LocalFileReceipt.read(it.file) == it.localReceipt }) { "Selected source changed" }
+    }
+    private fun <T> groupWork(items: List<T>, action: (T)->Unit) {
+        var completed = 0
+        try { for (item in items) { action(item); completed++ } }
+        catch (e: Exception) { if(e is CancellationException) throw e; throw IllegalStateException("Completed $completed of ${items.size}: ${e.message ?: "Operation failed"}",e) }
     }
 
     private inner class Cell(val group: LinearLayout) : RecyclerView.ViewHolder(group) {
@@ -924,6 +1015,16 @@ class MainActivity : ComponentActivity() {
         private fun contextAction(holder: Cell, row: Row): Boolean {
             if (activeRow(holder,row)) {
                 val anchor = holder.group
+                val pane = owner.boundPane ?: return true
+                if (owner.selection.size > 0) {
+                    val key = row.selectionKey() ?: return true
+                    if (owner.selection.contains(pane,key)) owner.groupActions(anchor)
+                    else if (owner.selection.extend(pane,key,data.mapNotNull { r -> r.selectionKey()?.let { it to r } })) {
+                        notifyDataSetChanged()
+                        owner.updateSelection()
+                    }
+                    return true
+                }
                 row.discarded?.let { trashActions(it,anchor) }
                 row.entry?.let { if (current.archive != null) memberActions(it,anchor) else actions(it,anchor) }
                 row.remote?.let { documentActions(it,anchor) }
@@ -996,9 +1097,18 @@ class MainActivity : ComponentActivity() {
             bindSelected(holder,r)
             group.tap {
                 if (!activeRow(holder,r)) return@tap
+                if (owner.selection.size > 0) {
+                    val pane = owner.boundPane ?: return@tap
+                    val key = r.selectionKey() ?: return@tap
+                    if (owner.selection.toggle(pane,key,r) != null) {
+                        bindSelected(holder,r)
+                        owner.updateSelection()
+                    }
+                    return@tap
+                }
                 val e = r.entry
                 when {
-                    r.discarded != null -> trashActions(r.discarded,group)
+                    r.discarded != null -> if (r.folder) enterTrash(r.discarded) else openTrash(r.discarded)
                     r.remote?.trashed == true -> documentActions(r.remote,group)
                     r.remote?.partition?.mounted == false -> documentActions(r.remote,group)
                     r.remote != null -> if (r.remote.directory) browse(requireNotNull(current.device).enter(r.remote))
@@ -1017,8 +1127,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showSearch(open: Boolean, focus: Boolean = true) {
-        header.isVisible = !open
-        searchHeader.isVisible = open
+        browser.searchOpen = open
+        browser.renderHeader()
         val ime = WindowInsetsControllerCompat(window,search)
         if (open && focus && search.requestFocus()) ime.show(WindowInsetsCompat.Type.ime())
         else ime.hide(WindowInsetsCompat.Type.ime())
@@ -1234,6 +1344,33 @@ class MainActivity : ComponentActivity() {
         ),anchor)
     }
 
+    private var emptyTrashLoad: Job? = null
+
+    /** All volumes and top-level receipts, even when invoked in a nested Trash folder. */
+    private fun requestEmptyTrash() {
+        val owner = browser; val pane = current
+        if (!pane.trash || !owner.selectionReady || deck.expanded || writing) return
+        dismissModal(); emptyTrashLoad?.cancel()
+        emptyTrashLoad = lifecycleScope.launch {
+            try {
+                val snapshot = withContext(Dispatchers.IO) {
+                    SharedTrash.displayed(this@MainActivity).filter { it.receipt != null }
+                }
+                if (browser !== owner || current !== pane || deck.expanded || !resumed || modal != null) return@launch
+                if (snapshot.isEmpty()) return@launch toast("No available Trash items")
+                val sheet = ReverbConfirmationSheet(deck,environment.theme,"Empty entire Trash?",
+                    "${snapshot.size} available items across Trash. Unavailable entries are retained.","Cancel","Empty Trash",true,
+                    ::dismissModal,{
+                        dismissModal()
+                        if (browser === owner && current === pane && !deck.expanded) write({ SharedTrash.emptyChecked(snapshot) }) {
+                            if (browser === owner && current === pane && pane.trashPath != null) panes[index] = Pane(home,trash=true)
+                        }
+                    })
+                modal = sheet; sheet.show()
+            } catch (e: Exception) { if(e !is CancellationException) toast(e.message ?: "Cannot read Trash") }
+        }
+    }
+
     private fun tools() {
         val items = mutableListOf<Action>()
         val folder = current.androidFolder()
@@ -1249,6 +1386,7 @@ class MainActivity : ComponentActivity() {
             if (device == null || browser.canCreate) items += Action(Icon.Add,"New") { create() }
             if (device == null) items += Action(Icon.GraphicEq,if (current.analysis) "File view" else "Scan sizes") { scan() }
         }
+        if (current.trash && browser.selectionReady) items += Action(Icon.Delete,"Empty Trash",::requestEmptyTrash)
         if (!current.trash && !current.apps) {
             items += Action(Icon.FormatListBulleted,"Sort") {
                 choose(listOf("Name","Size","Modified").take(if (current.device == null) 3 else 2).mapIndexed { n,s ->
@@ -1475,7 +1613,7 @@ class MainActivity : ComponentActivity() {
         dismissModal()
         val theme = environment.theme
         lateinit var menu: NativePopupMenu<Icon>
-        val target = if (anchor.isShown) anchor else searchHeader
+        val target = if (anchor.isShown) anchor else if (browser.selectionBar.isShown) browser.selectionBar else searchHeader
         menu = NativePopupMenu(target,theme.density,appearance.typography,theme.fontResolver,colors,
             NativeVerticalScrollState(),AndroidUiFrameClock(Choreographer.getInstance()),lifecycleScope,
             MenuIcons,appearance.modals.anchoredPanel,{ menu.expanded(false) },{
@@ -1513,16 +1651,18 @@ class MainActivity : ComponentActivity() {
                 android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
         }
         val editor = line()
+        val owner = browser
         val host = header.parent as FrameLayout
-        header.isVisible = false
-        searchHeader.isVisible = false
+        owner.headerEditor = true
+        owner.renderHeader()
         host.addView(editor)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         modal = AutoCloseable {
             field.text.clear()
             host.removeView(editor)
             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-            showSearch(current.query.isNotEmpty(),false)
+            owner.headerEditor = false
+            owner.renderHeader()
         }
         fun extract() {
             val key = field.text.toString()
@@ -1557,9 +1697,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun pasteOne(clip: Clip, target: Any) {
+        clip.receipt?.let { check(clip.source is File && LocalFileReceipt.read(clip.source) == it) { "Copied source changed" } }
+        val trash = clip.source as? TrashItem
+        if (trash != null && clip.move) {
+            require(target is File) { "Choose a local folder for Trash Move" }
+            SharedTrash.moveChecked(trash,target)
+            return
+        }
         val item = clip.source as? ArchiveLocation
         val extracted = item?.source?.tree(archiveCache)?.materialize(item.folder,archiveCache)
-        val source = extracted ?: clip.source
+        val source = extracted ?: trash?.let(SharedTrash::readable) ?: clip.source
         try {
             if (source is File && target is File) FileOps.paste(source,target,clip.move)
             else remote.paste(source,target,clip.move)
@@ -1567,7 +1714,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun paste(clips: List<Clip>, target: Any) {
-        require(clips.isNotEmpty() && (clips.size == 1 || clips.none { it.move }))
+        require(clips.isNotEmpty())
         var completed = 0
         var failure: Exception? = null
         write({
@@ -1579,10 +1726,11 @@ class MainActivity : ComponentActivity() {
                     break
                 }
             }
-        }) {
-            if (clipboard === clips) clipboard = clips.drop(completed).takeIf { it.isNotEmpty() }
-            failure?.let { toast("Copied $completed of ${clips.size}: ${it.message ?: "Operation failed"}") }
-        }
+        },{
+            failure?.let { toast("${if(clips.all { it.move }) "Moved" else "Copied"} $completed of ${clips.size}: ${it.message ?: "Operation failed"}") }
+        },{
+            if (completed > 0 && clipboard === clips) clipboard = clips.drop(completed).takeIf { it.isNotEmpty() }
+        })
     }
 
     private val centeralAccess = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -1721,10 +1869,41 @@ class MainActivity : ComponentActivity() {
         sheet.show()
     }
 
-    private fun trashActions(item: TrashItem, anchor: View) = choose(listOf(
-        Action(Icon.RestartAlt,"Restore") { write { SharedTrash.restore(this,item.id) } },
-        permanent(item.originalName) { SharedTrash.delete(this,item.id) }
-    ),anchor)
+    private fun enterTrash(item: TrashItem, separate: Boolean = false) {
+        val next = Pane(item.file,trash=true,trashPath=TrashPath(item.volume,item.id,item.relative,item.rootOriginal.name))
+        if (separate) addPane(next) else { remember(); panes[index] = next; reload() }
+    }
+
+    private fun permanentGroup(title: String, message: String, caption: String = "Delete", remove: () -> Unit) = Action(Icon.Delete,caption) {
+        dismissModal()
+        val sheet = ReverbConfirmationSheet(deck,environment.theme,title,message,"Cancel",caption,true,
+            ::dismissModal,{ dismissModal(); remove() })
+        modal = sheet
+        sheet.show()
+    }
+
+    private fun openTrash(item: TrashItem, external: Boolean = false) {
+        val pane = current
+        lifecycleScope.launch {
+            try {
+                val file = withContext(Dispatchers.IO) { SharedTrash.readable(item) }
+                if (current === pane && !deck.expanded && resumed) {
+                    if (external) Preview.external(this@MainActivity,file) else Preview.open(this@MainActivity,file)
+                }
+            } catch (e: Exception) { if (e !is CancellationException) toast(e.message ?: "Trash item changed") }
+        }
+    }
+    private fun trashActions(item: TrashItem, anchor: View) {
+        if (item.receipt == null) return toast("Trash item unavailable; refresh")
+        val actions = mutableListOf(
+            Action(Icon.ContentCopy,"Copy") { clipboard = listOf(Clip(item,item.originalName,false)) },
+            Action(Icon.ContentCut,"Move") { clipboard = listOf(Clip(item,item.originalName,true)) },
+            Action(Icon.RestartAlt,"Restore") { write { SharedTrash.restoreChecked(item) } },
+            permanent(item.originalName) { SharedTrash.deleteChecked(item) })
+        if (item.file.isDirectory) actions += Action(Icon.Add,"Open in new pane") { enterTrash(item,true) }
+        else actions += Action(Icon.Share,"Open with") { openTrash(item,true) }
+        choose(actions,anchor)
+    }
 
     private fun trashRequest(op: String, doc: RemoteEntry) {
         val id = android.provider.DocumentsContract.getDocumentId(doc.uri)
@@ -1816,14 +1995,15 @@ class MainActivity : ComponentActivity() {
         }
     }
     private fun write(work: () -> Unit) = write(work,{})
-    private fun write(work: () -> Unit, done: () -> Unit) {
+    private fun write(work: () -> Unit, done: () -> Unit) = write(work,done,{})
+    private fun write(work: () -> Unit, done: () -> Unit, settled: () -> Unit) {
         if (writing) return toast("Operation in progress")
         writing = true
         progress.visibility = View.VISIBLE
         lifecycleScope.launch {
             try { withContext(Dispatchers.IO) { work() }; done() }
             catch (e: Exception) { if (e !is CancellationException) toast(e.message ?: "Operation failed") }
-            finally { recent.clear(); expireSizes(); writing = false; if (!isDestroyed) { remember(); reloadAll() } }
+            finally { settled(); recent.clear(); expireSizes(); writing = false; if (!isDestroyed) { remember(); reloadAll() } }
         }
     }
     private fun actions(entry: Entry, anchor: View) {

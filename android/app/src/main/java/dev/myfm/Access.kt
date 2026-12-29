@@ -16,7 +16,7 @@ import kotlin.system.exitProcess
 
 enum class Mode { Local, Shizuku, Root }
 data class Entry(val file: File, val directory: Boolean, val size: Long, val modified: Long,
-                 val reader: Mode = Mode.Local, val document: android.net.Uri? = null)
+                 val reader: Mode = Mode.Local, val document: android.net.Uri? = null, val localReceipt: LocalFileReceipt? = null)
 
 private const val LIST = 1
 private const val READ = 2
@@ -24,7 +24,19 @@ private const val LIMIT = 256L * 1024 * 1024
 private const val REQUEST = 763
 
 private fun children(dir: File) = dir.listFiles() ?: throw IOException("Cannot list $dir")
-private fun entry(f: File) = Entry(f, f.isDirectory, f.length(), f.lastModified())
+data class LocalFileReceipt(val key: String, val directory: Boolean, val size: Long, val modified: java.nio.file.attribute.FileTime) {
+    companion object {
+        fun read(file: File): LocalFileReceipt? = runCatching {
+            val a = java.nio.file.Files.readAttributes(file.toPath(),java.nio.file.attribute.BasicFileAttributes::class.java,java.nio.file.LinkOption.NOFOLLOW_LINKS)
+            if ((a.isDirectory || a.isRegularFile) && a.fileKey()!=null) LocalFileReceipt(a.fileKey().toString(),a.isDirectory,a.size(),a.lastModifiedTime()) else null
+        }.getOrNull()
+    }
+}
+private fun entry(f: File): Entry {
+    val receipt = LocalFileReceipt.read(f)
+    return if (receipt != null) Entry(f,receipt.directory,receipt.size,receipt.modified.toMillis(),localReceipt=receipt)
+        else Entry(f,f.isDirectory,f.length(),f.lastModified())
+}
 
 // Both elevated processes implement the same two read-only operations.
 class FileService : Binder() {

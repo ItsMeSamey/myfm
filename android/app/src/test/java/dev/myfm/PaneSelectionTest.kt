@@ -191,4 +191,28 @@ class PaneSelectionTest {
         selection.close()
         assertFalse(selection.canMapAvailable(other))
     }
+    @Test fun rangeUsesCurrentDisplayedOrderAndStableAnchor() {
+        val owner=Pane("/source");val other=Pane("/other")
+        val a=file("A");val b=file("B");val c=file("C",true);val d=file("D")
+        val selection=PaneSelection<Pane,FileSelectionKey,Item>();selection.bind(owner)
+        selection.toggle(owner,c.key,c);val originalRevision=selection.revision
+        val visible=listOf(d,c,b,a).map { it.key to it }
+        assertTrue(selection.extend(owner,a.key,visible));assertEquals(listOf(c,b,a),selection.available(owner));assertTrue(selection.revision>originalRevision)
+        assertFalse(selection.extend(other,d.key,visible));assertFalse(selection.extend(owner,b.key,visible))
+        assertTrue(selection.extend(owner,d.key,visible));assertEquals(listOf(c,b,a,d),selection.available(owner))
+        selection.clear(owner);selection.toggle(owner,c.key,c)
+        // Hidden anchor never refers to an old displayed position.
+        assertTrue(selection.extend(owner,a.key,listOf(d,b,a).map { it.key to it }));assertEquals(listOf(c,a),selection.available(owner))
+        selection.toggle(owner,a.key,a);assertEquals(listOf(c),selection.available(owner));selection.bind(other);assertEquals(0,selection.size)
+    }
+    @Test fun replacedTrashReceiptCannotInheritSelectedPathOrRangeAnchor() {
+        val pane=Pane("trash");val selection=PaneSelection<Pane,FileSelectionKey,Item>();selection.bind(pane)
+        val old=Item(FileSelectionKey("trash","volume/id/leaf",false,"root|original-info|original-leaf"),"leaf")
+        val sibling=Item(FileSelectionKey("trash","volume/id/sibling",false,"root|original-info|sibling-leaf"),"sibling")
+        selection.toggle(pane,sibling.key,sibling);selection.toggle(pane,old.key,old)
+        val changed=old.copy(key=old.key.copy(receipt="root|changed-info|replacement-leaf"))
+        assertTrue(selection.reconcile(pane,snapshot(changed,sibling)){false})
+        assertFalse(selection.contains(pane,changed.key));assertEquals(listOf(sibling),selection.available(pane))
+        assertTrue(selection.extend(pane,changed.key,listOf(sibling,changed).map{it.key to it}));assertEquals(listOf(sibling,changed),selection.available(pane))
+    }
 }

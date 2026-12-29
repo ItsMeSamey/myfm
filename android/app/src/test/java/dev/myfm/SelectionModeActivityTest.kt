@@ -1,0 +1,149 @@
+package dev.myfm
+
+import android.os.Environment
+import android.os.Looper
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.widget.TextView
+import androidx.core.view.descendants
+import androidx.recyclerview.widget.RecyclerView
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowEnvironment
+import java.io.File
+import java.time.Duration
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+@Implements(Environment::class)
+class OwnedSelectionEnvironment : ShadowEnvironment() {
+    companion object {
+        var owned: File? = null
+        @JvmStatic @Implementation(minSdk=30)
+        fun isExternalStorageManager(path: File): Boolean = path.canonicalFile == owned?.canonicalFile
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk=[35],qualifiers="w360dp-h800dp-mdpi",shadows=[OwnedSelectionEnvironment::class])
+class SelectionModeActivityTest {
+    private val main get() = shadowOf(Looper.getMainLooper())
+    private fun <T:Any> await(label:String,read:()->T?):T {
+        val until=System.nanoTime()+5_000_000_000L
+        while(System.nanoTime()<until){read()?.let{return it};repeat(8){main.runOneTask()};Thread.sleep(10)}
+        error("Timed out: $label")
+    }
+    private fun scenario(run:(MainActivity,Panes,File)->Unit){
+        val app=RuntimeEnvironment.getApplication()
+        val root=File(app.cacheDir,"owned-selection-${System.nanoTime()}").apply{check(mkdir())}.canonicalFile
+        File(root,"Download").mkdir();File(root,"Folder").mkdir();File(root,"Folder/inside-owned.txt").writeText("nested");File(root,"alpha.txt").writeText("alpha");File(root,"zeta.txt").writeText("zeta")
+        ZipOutputStream(File(root,"bundle.zip").outputStream()).use{z->z.putNextEntry(ZipEntry("inside.txt"));z.write("archive".toByteArray());z.closeEntry()}
+        OwnedSelectionEnvironment.owned=root;ShadowEnvironment.setExternalStorageDirectory(root.toPath());ShadowEnvironment.setExternalStorageState(Environment.MEDIA_MOUNTED)
+        app.getSharedPreferences("browser",0).edit().clear().putInt("intro",3).putBoolean("showThumbnails",false).commit()
+        val c=Robolectric.buildActivity(MainActivity::class.java).setup()
+        try{
+            val activity=c.get();val deck=activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as Panes
+            val decor=activity.window.decorView;val dm=activity.resources.displayMetrics;val w=dm.widthPixels;val h=dm.heightPixels;decor.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.EXACTLY));decor.layout(0,0,w,h)
+            deck.show(false);main.idleFor(Duration.ofMillis(650));run(activity,deck,root)
+        }finally{c.pause().stop().destroy();OwnedSelectionEnvironment.owned=null;root.deleteRecursively()}
+    }
+    private fun row(deck:Panes,name:String):ViewGroup=await("mounted row $name"){
+        val list=deck.page.descendants.filterIsInstance<RecyclerView>().firstOrNull{it.isEnabled}
+        list?.let{l->(0 until l.childCount).asSequence().map{l.getChildAt(it)}.filterIsInstance<ViewGroup>().firstOrNull{r->r.descendants.filterIsInstance<TextView>().any{it.text.toString()==name}}}
+    }
+    private fun tap(row:View,x:Float,hold:Long=30){
+        assertTrue("actual mounted row width",row.width>x&&row.height>0)
+        val now=SystemClock.uptimeMillis();val y=row.height/2f
+        val down=MotionEvent.obtain(now,now,MotionEvent.ACTION_DOWN,x,y,0);down.source=InputDevice.SOURCE_TOUCHSCREEN
+        try{assertTrue(row.dispatchTouchEvent(down))}finally{down.recycle()};main.idleFor(Duration.ofMillis(hold))
+        val up=MotionEvent.obtain(now,SystemClock.uptimeMillis(),MotionEvent.ACTION_UP,x,y,0);up.source=InputDevice.SOURCE_TOUCHSCREEN
+        try{assertTrue(row.dispatchTouchEvent(up))}finally{up.recycle()};main.idleFor(Duration.ofMillis(100))
+    }
+    @Test fun selectedBodyDoesNotNavigateOrOpen(){scenario{activity,deck,root->
+        val alpha=row(deck,"alpha.txt");tap(alpha,25f);assertTrue(alpha.isSelected)
+        val folder=row(deck,"Folder");tap(folder,140f)
+        assertTrue("selected mode row body must toggle Folder, not navigate",folder.isSelected)
+        val archive=row(deck,"bundle.zip");tap(archive,140f);assertTrue("archive body must toggle, not open",archive.isSelected)
+        assertTrue(row(deck,"alpha.txt").isSelected)
+    }}
+    @Test fun selectionReplacesNormalToolbar(){scenario{_,deck,_->
+        val alpha=row(deck,"alpha.txt");tap(alpha,25f);assertTrue(alpha.isSelected)
+        assertTrue(deck.page.descendants.any{it.contentDescription=="Clear selection"&&it.isShown})
+        assertFalse("normal Up must not remain visible during selection",deck.page.descendants.any{it.contentDescription=="Up"&&it.isShown})
+    }}
+    @Test fun actualRangeAcrossFolderArchiveAndFilesAndClear(){scenario{activity,deck,_->
+        val folder=row(deck,"Folder");tap(folder,25f);assertTrue(folder.isSelected)
+        val last=row(deck,"zeta.txt");tap(last,140f,ViewConfiguration.getLongPressTimeout().toLong()+150)
+        for(name in listOf("Folder","alpha.txt","bundle.zip","zeta.txt")) assertTrue("range $name",row(deck,name).isSelected)
+        assertFalse("Outside range",row(deck,"Download").isSelected)
+        tap(row(deck,"bundle.zip"),140f);assertFalse(row(deck,"bundle.zip").isSelected)
+        tap(row(deck,"bundle.zip"),140f);assertTrue(row(deck,"bundle.zip").isSelected)
+        val modal=MainActivity::class.java.getDeclaredField("modal").apply { isAccessible=true }
+        val group=row(deck,"Folder");val now=SystemClock.uptimeMillis();val y=group.height/2f
+        val down=MotionEvent.obtain(now,now,MotionEvent.ACTION_DOWN,140f,y,0);down.source=InputDevice.SOURCE_TOUCHSCREEN
+        try{assertTrue(group.dispatchTouchEvent(down))}finally{down.recycle()}
+        // Real popup has a continuous frame owner. Do not idle an entire virtual-time interval while open.
+        repeat(2500) { if(modal.get(activity)==null) main.runOneTask() }
+        assertNotNull("long press selected opens actual group menu",modal.get(activity))
+        val up=MotionEvent.obtain(now,SystemClock.uptimeMillis(),MotionEvent.ACTION_UP,140f,y,0);up.source=InputDevice.SOURCE_TOUCHSCREEN
+        try{group.dispatchTouchEvent(up)}finally{up.recycle()}
+        for(name in listOf("Folder","alpha.txt","bundle.zip","zeta.txt")) assertTrue(row(deck,name).isSelected)
+        // Hosted WindowManager does not route the popup's own predictive Back. Actual handset
+        // fixture exercises it; retire the actual owned modal here without virtual frame looping.
+        MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity)
+        assertNull("Popup cleanup",modal.get(activity));main.idleFor(Duration.ofMillis(200))
+        val clear=deck.page.descendants.first{it.contentDescription=="Clear selection"&&it.isShown}
+        tap(clear,clear.width/2f)
+        assertFalse("Actual clear action",row(deck,"Folder").isSelected);assertTrue(deck.page.descendants.any{it.contentDescription=="Up"&&it.isShown})
+        tap(row(deck,"Folder"),140f)
+        row(deck,"inside-owned.txt")
+        assertFalse(deck.page.descendants.any { it.contentDescription=="Clear selection" && it.isShown })
+    }}
+    @Test fun selectionModePersistsAcrossPaneSwitchAndSearchRestored(){scenario{activity,deck,_->
+        val alpha=row(deck,"alpha.txt");tap(alpha,25f)
+        deck.onSwitch(1);main.idleFor(Duration.ofMillis(650))
+        assertFalse(deck.page.descendants.any { it.contentDescription=="Clear selection" && it.isShown })
+        deck.onSwitch(-1);main.idleFor(Duration.ofMillis(650));assertTrue(row(deck,"alpha.txt").isSelected)
+        activity.onBackPressedDispatcher.onBackPressed();main.idleFor(Duration.ofMillis(200))
+        deck.page.descendants.first{it.contentDescription=="Search"&&it.isShown}.performClick()
+        val search=deck.page.descendants.filterIsInstance<android.widget.EditText>().first();assertTrue(search.isShown);search.setText("alpha")
+        // Focused native field owns an unbounded frame callback in this host. Advance single tasks only.
+        repeat(20) { main.runOneTask() };search.clearFocus()
+        val alphaRow=row(deck,"alpha.txt");val now=SystemClock.uptimeMillis()
+        for(action in listOf(MotionEvent.ACTION_DOWN,MotionEvent.ACTION_UP)) {
+            val event=MotionEvent.obtain(now,now,action,25f,alphaRow.height/2f,0);event.source=InputDevice.SOURCE_TOUCHSCREEN
+            try{assertTrue(alphaRow.dispatchTouchEvent(event))}finally{event.recycle()}
+        }
+        repeat(120) { if(!alphaRow.isSelected) main.runOneTask() }
+        assertTrue("Actual icon click delivered",alphaRow.isSelected)
+        assertFalse(search.isShown)
+        activity.onBackPressedDispatcher.onBackPressed();assertTrue(search.isShown);assertEquals("alpha",search.text.toString());search.clearFocus()
+    }}
+    @Test @Config(qualifiers="w240dp-h800dp-mdpi") fun compactToolbarNarrow()=compactToolbarWidth(240)
+    @Test @Config(qualifiers="w620dp-h800dp-mdpi") fun compactToolbarWide()=compactToolbarWidth(620)
+    private fun compactToolbarWidth(w:Int){scenario{activity,deck,_->
+        tap(row(deck,"alpha.txt"),25f)
+        val decor=activity.window.decorView
+        assertEquals("Actual configured viewport",w,decor.width)
+        val clear=deck.page.descendants.first{it.contentDescription=="Clear selection"&&it.isShown}
+        val copy=deck.page.descendants.first{it.contentDescription=="Copy selected"&&it.isShown}
+        val more=deck.page.descendants.first{it.contentDescription=="Selected actions"&&it.isShown}
+        val a=android.graphics.Rect();val b=android.graphics.Rect();val c=android.graphics.Rect()
+        val shown=listOf(clear.getGlobalVisibleRect(a),copy.getGlobalVisibleRect(b),more.getGlobalVisibleRect(c))
+        val detail="width=$w decor=${decor.width} pane=${deck.page.width} clear=$a copy=$b more=$c shown=$shown measured=${clear.width}/${copy.width}/${more.width}"
+        println(detail)
+        assertTrue(detail,shown.all{it});assertFalse(detail,android.graphics.Rect.intersects(a,b));assertFalse(detail,android.graphics.Rect.intersects(b,c));assertFalse(detail,android.graphics.Rect.intersects(a,c));assertTrue(detail,listOf(a,b,c).all{it.left>=0&&it.right<=w});assertFalse(detail,deck.page.descendants.any{it.contentDescription=="Up"&&it.isShown})
+    }}
+}

@@ -125,6 +125,7 @@ name = "myfm-android"
 version = "0.1.0"
 dependencies = [
  "jni",
+ "libc",
  "myfm-usage",
  "serde_json",
 ]

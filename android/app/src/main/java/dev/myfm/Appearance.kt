@@ -33,11 +33,15 @@ internal fun View.indicatePress(ink: Int) {
 }
 
 internal fun Context.iconAction(icon: MaterialRoundedIcon, description: String, tint: Int, click: () -> Unit): View {
+    return iconAction(MaterialRoundedIconDrawable(icon,resources.displayMetrics.density,tint),description,tint,click)
+}
+
+internal fun Context.iconAction(drawable: android.graphics.drawable.Drawable, description: String, tint: Int, click: () -> Unit): View {
     val density = resources.displayMetrics.density
     val style = appearance.toolbars.action
     val image = ImageView(this).apply {
         scaleType = ImageView.ScaleType.CENTER
-        setImageDrawable(MaterialRoundedIconDrawable(icon,density,tint))
+        setImageDrawable(drawable.mutate().apply { setTint(tint) })
     }
     return NativeToolbarContentAction(this,image,description,null,density,style.minimumTargetDp,tint,true).apply {
         tooltipText = description

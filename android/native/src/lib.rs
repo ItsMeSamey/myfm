@@ -1,3 +1,4 @@
+mod trash_guard;
 use jni::{
     JNIEnv,
     objects::{JClass, JString},

@@ -189,5 +189,142 @@ object Archives {
         }
     }
 
+    internal interface GroupOutput : java.io.Closeable {
+        val channel: java.nio.channels.FileChannel
+        fun verifyNamed()
+    }
+
+    /** Exact kernel CREATE_NEW descriptor; verify the named result still refers to this FD. */
+    private fun openAndroidGroupOutput(file: File): GroupOutput {
+        val raw = try {
+            android.system.Os.open(file.path,android.system.OsConstants.O_CREAT or android.system.OsConstants.O_EXCL or android.system.OsConstants.O_NOFOLLOW or android.system.OsConstants.O_WRONLY,438)
+        } catch (e: android.system.ErrnoException) {
+            if (e.errno == android.system.OsConstants.EEXIST) throw FileAlreadyExistsException(file.path)
+            throw java.io.IOException(e.message,e)
+        }
+        val descriptor = try { android.os.ParcelFileDescriptor.dup(raw) }
+            catch (e: Exception) { throw java.io.IOException("Archive output retained: ${file.name}",e) }
+            finally { android.system.Os.close(raw) }
+        val stream=android.os.ParcelFileDescriptor.AutoCloseOutputStream(descriptor)
+        try {
+            val original=android.system.Os.fstat(descriptor.fileDescriptor)
+            check(android.system.OsConstants.S_ISREG(original.st_mode)) { "Unsupported archive output" }
+            return object : GroupOutput {
+                override val channel = stream.channel
+                override fun verifyNamed() {
+                    val actual=android.system.Os.fstat(descriptor.fileDescriptor)
+                    val named=android.system.Os.lstat(file.path)
+                    check(actual.st_dev==original.st_dev && actual.st_ino==original.st_ino && named.st_dev==actual.st_dev &&
+                        named.st_ino==actual.st_ino && android.system.OsConstants.S_ISREG(named.st_mode) && named.st_size==actual.st_size) { "Archive output name changed" }
+                }
+                override fun close() = stream.close()
+            }.also { it.verifyNamed() }
+        } catch (e: Exception) { stream.close();throw java.io.IOException("Archive output retained: ${file.name}",e) }
+    }
+
+    /** One output for the entire selection, with no overwrite or partial-subset fallback. */
+    internal fun compressGroup(files: List<File>, format: String, displayed: List<LocalFileReceipt>? = null,
+            openOutput: (File)->GroupOutput = ::openAndroidGroupOutput): File {
+        require(files.isNotEmpty() && format in writers)
+        if (displayed != null) check(displayed.size == files.size && files.zip(displayed).all { (file,receipt) -> LocalFileReceipt.read(file)==receipt }) { "Selected source changed" }
+        val parent = requireNotNull(files.first().absoluteFile.parentFile)
+        require(parent.canonicalFile == parent && files.all { it.isAbsolute && it.parentFile == parent } &&
+            files.map { it.name }.distinct().size == files.size) { "Select items in the same folder" }
+        data class Stamp(val key: String, val directory: Boolean, val size: Long, val modified: java.nio.file.attribute.FileTime)
+        fun stamp(file: File): Stamp {
+            val a = Files.readAttributes(file.toPath(),java.nio.file.attribute.BasicFileAttributes::class.java,java.nio.file.LinkOption.NOFOLLOW_LINKS)
+            require((a.isDirectory || a.isRegularFile) && a.fileKey() != null && file.canonicalFile == file) { "Unsupported source: ${file.name}" }
+            return Stamp(a.fileKey()!!.toString(),a.isDirectory,a.size(),a.lastModifiedTime())
+        }
+        val parentStamp = stamp(parent)
+        val snapshot = LinkedHashMap<File,Stamp>()
+        for (source in files) source.walkTopDown().onEnter { f -> stamp(f).directory }.onFail { _,e -> throw e }.forEach { item ->
+            check(snapshot.put(item,stamp(item)) == null) { "Overlapping sources" }
+            target(parent,item.relativeTo(parent).invariantSeparatorsPath)
+        }
+        if (displayed != null) check(files.zip(displayed).all { (file,receipt) ->
+            snapshot[file]?.let { it.key==receipt.key && it.directory==receipt.directory && it.size==receipt.size && it.modified==receipt.modified } == true
+        }) { "Selected source changed during preflight" }
+        val base = if (files.size == 1) files.first().name else "Archive"
+        var index = 0
+        var output: File
+        lateinit var owned: GroupOutput
+        while (true) {
+            val suffix = if (index == 0) "" else " ($index)"
+            output = parent.resolve("$base$suffix.$format")
+            try {
+                check(stamp(parent).key == parentStamp.key) { "Destination folder changed" }
+                check(files.all { stamp(it) == snapshot[it] }) { "Selected source changed before output" }
+                owned = openOutput(output)
+                break
+            } catch (_: FileAlreadyExistsException) { index++ }
+        }
+        try { owned.use { handle ->
+            val stream = handle.channel
+            val buffer = ByteBuffer.allocate(128*1024)
+            fun body(item: File, expected: Stamp, write: (ByteBuffer)->Unit) {
+                check(stamp(item) == expected) { "Source changed: ${item.name}" }
+                if (!expected.directory) Files.newInputStream(item.toPath(),java.nio.file.LinkOption.NOFOLLOW_LINKS).use { input ->
+                    var remaining = expected.size
+                    while (remaining > 0) {
+                        val n = input.read(buffer.array(),0,minOf(buffer.capacity().toLong(),remaining).toInt())
+                        check(n > 0) { "Incomplete source" }
+                        buffer.clear(); buffer.limit(n); write(buffer); remaining -= n
+                    }
+                    check(input.read() == -1) { "Source grew" }
+                }
+                check(stamp(item) == expected) { "Source changed: ${item.name}" }
+            }
+            if (format == "zip") {
+                val sink = java.nio.channels.Channels.newOutputStream(stream)
+                val nonClosing = object : java.io.FilterOutputStream(sink) {
+                    override fun write(bytes: ByteArray,off: Int,len: Int) = out.write(bytes,off,len)
+                    override fun close() = flush()
+                }
+                ZipOutputStream(nonClosing.buffered()).use { zip ->
+                    for ((item,expected) in snapshot) {
+                        val name = item.relativeTo(parent).invariantSeparatorsPath
+                        zip.putNextEntry(ZipEntry(if (expected.directory) "$name/" else name).apply { time = expected.modified.toMillis() })
+                        body(item,expected) { bytes -> zip.write(bytes.array(),0,bytes.remaining()) }
+                        zip.closeEntry()
+                    }
+                }
+            } else {
+                val writer = Archive.writeNew()
+                try {
+                    Archive.setCharset(writer,"UTF-8".toByteArray())
+                    if (format == "7z") Archive.writeSetFormat7zip(writer) else Archive.writeSetFormatPaxRestricted(writer)
+                    when(format) {
+                        "tar.gz" -> Archive.writeAddFilterGzip(writer)
+                        "tar.xz" -> Archive.writeAddFilterXz(writer)
+                        "tar.zst" -> Archive.writeAddFilterZstd(writer)
+                    }
+                    // A regular file callback must not pad a compressed stream to a tape block.
+                    Archive.writeSetBytesInLastBlock(writer,1)
+                    Archive.writeOpen(writer,stream,null,{ _,out,bytes -> while(bytes.hasRemaining()) out.write(bytes) },null)
+                    for ((item,expected) in snapshot) {
+                        val entry = Entry.new2(writer)
+                        try {
+                            Entry.setPathnameUtf8(entry,item.relativeTo(parent).invariantSeparatorsPath)
+                            Entry.setFiletype(entry,if(expected.directory) Entry.AE_IFDIR else Entry.AE_IFREG)
+                            Entry.setPerm(entry,if(expected.directory) 493 else 420)
+                            Entry.setMtime(entry,expected.modified.toMillis()/1000,0)
+                            Entry.setSize(entry,if(expected.directory) 0L else expected.size)
+                            Archive.writeHeader(writer,entry)
+                            body(item,expected) { bytes -> Archive.writeData(writer,bytes);check(!bytes.hasRemaining()) }
+                            Archive.writeFinishEntry(writer)
+                        } finally { Entry.free(entry) }
+                    }
+                    Archive.writeClose(writer)
+                } finally { Archive.free(writer) }
+            }
+            check(snapshot.all { (file,expected) -> stamp(file) == expected } && stamp(parent).key == parentStamp.key) { "Source or destination changed" }
+            handle.verifyNamed()
+            stream.force(true)
+            handle.verifyNamed()
+        } } catch (e: Exception) { throw java.io.IOException("Archive incomplete; retained ${output.name}: ${e.message ?: "write failed"}",e) }
+        return output
+    }
+
     fun install(activity: Activity, file: File) = installPackage(activity, file)
 }
