@@ -338,7 +338,7 @@ fn export(o: Options) -> io::Result<bool> {
                 Ok(Event::State {
                     view: ROOT,
                     request: 1,
-                    status: Status::Complete | Status::Error,
+                    status: Status::Complete | Status::Partial | Status::Error,
                     message,
                     ..
                 }) if !requested => {
@@ -957,20 +957,21 @@ impl App {
                 status,
                 message,
                 errors,
+                diagnostics,
             } => {
                 if view == self.view_id
                     && request == self.view.request
                     && (self.view.epoch.is_none() || self.view.accepts(request, epoch))
                 {
                     self.view.set_status(status, message, errors);
+                    self.view.diagnostics=diagnostics.into_iter().map(|d|(d.node,d.message)).collect();
                     self.redraw(true);
                 } else if view == PREVIEW
                     && self.preview.as_ref().is_some_and(|v| v.request == request)
                 {
-                    self.preview
-                        .as_mut()
-                        .unwrap()
-                        .set_status(status, message, errors);
+                    let preview=self.preview.as_mut().unwrap();
+                    preview.set_status(status, message, errors);
+                    preview.diagnostics=diagnostics.into_iter().map(|d|(d.node,d.message)).collect();
                     self.redraw(false);
                 }
             }
@@ -1400,14 +1401,12 @@ impl App {
             KeyCode::Char('?') => self.modal = Some(Modal::Help),
             KeyCode::Char('i') => {
                 if let Some(e) = self.view.selected() {
-                    self.modal = Some(Modal::Info(format!(
-                        "{}\nAllocated: {} bytes\nApparent: {} bytes\nItems: {}\nErrors: {}",
-                        terminal::escape_name(&e.name),
-                        e.allocated,
-                        e.apparent,
-                        e.items,
-                        e.errors
-                    )));
+                    let prefix=if e.errors>0 {"≥ "} else {""};
+                    let mut info=format!("{}\nAllocated: {prefix}{} bytes\nApparent: {prefix}{} bytes\nItems: {}\nErrors: {}",terminal::escape_name(&e.name),e.allocated,e.apparent,e.items,e.errors);
+                    if let Some(detail)=self.view.diagnostics.get(&e.id) {info.push('\n');info.push_str(detail);}
+                    self.modal = Some(Modal::Info(info));
+                } else if let Some(detail)=self.view.message.clone() {
+                    self.modal=Some(Modal::Info(detail));
                 }
             }
             KeyCode::Char('/') => {
@@ -1717,7 +1716,8 @@ impl App {
             match self.view.status {
                 Status::Scanning => ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][phase % 10],
                 Status::Complete => "✓",
-                Status::Error => "Incomplete",
+                Status::Partial => "! Skipped",
+                Status::Error => "Error",
                 Status::Paused => "Ⅱ",
                 Status::Stopped => "■",
             }
@@ -1744,7 +1744,7 @@ impl App {
         } else if !self.view.query.is_empty() {
             format!("/{}   {matches}   Esc clear", self.view.query)
         } else {
-            self.view.message.clone().unwrap_or_default()
+            self.view.message.as_deref().map(|m| m.replace('\n', " · ")).unwrap_or_default()
         };
         let mut rows = Vec::new();
         let dialog = match self.modal.as_ref() {

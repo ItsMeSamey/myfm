@@ -3,7 +3,7 @@
 //! No global hardlink attribution: bytes are deduplicated within each view.
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ffi::{OsStr, OsString},
     fs::{self, Metadata},
     io::{self, BufRead, Write},
@@ -81,6 +81,10 @@ const DIR: u16 = 1;
 const LINK: u16 = 2;
 const FULL_KEY: u16 = 4;
 const WIDE_INODE: u16 = 256;
+// A retained cache identity not observed in this incomplete parent listing.
+// The edge contributes no totals until observed again; explicit views of
+// that node remain independent. No extra bytes in the packed 36-byte Node.
+const UNOBSERVED: u16 = 512;
 const DEAD: u16 = 8;
 const SEEN: u16 = 16;
 const CYCLE: u16 = 32;
@@ -759,7 +763,7 @@ impl Arena {
                 self.changed.push(self.token(id));
             }
             let parent = self.node(id).parent;
-            if parent == NONE {
+            if parent == NONE || self.node(id).flags & UNOBSERVED != 0 {
                 return;
             }
             let same = self.key(id).dev == self.key(parent).dev;
@@ -880,6 +884,10 @@ impl Arena {
     fn update_meta(&mut self, id: Id, meta: Meta) {
         let n = self.node(id);
         self.nodes[id as usize].flags |= SEEN;
+        if n.flags & UNOBSERVED != 0 {
+            self.nodes[id as usize].flags &= !UNOBSERVED;
+            self.change(id, (Totals::default(), Totals::default()), self.totals(id));
+        }
         if n.allocated.get() == meta.bytes && n.apparent.get() == meta.apparent {
             return;
         }
@@ -913,6 +921,17 @@ impl Arena {
             id = p;
         }
     }
+    fn contains_observed(&self, root: Id, mut id: Id, cross: bool) -> bool {
+        let dev=self.key(root).dev;
+        loop {
+            if !cross && self.key(id).dev != dev { return false; }
+            if id==root { return true; }
+            if self.node(id).flags & UNOBSERVED != 0 { return false; }
+            let parent=self.node(id).parent;
+            if parent==NONE { return false; }
+            id=parent;
+        }
+    }
     fn detach(&mut self, id: Id) -> io::Result<(u64, u64)> {
         self.check_retirement()?;
         let n = self.node(id);
@@ -939,6 +958,21 @@ impl Arena {
         };
         self.free_subtree(id)?;
         Ok((parent_token, token))
+    }
+    fn exclude_unobserved(&mut self, parent: Id) -> Vec<u64> {
+        // Retain exact cache keys/subscriptions, but omit unknown old content
+        // from the current partial scan. This is an observation invalidation,
+        // never a deletion or assertion that the underlying object is gone.
+        let children = self.take_children(parent);
+        let mut hidden = Vec::new();
+        for &child in &children {
+            if self.node(child).flags & (SEEN | UNOBSERVED) != 0 { continue; }
+            self.change(child, self.totals(child), (Totals::default(), Totals::default()));
+            self.nodes[child as usize].flags |= UNOBSERVED;
+            hidden.push(self.token(child));
+        }
+        self.put_children(parent, children);
+        hidden
     }
     fn remove_unseen(&mut self, parent: Id) -> io::Result<Vec<u64>> {
         self.check_retirement()?;
@@ -1110,7 +1144,7 @@ impl Arena {
                 if !self.nodes.get(child as usize).is_some_and(|n|n.live()&&n.parent==frame.id&&child!=root){
                     return Err(io::Error::other("Invalid usage hardlink backlink"))
                 }
-                if !cross&&self.key(child).dev!=d.key.dev{continue;}
+                if self.node(child).flags & UNOBSERVED != 0 || (!cross&&self.key(child).dev!=d.key.dev){continue;}
                 let pair=self.totals(child);
                 if (if cross{pair.1}else{pair.0}).links!=0{id=child;break;}
             }
@@ -1123,7 +1157,7 @@ impl Arena {
             if !self.nodes.get(child as usize).is_some_and(|n|n.live()&&n.parent==root&&child!=root){
                 return Err(io::Error::other("Invalid usage hardlink row backlink"))
             }
-            if !cross&&self.key(child).dev!=d.key.dev{continue;}
+            if self.node(child).flags & UNOBSERVED != 0 || (!cross&&self.key(child).dev!=d.key.dev){continue;}
             let pair=self.totals(child);
             let mut total=if cross{pair.1}else{pair.0};
             if total.links!=0{self.hardlinks(child,cross,&mut scratch,&mut total)?;}
@@ -1165,6 +1199,22 @@ struct Entry {
     len: u16,
     meta: Meta,
 }
+// Error evidence is allocated only on failure, never in packed ordinary entries.
+// One representative operation per failing directory keeps the scan useful even
+// for very large inaccessible trees. Exact error counts remain in Totals.
+const MAX_ERROR_SAMPLES: usize = 256;
+const MAX_VISIBLE_ERRORS: usize = 8;
+#[derive(Clone)]
+struct ScanDiagnostic { message: String, severe: bool }
+fn scan_error(operation: &str, path: &Path, error: &io::Error) -> ScanDiagnostic {
+    ScanDiagnostic {
+        message: format!("{operation} {path:?}: {error} [{:?}]", error.kind()),
+        severe: !matches!(error.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound | io::ErrorKind::NotADirectory),
+    }
+}
+fn scan_changed(path: &Path) -> ScanDiagnostic {
+    ScanDiagnostic { message: format!("Recheck {path:?}: directory identity changed during scan"), severe: false }
+}
 struct ListingChunk {
     names: Vec<u8>,
     entries: Vec<Entry>,
@@ -1172,6 +1222,7 @@ struct ListingChunk {
     cursor: Option<DirectoryCursor>,
     finished: bool,
     fatal: Option<String>,
+    diagnostic: Option<ScanDiagnostic>,
     directory_meta: Option<Meta>,
     opened_membership: Option<Membership>,
 }
@@ -1290,7 +1341,7 @@ fn resolve(path: PathBuf, expected: Option<Key>) -> io::Result<(PathBuf, Vec<(Os
     let path = if expected.is_some() {
         path
     } else {
-        fs::canonicalize(path)?
+        fs::canonicalize(&path).map_err(|e| io::Error::new(e.kind(), scan_error("Resolve", &path, &e).message))?
     };
     let mut p = PathBuf::from("/");
     let mut parts = vec![(OsString::new(), Meta::from(open_directory(&p)?.metadata()?))];
@@ -1302,7 +1353,7 @@ fn resolve(path: PathBuf, expected: Option<Key>) -> io::Result<(PathBuf, Vec<(Os
                     return Err(io::Error::other("usage path nesting limit"));
                 }
                 p.push(n);
-                let m = Meta::from(open_directory(&p)?.metadata()?);
+                let m = Meta::from(open_directory(&p).and_then(|f| f.metadata()).map_err(|e| io::Error::new(e.kind(), scan_error("Open root component", &p, &e).message))?);
                 parts.push((n.to_owned(), m));
             }
             _ => return Err(io::Error::other("checked usage path must be canonical")),
@@ -1331,20 +1382,24 @@ fn enumerate(path: &Path, key: Key, cursor: Option<DirectoryCursor>) -> ListingC
         errors: 0,
         cursor: None,
         finished: false,
-        fatal: None,
+        fatal: None, diagnostic: None,
         directory_meta: None,
         opened_membership: None,
     };
+    let mut operation = "Open directory";
     let it = match cursor {
         Some(it) => Ok(it),
         None => (|| {
             let f = open_directory(path)?;
+            operation = "Inspect directory metadata";
             let observed = Meta::from(f.metadata()?);
             if observed.key != key {
-                return Err(io::Error::other("directory identity changed before scan"));
+                operation = "Check directory identity";
+                return Err(io::Error::new(io::ErrorKind::NotFound, "directory identity changed before scan"));
             }
             r.directory_meta = Some(observed);
             r.opened_membership = Some(observed.membership);
+            operation = "Read directory";
             #[cfg(target_os = "linux")]
             {
                 fs::read_dir(format!("/proc/self/fd/{}", f.as_raw_fd()))
@@ -1359,21 +1414,33 @@ fn enumerate(path: &Path, key: Key, cursor: Option<DirectoryCursor>) -> ListingC
         Ok(i) => i,
         Err(e) => {
             r.finished = true;
-            r.fatal = Some(e.to_string());
+            let diagnostic = scan_error(operation, path, &e);
+            r.errors = r.errors.saturating_add(1);
+            r.fatal = Some(diagnostic.message.clone());
+            r.diagnostic = Some(diagnostic);
             return r;
         }
     };
     for _ in 0..CHUNK {
         #[cfg(target_os = "linux")]
-        let next = it.next().map(|v| {
-            v.and_then(|entry| entry.metadata().map(|m| (entry.file_name(), Meta::from(m))))
+        let next = it.next().map(|v| match v {
+            Err(e) => Err(scan_error("Read directory entry", path, &e)),
+            Ok(entry) => {
+                match entry.metadata() {
+                    Ok(m) => Ok((entry.file_name(), Meta::from(m))),
+                    Err(e) => Err(scan_error("Inspect entry metadata", &path.join(entry.file_name()), &e)),
+                }
+            }
         });
         #[cfg(not(target_os = "linux"))]
         let next = match it.next_record() {
             Ok(next) => next,
             Err(error) => {
                 r.finished = true;
-                r.fatal = Some(error.to_string());
+                let diagnostic = scan_error("Read directory entry", path, &error);
+                r.errors = r.errors.saturating_add(1);
+                r.fatal = Some(diagnostic.message.clone());
+                r.diagnostic = Some(diagnostic);
                 return r;
             }
         };
@@ -1387,17 +1454,28 @@ fn enumerate(path: &Path, key: Key, cursor: Option<DirectoryCursor>) -> ListingC
                     .map(Meta::from)
                 {
                     Ok(m) if m.key == key => r.directory_meta = Some(m),
-                    _ => r.fatal = Some("directory identity changed during scan".into()),
+                    Ok(_) => {
+                        let d = scan_changed(path);
+                        r.errors = r.errors.saturating_add(1); r.fatal = Some(d.message.clone()); r.diagnostic = Some(d);
+                    }
+                    Err(error) => {
+                        let d = scan_error("Recheck directory", path, &error);
+                        r.errors = r.errors.saturating_add(1); r.fatal = Some(d.message.clone()); r.diagnostic = Some(d);
+                    }
                 }
                 return r;
             }
-            Some(Err(_)) => {
+            Some(Err(error)) => {
+                #[cfg(not(target_os = "linux"))]
+                let error = scan_error("Inspect entry metadata", path, &error);
                 r.errors += 1;
+                if r.diagnostic.as_ref().is_none_or(|old| error.severe && !old.severe) { r.diagnostic = Some(error); }
             }
             Some(Ok((name, meta))) => {
                 let bytes = name.as_bytes();
                 if bytes.len() > 255 {
                     r.errors += 1;
+                    if r.diagnostic.is_none() { r.diagnostic = Some(ScanDiagnostic { message: format!("Index entry {:?}: filename exceeds packed index capacity", path.join(&name)), severe: true }); }
                     continue;
                 }
                 let offset = r.names.len() as u32;
@@ -1462,7 +1540,7 @@ struct Engine {
     inflight: usize,
     removals: Vec<(u64, u64)>,
     dirty: bool,
-    fatal: HashMap<u64, String>,
+    fatal: HashMap<u64, (u64, ScanDiagnostic)>,
     #[cfg(test)]
     traversal_fail_depth:Option<usize>,
 }
@@ -1497,7 +1575,7 @@ impl Engine {
             s.mode == Mode::Active
                 && self
                     .root(s)
-                    .is_some_and(|r| self.arena.contains(r, id, s.cross))
+                    .is_some_and(|r| self.arena.contains_observed(r, id, s.cross))
         })
     }
     fn overlaps(&self, id: Id) -> bool {
@@ -1939,6 +2017,7 @@ impl Engine {
         let before = self.arena.totals(id);
         self.arena.batch = Some(id);
         let mut failed = result.fatal;
+        let mut diagnostic = result.diagnostic;
         let mut errors = self
             .arena
             .directory(id)
@@ -1976,12 +2055,18 @@ impl Engine {
             match item {
                 Ok(child) => {
                     if self.arena.node(child).dir() {
+                        if self.arena.node(child).flags & CYCLE != 0 && self.fatal.len() < MAX_ERROR_SAMPLES {
+                            let token=self.arena.token(child); let generation=self.arena.directory(child).generation;
+                            self.fatal.entry(token).or_insert_with(|| (generation, ScanDiagnostic { message: format!("Skip {:?}: directory identity already occurs in ancestor chain", self.arena.path(child)), severe:false }));
+                        }
                         self.queue(child)?;
                     }
                 }
                 Err(e) => {
                     if self.arena.retirement_failed { return Ok(()); }
-                    failed = Some(e.to_string());
+                    let d = scan_error("Index entry", &self.arena.path(id).join(OsStr::from_bytes(name)), &e);
+                    failed = Some(d.message.clone());
+                    diagnostic = Some(d);
                     errors = errors.saturating_add(1);
                     break;
                 }
@@ -1989,11 +2074,26 @@ impl Engine {
         }
         self.arena.batch = None;
         self.arena.change(id, before, self.arena.totals(id));
-        if let Some(message) = failed {
+        if let Some(diagnostic) = diagnostic {
+            // Keep an existing severe representative over a routine skip. Do
+            // not retain stale reports from a previous directory generation.
+            if let Some((old_generation, old)) = self.fatal.get_mut(&token) {
+                if *old_generation != generation || (diagnostic.severe && !old.severe) { *old_generation = generation; *old = diagnostic; }
+            } else if self.fatal.len() < MAX_ERROR_SAMPLES {
+                self.fatal.insert(token, (generation, diagnostic));
+            }
+        }
+        if failed.is_some() || result.finished && errors != 0 {
+            let before=self.arena.totals(id);
+            self.arena.batch=Some(id);
+            for hidden in self.arena.exclude_unobserved(id) { self.removals.push((token, hidden)); }
+            self.arena.batch=None;
+            self.arena.change(id,before,self.arena.totals(id));
+        }
+        if failed.is_some() {
             self.work.remove(&token);
             self.arena.edit_directory(id, |d| d.work = None);
             self.arena.set_state(id, Listing::Error, errors.max(1));
-            self.fatal.insert(token, message);
         } else if result.finished {
             self.work.remove(&token);
             // Only a complete, error-free enumeration can conclude absent names were
@@ -2428,6 +2528,34 @@ impl Engine {
     // Export one settled view directly from the scheduler's existing arena.
     // The CLI uses a dedicated session for export; output backpressure bounds
     // memory, and dropping the session closes the event queue immediately.
+    fn error_summary(&self, root: Id, cross: bool, errors: u32) -> (bool, Option<String>, Value) {
+        if errors == 0 { return (false, None, json!([])); }
+        let mut severe = self.arena.directory(root).state == Listing::Error;
+        let mut samples = Vec::new();
+        let mut rows = BTreeMap::<u64, Vec<String>>::new();
+        let mut scoped = self.fatal.iter().filter_map(|(&token, (generation, diagnostic))| {
+            let id = self.arena.live(token)?;
+            let dir = self.arena.directory(id);
+            (dir.generation == *generation && dir.errors != 0 && self.arena.contains_observed(root, id, cross)).then_some((id, token, diagnostic))
+        }).collect::<Vec<_>>();
+        scoped.sort_by_key(|(_, token, d)| (!d.severe, *token));
+        for (id, _, diagnostic) in scoped {
+            severe |= diagnostic.severe;
+            if samples.len() < MAX_VISIBLE_ERRORS { samples.push(diagnostic.message.clone()); }
+            if id != root {
+                let mut child = id;
+                while self.arena.node(child).parent != root { child = self.arena.node(child).parent; }
+                let list = rows.entry(self.arena.token(child)).or_default();
+                if list.len() < MAX_VISIBLE_ERRORS { list.push(diagnostic.message.clone()); }
+            }
+        }
+        let shown = samples.len() as u32;
+        let mut message = format!("{errors} scan error{}", if errors == 1 { "" } else { "s" });
+        for sample in samples { message.push_str("\n"); message.push_str(&sample); }
+        if shown < errors { message.push_str(&format!("\n{} additional error(s) not individually displayed", errors - shown)); }
+        let details = rows.into_iter().map(|(node, messages)| json!({"node":node,"message":messages.join("\n")})).collect::<Vec<_>>();
+        (severe, Some(message), json!(details))
+    }
     fn export(&self, view: u64, request: u64, out: &mut impl EventSink) -> io::Result<()> {
         let Some(sub) = self
             .subs
@@ -2519,7 +2647,7 @@ impl Engine {
                 while *next < dir.children.len() {
                     let child = dir.children[*next];
                     *next += 1;
-                    if !sub.cross && self.arena.key(child).dev != dir.key.dev {
+                    if self.arena.node(child).flags & UNOBSERVED != 0 || (!sub.cross && self.arena.key(child).dev != dir.key.dev) {
                         continue;
                     }
                     writer.write_all(b",")?;
@@ -2540,8 +2668,7 @@ impl Engine {
             view,
             request,
             totals.errors == 0,
-            (totals.errors != 0)
-                .then(|| "Scan incomplete: unreadable, changed, or cache-limited entries".into()),
+            self.error_summary(root, sub.cross, totals.errors).1,
         )
     }
     fn publish(&mut self, out: &mut impl EventSink) -> io::Result<()> {
@@ -2609,11 +2736,9 @@ impl Engine {
                 out.begin(view, epoch, s.request, &s.path, Some((self.arena.key(root),self.arena.token(root))))?;
             }
             if let Some(totals)=summary {
+                let (severe, message, _) = if totals.pending == 0 { self.error_summary(root, cross, totals.errors) } else { (false, None, json!([])) };
                 let status = if totals.pending != 0 { "scanning" }
-                    else if totals.errors != 0 { "error" } else { "complete" };
-                let message = self.fatal.get(&self.arena.token(root)).map(String::as_str)
-                    .or_else(|| (status == "error")
-                        .then_some("Scan incomplete: unreadable, changed, or cache-limited entries"));
+                    else if severe { "error" } else if totals.errors != 0 { "partial" } else { "complete" };
                 // Use decimal strings for byte counts: exact u64 values
                 // are not representable by every JSON frontend's numbers.
                 write_json(out,&json!({
@@ -2651,6 +2776,7 @@ impl Engine {
             let mut batch = 0usize;
             for &child in children {
                 let n = self.arena.node(child);
+                if n.flags & UNOBSERVED != 0 { continue; }
                 let excluded = !cross && self.arena.key(child).dev != d.key.dev;
                 let pair = self.arena.totals(child);
                 let mut total = if excluded {
@@ -2689,25 +2815,13 @@ impl Engine {
             if batch != 0 {
                 out.end_rows()?;
             }
-            let status = if totals.pending != 0 {
-                "scanning"
-            } else if totals.errors != 0 {
-                "error"
-            } else {
-                "complete"
-            };
-            let message = self
-                .fatal
-                .get(&self.arena.token(root))
-                .map(String::as_str)
-                .or_else(|| {
-                    (status == "error")
-                        .then_some("Scan incomplete: unreadable, changed, or cache-limited entries")
-                });
-            if reset || s.status != status {
+            let (severe, message, details) = if totals.pending == 0 { self.error_summary(root, cross, totals.errors) } else { (false, None, json!([])) };
+            let status = if totals.pending != 0 { "scanning" }
+                else if severe { "error" } else if totals.errors != 0 { "partial" } else { "complete" };
+            if reset || s.status != status || (totals.errors != 0 && status != "scanning" && s.revision != rev) {
                 write_json(
                     out,
-                    &json!({"type":"state","id":view,"epoch":epoch,"request":s.request,"status":status,"message":message,"errors":totals.errors}),
+                    &json!({"type":"state","id":view,"epoch":epoch,"request":s.request,"status":status,"message":message,"errors":totals.errors,"diagnostics":details}),
                 )?;
             }
             let s = self.subs.get_mut(&view).unwrap();
@@ -2716,7 +2830,7 @@ impl Engine {
             s.status = status;
         }
         self.removals.clear();
-        self.fatal.retain(|&t, _| self.arena.live(t).is_some());
+        self.fatal.retain(|&t, (generation, _)| self.arena.live(t).is_some_and(|id| { let d=self.arena.directory(id); d.generation==*generation && d.errors!=0 }));
         self.dirty = false;
         out.flush()
     }
@@ -3101,6 +3215,7 @@ impl Request {
 pub enum Status {
     Scanning,
     Complete,
+    Partial,
     Error,
     Paused,
     Stopped,
@@ -3158,8 +3273,11 @@ pub enum Event {
         status: Status,
         message: Option<String>,
         errors: u32,
+        diagnostics: Vec<UsageDiagnostic>,
     },
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageDiagnostic { pub node: u64, pub message: String }
 struct ExportWriter<'a, S: EventSink> {
     sink: &'a mut S,
     view: u64,
@@ -3255,6 +3373,7 @@ impl EventSink for NativeSink {
                 let status = match v["status"].as_str() {
                     Some("scanning") => Status::Scanning,
                     Some("complete") => Status::Complete,
+                    Some("partial") => Status::Partial,
                     Some("error") => Status::Error,
                     Some("paused") => Status::Paused,
                     Some("stopped") => Status::Stopped,
@@ -3267,6 +3386,7 @@ impl EventSink for NativeSink {
                     status,
                     message: v["message"].as_str().map(str::to_owned),
                     errors: v["errors"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32,
+                    diagnostics: v["diagnostics"].as_array().into_iter().flatten().filter_map(|d| Some(UsageDiagnostic { node:d["node"].as_u64()?, message:d["message"].as_str()?.to_owned() })).collect(),
                 }
             }
             _ => return Err(malformed()),
@@ -3630,6 +3750,88 @@ mod tests {
                 .unwrap()
                 .to_owned()
         }
+    }
+
+    #[test]
+    fn actual_denied_descendant_is_partial_and_readable_sibling_finishes() {
+        use std::os::unix::fs::PermissionsExt;
+        let f=Fixture::new(); let root=fs::canonicalize(&f.0).unwrap();
+        let denied=root.join("denied"); let readable=root.join("readable");
+        fs::create_dir(&denied).unwrap(); fs::create_dir(&readable).unwrap();
+        fs::write(denied.join("unseen"),b"inaccessible").unwrap();
+        fs::write(readable.join("known"),vec![1; 8192]).unwrap();
+        fs::set_permissions(&denied,fs::Permissions::from_mode(0)).unwrap();
+        // The actual OS denial is a precondition, never accept a root run as
+        // evidence of unreadability; the fixture is restored before asserting.
+        let denied_error=fs::read_dir(&denied).err();
+        if denied_error.is_none() { fs::set_permissions(&denied,fs::Permissions::from_mode(0o700)).unwrap(); panic!("run permission fixture as an ordinary user"); }
+        let mut h=Harness::new(MAX_CACHE); h.subscribe(1,&root,false,1); h.drain();
+        h.subscribe(2,&denied,false,2); h.drain();
+        fs::set_permissions(&denied,fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(denied_error.unwrap().raw_os_error(),Some(libc::EACCES));
+        assert_eq!(h.state(1),"partial"); assert_eq!(h.state(2),"error");
+        let rows=h.rows(1); assert_eq!(rows["denied"]["errors"],1); assert_eq!(rows["readable"]["errors"],0);
+        assert_eq!(rows["readable"]["done"],true); assert!(rows["readable"]["apparent"].as_u64().unwrap()>=8192);
+        let event=h.events().into_iter().filter(|v|v["type"]=="state"&&v["id"]==1).last().unwrap();
+        let message=event["message"].as_str().unwrap();
+        assert!(message.contains("Read directory")&&message.contains("denied")&&message.contains("os error 13"),"{message}");
+        let detail=&event["diagnostics"][0]; assert_eq!(detail["node"],rows["denied"]["node"]);
+        assert!(detail["message"].as_str().unwrap().contains("os error 13"));
+        h.subscribe(3,&readable,false,3); h.drain(); assert_eq!(h.state(3),"complete");
+    }
+
+    #[test]
+    fn warmed_unreadable_path_excludes_stale_bytes_and_restores_same_identity_on_refresh() {
+        use std::os::unix::fs::PermissionsExt;
+        let f=Fixture::new(); let root=fs::canonicalize(&f.0).unwrap();
+        let denied=root.join("later-denied"); fs::create_dir(&denied).unwrap();
+        fs::write(denied.join("old"),vec![1;32768]).unwrap(); fs::write(root.join("known"),b"visible").unwrap();
+        let mut h=Harness::new(MAX_CACHE); h.subscribe(1,&root,false,1); h.drain();
+        let initial=h.rows(1)["later-denied"].clone();
+        let child=h.e.arena.lookup(&denied.join("old")).unwrap(); let child_token=h.e.arena.token(child);
+        assert!(initial["apparent"].as_u64().unwrap()>=32768);
+        fs::set_permissions(&denied,fs::Permissions::from_mode(0)).unwrap();
+        let os_denied=fs::read_dir(&denied).is_err();
+        h.command(json!({"op":"subscribe","version":PROTOCOL,"id":1,"request":2,"path":root,"cross_mounts":false,"force":true})); h.drain();
+        let inaccessible=h.rows(1)["later-denied"].clone(); let partial=h.state(1);
+        fs::set_permissions(&denied,fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(os_denied,"run permission fixture as ordinary user");
+        assert_eq!(partial,"partial"); assert_eq!(inaccessible["errors"],1);
+        assert!(inaccessible["apparent"].as_u64().unwrap()<32768,"stale cached byte overestimate: {inaccessible}");
+        assert_eq!(h.e.arena.live(child_token),Some(child));
+        assert!(h.e.arena.node(child).flags & UNOBSERVED != 0);
+        h.command(json!({"op":"subscribe","version":PROTOCOL,"id":1,"request":3,"path":root,"cross_mounts":false,"force":true})); h.drain();
+        assert_eq!(h.state(1),"complete"); assert_eq!(h.rows(1)["later-denied"]["apparent"],initial["apparent"]);
+        assert_eq!(h.e.arena.live(child_token),Some(child)); assert_eq!(h.e.arena.node(child).flags&UNOBSERVED,0);
+    }
+
+    #[test]
+    fn actual_disappearing_directory_reports_enoent_and_partial_sibling() {
+        let f=Fixture::new(); let root=fs::canonicalize(&f.0).unwrap();
+        let lost=root.join("lost"); fs::create_dir(&lost).unwrap();
+        fs::write(root.join("known"),b"known bytes").unwrap();
+        let mut h=Harness::new(MAX_CACHE); h.subscribe(1,&root,false,1);
+        assert!(h.step()); assert!(h.step()); // resolve and list root, child queued
+        fs::remove_dir(&lost).unwrap(); h.drain();
+        assert_eq!(h.state(1),"partial");
+        let event=h.events().into_iter().filter(|v|v["type"]=="state"&&v["id"]==1).last().unwrap();
+        let message=event["message"].as_str().unwrap();
+        assert!(message.contains("Open directory")&&message.contains("lost")&&message.contains("os error 2"),"{message}");
+        assert_eq!(h.rows(1)["known"]["errors"],0);
+    }
+
+    #[test]
+    fn actual_injected_io_error_is_not_mislabeled_as_permission_skip() {
+        let f=Fixture::new(); let root=fs::canonicalize(&f.0).unwrap();
+        let detail=scan_error("Read directory",&root,&io::Error::from_raw_os_error(libc::EIO));
+        assert!(detail.severe && detail.message.contains("os error 5"));
+        // Inject exactly the worker errno at its typed result boundary; this
+        // is a fault-injection test, not evidence of a physical drive fault.
+        let mut h=Harness::new(MAX_CACHE); h.subscribe(1,&root,false,1); assert!(h.step());
+        h.e.claim(&h.tx); let Job::Scan{token,generation,..}=h.rx.try_recv().unwrap() else {panic!("scan job")}; h.e.inflight-=1;
+        h.e.merge(token,generation,ListingChunk{names:vec![],entries:vec![],errors:1,cursor:None,finished:true,fatal:Some(detail.message.clone()),diagnostic:Some(detail),directory_meta:None,opened_membership:None}).unwrap();
+        h.e.publish(&mut h.out).unwrap(); assert_eq!(h.state(1),"error");
+        assert!(h.events().iter().any(|v|v["type"]=="state"&&v["message"].as_str().is_some_and(|m|m.contains("os error 5"))));
     }
 
     #[test]
@@ -4614,7 +4816,7 @@ mod tests {
         assert_ne!(e.arena.token(new),token);
         e.inflight-=1;
         e.merge(token,generation,ListingChunk{names:b"stale".to_vec(),entries:vec![Entry{offset:0,len:5,
-            meta:fake_meta(1,10,false,false,3)}],errors:0,cursor:None,finished:true,fatal:None,
+            meta:fake_meta(1,10,false,false,3)}],errors:0,cursor:None,finished:true,fatal: None, diagnostic: None,
             directory_meta:None,opened_membership:None}).unwrap();
         assert!(e.arena.find(new,b"stale").is_none());
     }
@@ -4651,7 +4853,7 @@ mod tests {
         // claim must remain owned until worker admission.
         let stale=ListingChunk{names:b"stale".to_vec(),entries:vec![Entry{offset:0,len:5,
             meta:fake_meta(1,10_000,false,false,7)}],errors:0,cursor:None,finished:true,
-            fatal:None,directory_meta:None,opened_membership:None};
+            fatal: None, diagnostic: None,directory_meta:None,opened_membership:None};
         e.inflight-=1;e.merge(root_token,generation,stale).unwrap();
         assert!(e.arena.find(root,b"stale").is_none());
         assert!(e.arena.directory(root).queued);assert_eq!(e.arena.directory(root).generation,current_generation);
@@ -4667,7 +4869,7 @@ mod tests {
                 break;
             }
             e.inflight-=1;e.merge(token,generation,ListingChunk{names:vec![],entries:vec![],
-                errors:0,cursor:None,finished:true,fatal:None,directory_meta:None,opened_membership:None}).unwrap();
+                errors:0,cursor:None,finished:true,fatal: None, diagnostic: None,directory_meta:None,opened_membership:None}).unwrap();
         }
         assert_eq!(claimed,initial);
     }
@@ -4930,7 +5132,7 @@ mod tests {
         // Invalid/replaced slot must not enter reclamation/alter unrelated cold cache.
         assert!(e.replace_listed(active,old,Some(999),b"target",meta).is_err());
         assert!(cold_leaves.iter().all(|&t|e.arena.live(t).is_some()));
-        e.merge(token,generation,ListingChunk{names:b"target".to_vec(),entries:vec![Entry{offset:0,len:6,meta}],errors:0,cursor:None,finished:true,fatal:None,directory_meta:None,opened_membership:None}).unwrap();
+        e.merge(token,generation,ListingChunk{names:b"target".to_vec(),entries:vec![Entry{offset:0,len:6,meta}],errors:0,cursor:None,finished:true,fatal: None, diagnostic: None,directory_meta:None,opened_membership:None}).unwrap();
         assert_eq!(e.arena.directory(active).state,Listing::Done);
         assert!(e.arena.live(old_token).is_none());
         let replacement=e.arena.directory(active).children[0];
@@ -4969,7 +5171,7 @@ mod tests {
                 entries.push(Entry { offset, len:name.len() as u16,
                     meta: fake_meta(1, inode, dirs, false, 1) });
             }
-            ListingChunk { names, entries, errors: 0, cursor: None, finished, fatal: None,
+            ListingChunk { names, entries, errors: 0, cursor: None, finished, fatal: None, diagnostic: None,
                 directory_meta: None, opened_membership: None }
         }
         let generation = e.arena.directory(root).generation;
@@ -5098,7 +5300,7 @@ mod tests {
         assert_ne!(generation, e.arena.directory(root).generation);
         e.merge(token, generation, ListingChunk {
             names: vec![], entries: vec![], errors: 0, cursor: None,
-            finished: true, fatal: None, directory_meta: None, opened_membership: None,
+            finished: true, fatal: None, diagnostic: None, directory_meta: None, opened_membership: None,
         }).unwrap();
         assert_eq!(e.root(&e.subs[&2]), Some(child));
         assert!(e.work.contains(&e.arena.token(child)));
@@ -5257,7 +5459,7 @@ mod tests {
                 names.extend_from_slice(name);
             }
             e.merge(token,generation,ListingChunk{names,entries:batch,errors:0,cursor:None,finished:true,
-                fatal:None,directory_meta:None,opened_membership:None}).unwrap();
+                fatal: None, diagnostic: None,directory_meta:None,opened_membership:None}).unwrap();
             e.publish(&mut out).unwrap();
         }
         assert_eq!(opened,HashMap::from([(pending,1),(mount,1),(nested,1)]));

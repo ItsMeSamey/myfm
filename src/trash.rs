@@ -563,6 +563,9 @@ fn checked_trash_entry_after_detach(entry:&Value, restore:Option<(&Path,&Path)>,
     checked_trash_entry_guarded(entry,restore,after_detach,||Ok(()))
 }
 fn checked_trash_entry_guarded(entry:&Value,restore:Option<(&Path,&Path)>,after_detach:impl FnOnce(),verify_destination:impl Fn()->Result<(),String>)->Result<(),String>{
+    checked_trash_entry_progress(entry,restore,after_detach,verify_destination,None)
+}
+fn checked_trash_entry_progress(entry:&Value,restore:Option<(&Path,&Path)>,after_detach:impl FnOnce(),verify_destination:impl Fn()->Result<(),String>,progress:Option<&mut crate::delete::DeleteProgress<'_>>)->Result<(),String>{
 
     use std::os::fd::AsRawFd;
     let stored=Path::new(entry["file"].as_str().ok_or("Invalid Trash item")?);
@@ -644,7 +647,11 @@ fn checked_trash_entry_guarded(entry:&Value,restore:Option<(&Path,&Path)>,after_
         verify_destination().map_err(|e|retain(&e))?;
         "Trash item restored"
     }else{
-        if let Err(e)=crate::delete::remove_checked(&payload,Some(&staged_identity)){return Err(retain(&format!("Trash deletion incomplete: {e}")));}
+        // Count only the user payload, not private recovery directories or
+        // the paired .trashinfo housekeeping file. The displayed root is
+        // the exact Trash item, never its internal temporary stage path.
+        let result=if let Some(progress)=progress{crate::delete::remove_checked_progress(&payload,Some(&staged_identity),stored,progress)}else{crate::delete::remove_checked(&payload,Some(&staged_identity))};
+        if let Err(e)=result{return Err(retain(&format!("Trash deletion incomplete: {e}")));}
         "Trash item deleted"
     };
     if !detached_matches(&staged_info,info_stamp){return Err(format!("{completed}; metadata changed, retained for recovery at {}",recovery.display()));}
@@ -685,17 +692,21 @@ fn checked_snapshot_task(restore:bool) -> Result<(),String>{
     // changes are caught again by checked_delete_entry at each item boundary.
     drop(seen);drop(receipts);
     let control=crate::task_control::Control::start();let mut errors=0usize;let mut first_error=None;
+    let mut deletion=(!restore).then(||crate::delete::DeleteProgress::new(&control));
     for (i,entry) in approved.iter().enumerate(){
+        if control.requested()!=crate::task_control::Command::Run {if let Some(progress)=deletion.as_mut(){progress.flush();}}
         if !control.boundary(){break;}
-        match if restore{restore_checked_entry(entry)}else{checked_delete_entry(entry)} {
+        let before=deletion.as_ref().map_or(0,|p|p.failed);let seen_before=deletion.as_ref().map_or(0,|p|p.discovered);
+        match if restore{restore_checked_entry(entry)}else{checked_trash_entry_progress(entry,None,||{},||Ok(()),deletion.as_mut())} {
             Ok(())=>{
                 println!("changed {}",json!({"path":entry["file"],"recursive":true}));
                 if restore{println!("changed {}",json!({"path":entry["original"],"recursive":entry["dir"].as_bool().unwrap_or(false)}));}
             },
-            Err(e)=>{errors+=1;if first_error.is_none(){first_error=Some(format!("{}: {e}",entry["file"].as_str().unwrap_or("Trash item")));}}
+            Err(mut e)=>{errors+=1;if let Some(progress)=deletion.as_mut(){if progress.failed==before&&progress.discovered==seen_before{e=progress.failed_request(Path::new(entry["file"].as_str().unwrap_or("Trash item")),e,true);}}if first_error.is_none(){first_error=Some(format!("{}: {e}",entry["file"].as_str().unwrap_or("Trash item")));}}
         }
         println!("{} {}",i+1,approved.len());let _=std::io::stdout().flush();
     }
+    if let Some(progress)=deletion.as_mut(){progress.flush();}
     if let Some(first)=first_error{Err(format!("{errors} Trash item(s) could not be {}: {first}",if restore{"restored"}else{"removed"}))}else{Ok(())}
 }
 

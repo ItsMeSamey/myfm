@@ -154,8 +154,9 @@ impl Scanner {
                     status,
                     errors,
                     message,
+                    diagnostics,
                 }) if active == Some((id, epoch)) => {
-                    if status == Status::Complete
+                    if matches!(status, Status::Complete | Status::Partial)
                         || status == Status::Error && errors > 0 && !sizes.is_empty()
                     {
                         let mut attributed = 0u64;
@@ -166,7 +167,9 @@ impl Scanner {
                             self.retry.push(path.join(name));
                             attributed += u64::from(*count);
                         }
-                        let json = serde_json::json!({"errors": errors,"rows":sizes.into_values().collect::<Vec<_>>()});
+                        let issues=diagnostics.into_iter().filter_map(|d| sizes.get(&d.node).map(|row| (row.0.clone(),d.message))).collect::<HashMap<_,_>>();
+                        let state=match status {Status::Complete=>"complete",Status::Partial=>"partial",_=>"error"};
+                        let json = serde_json::json!({"errors": errors,"status":state,"message":message,"diagnostics":issues,"rows":sizes.into_values().collect::<Vec<_>>()});
                         return Ok((json.to_string(), attributed == u64::from(errors)));
                     }
                     if matches!(status, Status::Error | Status::Stopped) {

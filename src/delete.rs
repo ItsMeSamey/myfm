@@ -5,7 +5,7 @@ use std::{
     fs,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration,Instant},
 };
 pub(crate) fn mount_path(field: &[u8]) -> PathBuf {
     let mut bytes = Vec::with_capacity(field.len());
@@ -175,19 +175,49 @@ fn unlink_current(
         Err(std::io::Error::last_os_error())
     })
 }
+// Count only observed payload entries and successful unlink/rmdir results.
+// No recursive preflight, estimated total, per-file GUI update, or change to
+// the existing safe task boundary (a Trash pair must finish transactionally).
+pub(crate) struct DeleteProgress<'a> {
+    control:&'a crate::task_control::Control,
+    pub(crate) discovered:u64, pub(crate) deleted:u64, pub(crate) failed:u64,
+    last:Option<Instant>, sent:(u64,u64,u64), display:PathBuf,
+}
+impl<'a> DeleteProgress<'a> {
+    pub(crate) fn new(control:&'a crate::task_control::Control)->Self {Self{control,discovered:0,deleted:0,failed:0,last:None,sent:(u64::MAX,u64::MAX,u64::MAX),display:PathBuf::new()}}
+    fn emit(&mut self,force:bool){let counts=(self.discovered,self.deleted,self.failed);if counts==self.sent{return;}let now=Instant::now();if !force&&self.last.is_some_and(|t|now.duration_since(t)<Duration::from_millis(100)){return;}
+        self.sent=counts;self.last=Some(now);self.control.send_line(format_args!("delete-progress {} {} {}",counts.0,counts.1,counts.2));}
+    pub(crate) fn flush(&mut self){self.emit(true);}
+    fn discover(&mut self){self.discovered=self.discovered.saturating_add(1);self.emit(false);}
+    fn removed(&mut self){self.deleted=self.deleted.saturating_add(1);self.emit(false);}
+    fn failure(&mut self,error:String)->String {self.failed=self.failed.saturating_add(1);self.emit(false);format!("{:?}: {error}",self.display)}
+    pub(crate) fn failed_request(&mut self,path:&Path,error:String,newly_observed:bool)->String {self.display.clear();self.display.push(path);if newly_observed{self.discover();}self.failure(error)}
+}
 fn remove_child(
+    parent:&fs::File,name:&OsStr,expected:&fs::Metadata,depth:usize,budget:Option<&mut CleanupBudget>,mut progress:Option<&mut DeleteProgress<'_>>,
+)->Result<(),String>{
+    let before=progress.as_deref().map_or(0,|p|p.failed);
+    if let Some(p)=progress.as_deref_mut(){if depth>0{p.display.push(name);p.discover();}}
+    let result=remove_child_inner(parent,name,expected,depth,budget,progress.as_deref_mut());
+    match progress {
+        Some(p)=>{let result=match result {Ok(())=>{p.removed();Ok(())},Err(e) if p.failed==before=>Err(p.failure(e)),Err(e)=>Err(e)};if depth>0{p.display.pop();}result},
+        None=>result,
+    }
+}
+fn remove_child_inner(
     parent: &fs::File,
     name: &OsStr,
     expected: &fs::Metadata,
     depth: usize,
     mut budget:Option<&mut CleanupBudget>,
+    mut progress:Option<&mut DeleteProgress<'_>>,
 ) -> Result<(), String> {
     if let Some(budget)=budget.as_deref_mut(){budget.visit(depth)?;}
     if depth > 512 {
         return Err("Folder nesting exceeds safe traversal depth".into());
     }
     let child = open_child(parent, name)?;
-    let meta = child.metadata().map_err(|e| e.to_string())?;
+    let meta = child.metadata().map_err(|e| format!("Inspect deletion candidate metadata: {e}"))?;
     if !same_inode(&meta, expected)
         || (meta.ctime(), meta.ctime_nsec(), meta.size())
             != (expected.ctime(), expected.ctime_nsec(), expected.size())
@@ -202,7 +232,7 @@ fn remove_child(
         match unlink_current(parent, name, &meta, true,budget.as_deref())? {
             Ok(()) => return Ok(()),
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) => {}
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(format!("Remove directory: {e}")),
         }
         // The failed rmdir may have raced a rename of the original. Do
         // not start walking its pinned descriptor if its selected parent
@@ -218,14 +248,19 @@ fn remove_child(
             .map_err(|e| format!("Cannot enumerate non-empty folder: {e}"))?
         {
             check_budget(budget.as_deref())?;
-            let entry = entry.map_err(|e| e.to_string())?;
-            let current = entry.metadata().map_err(|e| e.to_string())?;
-            remove_child(&child, &entry.file_name(), &current, depth + 1,budget.as_deref_mut())?;
+            let entry = entry.map_err(|e| format!("Read directory entry: {e}"))?;
+            let name=entry.file_name();
+            let current=match entry.metadata(){Ok(m)=>m,Err(e)=>{
+                let error=format!("Inspect directory entry metadata: {e}");
+                if let Some(p)=progress.as_deref_mut(){p.display.push(&name);p.discover();let error=p.failure(error);p.display.pop();return Err(error);}
+                return Err(error);
+            }};
+            remove_child(&child, &name, &current, depth + 1,budget.as_deref_mut(),progress.as_deref_mut())?;
         }
     }
     // Recursive traversal may change a directory's ctime/size, but its
     // original inode and type must still match the selected name.
-    unlink_current(parent, name, &meta, false,budget.as_deref())?.map_err(|e| e.to_string())
+    unlink_current(parent, name, &meta, false,budget.as_deref())?.map_err(|e| format!("Unlink selected entry: {e}"))
 }
 // A bounded accepted archive export can hold its selected directory and
 // parent open across a delayed retirement. The checked traversal still
@@ -254,7 +289,7 @@ fn remove_pinned_private_directory_with_limit(
         return Err("Not an owned private export directory".into());
     }
     let mut budget=CleanupBudget{limit:CleanupLimit::Archive{remaining},deadline};
-    remove_child(parent, name, expected, 0,Some(&mut budget))
+    remove_child(parent, name, expected, 0,Some(&mut budget),None)
 }
 pub fn remove(path: &Path) -> Result<(), String> {
     if !path.is_absolute() || path.file_name().is_none() {
@@ -263,19 +298,25 @@ pub fn remove(path: &Path) -> Result<(), String> {
     remove_checked(path, None)
 }
 pub fn remove_checked(path: &Path, expected: Option<&str>) -> Result<(), String> {
-    remove_checked_impl(path, expected, None)
+    remove_checked_impl(path, expected, None,None)
 }
 pub(crate) fn remove_checked_until(path: &Path, expected: Option<&str>,
                                   deadline: Instant) -> Result<(), String> {
-    remove_checked_impl(path, expected, Some(CleanupBudget{limit:CleanupLimit::CopyStage,deadline}))
+    remove_checked_impl(path, expected, Some(CleanupBudget{limit:CleanupLimit::CopyStage,deadline}),None)
+}
+pub(crate) fn remove_checked_progress(path:&Path,expected:Option<&str>,display:&Path,progress:&mut DeleteProgress<'_>)->Result<(),String>{
+    progress.display.clear();progress.display.push(display);let before=progress.failed;
+    let result=remove_checked_impl(path,expected,None,Some(progress));
+    match result {Err(e) if progress.failed==before=>Err(progress.failure(e)),other=>other}
 }
 fn remove_checked_impl(path: &Path, expected: Option<&str>,
-                       mut budget: Option<CleanupBudget>) -> Result<(), String> {
+                       mut budget: Option<CleanupBudget>,mut progress:Option<&mut DeleteProgress<'_>>) -> Result<(), String> {
     check_budget(budget.as_ref())?;
     if !path.is_absolute() || path.file_name().is_none() {
         return Err("Refusing invalid delete path".into());
     }
-    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("Inspect selected deletion path: {e}"))?;
+    if let Some(p)=progress.as_deref_mut(){p.discover();}
     if let Some(expected) = expected {
         let actual = format!(
             "{}:{}:{}:{}:{}:{}",
@@ -305,6 +346,7 @@ fn remove_checked_impl(path: &Path, expected: Option<&str>,
         &meta,
         0,
         budget.as_mut(),
+        progress,
     )
     .map_err(|e| with_hint(path, e))
 }
@@ -373,6 +415,19 @@ mod tests {
             &fs::symlink_metadata(&valid).unwrap(),Instant::now()+Duration::from_secs(5),3).unwrap();
         assert!(!valid.exists()&&target.exists());
         std::fs::remove_dir_all(base).unwrap();
+    }
+    #[test]
+    fn independently_disappeared_after_actual_discovery_is_not_our_deletion() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let root=std::env::current_dir().unwrap().join(".tmp").join(format!("delete-disappeared-{}",std::process::id()));
+        fs::create_dir_all(&root).unwrap();let path=root.join("gone");fs::write(&path,b"owned fixture").unwrap();
+        let parent=fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH|libc::O_DIRECTORY|libc::O_CLOEXEC).open(&root).unwrap();
+        let actual=fs::symlink_metadata(&path).unwrap(); // genuine observation
+        let control=crate::task_control::Control::start();let mut progress=DeleteProgress::new(&control);progress.display=path.clone();progress.discover();
+        fs::remove_file(&path).unwrap(); // independent actor, not the worker
+        let error=remove_child(&parent,path.file_name().unwrap(),&actual,0,None,Some(&mut progress)).unwrap_err();
+        assert!(error.contains("os error 2")&&error.contains("gone"),"{error}");assert_eq!((progress.discovered,progress.deleted,progress.failed),(1,0,1));
+        fs::remove_dir(&root).unwrap();
     }
     #[test]
     fn guarded_delete_preserves_replacement_and_symlink_target() {

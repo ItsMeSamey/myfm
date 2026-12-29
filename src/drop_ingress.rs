@@ -15,6 +15,7 @@ pub(super) struct Drop {
     dev: u64,
     ino: u64,
     mode: u32,
+    strict_drop: bool,
 }
 
 fn object<'a>(v: &'a Value, keys: &[&str]) -> Result<&'a serde_json::Map<String, Value>, String> {
@@ -39,7 +40,8 @@ fn number<T: std::str::FromStr+ToString>(v: &Value) -> Result<T,String> {
     Ok(n)
 }
 impl Drop {
-    pub(super) fn read(mut input: impl BufRead) -> Result<Self,String> {
+    pub(super) fn read(input: impl BufRead) -> Result<Self,String> { Self::read_kind(input,true) }
+    fn read_kind(mut input: impl BufRead,strict_drop: bool) -> Result<Self,String> {
         let mut line=Vec::new();
         // The stdin lock's underlying buffer is shared with task_control.
         // Consume exactly one LF-terminated bounded record, no subsequent
@@ -49,12 +51,13 @@ impl Drop {
             return Err("Invalid or oversized drop receipt".into());
         }
         let v:Value=serde_json::from_slice(&line).map_err(|_|"Invalid drop receipt JSON")?;
-        Self::parse(&v)
+        Self::parse_kind(&v,strict_drop)
     }
-    fn parse(v: &Value) -> Result<Self,String> {
+    fn parse(v: &Value) -> Result<Self,String> { Self::parse_kind(v,true) }
+    fn parse_kind(v:&Value,strict_drop:bool)->Result<Self,String>{
         let root=object(v,&["op","destination","sources"])?;
         let op=string(&root["op"])?;
-        if !matches!(op,"copy"|"move"|"link") {return Err("Invalid drop operation".into());}
+        if !matches!(op,"copy"|"move"|"link") || (!strict_drop&&op=="link") {return Err("Invalid drop operation".into());}
         let dest=object(&root["destination"],&["path","dev","ino","mode"])?;
         let path=absolute(&dest["path"])?;
         let dev=number(&dest["dev"])?;
@@ -74,7 +77,7 @@ impl Drop {
             }
             paths.push(p.to_owned());identities.push(identity.to_owned());
         }
-        Ok(Self{op:op.to_owned(),dest:path.to_owned(),paths,identities,dev,ino,mode})
+        Ok(Self{op:op.to_owned(),dest:path.to_owned(),paths,identities,dev,ino,mode,strict_drop})
     }
     pub(super) fn destination_identity(&self)->(u64,u64,u32) {(self.dev,self.ino,self.mode)}
     pub(super) fn source_identity(&self,i:usize)->&str {&self.identities[i]}
@@ -91,7 +94,7 @@ impl Drop {
         self.check_dest()?;
         let p=Path::new(self.paths.get(i).ok_or("Invalid drop source index")?);
         let source=fs::symlink_metadata(p).map_err(|e|e.to_string())?;
-        if p.file_name().is_none() || !(source.is_file()||source.is_dir()||source.file_type().is_symlink()) {
+        if p.file_name().is_none() || (self.strict_drop&&!(source.is_file()||source.is_dir()||source.file_type().is_symlink())) {
             return Err("Unsupported drop source".into());
         }
         if undo::identity(p)?!=self.identities[i] {return Err("Drop source changed".into());}
@@ -101,7 +104,7 @@ impl Drop {
                 return Err("Cannot drop a directory into itself or its descendants".into());
             }
         }
-        if self.op=="move" && p.parent().and_then(|p|fs::canonicalize(p).ok()).as_deref()==Some(Path::new(&self.dest)) {
+        if self.strict_drop&&self.op=="move" && p.parent().and_then(|p|fs::canonicalize(p).ok()).as_deref()==Some(Path::new(&self.dest)) {
             return Err("Move to the same folder is not a drop operation".into());
         }
         Ok(())
@@ -111,6 +114,7 @@ impl Drop {
         Ok(())
     }
     pub(super) fn read_stdin() -> Result<Self,String> {Self::read(io::stdin().lock())}
+    pub(super) fn read_queued_stdin()->Result<Self,String>{Self::read_kind(io::stdin().lock(),false)}
 }
 
 #[cfg(test)]

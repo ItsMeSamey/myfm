@@ -56,7 +56,7 @@ pub fn scan(root: &Path) -> io::Result<()> {
                 return out.flush();
             }
             Ok(Event::State {
-                status: Status::Error,
+                status: Status::Partial | Status::Error,
                 message,
                 ..
             }) => {

@@ -218,7 +218,7 @@ replace("session->subscribe(id,++request,path,", "++request;requestPrevious();se
 replace("summary->setText(title);", 'if(previous)title="↻ "+QLocale().formattedDataSize(previous->total());summary->setText(title);')
 after('if(type=="worker_error"){', 'hidePrevious();')
 after('if(resolved.startsWith(\'/\')&&resolved!=path){', 'hidePrevious();')
-replace('message=o.value("message").toString();flush();if(projectionExposed', 'message=o.value("message").toString();flush();snapshotState();if(projectionExposed')
+replace('message=o.value("message").toString();flush();model->setDiagnostics(o.value("diagnostics").toArray());if(projectionExposed', 'message=o.value("message").toString();flush();model->setDiagnostics(o.value("diagnostics").toArray());snapshotState();if(projectionExposed')
 panel = output.with_name("myfm-usage-panel.hpp")
 if not panel.exists() or panel.read_text() != text:
     panel.write_text(text)

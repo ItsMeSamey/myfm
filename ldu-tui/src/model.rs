@@ -171,6 +171,7 @@ pub struct View {
     pub status: Status,
     pub message: Option<String>,
     pub errors: u32,
+    pub diagnostics: HashMap<u64,String>,
     pub visual: bool,
     pub marks: Marks,
     untouched: bool,
@@ -201,6 +202,7 @@ impl View {
             status: Status::Scanning,
             message: None,
             errors: 0,
+            diagnostics: HashMap::new(),
             visual: false,
             marks: Marks::default(),
             untouched: true,
@@ -221,6 +223,7 @@ impl View {
         self.desired = desired;
     }
     fn reset(&mut self) {
+        self.diagnostics.clear();
         self.entries.clear();
         self.sorted.clear();
         self.bytes = 0;
@@ -335,6 +338,7 @@ impl View {
         self.normalize();
     }
     pub fn remove(&mut self, id: u64) {
+        self.diagnostics.remove(&id);
         let replacement = if self.cursor == Cursor::Node(id) {
             self.next(self.cursor, true)
                 .or_else(|| self.next(self.cursor, false))
@@ -358,7 +362,7 @@ impl View {
         self.errors = errors;
         if matches!(
             self.status,
-            Status::Complete | Status::Error | Status::Stopped
+            Status::Complete | Status::Partial | Status::Error | Status::Stopped
         ) {
             if self.cursor == Cursor::Parent && self.desired.as_ref().is_some_and(|b| !b.parent) {
                 self.cursor = self

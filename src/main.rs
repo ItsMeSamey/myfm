@@ -712,9 +712,9 @@ fn batch_impl(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_
 fn batch_impl_admitted(op:&str,dest:&str,paths:&[String],bytes:bool,control:Option<&task_control::Control>,drop:Option<&drop_ingress::Drop>)->Result<(),String>{
     if control.is_some_and(|c| !c.boundary()) { return Ok(()); }
     if let Some(drop)=drop {drop.check_all()?;}
-    let delete_ids: Option<Vec<String>>=if op=="delete" && !dest.is_empty() {
-        let ids:Vec<String>=serde_json::from_str(dest).map_err(|_|"Invalid deletion identities")?;
-        if ids.len()!=paths.len() || ids.iter().any(String::is_empty) {return Err("Invalid deletion identities".into());}
+    let mutation_ids: Option<Vec<String>>=if matches!(op,"delete"|"trash") && !dest.is_empty() {
+        let ids:Vec<String>=serde_json::from_str(dest).map_err(|_|"Invalid mutation identities")?;
+        if ids.len()!=paths.len() || ids.iter().any(String::is_empty) {return Err("Invalid mutation identities".into());}
         Some(ids)
     } else {None};
     let (trackers,total)=if bytes&&(op=="copy"||op=="move"){
@@ -732,9 +732,11 @@ fn batch_impl_admitted(op:&str,dest:&str,paths:&[String],bytes:bool,control:Opti
         plan.unwrap_or_default()
     }else{(Vec::new(),0)};
     let mut done=0u64;
+    let mut deletion=if op=="delete"{control.map(delete::DeleteProgress::new)}else{None};
     let mut errors = Vec::new();
     if total>0{if let Some(c)=control{c.send_line(format_args!("bytes 0 {}",total));}}
     for (i, p) in paths.iter().enumerate() {
+        if control.is_some_and(|c|c.requested()!=task_control::Command::Run){if let Some(progress)=deletion.as_mut(){progress.flush();}}
         if control.is_some_and(|c| !c.boundary()) {
             // Preserve previous item errors and already emitted undo/clipboard
             // records; the GUI distinguishes acknowledged cancellation.
@@ -807,12 +809,16 @@ fn batch_impl_admitted(op:&str,dest:&str,paths:&[String],bytes:bool,control:Opti
                 None=>Err("Link requires an admitted local drop".into()),
             },
             "trash" => {
-                trash::move_record(p).map(|(file,identity,info)|{
+                let result=if let Some(ids)=mutation_ids.as_ref(){trash::move_checked(Path::new(p),&ids[i])}else{trash::move_record(p)};
+                result.map(|(file,identity,info)|{
                     if bytes {println!("undo-trash {}",json!({"from":file,"to":p,"identity":identity,"info":info}));}
                 })
             }
             "restore" | "trash-delete" => trash::change(op, p),
-            "delete" => delete::remove_checked(Path::new(p),delete_ids.as_ref().map(|ids|ids[i].as_str())),
+            "delete" => {
+                let expected=mutation_ids.as_ref().map(|ids|ids[i].as_str());
+                if let Some(progress)=deletion.as_mut(){delete::remove_checked_progress(Path::new(p),expected,Path::new(p),progress)}else{delete::remove_checked(Path::new(p),expected)}
+            },
             _ => Err("Unknown operation".into()),
         };
         if op=="copy"||op=="move"{if let Some(c)=control{c.send_line(format_args!("task-phase finalizing"));}}
@@ -887,6 +893,7 @@ fn batch_impl_admitted(op:&str,dest:&str,paths:&[String],bytes:bool,control:Opti
         }
         let _ = io::stdout().flush();
     }
+    if let Some(progress)=deletion.as_mut(){progress.flush();}
     if errors.is_empty() {
         Ok(())
     } else {
@@ -1095,6 +1102,22 @@ fn main() -> ExitCode {
             "batch" => batch(arg(2)?, arg(3)?, &a[4..]),
             "batch-progress" => batch_impl(arg(2)?,arg(3)?,&a[4..],true,None),
             "batch-task" => batch_impl(arg(2)?,arg(3)?,&a[4..],true,Some(&task_control::Control::start())),
+            "mutation-batch-task" => {
+                use std::io::BufRead;
+                const LIMIT:u64=32*1024*1024;
+                if a.len()!=2{return Err("Unexpected mutation arguments".into());}
+                let mut raw=Vec::new();io::stdin().lock().take(LIMIT+1).read_until(b'\n',&mut raw).map_err(ioerr)?;
+                if raw.len() as u64>LIMIT||raw.last()!=Some(&b'\n'){return Err("Missing or oversized mutation receipt".into());}
+                let mut receipt:Value=serde_json::from_slice(&raw).map_err(|_|"Invalid mutation receipt")?;drop(raw);
+                let obj=receipt.as_object_mut().filter(|v|v.len()==3).ok_or("Invalid mutation receipt fields")?;
+                let op=obj.remove("op").and_then(|v|v.as_str().map(str::to_owned)).filter(|v|matches!(v.as_str(),"delete"|"trash")).ok_or("Invalid mutation operation")?;
+                let paths:Vec<String>=serde_json::from_value(obj.remove("paths").ok_or("Missing mutation paths")?).map_err(|_|"Invalid mutation paths")?;
+                let ids:Vec<String>=serde_json::from_value(obj.remove("identities").ok_or("Missing mutation identities")?).map_err(|_|"Invalid mutation identities")?;
+                let mut seen=std::collections::HashSet::with_capacity(paths.len());
+                if paths.is_empty()||paths.len()!=ids.len()||ids.iter().any(|id|id.is_empty()||id.len()>160)||paths.iter().any(|p|!Path::new(p).is_absolute()||Path::new(p).file_name().is_none()||p.contains('\0')||!seen.insert(p)) {return Err("Invalid or duplicate mutation selection".into());}
+                drop(seen);let dest=serde_json::to_string(&ids).map_err(|e|e.to_string())?;drop(ids);
+                batch_impl(&op,&dest,&paths,true,Some(&task_control::Control::start()))
+            },
             "linked-copy-stage" => {
                 if a.len()!=2{return Err("Unexpected linked copy stage arguments".into());}
                 linked_copy_stage::run(&mut io::stdin().lock(),&mut io::stdout().lock())
@@ -1109,9 +1132,9 @@ fn main() -> ExitCode {
                     trash::transfer_paste_checked(&drop.op,&dest,&drop.rows,&task_control::Control::start())
                 }
             },
-            "drop-batch-task" => {
-                if a.len()!=2 {return Err("Unexpected drop arguments".into());}
-                let drop=drop_ingress::Drop::read_stdin()?;
+            "drop-batch-task" | "queued-batch-task" => {
+                if a.len()!=2 {return Err("Unexpected transfer arguments".into());}
+                let drop=if arg(1)?=="queued-batch-task"{drop_ingress::Drop::read_queued_stdin()?}else{drop_ingress::Drop::read_stdin()?};
                 batch_impl_admitted(&drop.op,&drop.dest,&drop.paths,true,Some(&task_control::Control::start()),Some(&drop))
             },
             "identity" => {

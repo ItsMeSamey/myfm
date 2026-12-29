@@ -26,6 +26,7 @@ import smallthingz.ui.scroll.NativeVerticalScrollState
 import smallthingz.ui.reverb.ReverbEnvironment
 import smallthingz.ui.reverb.ReverbApplicationWidgets
 import smallthingz.ui.reverb.ReverbConfirmationSheet
+import smallthingz.ui.reverb.ReverbInformationDetailsSheet
 import smallthingz.ui.reverb.ReverbRecordingRenameSheet
 import android.content.Intent
 import android.net.Uri
@@ -141,6 +142,8 @@ class MainActivity : ComponentActivity() {
         var countAdmission: Runnable? = null
         lateinit var searchAction: View
         var rows = emptyList<Row>()
+        var scanStatus = ""
+        var scanDetail = ""
         var boundPane: Pane? = null
         val selection = PaneSelection<Pane,FileSelectionKey,Row> { p,row -> row.copyKind(p) != null }
         var selectionReady = false
@@ -693,6 +696,8 @@ class MainActivity : ComponentActivity() {
         selectionReady = false
         title.text = p.name()
         subtitle.text = p.path()
+        scanStatus = ""; scanDetail = ""
+        subtitle.setOnClickListener(null);subtitle.isClickable=false;subtitle.contentDescription=null
         subtitle.isVisible = !p.apps
         if (search.text.toString() != p.query) search.setText(p.query)
         search.clearFocus()
@@ -732,7 +737,11 @@ class MainActivity : ComponentActivity() {
         load = lifecycleScope.launch {
             try {
                 val entries = withContext(if (key == null) reads else Dispatchers.IO) {
-                    if (key == null) readRows(p,scan,token,scoped,readers) { snapshot ->
+                    if (key == null) readRows(p,scan,token,scoped,readers,diagnostic={ status,detail ->
+                        withContext(Dispatchers.Main) {
+                            if(cancel === token && !token.get() && boundPane === p) { scanStatus=status;scanDetail=detail }
+                        }
+                    }) { snapshot ->
                         withContext(Dispatchers.Main) {
                             if (cancel === token && !token.get() && (!p.apps || AppSizes.allowed(this@MainActivity))) {
                                 display(snapshot)
@@ -789,6 +798,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private suspend fun readRows(p: Pane, scan: Boolean, token: AtomicBoolean, scoped: AndroidFolder?, readers: Set<Mode>,
+                                 diagnostic: suspend (String,String) -> Unit,
                                  preview: suspend (List<Row>) -> Unit): List<Row> {
         if (p.trash) {
             val dates = java.text.DateFormat.getDateInstance(java.text.DateFormat.SHORT)
@@ -814,7 +824,7 @@ class MainActivity : ComponentActivity() {
         }
         val path = if (p.analysis && p.mode == Mode.Local && scoped == null && p.archive == null) p.dir.canonicalPath else null
         val saved = path?.let { history.read(it,files) }
-        fun format(sizes: Map<String,Long>, partial: Set<String> = emptySet(), approximate: Boolean = false): List<Row> {
+        fun format(sizes: Map<String,Long>, partial: Set<String> = emptySet(), approximate: Boolean = false, details: Map<String,String> = emptyMap()): List<Row> {
             val dates = java.text.DateFormat.getDateInstance(java.text.DateFormat.SHORT)
             val data = files.filter { !it.file.name.equals(".MyFM-Trash",true) && (hidden || !it.file.name.startsWith('.')) }.map {
                 val icon = when {
@@ -827,7 +837,7 @@ class MainActivity : ComponentActivity() {
                         else -> Icon.FormatListBulleted
                     }
                 }
-                Row(it.file.name,"",if (it.directory) sizes[it.file.name] ?: -1 else it.size,icon,it,partial=it.file.name in partial,
+                Row(it.file.name,details[it.file.name].orEmpty(),if (it.directory) sizes[it.file.name] ?: -1 else it.size,icon,it,partial=it.file.name in partial,
                     date=if(it.modified <= 0) "" else dates.format(java.util.Date(it.modified)), approximate=approximate && it.directory && it.file.name in sizes)
             }
             return when {
@@ -846,14 +856,20 @@ class MainActivity : ComponentActivity() {
         val items = result.getJSONArray("rows")
         val sizes = HashMap<String,Long>()
         val partial = mutableSetOf<String>()
+        val details = HashMap<String,String>()
+        val issues = result.optJSONObject("diagnostics")
+        val status = result.optString("status",if(result.optInt("errors")>0) "partial" else "complete")
+        val report = result.optString("message", "").takeUnless { it=="null" }.orEmpty()
+        diagnostic(status,report)
         repeat(items.length()) {
             val row = items.getJSONArray(it)
             val name = row.getString(0)
             sizes[name] = row.getLong(1)
-            if (row.optLong(2) > 0) partial += name
+            val errors=row.optLong(2)
+            if (errors > 0) { partial += name; details[name] = issues?.optString(name)?.takeIf { it.isNotEmpty() } ?: "$errors scan error(s); details not individually displayed" }
         }
-        history.save(path,files,sizes,partial,token)
-        return format(sizes,partial)
+        if(status!="error") history.save(path,files,sizes,partial,token)
+        return format(sizes,partial,details=details)
     }
 
     private fun matching(rows: List<Row>, q: String) =
@@ -867,8 +883,12 @@ class MainActivity : ComponentActivity() {
         adapter.submit(data,chart)
         if (chart) {
             subtitle.isVisible = true
-            val prefix=if(data.any { it.approximate }) "≈ " else if(data.any { it.partial }) "≥ " else ""
-            subtitle.text = "${data.size} · $prefix${size(data.sumOf { it.bytes.coerceAtLeast(0) })}"
+            val incomplete=scanStatus=="partial"||scanStatus=="error"||data.any { it.partial }
+            val prefix=if(data.any { it.approximate }) "≈ " else if(incomplete) "≥ " else ""
+            subtitle.text = "${data.size} · $prefix${size(data.sumOf { it.bytes.coerceAtLeast(0) })}"+if(scanStatus=="partial"||scanStatus=="error") " !" else ""
+            subtitle.setOnClickListener(if(scanDetail.isNotBlank()) View.OnClickListener { scanDetails(scanDetail) } else null)
+            subtitle.isClickable=scanDetail.isNotBlank()
+            subtitle.contentDescription=if(scanDetail.isNotBlank()) "${subtitle.text}, scan details" else null
         }
         layout.scrollToPositionWithOffset(p.scroll.coerceIn(0,maxOf(0,data.lastIndex)),p.offset)
         empty.setOnClickListener(null)
@@ -1219,6 +1239,7 @@ class MainActivity : ComponentActivity() {
         }
         private fun knownSize(row: Row): String = if(row.bytes<0) "" else (if(row.approximate) "≈ " else if(row.partial) "≥ " else "")+size(row.bytes)
         private fun secondary(row: Row): String {
+            if(row.partial && row.bytes>=0) return knownSize(row)
             if(row.info.isNotEmpty()) return row.info
             if(row.bytes>=0) return knownSize(row)
             row.entry?.directItems?.let { return DirectFolderCount(it,true).label() }
@@ -1296,7 +1317,7 @@ class MainActivity : ComponentActivity() {
                     return true
                 }
                 row.discarded?.let { trashActions(it,anchor) }
-                row.entry?.let { if (current.archive != null) memberActions(it,anchor) else actions(it,anchor) }
+                row.entry?.let { if (current.archive != null) memberActions(it,anchor) else actions(it,anchor,row.info.takeIf { _ -> row.partial && row.info.isNotBlank() }) }
                 row.remote?.let { documentActions(it,anchor) }
             }
             return true
@@ -1368,6 +1389,7 @@ class MainActivity : ComponentActivity() {
             if (maximum > 0) bar.share = r.bytes.coerceAtLeast(0).toFloat()/maximum
             clearCount(holder);metadataRow=r
             showSecondary(holder,secondary(r))
+            info.contentDescription=if(r.partial&&r.info.isNotBlank()) "${knownSize(r)}, ${r.info}" else null
             trailing(holder,r,owner.screen.width)
             if(owner.localCountRoute && r.entry?.directory==true && r.bytes<0 && r.entry.localReceipt!=null)
                 owner.scheduleFolderCounts()
@@ -2315,9 +2337,17 @@ class MainActivity : ComponentActivity() {
             finally { settled(); recent.clear(); expireSizes(); writing = false; if (!isDestroyed) { remember(); reloadAll() } }
         }
     }
-    private fun actions(entry: Entry, anchor: View) {
+    private fun scanDetails(message: String) {
+        if(message.isBlank())return
+        dismissModal()
+        val sheet=ReverbInformationDetailsSheet(deck,environment.theme,"Scan details",message,"Close",::dismissModal)
+        modal=sheet;sheet.show()
+    }
+
+    private fun actions(entry: Entry, anchor: View, diagnostic: String? = null) {
         val f = entry.file
         val options = mutableListOf<Action>()
+        if(!diagnostic.isNullOrBlank())options+=Action(Icon.Info,"Scan details") { scanDetails(diagnostic) }
         if (current.mode == Mode.Local && entry.reader == Mode.Local && entry.document == null) {
             if (!entry.directory && f.extension.lowercase() in setOf("apk","apks","apkm","xapk"))
                 options += Action(Icon.Add,"Install") { write { Archives.install(this,f) } }
