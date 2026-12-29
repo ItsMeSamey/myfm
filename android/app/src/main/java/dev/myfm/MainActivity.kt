@@ -244,7 +244,7 @@ class MainActivity : ComponentActivity() {
                 addView(list,FrameLayout.LayoutParams(-1,-1))
                 addView(progress,FrameLayout.LayoutParams(-1,dp(2)))
                 addView(empty,FrameLayout.LayoutParams(dp(78),dp(78),Gravity.CENTER))
-                attachIndicator()
+                attachIndicator(empty)
             })
             if (attach) deck.attach(screen)
         }

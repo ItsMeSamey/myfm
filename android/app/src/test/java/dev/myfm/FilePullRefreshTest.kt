@@ -79,4 +79,32 @@ class FilePullRefreshTest {
         assertEquals(listOf(0,1,2,3),guideLessons(3))
         assertEquals(listOf(0,1,2,3),guideLessons(25))
     }
+
+    @Test fun accessibilityRefreshIsAnActionOnExistingContentNotAVisibleButton() {
+        val app = RuntimeEnvironment.getApplication()
+        val scope = CoroutineScope(Dispatchers.Unconfined+Job())
+        var owner: Any? = Any()
+        var count = 0
+        var job: CompletableDeferred<Unit>? = null
+        val child = View(app).apply { isClickable = true }
+        val empty = View(app).apply { contentDescription = "Empty folder" }
+        val focusable = child.isFocusable
+        val enabled = child.isEnabled
+        val view = FilePullRefresh(app,app.palette(),scope,{ owner },{ false }) {
+            count++
+            CompletableDeferred<Unit>().also { job = it }
+        }
+        view.addView(child);view.addView(empty);view.attachIndicator(empty)
+        try {
+            val childAction=child.createAccessibilityNodeInfo().actionList.single{it.label=="Refresh"}
+            val emptyAction=empty.createAccessibilityNodeInfo().actionList.single{it.label=="Refresh"}
+            assertEquals(focusable,child.isFocusable);assertEquals(enabled,child.isEnabled)
+            assertTrue(child.performAccessibilityAction(childAction.id,null));assertEquals(1,count)
+            assertFalse(empty.performAccessibilityAction(emptyAction.id,null));assertEquals(1,count)
+            job!!.complete(Unit)
+            assertTrue(empty.performAccessibilityAction(emptyAction.id,null));assertEquals(2,count)
+            job!!.complete(Unit);owner=null
+            assertFalse(child.performAccessibilityAction(childAction.id,null));assertEquals(2,count)
+        }finally{scope.cancel()}
+    }
 }

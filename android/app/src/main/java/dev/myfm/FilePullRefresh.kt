@@ -1,5 +1,6 @@
 package dev.myfm
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.view.Choreographer
 import android.view.Gravity
@@ -7,6 +8,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.widget.FrameLayout
+import androidx.core.view.ViewCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -48,7 +50,15 @@ internal class FilePullRefresh(
     private var refreshing: Job? = null
     private var completion: Job? = null
 
-    fun attachIndicator() {
+    fun attachIndicator(vararg alternateTargets: View) {
+        // The listing retains its ordinary accessibility focus, actions and scrolling.
+        // TalkBack can refresh it even when the touch-only pull is not available.
+        for (target in (listOf(getChildAt(0)) + alternateTargets).distinct()) {
+            ViewCompat.addAccessibilityAction(target,"Refresh") { _,_ ->
+                if (owner() == null || refreshing?.isActive == true) false
+                else { startRefresh(); true }
+            }
+        }
         val side = (style.diameterDp*density).roundToInt()
         addView(indicator,LayoutParams(side,side,Gravity.TOP or Gravity.CENTER_HORIZONTAL))
     }
@@ -133,6 +143,9 @@ internal class FilePullRefresh(
         else -> false
     }
 
+    // This is a drag owner, not a clickable button. The real scroll content and alternate
+    // empty-state targets expose the native accessibility action above; taps stay with them.
+    @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean = when(event.actionMasked) {
         MotionEvent.ACTION_DOWN -> admitted != null
         MotionEvent.ACTION_MOVE -> update(event) || admitted != null
