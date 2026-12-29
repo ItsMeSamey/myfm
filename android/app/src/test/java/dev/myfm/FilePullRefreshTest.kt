@@ -13,6 +13,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -22,11 +23,17 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import smallthingz.ui.components.NativePullRefreshArrowView
+import smallthingz.ui.runtime.MonotonicFrameClock
 import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[35],qualifiers="w360dp-h800dp-mdpi")
 class FilePullRefreshTest {
+    private fun opacity(arrow: NativePullRefreshArrowView): Float {
+        val ink=arrow.javaClass.getDeclaredField("ink").apply{isAccessible=true}.get(arrow)
+        return ink.javaClass.getMethod("getValue").invoke(ink) as Float
+    }
+
     @Test fun onlyCommittedTopSingleFingerPullRefreshesTheSameOwner() {
         val app = RuntimeEnvironment.getApplication()
         val scope = CoroutineScope(Dispatchers.Unconfined + Job())
@@ -104,19 +111,46 @@ class FilePullRefreshTest {
             val surface=view.getChildAt(1) as android.view.ViewGroup
             val arrow=surface.getChildAt(0) as NativePullRefreshArrowView
             assertTrue("Actual View-attached arrow, unlike detached state tests",arrow.isAttachedToWindow)
-            val ink=arrow.javaClass.getDeclaredField("ink").apply{isAccessible=true}.get(arrow)
-            fun opacity()=ink.javaClass.getMethod("getValue").invoke(ink) as Float
-            val initial=opacity()
+            val initial=opacity(arrow)
             val down=SystemClock.uptimeMillis()
             fun send(action:Int,y:Float){val e=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,150f,y,0);e.source=InputDevice.SOURCE_TOUCHSCREEN;try{view.dispatchTouchEvent(e)}finally{e.recycle()}}
             send(MotionEvent.ACTION_DOWN,80f);send(MotionEvent.ACTION_MOVE,140f);send(MotionEvent.ACTION_MOVE,230f)
             // The real View host supplies no MonotonicFrameClock. Progress crossing 1 used
             // to launch the shared opacity animation and crash the physical Android app.
-            repeat(120){if(opacity()==initial)main.runOneTask()}
-            assertTrue("Actual mid-fade opacity, not a snapped/no-op animation",opacity()>initial&&opacity()<1f)
+            repeat(120){if(opacity(arrow)==initial)main.runOneTask()}
+            assertTrue("Actual mid-fade opacity, not a snapped/no-op animation",opacity(arrow)>initial&&opacity(arrow)<1f)
             send(MotionEvent.ACTION_UP,230f);main.idleFor(Duration.ofMillis(250))
             assertEquals(1,refreshed)
         }finally{controller.pause().stop().destroy()}
+    }
+
+    @Test fun attachedArrowPreservesAnExplicitCallerFrameClock() {
+        val controller=Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val activity=controller.get()
+        val main=shadowOf(Looper.getMainLooper())
+        var callback: ((Long)->Unit)?=null
+        val ownedClock=object:MonotonicFrameClock {
+            override suspend fun <R> withFrameNanos(onFrame:(Long)->R):R = suspendCancellableCoroutine { continuation ->
+                val request:(Long)->Unit={time->if(continuation.isActive)continuation.resumeWith(runCatching{onFrame(time)})}
+                check(callback==null)
+                callback=request
+                continuation.invokeOnCancellation{if(callback===request)callback=null}
+            }
+        }
+        val ownerScope=CoroutineScope(activity.lifecycleScope.coroutineContext+ownedClock)
+        val style=appearance.listDecorations.refresh
+        val arrow=NativePullRefreshArrowView(activity,1f,style,style.tint(activity.palette()),0f,ownerScope)
+        try {
+            activity.setContentView(arrow)
+            main.idleFor(Duration.ofMillis(30))
+            assertTrue(arrow.isAttachedToWindow)
+            val initial=opacity(arrow)
+            arrow.bindProgress(1f);main.idle()
+            fun frame(time:Long) { val next=requireNotNull(callback);callback=null;next(time);main.idle() }
+            assertNotNull("Attached View must not replace the existing caller clock",callback)
+            frame(0L);frame(20_000_000L)
+            assertTrue("Caller-controlled actual animation frame",opacity(arrow)>initial&&opacity(arrow)<1f)
+        }finally{controller.pause().stop().destroy();main.idle();assertNull("Detach cancels pending caller frame",callback)}
     }
 
     @Test fun accessibilityRefreshIsAnActionOnExistingContentNotAVisibleButton() {
