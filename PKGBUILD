@@ -172,7 +172,9 @@ package(){
  install -Dm644 packaging/myfm-usage.desktop "$pkgdir/usr/share/applications/myfm-usage.desktop"
  install -Dm644 packaging/myfm.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myfm.svg"
  install -Dm644 packaging/myfm-usage.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myfm-usage.svg"
- install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+ if [[ "${MY_LOCAL_PACKAGE:-0}" != 1 ]]; then
+     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+ fi
  install -Dm644 "$SMALLTHINGZ_UI/qt/include/smallthingz/LICENSE-myted" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-SHARED-MYTED" || return 1
  install -Dm644 "$SMALLTHINGZ_UI/qt/licenses/MyVid-MIT.txt" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-SHARED-MYVID" || return 1
  install -Dm644 THIRD_PARTY_LICENSES "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_LICENSES"
@@ -186,5 +188,11 @@ package(){
   [[ -f "$MYFM_REUSED_UI_NOTICE" && ! -L "$MYFM_REUSED_UI_NOTICE" && $(stat -c %s "$MYFM_REUSED_UI_NOTICE") == 1172 ]] || return 1
   printf '%s  %s\n' f55e6d106c501e0e18b3653a22f33cfcd3fa3afaafcb3988017ab8b697bdf43e target/release/libmyfm_ui.a 8433d35adc83e79d0ed72c853f28d814f66588970faa5fa65da3161667075a42 "$MYFM_REUSED_UI_NOTICE" | sha256sum --strict -c - || return 1
   install -Dm644 "$MYFM_REUSED_UI_NOTICE" "$pkgdir/usr/share/licenses/$pkgname/RUST-STDLIB-REUSED-UI-COPYRIGHT.html.gz" || return 1
+ fi
+ if [[ "${MY_LOCAL_PACKAGE:-0}" == 1 && -n "${MY_LOCAL_NOTICE_DIR:-}" ]]; then
+     python3 packaging/local_notice_store.py \
+         --stage-root "$pkgdir" --notice-root "$pkgdir/usr/share/licenses/$pkgname" \
+         --external "$MY_LOCAL_NOTICE_DIR" --package "$pkgname" \
+         --exclude-root "$srcdir" --exclude-root "$HOME/.tmp" --exclude-root "$PWD/.tmp" || return 1
  fi
 }

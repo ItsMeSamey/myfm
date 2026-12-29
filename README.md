@@ -152,3 +152,23 @@ build toolchain’s complete compressed Rust standard library copyright notices.
 `Ctrl+Shift+T` restores the most recently closed tab in the current window. Closed tabs retain bounded in-memory navigation metadata, not listings or disk-usage results. The usual reviewed device identity checks apply on reopen; expired opaque linked-directory sessions remain explicitly unavailable rather than silently opening a different folder.
 
 The offscreen fixture requires an explicitly uninstalled GUI module (`CONFIG+=myfm_native_qa`); run `python3 -B tests/closed_pane_qa.py --exe target/release/myfm --module build/qa/libmyfm_gui.so --root /absolute/empty/private/directory`. `tests/native_reopen_pane.py --help` describes the matching ordinary-release test using real evdev events on a private nested MyWM. It captures the fresh disk usage result after an owned file is added while the old pane is closed.
+
+## Private local packages
+
+For personal use only, keep the private package output separate from
+distributable builds. Set an explicit durable notice store outside package
+and temporary build directories:
+
+```sh
+MY_LOCAL_PACKAGE=1 MY_LOCAL_NOTICE_DIR=/absolute/durable/notice-store \
+  PKGDEST=/absolute/private-package-output makepkg --force
+```
+
+The private profile omits the owner's original MIT license copy from the
+installed package. With an explicit notice store, exact dependency notice
+bytes are kept as content-addressed gzip objects and indexed JSON records
+under that store, instead of being copied into each private package. With
+no store configured, required dependency notices remain in the package.
+Python is required for the external-record option. Do not redistribute
+private-profile packages. Ordinary builds retain all license files and
+notices; source licenses and original attribution are unchanged.
