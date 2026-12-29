@@ -452,7 +452,7 @@ try:
         fmproc,fmid=new_client([app,src],caseenv,"product-fm",None)
         maps=Path(f"/proc/{fmproc.pid}/maps").read_text();assert "libmyfm_gui.so" in maps and "libQt6Widgets" in maps
         extproc,extid=new_client([peer,root,peerready,result,dst,"PRODUCT_MULTI_EXTERNAL","multi-receive","copy"],caseenv,"product-external",peerready)
-        for round in (1,2):
+        for round in (() if first_case == "out-single-product" else (1,2)):
             ipc("focus",id=fmid);time.sleep(.65)
             snapshot=windows();assert set(snapshot)=={fmid,extid};rects={i:tuple(w["rect"]) for i,w in snapshot.items()};x,y,width,height=rects[fmid];r=readjson(peerready);ex,ey,ew,eh=rects[extid];assert (ew,eh)==(r["width"],r["height"])
             # The default grid has its first icon at the same visible tile as
@@ -479,14 +479,62 @@ try:
             for name,b in markers.items():assert (src/name).read_bytes()==(out/name).read_bytes()==b
             assert (src/"folder/child.txt").read_bytes()==(out/"folder/child.txt").read_bytes()==b"product owned folder\n"
             print("NATIVE_RELEASE_PORTAL_MULTI_REPEAT_PASS",round,"17 actual selected entries, real ghost, exact cross-app bytes, no QA hook",flush=True)
-        stop(extproc);stop(fmproc);wait(lambda:extid not in windows() and fmid not in windows(),"actual product clients retired")
+        stop(extproc);wait(lambda:extid not in windows(),"actual multi receiver retired")
+        # Ordinary single selection after the actual right-click menu cycle.
+        single_dst=root/"product-single-destination";single_dst.mkdir();ready=root/"product-single-peer.json";single_result=root/"product-single-result.json"
+        single,sid=new_client([peer,root,ready,single_result,single_dst,"PRODUCT_SINGLE_EXTERNAL","receive","copy"],caseenv,"product-single",ready)
+        ipc("focus",id=fmid);time.sleep(.4);snapshot=windows();rects={i:tuple(w["rect"]) for i,w in snapshot.items()};x,y,w,h=rects[fmid];px,py,pw,ph=rects[sid];point=readjson(ready)["point"];target=(px+point[0],py+point[1]);item=(x+370,y+106);blank=(x+w-45,y+h-80)
+        assert_hit(rects,fmid,item);assert_hit(rects,fmid,blank);assert_hit(rects,sid,target)
+        for at in (blank,item):move(at);time.sleep(.08);button(True);time.sleep(.06);button(False);time.sleep(.08)
+        wire=root/"product-fm.log";before_menu=wire.read_text(errors="replace");move(item);time.sleep(.08);ipc("button",code=273,pressed=True);time.sleep(.08);ipc("button",code=273,pressed=False)
+        popup=wait(lambda:next((m.group(1) for m in re.finditer(r"xdg_surface#\d+\.get_popup\(new id (xdg_popup#\d+)",wire.read_text(errors="replace")[len(before_menu):])),None),"actual release file context menu")
+        key(1,True);key(1,False);wait(lambda:popup+".destroy()" in wire.read_text(errors="replace")[len(before_menu):],"actual release context menu dismissed");time.sleep(.1)
+        before=stats();before_drag=wire.stat().st_size;move(item);time.sleep(.12);button(True)
+        try:
+            move(target);wait(lambda:v if (v:=stats())["drag_active"] and v["drag_icon_frames"]>before["drag_icon_frames"] else None,"ordinary release single file drag after context menu")
+            wait(lambda:any(".action(1)" in line and "wl_data_source" in line for line in wire.read_bytes()[before_drag:].decode(errors="replace").splitlines()),"single real target Copy negotiation")
+            button(False);wait(lambda:not stats()["drag_active"],"ordinary single product drag retired")
+        finally:
+            if stats()["drag_active"]:key(1,True);key(1,False)
+            button(False)
+        result1=wait(lambda:readjson(single_result),"single file peer exact receipt");assert result1["action"]==1 and list(single_dst.iterdir())==[single_dst/"item-00.txt"]
+        assert (single_dst/"item-00.txt").read_bytes()==markers["item-00.txt"]==(src/"item-00.txt").read_bytes()
+        print("NATIVE_RELEASE_SINGLE_AFTER_MENU_PASS actual context menu dismissal, one file, exact external bytes, ghost",flush=True)
+        stop(single);wait(lambda:sid not in windows(),"single receiver retired")
+        # Incoming native Qt file drag: no operation is allowed before the
+        # actual local drop chooser. Cancel is the default; Tab selects Copy.
+        for choice in ("cancel","copy"):
+            incoming=root/f"incoming-{choice}.txt";body=f"owned incoming {choice}\n".encode();incoming.write_bytes(body)
+            incoming_ready=root/f"incoming-{choice}-peer.json";incoming_result=root/f"incoming-{choice}-result.json"
+            sender,sid=new_client([peer,root,incoming_ready,incoming_result,incoming,"PRODUCT_INCOMING_"+choice,"send","copy"],caseenv,"product-in-"+choice,incoming_ready)
+            ipc("focus",id=sid);time.sleep(.4);snapshot=windows();rects={i:tuple(w["rect"]) for i,w in snapshot.items()};x,y,w,h=rects[fmid];px,py,pw,ph=rects[sid];pt=readjson(incoming_ready)["point"];sourcep=(px+pt[0],py+pt[1]);targetp=(x+w-45,y+h-80)
+            assert_hit(rects,sid,sourcep);assert_hit(rects,fmid,targetp);move(sourcep);time.sleep(.12);button(True)
+            try:
+                move((sourcep[0]+30,sourcep[1]));wait(lambda:stats()["drag_active"],"actual incoming Qt native drag");move(targetp);time.sleep(.18);button(False);wait(lambda:not stats()["drag_active"],"incoming native drag retired")
+            finally:
+                if stats()["drag_active"]:key(1,True);key(1,False)
+                button(False)
+            native_result=wait(lambda:readjson(incoming_result),"external sender action receipt");assert native_result["action"]==1,native_result
+            modal=wait(lambda:next((i for i,w in windows().items() if i not in (fmid,sid) and w.get("modal")),None),"actual release Copy/Move/Link dialog")
+            outfile=src/incoming.name;assert not outfile.exists(),"No auto-copy before explicit choice"
+            capture=ipc("screenshot")["capture_id"];image=wait(lambda:ipc("screenshot_result",capture_id=capture).get("path"),"actual chooser screenshot");shutil.copyfile(image,root/f"product-chooser-{choice}.png")
+            if choice=="cancel":key(1,True);key(1,False)
+            else:
+                key(15,True);key(15,False);time.sleep(.12);key(57,True);key(57,False)
+            wait(lambda:modal not in windows(),"actual release chooser closed")
+            if choice=="copy":wait(lambda:outfile.is_file() and outfile.read_bytes()==body,"actual selected Copy wrote exact owned bytes",20)
+            else:assert not outfile.exists()
+            assert incoming.read_bytes()==body
+            print("NATIVE_RELEASE_DROP_CHOICE_PASS",choice,"real dialog, no pre-choice mutation, owned exact result",flush=True)
+            stop(sender);wait(lambda:sid not in windows(),"incoming sender retired")
+        stop(fmproc);wait(lambda:fmid not in windows(),"actual product client retired")
 
     # The guarded native test entry requires the readiness file's parent
     # to be a strict descendant of the fixture root. Keep these receipts
     # outside both visible source and destination trees.
     points=root/"points"
     points.mkdir(mode=0o700)
-    if os.environ.get("MYFM_TEST_EXTERNAL_CASES")=="out-multi-product":
+    if first_case in ("out-multi-product","out-single-product"):
         assert not raw_mode and not no_portal and not first_cross
         product_multi_repeat()
     if os.environ.get("MYFM_TEST_EXTERNAL_CASES")=="out-multi-repeat":
