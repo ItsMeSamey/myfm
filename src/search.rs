@@ -71,17 +71,43 @@ fn glob_match(pattern: &[char], candidate: &str) -> bool {
 #[derive(Default)]
 struct Results {
     scanned: usize,
-    errors: usize,
-    truncated: bool,
+    read_errors: usize,
+    name_errors: usize,
+    matched: usize,
+    depth_skipped: usize,
+    query_limited: bool,
+    ranking_limited: bool,
     rows: Vec<(String, bool)>,
 }
+impl Results {
+    fn incomplete(&self) -> bool {
+        self.query_limited || self.ranking_limited || self.depth_skipped != 0 ||
+            self.read_errors != 0 || self.name_errors != 0
+    }
+    fn results_limited(&self) -> bool {
+        self.matched > self.rows.len()
+    }
+    fn truncated(&self) -> bool {
+        self.query_limited || self.ranking_limited || self.depth_skipped != 0 ||
+            self.results_limited()
+    }
+    fn errors(&self) -> usize {
+        self.read_errors + self.name_errors
+    }
+}
 fn scan(root: &Path, query: &str, cancelled: impl Fn() -> bool) -> Option<Results> {
+    scan_with_ranker(root, query, cancelled, Ranker::new)
+}
+fn scan_with_ranker<'q>(
+    root: &Path, query: &'q str, cancelled: impl Fn() -> bool,
+    make_ranker: impl FnOnce(&'q str) -> Ranker<'q>,
+) -> Option<Results> {
     let mut result = Results::default();
     if query.is_empty() {
         return Some(result);
     }
     if query.chars().take(MAX_QUERY + 1).count() > MAX_QUERY {
-        result.truncated = true;
+        result.query_limited = true;
         return Some(result);
     }
     let is_glob = query.contains('*') || query.contains('?');
@@ -90,13 +116,13 @@ fn scan(root: &Path, query: &str, cancelled: impl Fn() -> bool) -> Option<Result
     } else {
         Vec::new()
     };
-    let mut ranker = (!is_glob).then(|| Ranker::new(query));
+    let mut ranker = (!is_glob).then(|| make_ranker(query));
     type Ranked = Reverse<((i32, i64), Reverse<usize>, String, bool)>;
     let mut best: BinaryHeap<Ranked> = BinaryHeap::with_capacity(MAX_RESULTS + 1);
     let mut stack = match fs::read_dir(root) {
         Ok(it) => vec![it],
         Err(_) => {
-            result.errors = 1;
+            result.read_errors = 1;
             return Some(result);
         }
     };
@@ -119,12 +145,12 @@ fn scan(root: &Path, query: &str, cancelled: impl Fn() -> bool) -> Option<Result
             continue;
         };
         let Ok(entry) = entry else {
-            result.errors += 1;
+            result.read_errors += 1;
             continue;
         };
         result.scanned += 1;
         let Ok(kind) = entry.file_type() else {
-            result.errors += 1;
+            result.read_errors += 1;
             continue;
         };
         let name = entry.file_name();
@@ -139,14 +165,14 @@ fn scan(root: &Path, query: &str, cancelled: impl Fn() -> bool) -> Option<Result
                         stack.push(it);
                         descend = true;
                     }
-                    Err(_) => result.errors += 1,
+                    Err(_) => result.read_errors += 1,
                 }
             } else {
-                result.truncated = true;
+                result.depth_skipped += 1;
             }
         }
         let (Some(name), Some(full)) = (name.to_str(), path.to_str()) else {
-            result.errors += 1;
+            result.name_errors += 1;
             if !descend {
                 if stack.len() == 1 {
                     path.clear();
@@ -169,6 +195,9 @@ fn scan(root: &Path, query: &str, cancelled: impl Fn() -> bool) -> Option<Result
             ranker.as_mut().unwrap().rank(name, full)
         };
         if let Some(rank) = rank {
+            // Count observed matches independently of bounded top-K storage.
+            // With an incomplete scan this is only a known lower bound.
+            result.matched += 1;
             // Allocate an owned path only when this entry can reach top K.
             let key = (rank, Reverse(result.scanned));
             if best.len() < MAX_RESULTS {
@@ -188,9 +217,7 @@ fn scan(root: &Path, query: &str, cancelled: impl Fn() -> bool) -> Option<Result
     }
     // The matcher stops scoring when the DP budget is exhausted. Traversal
     // still counts all entries and reports that ranking was truncated.
-    if ranker.as_ref().is_some_and(Ranker::truncated) {
-        result.truncated = true;
-    }
+    result.ranking_limited = ranker.as_ref().is_some_and(Ranker::truncated);
     if cancelled() {
         return None;
     }
@@ -271,6 +298,10 @@ pub fn session(root: &Path) -> Result<(), String> {
         if state.closed || cancelled() {
             continue;
         }
+        let results_limited = result.results_limited();
+        let incomplete = result.incomplete();
+        let truncated = result.truncated();
+        let errors = result.errors();
         let rows: Vec<_> = result
             .rows
             .into_iter()
@@ -278,7 +309,14 @@ pub fn session(root: &Path) -> Result<(), String> {
             .collect();
         // `indexed` is retained for existing IPC clients, but now means
         // entries visited by this query only, not a retained global index.
-        writeln!(out,"{}",json!({"id":id,"indexed":result.scanned,"scanned":result.scanned,"errors":result.errors,"truncated":result.truncated,"results":rows})).map_err(|e|e.to_string())?;
+        writeln!(out,"{}",json!({
+            "id":id,"indexed":result.scanned,"scanned":result.scanned,
+            "matched":result.matched,"errors":errors,
+            "read_errors":result.read_errors,"name_errors":result.name_errors,
+            "depth_skipped":result.depth_skipped,"query_limited":result.query_limited,
+            "ranking_limited":result.ranking_limited,"results_limited":results_limited,
+            "incomplete":incomplete,"truncated":truncated,"results":rows
+        })).map_err(|e|e.to_string())?;
         out.flush().map_err(|e| e.to_string())?;
     }
 }
@@ -286,6 +324,22 @@ pub fn session(root: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranking_budget_reports_only_observed_matches() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a"), b"").unwrap();
+        let result = scan_with_ranker(root.path(), "a", || false,
+            |query| Ranker::new(query).with_test_budget(1)).unwrap();
+        assert_eq!(result.matched, 1);
+        assert!(!result.incomplete() && !result.results_limited());
+        let result = scan_with_ranker(root.path(), "a", || false,
+            |query| Ranker::new(query).with_test_budget(0)).unwrap();
+        assert_eq!(result.scanned, 1);
+        assert_eq!(result.matched, 0);
+        assert!(result.ranking_limited && result.incomplete() && result.truncated());
+        assert!(!result.query_limited && result.depth_skipped == 0 && !result.results_limited());
+    }
 
     // Independent dynamic programming oracle. The production implementation
     // keeps a single retry cursor; this intentionally uses the full matrix

@@ -41,6 +41,8 @@ pub(crate) struct Ranker<'a> {
     sensitive: bool,
     skim: SkimMatcherV2,
     work: usize,
+    #[cfg(test)]
+    test_budget: usize,
 }
 impl<'a> Ranker<'a> {
     pub(crate) fn new(query: &'a str) -> Self {
@@ -50,7 +52,14 @@ impl<'a> Ranker<'a> {
             sensitive: query.bytes().any(|c| c.is_ascii_uppercase()),
             skim: SkimMatcherV2::default().smart_case(),
             work: 0,
+            #[cfg(test)]
+            test_budget: MAX_SCORE_WORK,
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn with_test_budget(mut self, budget: usize) -> Self {
+        self.test_budget = budget;
+        self
     }
     pub(crate) fn score(&mut self, text: &str) -> Option<i64> {
         if !possible(text, self.query, &self.chars, self.sensitive) {
@@ -75,7 +84,11 @@ impl<'a> Ranker<'a> {
         })
     }
     pub(crate) fn truncated(&self) -> bool {
-        self.work > MAX_SCORE_WORK
+        #[cfg(not(test))]
+        let budget = MAX_SCORE_WORK;
+        #[cfg(test)]
+        let budget = self.test_budget;
+        self.work > budget
     }
 }
 
