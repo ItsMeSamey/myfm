@@ -24,7 +24,9 @@ struct Scanner {
     session: Session,
     request: u64,
     generation: u64,
-    created: Instant,
+    // Initially the creation timestamp; the first complete reusable result
+    // may anchor it once at completion, not on later cached navigation.
+    freshness: Instant,
     retry: Vec<PathBuf>,
 }
 
@@ -43,7 +45,13 @@ impl Cache {
         }
     }
 
-    fn scan(&self, path: &Path, mut cancelled: impl FnMut() -> bool) -> Result<String, String> {
+    fn scan(&self, path: &Path, cancelled: impl FnMut() -> bool) -> Result<String, String> {
+        self.scan_with_clock(path, cancelled, Instant::now)
+    }
+
+    fn scan_with_clock(
+        &self, path: &Path, mut cancelled: impl FnMut() -> bool, now: impl Fn() -> Instant,
+    ) -> Result<String, String> {
         let mut slot = self.scanner.lock().map_err(|_| "Scanner unavailable")?;
         loop {
             if cancelled() {
@@ -52,14 +60,14 @@ impl Cache {
             let generation = self.generation.load(Ordering::Acquire);
             if slot
                 .as_ref()
-                .is_none_or(|s| s.generation != generation || s.created.elapsed() >= MAX_AGE)
+                .is_none_or(|s| s.generation != generation || now().saturating_duration_since(s.freshness) >= MAX_AGE)
             {
                 *slot = None;
                 *slot = Some(Scanner {
                     session: Session::with_threads(3).map_err(|e| e.to_string())?,
                     request: 0,
                     generation,
-                    created: Instant::now(),
+                    freshness: now(),
                     retry: Vec::new(),
                 });
             }
@@ -69,12 +77,19 @@ impl Cache {
                 *slot = None;
                 continue;
             }
-            if !matches!(result, Ok((_, true))) {
+            if matches!(result, Ok((_, true, true))) && slot.as_ref().unwrap().request == 1 {
+                // A long initial whole-drive scan must not age out its own
+                // freshly completed arena before immediate child/back reuse.
+                // A partial/error observation or later cached child does not
+                // extend freshness of previously observed siblings.
+                slot.as_mut().unwrap().freshness = now();
+            }
+            if !matches!(result, Ok((_, true, _))) {
                 // A canceled request can still have queued events. Failed and
                 // unattributed errors must never become reusable totals.
                 *slot = None;
             }
-            return result.map(|(json, _)| json);
+            return result.map(|(json, _, _)| json);
         }
     }
 }
@@ -84,7 +99,7 @@ impl Scanner {
         &mut self,
         path: &Path,
         mut cancelled: impl FnMut() -> bool,
-    ) -> Result<(String, bool), String> {
+    ) -> Result<(String, bool, bool), String> {
         // Android commonly denies Android/data. Retry just the failed branches
         // before subscribing, keeping completed siblings available for navigation.
         for branch in self.retry.drain(..) {
@@ -170,7 +185,8 @@ impl Scanner {
                         let issues=diagnostics.into_iter().filter_map(|d| sizes.get(&d.node).map(|row| (row.0.clone(),d.message))).collect::<HashMap<_,_>>();
                         let state=match status {Status::Complete=>"complete",Status::Partial=>"partial",_=>"error"};
                         let json = serde_json::json!({"errors": errors,"status":state,"message":message,"diagnostics":issues,"rows":sizes.into_values().collect::<Vec<_>>()});
-                        return Ok((json.to_string(), attributed == u64::from(errors)));
+                        return Ok((json.to_string(), attributed == u64::from(errors),
+                            status == Status::Complete));
                     }
                     if matches!(status, Status::Error | Status::Stopped) {
                         return Err(message.unwrap_or_else(|| "Scan stopped".into()));
@@ -263,7 +279,7 @@ mod tests {
         cache.invalidate();
         assert_eq!(read(&root), dir_size + 6);
         fs::write(&file, b"newer").unwrap();
-        cache.scanner.lock().unwrap().as_mut().unwrap().created -= MAX_AGE;
+        cache.scanner.lock().unwrap().as_mut().unwrap().freshness -= MAX_AGE;
         assert_eq!(read(&child), 5);
 
         // Simulate invalidation during a JNI callback with the receiver locked.
@@ -292,6 +308,55 @@ mod tests {
                 .is_err()
         );
         assert!(cache.scanner.lock().unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn first_complete_scan_anchors_freshness_but_cached_navigation_does_not_extend_it() {
+        use std::{cell::Cell, fs};
+        let cache = Cache::default();
+        let root = std::env::temp_dir().join(format!("myfm-long-first-{}", std::process::id()));
+        let child = root.join("child");
+        fs::create_dir_all(&child).unwrap();
+        let file = child.join("file");
+        fs::write(&file, b"one").unwrap();
+        let started = Instant::now();
+        let clock = Cell::new(started);
+        let mut checks = 0;
+        let parent = cache.scan_with_clock(&root, || {
+            checks += 1;
+            // First check precedes creation. Subsequent check is inside
+            // the actual native Session read, with a simulated long elapsed
+            // interval (no artificial sleep or large test files).
+            if checks == 2 { clock.set(started + MAX_AGE + Duration::from_secs(1)); }
+            false
+        }, || clock.get()).unwrap();
+        assert!(checks >= 2);
+        let completed = clock.get();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&parent).unwrap()["status"], "complete");
+        {
+            let slot = cache.scanner.lock().unwrap();
+            let s = slot.as_ref().unwrap();
+            assert_eq!(s.freshness, completed);
+            assert_eq!(s.request, 1);
+        }
+        let value = |path: &Path| -> u64 {
+            let text = cache.scan_with_clock(path, || false, || clock.get()).unwrap();
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["rows"][0][1].as_u64().unwrap()
+        };
+        assert_eq!(value(&child), 3);
+        clock.set(completed + MAX_AGE - Duration::from_secs(1));
+        assert_eq!(value(&root), child.metadata().unwrap().len() + 3);
+        {
+            let slot = cache.scanner.lock().unwrap();
+            let s = slot.as_ref().unwrap();
+            assert_eq!(s.request, 3); // same actual arena parent/child/back
+            assert_eq!(s.freshness, completed); // not sliding
+        }
+        fs::write(&file, b"newer").unwrap();
+        clock.set(completed + MAX_AGE);
+        assert_eq!(value(&child), 5);
+        assert_eq!(cache.scanner.lock().unwrap().as_ref().unwrap().request, 1);
         fs::remove_dir_all(root).unwrap();
     }
 

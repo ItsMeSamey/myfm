@@ -177,6 +177,7 @@ class MainActivity : ComponentActivity() {
         var load: Job? = null
         var linkedReloadPending=false
         var operationReloadPending=false
+        var resumeReloadPending=false
         var cancel = AtomicBoolean()
         fun close() {
             cancel.set(true)
@@ -378,7 +379,7 @@ class MainActivity : ComponentActivity() {
         // Both overview/predictive transforms and horizontal swipe can
         // reveal a live pane before focus changes. Admit its retired listing
         // before making that surface visible.
-        deck.onPaneWillShow = { i -> refreshOperationPane(i) }
+        deck.onPaneWillShow = { i -> refreshVisiblePane(i) }
         deck.onOverview = {
             browsers.forEach { it.adapter.stopRemote(it.list) }
             fromBrowser = true
@@ -632,9 +633,20 @@ class MainActivity : ComponentActivity() {
         if (stopped) expireSizes()
         if (waiting) { waiting = false; reloadAll(); dashboard?.refreshIfNeeded(true) }
         else if (stopped) {
-            for (i in panes.indices) if (panes[i].analysis || panes[i].apps || browsers[i].hasSizes ||
-                i==index && browsers[i].linkedReloadPending)
-                browsers[i].loadPane(panes[i],false)
+            // The shared scanner cache is still invalidated on every actual
+            // return from stopped. Retire hidden analysis/app listings now,
+            // but admit work only when their surface can be seen or focused.
+            for (i in panes.indices) {
+                val owner=browsers[i]
+                if(panes[i].analysis || panes[i].apps || owner.hasSizes) {
+                    if(!owner.resumeReloadPending) {
+                        owner.resumeReloadPending=true
+                        owner.retirePendingListing()
+                    }
+                }
+            }
+            for(i in panes.indices) if(i==index || deck.paneVisible(i))refreshVisiblePane(i,resumeAdmission=true)
+            if(browsers[index].linkedReloadPending)browsers[index].loadPane(panes[index],false)
         }
         stopped = false
         deck.post { intro(); browser.scheduleFolderCounts(); browser.adapter.remoteVisible(browser.list) }
@@ -645,7 +657,7 @@ class MainActivity : ComponentActivity() {
         remember()
         browser.adapter.stopRemote(browser.list)
         index = i
-        refreshOperationPane(i)
+        refreshVisiblePane(i)
         deck.select(i)
         // Hidden linked panes are refreshed on demand, not all at resume.
         if(browser.linkedReloadPending && current.device!=null)browser.loadPane(current,false)
@@ -736,6 +748,7 @@ class MainActivity : ComponentActivity() {
     private fun Browser.loadPane(p: Pane, scan: Boolean, refreshArchive: Boolean = false) {
         linkedReloadPending=false
         operationReloadPending=false
+        resumeReloadPending=false
         cancel.set(true)
         load?.cancel()
         val token = AtomicBoolean()
@@ -2558,6 +2571,27 @@ class MainActivity : ComponentActivity() {
         if(owner.operationReloadPending)owner.loadPane(pane,false)
     }
 
+    private fun refreshVisiblePane(i:Int,resumeAdmission:Boolean=false) {
+        val owner=browsers.getOrNull(i) ?: return
+        val pane=panes.getOrNull(i) ?: return
+        // A layout callback between stop and the next resume must not admit
+        // a hidden read from an older scanner generation. The explicit
+        // onResume pass already invalidated the shared scanner.
+        if(owner.operationReloadPending || owner.resumeReloadPending && (!stopped || resumeAdmission))
+            owner.loadPane(pane,false)
+    }
+
+    private fun Browser.retirePendingListing() {
+        cancel.set(true)
+        load?.cancel()
+        adapter.stopRemote(list)
+        adapter.clearFolderCounts()
+        selectionReady=false
+        list.isEnabled=false
+        canCreate=false
+        localCreateReceipt=null
+    }
+
     private fun refreshAfterOperation() {
         remember()
         save()
@@ -2565,14 +2599,7 @@ class MainActivity : ComponentActivity() {
             val owner=browsers[i]
             if(!owner.operationReloadPending) {
                 owner.operationReloadPending=true
-                owner.cancel.set(true)
-                owner.load?.cancel()
-                owner.adapter.stopRemote(owner.list)
-                owner.adapter.clearFolderCounts()
-                owner.selectionReady=false
-                owner.list.isEnabled=false
-                owner.canCreate=false
-                owner.localCreateReceipt=null
+                owner.retirePendingListing()
             }
         }
         // Mark/retire every original before any new bind, so a synchronous

@@ -18,6 +18,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.android.controller.ActivityController
 import org.robolectric.shadows.ShadowEnvironment
 import java.io.File
 import java.nio.file.Files
@@ -44,7 +45,10 @@ class OperationRefreshCoalescingTest {
     private inline fun <reified T> field(owner:Any,name:String):T =
         owner.javaClass.getDeclaredField(name).apply{isAccessible=true}.get(owner) as T
 
-    private fun scenario(run:(MainActivity,Panes,File,List<File>)->Unit) {
+    private fun scenario(run:(MainActivity,Panes,File,List<File>)->Unit) =
+        lifecycleScenario { a,deck,root,paths,_ -> run(a,deck,root,paths) }
+
+    private fun lifecycleScenario(run:(MainActivity,Panes,File,List<File>,ActivityController<MainActivity>)->Unit) {
         val app=RuntimeEnvironment.getApplication()
         val root=Files.createTempDirectory(app.cacheDir.toPath(),"owned-refresh-").toFile().canonicalFile
         val dirs=List(10){i->root.resolve("dir-$i").apply{check(mkdir());resolve("marker-$i").writeText("owned $i")}}
@@ -70,7 +74,7 @@ class OperationRefreshCoalescingTest {
             decor.layout(0,0,w,h)
             deck.show(false);main.idleFor(Duration.ofMillis(650))
             assertEquals(12,deck.count)
-            run(a,deck,root,paths)
+            run(a,deck,root,paths,c)
         } finally {
             c.pause().stop().destroy()
             prefs.edit().clear().commit()
@@ -167,6 +171,62 @@ class OperationRefreshCoalescingTest {
         await("all currently visible original panes contain $marker"){
             shown.all{field<RecyclerView>(browsers(a)[it],"list").isEnabled && marker in rowNames(a,it)}
         }
+    }
+
+    @Test fun stoppedResumeAdmitsOnlyVisibleSizeListingsAndThenActualPreviews()=lifecycleScenario { a,deck,_,paths,c ->
+        await("initial real pane listings"){loaded(a)}
+        assertEquals(setOf(0),visible(deck))
+        val initial=tokens(a)
+        val initialJobs=jobs(a)
+        // Controlled model state of a previously size-bearing listing.
+        // The actual local listing/visibility lifecycle is exercised here;
+        // native recursive Session reuse has its own native test.
+        for(i in 0..10) {
+            val owner=browsers(a)[i]
+            owner.javaClass.getDeclaredField("hasSizes").apply{isAccessible=true}.setBoolean(owner,true)
+        }
+        fun pending(i:Int)=field<Boolean>(browsers(a)[i],"resumeReloadPending")
+        c.pause().stop()
+        paths.distinct().forEach { FileOps.create(it,"resume-marker",false) }
+        // Robolectric 4.15.1 SDK35 restart() invokes Android
+        // performRestart(true), which already performs onStart.
+        c.restart().resume()
+        await("visible current refresh") {
+            !pending(0) && field<RecyclerView>(browsers(a)[0],"list").isEnabled && "resume-marker" in rowNames(a,0)
+        }
+        assertNotSame(initial[0],tokens(a)[0])
+        assertTrue(initial[0].get())
+        for(i in 1..10){
+            assertTrue(pending(i));assertSame(initial[i],tokens(a)[i]);assertTrue(initial[i].get())
+            assertSame(initialJobs[i],jobs(a)[i])
+            assertFalse(field<RecyclerView>(browsers(a)[i],"list").isEnabled)
+        }
+        // Ordinary non-size listing is not newly invalidated on resume.
+        assertFalse(pending(11));assertSame(initial[11],tokens(a)[11]);assertFalse(initial[11].get())
+        fun shownFresh(){
+            val shown=visible(deck).filter{it<=10}
+            assertTrue(shown.none(::pending))
+            await("visible size-bearing panes refresh"){
+                shown.all{field<RecyclerView>(browsers(a)[it],"list").isEnabled && "resume-marker" in rowNames(a,it)}
+            }
+        }
+        assertTrue(deck.beginBack())
+        deck.seekBack(.65f)
+        val predicted=visible(deck)
+        assertTrue(predicted.contains(0)&&predicted.size>1&&predicted.size<12)
+        shownFresh()
+        deck.endBack(false);main.idleFor(Duration.ofMillis(650))
+        deck.show(true);main.idleFor(Duration.ofMillis(650));shownFresh()
+        deck.recents.center(6);main.idleFor(Duration.ofMillis(100));shownFresh()
+        deck.show(false);main.idleFor(Duration.ofMillis(650))
+        // Select an original still hidden size-bearing pane; actual focus
+        // must retire the old owner before input even without preview.
+        val hidden=(1..10).firstOrNull(::pending) ?: error("fixture exposed every size pane")
+        deck.onSwitch(hidden);main.idleFor(Duration.ofMillis(650))
+        assertEquals(setOf(hidden),visible(deck));shownFresh()
+        assertFalse(pending(hidden));assertNotSame(initial[hidden],tokens(a)[hidden])
+        assertSame(initial[11],tokens(a)[11])
+        println("ACTUAL_RESUME_SIZE_DEMAND initial=1 predicted=$predicted")
     }
 
     @Test fun livePreviewsAdmitDirtyGenerationsBeforeVisibility()=scenario { a,deck,_,paths ->
