@@ -80,9 +80,9 @@ class SelectionModeActivityTest {
         val entry=RemoteEntry(android.provider.DocumentsContract.buildDocumentUri(activity.packageName+".centeral",
             "a".repeat(64)+"_"+"b".repeat(64)+".owned"),"owned-remote.png",false,10,"image/png",0)
         // No thumbnail capability: exercise actual row admission without contacting a peer.
-        val ctor=Class.forName("dev.myfm.Row").declaredConstructors.single { it.parameterCount==12 }.apply { isAccessible=true }
+        val ctor=Class.forName("dev.myfm.Row").declaredConstructors.single { it.parameterCount==11 }.apply { isAccessible=true }
         val remote=ctor.newInstance(entry.name,"",entry.size,smallthingz.ui.icons.MaterialRoundedIcon.FormatListBulleted,
-            null,null,entry,null,false,false,"",false)
+            null,null,entry,null,false,false,false)
         val submit=adapter.javaClass.getDeclaredMethod("submit",List::class.java,Boolean::class.javaPrimitiveType).apply { isAccessible=true }
         submit.invoke(adapter,listOf(remote),false)
         val visible=row(deck,entry.name)
