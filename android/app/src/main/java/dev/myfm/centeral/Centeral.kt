@@ -82,6 +82,10 @@ internal interface Folders {
     fun account(signal:CancellationSignal?=null):String
     fun bind(uri:Uri):Folders
     fun list(id:String?,signal:CancellationSignal?=null):JSONArray
+    // A root operation must validate the original account. Backends without
+    // the typed, owner-confirmed mode8 exchange retain the explicit check.
+    fun roots(expectedAccount:String,signal:CancellationSignal?=null):JSONArray =
+        checkedRoots(expectedAccount,signal)
     fun stat(id:String,signal:CancellationSignal?=null):JSONObject
     fun read(id:String,offset:Long,length:Int,signal:CancellationSignal?):ByteArray
     fun write(id:String,offset:Long,bytes:ByteArray):Int
@@ -90,6 +94,13 @@ internal interface Folders {
     fun thumbnail(id:String,version:String,signal:CancellationSignal?):ByteArray =
         throw UnsupportedOperationException("Remote thumbnail unavailable")
     fun change(op:String,id:String,fields:JSONObject.()->Unit={}):JSONObject
+}
+
+internal fun Folders.checkedRoots(expectedAccount:String,signal:CancellationSignal?):JSONArray {
+    signal?.throwIfCanceled()
+    require(account(signal)==expectedAccount)
+    signal?.throwIfCanceled()
+    return list(null,signal)
 }
 
 internal class Centeral(private val context:Context,private val identity:Identity?=null):Folders {
@@ -110,6 +121,14 @@ internal class Centeral(private val context:Context,private val identity:Identit
         if(result is FolderOutcome.Failed)throw IOException(
             if(result.uncertain) "Linked operation outcome unknown: ${result.message}. Inspect before retrying." else result.message)
         return result
+    }
+    override fun roots(expectedAccount:String,signal:CancellationSignal?):JSONArray {
+        signal?.throwIfCanceled()
+        require(requireNotNull(identity).account==expectedAccount)
+        // LinkedFolderClient.roots confirms the complete original account,
+        // local installation and epoch on its own mode8 socket before effect.
+        // A second identity-only IPC cannot strengthen that live fence.
+        return list(null,signal)
     }
     override fun list(id:String?,signal:CancellationSignal?):JSONArray {
         signal?.throwIfCanceled()

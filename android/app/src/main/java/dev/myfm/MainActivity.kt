@@ -630,7 +630,10 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         preferences?.refresh()
         refreshLocations()
-        refreshPeers()
+        // Devices preferences refresh their own visible roster. The overview
+        // refreshes on entry; neither a hidden overview nor ordinary Settings
+        // needs an additional roster read when a folder resumes.
+        if (preferences == null && deck.expanded) refreshPeers()
         if (stopped) expireSizes()
         if (waiting) { waiting = false; reloadAll(); dashboard?.refreshIfNeeded(true) }
         else if (stopped) {

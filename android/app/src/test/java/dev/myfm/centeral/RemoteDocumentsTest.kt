@@ -119,6 +119,88 @@ class RemoteDocumentsTest {
         }
     }
 
+    @Test fun typedRootChildrenUseOnlyOriginalOwnerConfirmedOperationButMetadataStillInspects() {
+        var identityCalls=0;var typedCalls=0
+        var observed=identity
+        var cancelDuringRoots=false
+        val typed=object:Folders by backend {
+            private lateinit var expected:com.smallthingz.mysync.client.Identity
+            override fun bind(uri:android.net.Uri):Folders {
+                expected=linkedTreeIdentity(uri);return this
+            }
+            override fun account(signal:CancellationSignal?):String {
+                identityCalls++;signal?.throwIfCanceled()
+                requireCurrentLinkedOwner(expected,observed)
+                return expected.account
+            }
+            override fun roots(expectedAccount:String,signal:CancellationSignal?):JSONArray {
+                typedCalls++;signal?.throwIfCanceled()
+                require(expected.account==expectedAccount)
+                // Synthetic typed transport follows the pinned AAR's
+                // original mode8 identity check before supplying any rows.
+                requireCurrentLinkedOwner(expected,observed)
+                val rows=backend.list(null,signal)
+                if(cancelDuringRoots)signal?.cancel()
+                return rows
+            }
+            override fun list(id:String?,signal:CancellationSignal?):JSONArray {
+                error("Root must use the owner-confirmed port")
+            }
+        }
+        provider.folders=typed
+        try {
+            assertEquals(peer,Docs.getDocumentId(files.list(root).single().uri))
+            assertEquals(0,identityCalls);assertEquals(1,typedCalls)
+            assertEquals("Devices",files.stat(root).name)
+            assertEquals(1,identityCalls);assertEquals(1,typedCalls)
+            observed=identity.copy(epoch="e".repeat(64))
+            assertThrows(LinkedIdentityChanged.Provider::class.java) {files.list(root)}
+            assertEquals(1,identityCalls);assertEquals(2,typedCalls)
+            observed=identity.copy(account="f".repeat(64))
+            assertThrows(LinkedIdentityChanged.Account::class.java) {files.list(root)}
+            assertEquals(1,identityCalls);assertEquals(3,typedCalls)
+            observed=identity.copy(local="f".repeat(64))
+            assertThrows(LinkedIdentityChanged.Account::class.java) {files.list(root)}
+            assertEquals(1,identityCalls);assertEquals(4,typedCalls)
+            observed=identity
+            val children=Docs.buildChildDocumentsUriUsingTree(tree,Docs.getDocumentId(root))
+            val forged=children.buildUpon().appendQueryParameter("extra","1").build()
+            assertThrows(IllegalArgumentException::class.java) {
+                provider.query(forged,null,android.os.Bundle.EMPTY,null).close()
+            }
+            assertEquals(4,typedCalls)
+            val cancelled=CancellationSignal().apply{cancel()}
+            assertThrows(android.os.OperationCanceledException::class.java) {
+                provider.query(children,null,android.os.Bundle.EMPTY,cancelled).close()
+            }
+            assertEquals(4,typedCalls)
+            cancelDuringRoots=true
+            assertThrows(android.os.OperationCanceledException::class.java) {
+                provider.query(children,null,android.os.Bundle.EMPTY,CancellationSignal()).close()
+            }
+            assertEquals(5,typedCalls);assertEquals(1,identityCalls)
+            println("ACTUAL_ROOT_QUERY_PORT_COUNT typed=5 metadata=1 oldOwnerErrors=3")
+        } finally {provider.folders=backend}
+    }
+
+    @Test fun defaultRootChildrenRetainIndependentAccountCheckBeforeList() {
+        var accounts=0;var lists=0
+        val ordinary=object:Folders by backend {
+            override fun bind(uri:android.net.Uri):Folders {backend.bind(uri);return this}
+            override fun roots(expectedAccount:String,signal:CancellationSignal?)=checkedRoots(expectedAccount,signal)
+            override fun account(signal:CancellationSignal?):String {accounts++;return backend.account(signal)}
+            override fun list(id:String?,signal:CancellationSignal?):JSONArray {lists++;return backend.list(id,signal)}
+        }
+        provider.folders=ordinary
+        try {
+            assertEquals(peer,Docs.getDocumentId(files.list(root).single().uri))
+            assertEquals(1,accounts);assertEquals(1,lists)
+            current="f".repeat(64)
+            assertThrows(IllegalArgumentException::class.java) {files.list(root)}
+            assertEquals(2,accounts);assertEquals(1,lists)
+        } finally {provider.folders=backend}
+    }
+
     @Test fun thumbnailCapabilityMustBeExplicitAndVersioned() {
         name="sample.png"
         val parent=files.list(files.list(root).single().uri).single().uri
@@ -135,6 +217,10 @@ class RemoteDocumentsTest {
         val signal=CancellationSignal()
         var accounts=0;var lists=0
         val cancellable=object:Folders by backend {
+            // Kotlin delegation would otherwise forward the default method
+            // to backend rather than exercise the actual signal overrides.
+            override fun roots(expectedAccount:String,signal:CancellationSignal?) =
+                checkedRoots(expectedAccount,signal)
             override fun account(signalArg: CancellationSignal?):String {
                 assertSame(signal,signalArg);accounts++
                 return backend.account(signalArg)

@@ -52,8 +52,11 @@ class RemoteDocuments : ContentProvider() {
         require(uri == if (children) Docs.buildChildDocumentsUriUsingTree(base, doc)
             else Docs.buildDocumentUriUsingTree(base, doc))
         if (children || doc == tree || !item.matches(doc)) owner()
-        if (doc == tree) require(account == bound.account(signal))
-        else require(doc.startsWith(account + "_") && (device.matches(doc) || item.matches(doc)))
+        if (doc == tree) {
+            // A synthetic metadata-only row has no typed roots operation
+            // to confirm identity. Retain its explicit fresh inspection.
+            if (!children) require(account == bound.account(signal))
+        } else require(doc.startsWith(account + "_") && (device.matches(doc) || item.matches(doc)))
         // Centeral checks the live account and linked peer on each non-root operation.
         return doc to bound
     }
@@ -77,8 +80,9 @@ class RemoteDocuments : ContentProvider() {
         val cursor = MatrixCursor(projection ?: columns)
         try {
             if (children) {
-                val entries = folders.list(doc.takeUnless { root },signal)
-                val accountPrefix = if (root) linkedTreeIdentity(uri).account + "_" else ""
+                val rootAccount = if (root) linkedTreeIdentity(uri).account else null
+                val entries = if (rootAccount != null) folders.roots(rootAccount,signal) else folders.list(doc,signal)
+                val accountPrefix = rootAccount?.plus("_") ?: ""
                 for (i in 0 until entries.length()) {
                     if ((i and 63) == 0) signal?.throwIfCanceled()
                     val row = entries.getJSONObject(i)

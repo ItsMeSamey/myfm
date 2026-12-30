@@ -206,8 +206,9 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
     internal fun deleteDisplayed(uri: Uri, expected: RemoteEntry?) {
         if (expected != null) check(stat(uri) == expected) { "Document changed" }
         for ((item) in snapshot(remote, uri, true, checkAccess).asReversed()) {
-            check(remote.info(item.ref) == item) { "Document changed: ${item.name}" }
-            remote.remove(item.ref)
+            val current = stat(item.ref)
+            check(current.item() == item) { "Document changed: ${item.name}" }
+            removeEmpty(current)
         }
     }
 
