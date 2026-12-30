@@ -324,3 +324,35 @@ fn actual_native_raw_folder_blocks_do_not_use_legacy_hex() {
     assert_eq!(raw, [0, 255, 3]);
     assert!(f.host.query(&json!({"op":"stat","id":id}), &[1]).is_err());
 }
+
+#[test]
+fn linked_list_rejects_nested_parent_substitution_after_opening_original() {
+    let mut f = Fixture::new();
+    let parent = f.root.join("owned-nested");
+    let retired = f.root.join("owned-retired");
+    disk::create_dir(&parent).unwrap();
+    disk::write(parent.join("same-name.txt"), b"old").unwrap();
+    let root = f.root();
+    let original = f.child(&root, "owned-nested");
+    let original_row = f.child(&original, "same-name.txt");
+    assert_eq!(f.query("stat", &original_row, json!({})).unwrap()["size"], 3);
+    let old_parent = parent.clone();
+    let old_retired = retired.clone();
+    f.host.list_before_child = Some(Box::new(move || {
+        disk::rename(&old_parent, &old_retired).unwrap();
+        disk::create_dir(&old_parent).unwrap();
+        disk::write(old_parent.join("same-name.txt"), b"replacement").unwrap();
+    }));
+    let stale = f.query("list", &original, json!({}));
+    assert_eq!(disk::read(retired.join("same-name.txt")).unwrap(), b"old");
+    assert_eq!(disk::read(parent.join("same-name.txt")).unwrap(), b"replacement");
+    // A stale original directory must not publish successor metadata.
+    // Baseline returns Ok(row size=11), exposing the defect.
+    assert!(stale.is_err(), "original listing published replacement: {stale:?}");
+    assert!(f.query("stat", &original, json!({})).is_err());
+    let successor = f.child(&root, "owned-nested");
+    assert_ne!(successor, original);
+    let successor_row = f.child(&successor, "same-name.txt");
+    assert_ne!(successor_row, original_row);
+    assert_eq!(f.query("stat", &successor_row, json!({})).unwrap()["size"], 11);
+}

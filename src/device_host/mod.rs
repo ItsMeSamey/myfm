@@ -108,6 +108,8 @@ struct DeviceHost {
     offline: HashMap<String, Value>,
     mounted: HashMap<String, String>,
     notice_at: Option<Instant>,
+    #[cfg(test)]
+    list_before_child: Option<Box<dyn FnOnce()>>,
 }
 impl DeviceHost {
     fn new(home: PathBuf, account: &str, automatic: bool, hardware: bool) -> Result<Self> {
@@ -128,6 +130,8 @@ impl DeviceHost {
             offline: HashMap::new(),
             mounted: HashMap::new(),
             notice_at: None,
+            #[cfg(test)]
+            list_before_child: None,
         })
     }
     fn entry(
@@ -263,6 +267,10 @@ impl DeviceHost {
                     let row = (|| -> Result<Value> {
                         let name = entry?;
                         fs::confined_name(&name, volume)?;
+                        #[cfg(test)]
+                        if let Some(before_child) = self.list_before_child.take() {
+                            before_child();
+                        }
                         let mut child = parts.clone();
                         child.push(name.clone());
                         let target = subpath(root, &child);
