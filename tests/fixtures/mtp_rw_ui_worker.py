@@ -325,6 +325,8 @@ try:
             obj=int(uri.rsplit("/",1)[1])
             if latest!=owned or uri!=f"{writable}/{obj}" or obj!=60 or token is not None:
                 audit(**event,result="rejected");frame(request,1,b"unadmitted properties");continue
+            if properties_mode=="begin-reject":
+                audit(**event,result="rejected");frame(request,1,b"Synthetic begin rejection");continue
             next_ticket+=1;properties=[str(next_ticket),uri,0]
             result=dict(version=1,token=properties[0],apparent="0",items=0,unknown=0,skipped=0,limited=False,done=False,complete=False)
             audit(**event,result="ok",issued=properties[0]);frame(request,0,json.dumps(result).encode());continue
@@ -344,8 +346,15 @@ try:
                     if time.monotonic()>=deadline:raise SystemExit(98)
                     time.sleep(.01)
             done=stage==2
+            historical=properties_mode in ("reject","lost")
+            if historical and done:
+                lost=properties_mode=="lost"
+                audit(**event,result="lost" if lost else "rejected",stage=stage)
+                frame(request,2 if lost else 1,b"Synthetic device lost" if lost else b"Synthetic step rejection")
+                if lost:break
+                continue
             result=dict(version=1,token=str(token),apparent="13" if done else "3",items=4 if done else 3,
-                        unknown=0,skipped=0,limited=False,done=done,complete=done)
+                        unknown=int(historical),skipped=int(historical),limited=False,done=done,complete=done)
             audit(**event,result="ok",stage=stage)
             if done:properties=None
             frame(request,0,json.dumps(result).encode());continue
