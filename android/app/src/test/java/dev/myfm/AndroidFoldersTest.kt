@@ -120,13 +120,13 @@ class AndroidFoldersTest {
         val missing=assertThrows(IOException::class.java) {readAndroidFolderRows(null,uri,id,home)}
         assertEquals("Folder provider returned no listing cursor",missing.message)
         val loading=cursor(Docs.EXTRA_LOADING to true).apply {
-            addRow(arrayOf("$id/owned.txt","owned.txt","text/plain",3L,1L))
+            addRow(arrayOf<Any>("$id/owned.txt","owned.txt","text/plain",3L,1L))
         }
         val partial=assertThrows(IOException::class.java) {readAndroidFolderRows(loading,uri,id,home)}
         assertEquals("Folder provider listing is incomplete (still loading)",partial.message)
         assertTrue(loading.isClosed)
         val unavailable=cursor(Docs.EXTRA_ERROR to "owned provider I/O failure").apply {
-            addRow(arrayOf("$id/owned.txt","owned.txt","text/plain",3L,1L))
+            addRow(arrayOf<Any>("$id/owned.txt","owned.txt","text/plain",3L,1L))
         }
         val error=assertThrows(IOException::class.java) {readAndroidFolderRows(unavailable,uri,id,home)}
         assertEquals("Folder provider error: owned provider I/O failure",error.message)
