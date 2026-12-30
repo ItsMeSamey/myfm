@@ -176,6 +176,7 @@ class MainActivity : ComponentActivity() {
         var hasSizes = false
         var load: Job? = null
         var linkedReloadPending=false
+        var operationReloadPending=false
         var cancel = AtomicBoolean()
         fun close() {
             cancel.set(true)
@@ -369,6 +370,10 @@ class MainActivity : ComponentActivity() {
         deck.background = ReverbDesign.windowBackdrop(colors)
         repeat(panes.size) { browsers += Browser() }
         deck.overview.isClickable = true
+        // Both overview/predictive transforms and horizontal swipe can
+        // reveal a live pane before focus changes. Admit its retired listing
+        // before making that surface visible.
+        deck.onPaneWillShow = { i -> refreshOperationPane(i) }
         deck.onOverview = {
             browsers.forEach { it.adapter.stopRemote(it.list) }
             fromBrowser = true
@@ -635,6 +640,7 @@ class MainActivity : ComponentActivity() {
         remember()
         browser.adapter.stopRemote(browser.list)
         index = i
+        refreshOperationPane(i)
         deck.select(i)
         // Hidden linked panes are refreshed on demand, not all at resume.
         if(browser.linkedReloadPending && current.device!=null)browser.loadPane(current,false)
@@ -724,6 +730,7 @@ class MainActivity : ComponentActivity() {
 
     private fun Browser.loadPane(p: Pane, scan: Boolean, refreshArchive: Boolean = false) {
         linkedReloadPending=false
+        operationReloadPending=false
         cancel.set(true)
         load?.cancel()
         val token = AtomicBoolean()
@@ -2489,6 +2496,37 @@ class MainActivity : ComponentActivity() {
     }
     private fun queueLocal(label: String, work: () -> Unit) = queueLocal(label,work,{})
 
+    // Invalidation is still global for every settled mutation (including
+    // partial/unknown, aliases and remote paths). Defer only rebuilding a
+    // genuinely hidden pane; the original read immediately loses admission.
+    private fun refreshOperationPane(i:Int) {
+        val owner=browsers.getOrNull(i) ?: return
+        val pane=panes.getOrNull(i) ?: return
+        if(owner.operationReloadPending)owner.loadPane(pane,false)
+    }
+
+    private fun refreshAfterOperation() {
+        remember()
+        save()
+        for(i in panes.indices) {
+            val owner=browsers[i]
+            if(!owner.operationReloadPending) {
+                owner.operationReloadPending=true
+                owner.cancel.set(true)
+                owner.load?.cancel()
+                owner.adapter.stopRemote(owner.list)
+                owner.adapter.clearFolderCounts()
+                owner.selectionReady=false
+                owner.list.isEnabled=false
+                owner.canCreate=false
+                owner.localCreateReceipt=null
+            }
+        }
+        // Mark/retire every original before any new bind, so a synchronous
+        // preview callback cannot make this settlement reload a pane twice.
+        for(i in panes.indices)if(i==index || deck.paneVisible(i))refreshOperationPane(i)
+    }
+
     private fun drainOperations() {
         browsers.forEach { it.updatePaste() }
         if (operationDrain?.isActive == true) return
@@ -2513,9 +2551,12 @@ class MainActivity : ComponentActivity() {
                     operations.finish(task,failure)
                     marker.visibility = View.INVISIBLE
                     recent.clear(); expireSizes()
-                    if (!isDestroyed) { remember(); reloadAll() }
+                    if (!isDestroyed) refreshAfterOperation()
                 }
             }
+            // End of the eligible drain (including paused-only work): each
+            // still-hidden generation is rebuilt once, not once per task.
+            if(!isDestroyed)for(i in panes.indices)refreshOperationPane(i)
             browsers.forEach { it.updatePaste() }
         }
     }

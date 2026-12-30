@@ -1,0 +1,236 @@
+package dev.myfm
+
+import android.os.Environment
+import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import androidx.recyclerview.widget.RecyclerView
+import kotlinx.coroutines.Job
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowEnvironment
+import java.io.File
+import java.nio.file.Files
+import java.time.Duration
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** Exact production queue and pane visibility baseline; no product instrumentation.
+ * The remote/PFD and native-size measurements belong to separate fixtures. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk=[35],qualifiers="w360dp-h800dp-mdpi",shadows=[OwnedSelectionEnvironment::class])
+class OperationRefreshCoalescingTest {
+    private val main get()=shadowOf(Looper.getMainLooper())
+    private fun await(label:String,ready:()->Boolean) {
+        val end=System.nanoTime()+10_000_000_000L
+        while(System.nanoTime()<end) {
+            if(ready())return
+            repeat(8){main.runOneTask()}
+            Thread.sleep(5)
+        }
+        error("Timed out: $label")
+    }
+    private inline fun <reified T> field(owner:Any,name:String):T =
+        owner.javaClass.getDeclaredField(name).apply{isAccessible=true}.get(owner) as T
+
+    private fun scenario(run:(MainActivity,Panes,File,List<File>)->Unit) {
+        val app=RuntimeEnvironment.getApplication()
+        val root=Files.createTempDirectory(app.cacheDir.toPath(),"owned-refresh-").toFile().canonicalFile
+        val dirs=List(10){i->root.resolve("dir-$i").apply{check(mkdir());resolve("marker-$i").writeText("owned $i")}}
+        // Two identical paths plus ten distinct child folders exercise real
+        // Pane/Browser ownership, not an artificial numerical model.
+        val paths=listOf(root,root)+dirs
+        OwnedSelectionEnvironment.owned=root
+        ShadowEnvironment.setExternalStorageDirectory(root.toPath())
+        ShadowEnvironment.setExternalStorageState(Environment.MEDIA_MOUNTED)
+        val saved=JSONArray()
+        paths.forEach{saved.put(JSONObject().put("dir",it.absolutePath).put("mode","Local")
+            .put("apps",false).put("q","").put("scroll",0).put("sort",0).put("offset",0))}
+        val prefs=app.getSharedPreferences("browser",0)
+        prefs.edit().clear().putInt("intro",3).putBoolean("showThumbnails",false)
+            .putBoolean("remoteThumbnails",false).putString("panes",saved.toString()).putInt("index",0).commit()
+        val c=Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            val a=c.get()
+            val deck=a.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as Panes
+            val decor=a.window.decorView
+            val dm=a.resources.displayMetrics;val w=dm.widthPixels;val h=dm.heightPixels
+            decor.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.EXACTLY))
+            decor.layout(0,0,w,h)
+            deck.show(false);main.idleFor(Duration.ofMillis(650))
+            assertEquals(12,deck.count)
+            run(a,deck,root,paths)
+        } finally {
+            c.pause().stop().destroy()
+            prefs.edit().clear().commit()
+            OwnedSelectionEnvironment.owned=null
+            root.deleteRecursively()
+        }
+    }
+    private fun browsers(a:MainActivity)=field<List<Any>>(a,"browsers")
+    private fun tokens(a:MainActivity)=browsers(a).map{field<AtomicBoolean>(it,"cancel")}
+    private fun dirty(a:MainActivity)=browsers(a).map{field<Boolean>(it,"operationReloadPending")}
+    private fun jobs(a:MainActivity)=browsers(a).map{field<Job?>(it,"load")}
+    private fun loaded(a:MainActivity)=browsers(a).all{field<RecyclerView>(it,"list").isEnabled && field<Job?>(it,"load")?.isActive!=true}
+
+    @Test fun twentySettlementsCoalesceHiddenPaneGenerations()=scenario { a,deck,root,paths ->
+        await("twelve initial real listings"){loaded(a)}
+        val queue=field<FileOperationQueue>(a,"operations")
+        val enqueue=a.javaClass.getDeclaredMethod("queueLocal",String::class.java,kotlin.jvm.functions.Function0::class.java).apply{isAccessible=true}
+        val entered=List(20){CountDownLatch(1)}
+        val release=List(20){CountDownLatch(1)}
+        val initialTokens=tokens(a);val initialJobs=jobs(a)
+        var before=initialTokens;var previousJobs=initialJobs
+        var loads=0;var jobsReplaced=0;var previouslyActiveCancelled=0
+        val partial=7
+        try {
+            repeat(20){i->
+                val work:()->Unit={
+                    entered[i].countDown()
+                    check(release[i].await(30,TimeUnit.SECONDS)){"Owned fixture gate expired"}
+                    // Actual create + write; partial failure has a real completed
+                    // mutation before reporting failure, and must still refresh.
+                    FileOps.create(root,"queued-$i",false).writeText("owned mutation $i")
+                    if(i==partial) error("Owned partial mutation")
+                }
+                enqueue.invoke(a,"Owned-$i",work)
+            }
+            await("first real queued worker"){entered[0].count==0L}
+            repeat(20){i->
+                assertEquals(FileOperationQueue.State.RUNNING,queue.records().single{it.label=="Owned-$i"}.state)
+                val activeBefore=previousJobs.map{it?.isActive==true}
+                release[i].countDown()
+                await("settlement $i before next original worker") {
+                    val row=queue.records().single{it.label=="Owned-$i"}
+                    row.state==if(i==partial) FileOperationQueue.State.FAILED else FileOperationQueue.State.COMPLETED
+                }
+                if(i<19)await("next original worker ${i+1}"){entered[i+1].count==0L}
+                val now=tokens(a);val nextJobs=jobs(a)
+                assertEquals(12,now.size)
+                assertEquals(setOf(0),visible(deck))
+                for(p in now.indices) {
+                    if(i==19 || p==0){
+                        assertNotSame("visible or final settlement $i pane $p",before[p],now[p])
+                        loads++
+                    }else{
+                        assertSame("hidden pane must not be rebound each operation",before[p],now[p])
+                        assertTrue(dirty(a)[p])
+                        assertFalse(field<RecyclerView>(browsers(a)[p],"list").isEnabled)
+                    }
+                    assertTrue("original pane token retired",before[p].get())
+                    if(previousJobs[p]!==nextJobs[p])jobsReplaced++
+                    if(activeBefore[p] && previousJobs[p]!!.isCancelled)previouslyActiveCancelled++
+                }
+                before=now;previousJobs=nextJobs
+            }
+            await("all final pane listings actually enabled"){loaded(a)}
+            assertEquals(31,loads)
+            assertEquals(31,jobsReplaced)
+            assertFalse(dirty(a).any{it})
+            for(p in 0..1)assertTrue(rowNames(a,p).containsAll((0 until 20).map{"queued-$it"}))
+            assertEquals((0 until 20).toSet(),root.listFiles()!!.filter{it.name.startsWith("queued-")}.map{it.name.removePrefix("queued-").toInt()}.toSet())
+            repeat(20){assertEquals("owned mutation $it",root.resolve("queued-$it").readText())}
+            assertEquals("Owned partial mutation",queue.records().single{it.label=="Owned-$partial"}.error)
+            assertFalse(queue.busy)
+            assertEquals(12,paths.size)
+            println("ACTUAL_COALESCED_PANE_ADMISSIONS=$loads JOBS_REPLACED=$jobsReplaced ACTIVE_CANCELLED=$previouslyActiveCancelled")
+        } finally {
+            release.forEach{it.countDown()}
+        }
+    }
+
+    private fun visible(deck:Panes):Set<Int>{
+        // Actual rendered surfaces, not index/expanded or fixture-predicted
+        // visibility. Panes sets these in render() and independently drag().
+        val pages=field<ViewGroup>(deck,"pages")
+        return (0 until pages.childCount).filter{pages.getChildAt(it).visibility==View.VISIBLE}.toSet()
+    }
+    private fun motion(deck:Panes,action:Int,x:Float,y:Float,down:Long):MotionEvent =
+        MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,x,y,0)
+
+    private fun rowNames(a:MainActivity,i:Int):Set<String> =
+        field<List<Any>>(browsers(a)[i],"rows").map{field<String>(it,"name")}.toSet()
+    private fun freshVisible(a:MainActivity,deck:Panes,marker:String){
+        val shown=visible(deck)
+        assertTrue(shown.all{!dirty(a)[it]})
+        await("all currently visible original panes contain $marker"){
+            shown.all{field<RecyclerView>(browsers(a)[it],"list").isEnabled && marker in rowNames(a,it)}
+        }
+    }
+
+    @Test fun livePreviewsAdmitDirtyGenerationsBeforeVisibility()=scenario { a,deck,_,paths ->
+        await("real initial pane listings"){loaded(a)}
+        val queue=field<FileOperationQueue>(a,"operations")
+        val enqueue=a.javaClass.getDeclaredMethod("queueLocal",String::class.java,kotlin.jvm.functions.Function0::class.java).apply{isAccessible=true}
+        val entered=List(3){CountDownLatch(1)};val release=List(3){CountDownLatch(1)}
+        val origins=tokens(a)
+        try {
+            repeat(3){i->
+                val work:()->Unit={
+                    entered[i].countDown();check(release[i].await(30,TimeUnit.SECONDS))
+                    for(path in paths.distinct())FileOps.create(path,"phase-$i",false)
+                }
+                enqueue.invoke(a,"Visibility-$i",work)
+            }
+            await("first gated operation entered"){entered[0].count==0L}
+            release[0].countDown()
+            await("second worker held after first settlement"){entered[1].count==0L}
+            freshVisible(a,deck,"phase-0")
+            assertEquals(setOf(0),visible(deck))
+            assertTrue((1..11).all{dirty(a)[it]&&tokens(a)[it]===origins[it]&&origins[it].get()})
+            // Predictive preview occurs before expanded=true. Every newly
+            // visible original surface must be fresh or normal loading,
+            // never still pending its hidden dirty generation.
+            assertTrue(deck.beginBack())
+            deck.seekBack(.65f)
+            val predictive=visible(deck)
+            assertTrue(predictive.contains(0)&&predictive.size>1&&predictive.size<12)
+            assertFalse(deck.expanded)
+            freshVisible(a,deck,"phase-0")
+            assertTrue((predictive-setOf(0)).all{tokens(a)[it]!==origins[it]})
+            deck.endBack(false);main.idleFor(Duration.ofMillis(650))
+            assertEquals(setOf(0),visible(deck))
+            deck.show(true);main.idleFor(Duration.ofMillis(650))
+            val overview=visible(deck)
+            assertTrue(overview.contains(0)&&overview.size>1&&overview.size<12)
+            freshVisible(a,deck,"phase-0")
+            deck.recents.center(6);main.idleFor(Duration.ofMillis(100))
+            val scrolled=visible(deck)
+            assertTrue(scrolled.contains(6));assertNotEquals(overview,scrolled)
+            freshVisible(a,deck,"phase-0")
+            deck.show(false);main.idleFor(Duration.ofMillis(650))
+            assertEquals(setOf(0),visible(deck))
+            release[1].countDown()
+            await("third worker held after second settlement"){entered[2].count==0L}
+            freshVisible(a,deck,"phase-1")
+            assertTrue(dirty(a)[1])
+            val down=SystemClock.uptimeMillis()
+            val y=deck.height*.5f;val startX=deck.width*.8f;val endX=deck.width*.25f
+            motion(deck,MotionEvent.ACTION_DOWN,startX,y,down).also{try{deck.onInterceptTouchEvent(it)}finally{it.recycle()}}
+            motion(deck,MotionEvent.ACTION_MOVE,endX,y,down).also{try{assertTrue(deck.onInterceptTouchEvent(it))}finally{it.recycle()}}
+            val swipe=visible(deck);assertTrue(swipe.containsAll(setOf(0,1)));assertFalse(deck.expanded)
+            freshVisible(a,deck,"phase-1")
+            motion(deck,MotionEvent.ACTION_CANCEL,endX,y,down).also{try{assertTrue(deck.onTouchEvent(it))}finally{it.recycle()}}
+            main.idleFor(Duration.ofMillis(650));assertEquals(setOf(0),visible(deck))
+            // Ordinary selection also admits a hidden pane before input.
+            assertTrue(dirty(a)[10])
+            deck.onSwitch(10);main.idleFor(Duration.ofMillis(650))
+            assertEquals(setOf(10),visible(deck));freshVisible(a,deck,"phase-1")
+            release[2].countDown()
+            await("final drain all original panes refreshed"){!queue.busy&&loaded(a)&&!dirty(a).any{it}}
+            assertTrue(paths.indices.all{rowNames(a,it).containsAll(listOf("phase-0","phase-1","phase-2"))})
+            println("ACTUAL_DIRTY_PREVIEW_ADMISSION predictive=$predictive overview=$overview scrolled=$scrolled swipe=$swipe")
+        }finally{release.forEach{it.countDown()}}
+    }
+}

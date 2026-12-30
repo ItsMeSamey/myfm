@@ -219,6 +219,8 @@ class Panes(context: Context) : FrameLayout(context) {
     var onBrowserSettled: () -> Unit = {}
     var onSwitch: (Int) -> Unit = {}
     var onFocus: (Int) -> Unit = {}
+    internal var onPaneWillShow: (Int) -> Unit = {}
+    internal fun paneVisible(index: Int) = pages.getChildAt(index)?.visibility == VISIBLE
     private val ease = PathInterpolator(.2f,.82f,.14f,1f)
     private val density = resources.displayMetrics.density
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
@@ -306,6 +308,7 @@ class Panes(context: Context) : FrameLayout(context) {
                 surface.visibility = INVISIBLE
                 continue
             }
+            if(surface.visibility!=VISIBLE)onPaneWillShow(i)
             surface.visibility = VISIBLE
             val size = if (selected) 1f+(scale-1f)*t else scale
             val roundness = if (selected) t else 1f
@@ -442,6 +445,7 @@ class Panes(context: Context) : FrameLayout(context) {
         }
         page.translationX = dx
         neighbor(step).apply {
+            if(visibility!=VISIBLE)onPaneWillShow(destination(active,count,step))
             (this as NativeGroupLayout).setCornerRadiusDp(0f)
             setPaletteImmediately(fill,android.graphics.Color.TRANSPARENT)
             visibility = VISIBLE
