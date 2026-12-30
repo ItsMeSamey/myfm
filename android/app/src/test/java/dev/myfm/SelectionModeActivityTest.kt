@@ -106,7 +106,12 @@ class SelectionModeActivityTest {
     }}
 
     @Test fun selectionPayloadPreservesExactPendingThumbnailAndFolderCountOwners() { scenario { activity,deck,_ ->
-        row(deck,"Folder")
+        // Establish the same ordinary local-count oracle as the existing
+        // narrow/wide metadata tests before introducing a synthetic mixed page.
+        val initialFolder=row(deck,"Folder")
+        await("initial real direct folder count"){
+            initialFolder.descendants.filterIsInstance<TextView>().firstOrNull{it.isShown&&it.text.toString()=="1 item"}
+        }
         val browser=MainActivity::class.java.getDeclaredMethod("getBrowser").apply{isAccessible=true}.invoke(activity)
         val adapter=browser.javaClass.getDeclaredField("adapter").apply{isAccessible=true}.get(browser)
         val list=browser.javaClass.getDeclaredField("list").apply{isAccessible=true}.get(browser) as RecyclerView
@@ -114,6 +119,11 @@ class SelectionModeActivityTest {
         val rowClass=Class.forName("dev.myfm.Row")
         val nameField=rowClass.getDeclaredField("name").apply{isAccessible=true}
         val folderRow=(data.get(adapter) as List<*>).filterNotNull().single{nameField.get(it)=="Folder"}
+        fun field(owner:Any,name:String):Any?=owner.javaClass.getDeclaredField(name).apply{isAccessible=true}.get(owner)
+        val folderEntry=field(folderRow,"entry") as Entry
+        assertTrue(folderEntry.directory);assertEquals(Mode.Local,folderEntry.reader)
+        assertNull(folderEntry.document);assertNotNull(folderEntry.localReceipt)
+        assertEquals(-1L,field(folderRow,"bytes") as Long)
         val remoteId="a".repeat(64)+"_"+"b".repeat(64)+".owned"
         val uri=android.provider.DocumentsContract.buildDocumentUri(activity.packageName+".centeral",remoteId)
         val firstVersion="a".repeat(64);val secondVersion="b".repeat(64)
@@ -165,11 +175,55 @@ class SelectionModeActivityTest {
             // Evict through the actual invalidation path before the new owner.
             adapter.javaClass.getDeclaredMethod("clearFolderCounts").apply{isAccessible=true}.invoke(adapter)
             submit.invoke(adapter,listOf(folderRow,remote),false)
-            val folder=row(deck,"Folder");val visible=row(deck,entry.name)
-            val folderHolder=list.getChildViewHolder(folder);val remoteHolder=list.getChildViewHolder(visible)
+            // submit() is an artificial mixed snapshot in this fixture; drive
+            // the actual RecyclerView layout/frame rather than reading an old
+            // Folder holder while RecyclerView still owns pre-layout positions.
+            val decor=activity.window.decorView;val width=decor.width;val height=decor.height
+            assertTrue(width>0&&height>0)
+            decor.measure(View.MeasureSpec.makeMeasureSpec(width,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(height,View.MeasureSpec.EXACTLY))
+            decor.layout(0,0,width,height)
+            main.idleFor(Duration.ofMillis(32))
+            fun state(position:Int,expected:Any):String {
+                val h=list.findViewHolderForAdapterPosition(position)
+                val v=h?.itemView;val rect=android.graphics.Rect()
+                val visible=v?.getGlobalVisibleRect(rect)==true&&!rect.isEmpty
+                return "pos=$position bound="+h?.bindingAdapterPosition+
+                    " identity="+(h!=null&&field(h,"metadataRow")===expected)+
+                    " parent="+(v?.parent===list)+" attached="+(v?.isAttachedToWindow==true)+
+                    " shown="+(v?.isShown==true)+" visible="+visible
+            }
+            fun currentHolder(position:Int,expected:Any):RecyclerView.ViewHolder? {
+                val h=list.findViewHolderForAdapterPosition(position)?:return null
+                val rect=android.graphics.Rect();val v=h.itemView
+                return h.takeIf { h.bindingAdapterPosition==position&&field(h,"metadataRow")===expected&&
+                    v.parent===list&&v.isAttachedToWindow&&v.isShown&&v.getGlobalVisibleRect(rect)&&!rect.isEmpty }
+            }
+            val (folderHolder,remoteHolder)=try {
+                await("both actual current mixed-page holders"){
+                    val a=currentHolder(0,folderRow);val b=currentHolder(1,remote)
+                    if(a!=null&&b!=null)a to b else null
+                }
+            }catch(e:IllegalStateException){error("Mixed-page holder precondition: "+state(0,folderRow)+"; "+state(1,remote))}
+            assertSame(folderHolder,list.getChildViewHolder(row(deck,"Folder")))
+            assertSame(remoteHolder,list.getChildViewHolder(row(deck,entry.name)))
+            assertEquals(true,field(browser,"localCountRoute"))
+            assertEquals(true,field(browser,"selectionReady"))
+            assertFalse(deck.expanded);assertTrue(list.isEnabled)
+            assertEquals(false,field(activity,"stopped"))
+            assertNull(field(activity,"preferences"));assertNull(field(activity,"help"))
+            val currentIndex=field(activity,"index") as Int
+            assertSame(browser,(field(activity,"browsers") as List<*>)[currentIndex])
+            assertSame(field(browser,"boundPane"),(field(activity,"panes") as List<*>)[currentIndex])
             val countRequestField=folderHolder.javaClass.getDeclaredField("countRequest").apply{isAccessible=true}
             val countJobField=folderHolder.javaClass.getDeclaredField("countJob").apply{isAccessible=true}
-            val originalCount=await("queued actual folder count"){countRequestField.get(folderHolder)}
+            val originalCount=try {
+                await("queued actual folder count"){countRequestField.get(folderHolder)}
+            }catch(e:IllegalStateException){
+                error("Folder count admission missing after actual layout: "+state(0,folderRow)+
+                    " route="+field(browser,"localCountRoute")+" ready="+field(browser,"selectionReady")+
+                    " pendingFrame="+(field(browser,"countAdmission")!=null)+
+                    " job="+(countJobField.get(folderHolder)!=null))
+            }
             val originalJob=countJobField.get(folderHolder) as Job
             val bound=remoteHolder.javaClass.getDeclaredField("thumbBound").apply{isAccessible=true}
             main.idle();assertTrue(started.await(5,TimeUnit.SECONDS))
