@@ -187,6 +187,7 @@ class SelectionModeActivityTest {
                 assertTrue(row(deck,"Folder").isSelected);assertTrue(row(deck,entry.name).isSelected)
                 preserved()
             }
+            fun action(label:String):View?=deck.page.descendants.firstOrNull{it.isShown&&it.contentDescription==label}
             selectRange()
             val clear=requireNotNull(action("Clear selection"));tap(clear,clear.width/2f)
             assertFalse(row(deck,"Folder").isSelected);assertFalse(row(deck,entry.name).isSelected)
