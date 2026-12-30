@@ -6,6 +6,7 @@ import kotlinx.coroutines.*
 /** Completed pages are bounded LRU entries; active reads belong to their
  * current waiters, never to an evictable cache slot or retired navigation. */
 internal class ListingCache<K,V>(private val scope: CoroutineScope, private val now: () -> Long) {
+    private class Lease<V>(val rows: List<V>, val generation: Any)
     private class Page<V>(val rows: List<V>, val time: Long)
     private class Read<V>(val generation: Any) {
         val signal = CancellationSignal()
@@ -28,11 +29,30 @@ internal class ListingCache<K,V>(private val scope: CoroutineScope, private val 
     @Synchronized fun peek(key: K): List<V>? =
         pages[key]?.takeIf { now()-it.time < 30_000 }?.rows
 
-    suspend fun get(key: K, read: (CancellationSignal) -> List<V>): List<V> {
+    suspend fun get(key: K, read: (CancellationSignal) -> List<V>): List<V> = readLease(key,read).rows
+
+    /** Presentation may suspend on another dispatcher. A clear during that
+     * work must retire it as well as the original transport continuation. */
+    suspend fun <R> getMapped(key: K, read: (CancellationSignal) -> List<V>,
+                              map: suspend (List<V>) -> R): R {
+        val lease=readLease(key,read)
+        val mapped=try { map(lease.rows) }
+            catch(failure:Exception) { checkGeneration(lease.generation);throw failure }
+        currentCoroutineContext().ensureActive()
+        checkGeneration(lease.generation)
+        return mapped
+    }
+
+    private fun checkGeneration(token:Any) {
+        if (!synchronized(this) { generation === token })
+            throw CancellationException("Listing generation retired")
+    }
+
+    private suspend fun readLease(key: K, read: (CancellationSignal) -> List<V>): Lease<V> {
         currentCoroutineContext().ensureActive()
         var start = false
         val original = synchronized(this) {
-            pages[key]?.takeIf { now()-it.time < 2_000 }?.let { return it.rows }
+            pages[key]?.takeIf { now()-it.time < 2_000 }?.let { return Lease(it.rows,generation) }
             pages.remove(key)
             (active[key] ?: Read<V>(generation).also { active[key]=it; start=true }).also { ++it.waiters }
         }
@@ -76,17 +96,13 @@ internal class ListingCache<K,V>(private val scope: CoroutineScope, private val 
                     }
                 }
             }
-            fun checkGeneration() {
-                if (!synchronized(this) { generation === original.generation })
-                    throw CancellationException("Listing generation retired")
-            }
             val rows = try { original.result.await() }
-                catch (failure: Exception) { checkGeneration();throw failure }
+                catch (failure: Exception) { checkGeneration(original.generation);throw failure }
             currentCoroutineContext().ensureActive()
             // A clear can occur after publication but before this continuation
             // runs. The old result/exception must not reach the new navigation.
-            checkGeneration()
-            return rows
+            checkGeneration(original.generation)
+            return Lease(rows,original.generation)
         } finally {
             val last = synchronized(this) {
                 --original.waiters

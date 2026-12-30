@@ -109,14 +109,13 @@ class MainActivity : ComponentActivity() {
     private val search get() = browser.search
     private val searchHeader get() = browser.searchHeader
     private val progress get() = browser.progress
-    private data class ViewKey(val uri: Uri, val sort: Int, val hidden: Boolean)
     private companion object {
         val history = SizeHistory()
         private val selectionPayload = Any()
         @Volatile var localRootEnabled = false
     }
     private var stopped = false
-    private val recent by lazy { ListingCache<ViewKey,Row>(lifecycleScope,SystemClock::elapsedRealtime) }
+    private val recent by lazy { ListingCache<Uri,RemoteEntry>(lifecycleScope,SystemClock::elapsedRealtime) }
     private val reads = Dispatchers.IO.limitedParallelism(2)
     private val folderCountReads = Dispatchers.IO.limitedParallelism(2)
 
@@ -803,8 +802,9 @@ class MainActivity : ComponentActivity() {
         localCountRoute = scoped == null && p.mode == Mode.Local && p.device == null && p.archive == null && !p.trash && !p.apps && !p.analysis
         val readers = if (scoped == null) emptySet() else connected.toSet()
         val device = p.device
-        val key = device?.let { ViewKey(it.current.uri,p.sort,hidden) }
-        val cached = key?.let(recent::peek)
+        val key = device?.current?.uri
+        val sort=p.sort;val showHidden=hidden
+        val cached = key?.let(recent::peek)?.let { deviceRows(it,sort,showHidden) }
         fun display(data: List<Row>) {
             if (list.isEnabled && p === current) remember()
             rows = data
@@ -817,7 +817,9 @@ class MainActivity : ComponentActivity() {
         val loadingBrowser = this
         load = lifecycleScope.launch {
             try {
-                val entries = if (key != null) recent.get(key) { signal -> deviceRows(key,signal) }
+                val entries = if (key != null) recent.getMapped(key,{ signal ->
+                    RemoteFiles(contentResolver,centeralAuthority=packageName+".centeral",queryCancellation=signal).list(key)
+                }) { observed -> withContext(reads) { deviceRows(observed,sort,showHidden) } }
                 else withContext(reads) {
                     // Opening nested archives can hold their index monitor; do not wait on UI.
                     if (refreshArchive) p.archive?.source?.refresh()
@@ -879,12 +881,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun deviceRows(key: ViewKey, signal: CancellationSignal): List<Row> {
-        val entries = RemoteFiles(contentResolver,centeralAuthority=packageName+".centeral",queryCancellation=signal).list(key.uri).filter { it.partition != null || key.hidden || !it.name.startsWith('.') }
-        val ordered = if (key.sort == 1) entries.sortedByDescending { it.partition?.bytes ?: it.size } else
-            entries.sortedWith(compareBy<RemoteEntry> { !it.directory }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name })
-        signal.throwIfCanceled()
-        return ordered.map {
+    private fun deviceRows(entries:List<RemoteEntry>,sort:Int,hidden:Boolean): List<Row> {
+        return presentLinkedEntries(entries,sort,hidden).map {
             val disk = it.partition
             val info = disk?.let { part -> "${part.device} · ${part.filesystem}" } ?: ""
             Row(it.name,info,disk?.bytes ?: if(it.directory) -1 else it.size,if (it.directory) Icon.Folder else Icon.FormatListBulleted,remote=it)
@@ -1372,7 +1370,7 @@ class MainActivity : ComponentActivity() {
             val doc=row.remote
             if(doc?.directory==true && doc.partition==null && !doc.bin && !doc.trashed) {
                 // Reuse only an already observed complete all-items direct listing, never issue a per-row request.
-                val page=recent.peek(ViewKey(doc.uri,0,true)) ?: recent.peek(ViewKey(doc.uri,1,true))
+                val page=recent.peek(doc.uri)
                 if(page!=null)return DirectFolderCount(page.size,true).label()
             }
             return ""

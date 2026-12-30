@@ -16,6 +16,9 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowContentResolver
 import java.io.File
 import java.nio.file.Files
+import kotlinx.coroutines.*
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[35])
@@ -31,6 +34,7 @@ class DocumentTransferTest {
     private val stats = mutableMapOf<String,Int>()
     private val lists = mutableMapOf<String,Int>()
     private val deletes = mutableListOf<String>()
+    private var beforeList: (String) -> Unit = {}
     private var beforeStat: (String,Int) -> Unit = { _,_ -> }
     private val provider = object : DocumentsProvider() {
         private val files = mutableMapOf(namespace to dir,desktop to dir.resolve("device").apply { mkdir() },
@@ -56,6 +60,7 @@ class DocumentTransferTest {
         }
         override fun queryChildDocuments(parent: String, projection: Array<out String>?, sort: String?): MatrixCursor {
             lists[parent] = (lists[parent] ?: 0) + 1
+            beforeList(parent)
             return cursor(projection,files.filterValues { it.parentFile == files.getValue(parent) }.keys)
         }
         override fun createDocument(parent: String, type: String, name: String): String {
@@ -174,6 +179,57 @@ class DocumentTransferTest {
                 beforeStat = { _,_ -> }
             }
         } finally { dir.deleteRecursively() }
+    }
+
+
+    @Test fun sameOwnerListingSharesRealProviderReadAcrossSortAndHiddenWhileOwnerAndAgeRemainDistinct() = runBlocking {
+        val started=CountDownLatch(1);val finish=CountDownLatch(1)
+        val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
+        var time=0L
+        val cache=ListingCache<android.net.Uri,RemoteEntry>(scope){time}
+        val tree=Docs.buildTreeDocumentUri(authority,namespace)
+        val parent=Docs.buildDocumentUriUsingTree(tree,desktop)
+        try {
+            attachProvider()
+            val remote=RemoteFiles(app.contentResolver,centeralAuthority="different.centeral")
+            remote.create(parent,"alpha",false)
+            remote.create(parent,"zeta",false)
+            remote.create(parent,".hidden",false)
+            dir.resolve("device/alpha").writeText("a")
+            dir.resolve("device/zeta").writeText("larger")
+            dir.resolve("device/.hidden").writeText("largest hidden")
+            lists.clear()
+            beforeList={ id -> if(id==desktop) {started.countDown();check(finish.await(5,TimeUnit.SECONDS))} }
+            suspend fun view(uri:android.net.Uri,sort:Int,hidden:Boolean)=cache.getMapped(uri,{signal->
+                RemoteFiles(app.contentResolver,centeralAuthority="different.centeral",queryCancellation=signal).list(uri)
+            }){ rows -> presentLinkedEntries(rows,sort,hidden).map { it.name } }
+            val name=async(start=CoroutineStart.UNDISPATCHED){view(parent,0,false)}
+            assertTrue(started.await(5,TimeUnit.SECONDS))
+            val size=async(start=CoroutineStart.UNDISPATCHED){view(parent,1,true)}
+            finish.countDown()
+            assertEquals(listOf("alpha","zeta"),name.await())
+            assertEquals(listOf(".hidden","zeta","alpha"),size.await())
+            assertEquals(mapOf(desktop to 1),lists)
+            assertEquals(3,cache.peek(parent)?.size)
+            assertEquals(listOf(".hidden","alpha","zeta"),view(parent,0,true))
+            assertEquals(mapOf(desktop to 1),lists)
+            time=2000
+            assertEquals(listOf("alpha","zeta"),view(parent,0,false))
+            assertEquals(mapOf(desktop to 2),lists)
+            cache.clear()
+            assertEquals(listOf(".hidden","zeta","alpha"),view(parent,1,true))
+            assertEquals(mapOf(desktop to 3),lists)
+            val successor=owner.copy(epoch="f".repeat(64))
+            val successorTree=Docs.buildTreeDocumentUri(authority,dev.myfm.centeral.linkedTreeId(successor))
+            val samePeer=Docs.buildDocumentUriUsingTree(successorTree,desktop)
+            assertNotEquals(parent,samePeer)
+            // Different full typed owner key: cannot see or satisfy the old
+            // owner's cache; the synthetic provider rejects the unowned tree.
+            assertNull(cache.peek(samePeer))
+            assertTrue(runCatching{view(samePeer,0,false)}.isFailure)
+            assertNull(cache.peek(samePeer))
+            assertEquals(3,cache.peek(parent)?.size)
+        } finally {finish.countDown();cache.clear();scope.cancel();dir.deleteRecursively()}
     }
 
 }

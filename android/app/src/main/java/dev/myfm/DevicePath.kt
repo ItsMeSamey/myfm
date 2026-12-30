@@ -72,3 +72,12 @@ internal fun RemoteFiles.changePartition(bridge: Folders, root: DevicePath, entr
             it.partition.device == disk.device
     } ?: error("Mounted. Refresh ${root.current.name} to open it.")
 }
+
+
+// The wire listing contains all entries regardless of the presentation.
+// Keep its exact owner-bound URI and metadata; only order and filter locally.
+internal fun presentLinkedEntries(entries: List<RemoteEntry>, sort: Int, hidden: Boolean): List<RemoteEntry> {
+    val visible=if(hidden)entries else entries.filter { it.partition!=null || !it.name.startsWith('.') }
+    return if(sort==1)visible.sortedByDescending { it.partition?.bytes ?: it.size } else
+        visible.sortedWith(compareBy<RemoteEntry> { !it.directory }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+}

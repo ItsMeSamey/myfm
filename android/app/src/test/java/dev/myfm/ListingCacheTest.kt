@@ -180,4 +180,30 @@ class ListingCacheTest {
             assertEquals(16,(0 until 17).count { cache.peek(it.toString())!=null })
         } finally { finish.countDown() }
     }
+
+    @Test fun mappedReadRetiresOnClearDuringPresentationIncludingWarmHit() = runBlocking {
+        for(warm in listOf(false,true)) {
+            if(warm)assertEquals(listOf(1),cache.get("owner"){listOf(1)})
+            val admitted=CompletableDeferred<Unit>()
+            val finish=CompletableDeferred<Unit>()
+            val old=scope.async(start=CoroutineStart.UNDISPATCHED){
+                cache.getMapped("owner",{if(warm)error("duplicate warm read") else listOf(1)}) { rows ->
+                    admitted.complete(Unit)
+                    finish.await()
+                    rows.first()
+                }
+            }
+            try {
+                withTimeout(5000){admitted.await()}
+                cache.clear()
+                assertEquals(listOf(2),cache.get("owner"){listOf(2)})
+                finish.complete(Unit)
+                val error=runCatching { old.await() }.exceptionOrNull()
+                assertTrue(error is CancellationException)
+                assertEquals("Listing generation retired",error?.message)
+                assertEquals(listOf(2),cache.peek("owner"))
+            } finally { finish.complete(Unit);old.cancel();cache.clear() }
+        }
+    }
+
 }
