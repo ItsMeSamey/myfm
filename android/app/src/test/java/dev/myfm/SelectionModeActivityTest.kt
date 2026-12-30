@@ -383,6 +383,123 @@ class SelectionModeActivityTest {
             row(deck,"zeta.txt");assertNull(action("Paste"))
         }
 
+    @Test fun exactLocalCopyCanQueueWhileBusyAndKeepOriginalPasteDestinations() =
+        scenario(setup={it.resolve("Download/marker.txt").writeText("marker")}) { activity,deck,root ->
+            val entered=java.util.concurrent.CountDownLatch(1);val release=java.util.concurrent.CountDownLatch(1)
+            val queueMethod=MainActivity::class.java.getDeclaredMethod("queueLocal",String::class.java,kotlin.jvm.functions.Function0::class.java).apply{isAccessible=true}
+            val queue=MainActivity::class.java.getDeclaredField("operations").apply{isAccessible=true}.get(activity) as FileOperationQueue
+            fun action(label:String)=deck.page.descendants.firstOrNull{it.isShown&&it.contentDescription==label}
+            fun press(label:String){val v=await("actual $label"){action(label)};tap(v,v.width/2f)}
+            fun switch(offset:Int){deck.onSwitch(offset);main.idleFor(Duration.ofMillis(650))}
+            val source=root.resolve("alpha.txt")
+            val timestamp=source.lastModified()
+            try{
+                tap(row(deck,"alpha.txt"),25f);press("Copy selected")
+                val first:()->Unit={entered.countDown();check(release.await(30,java.util.concurrent.TimeUnit.SECONDS));root.resolve("prior-created.txt").writeText("earlier operation")}
+                queueMethod.invoke(activity,"Owned blocker",first);assertTrue(entered.await(5,java.util.concurrent.TimeUnit.SECONDS))
+                switch(1);row(deck,"marker.txt");press("Paste")
+                assertEquals(FileOperationQueue.State.QUEUED,queue.records().single{it.label=="Copy alpha.txt"}.state)
+                assertFalse(root.resolve("Download/alpha.txt").exists())
+                switch(-1);row(deck,"alpha.txt");press("Paste")
+                assertEquals(2,queue.records().count{it.label=="Copy alpha.txt"&&it.state==FileOperationQueue.State.QUEUED})
+                assertFalse(root.resolve("alpha (copy).txt").exists())
+                release.countDown()
+                await("both queued copy operations settle"){Unit.takeIf{!queue.busy}}
+                assertEquals("alpha",source.readText())
+                assertEquals(timestamp,source.lastModified())
+                assertEquals("alpha",root.resolve("Download/alpha.txt").readText())
+                val duplicate=root.resolve("alpha (copy).txt")
+                assertEquals("alpha",duplicate.readText());assertEquals(timestamp,duplicate.lastModified())
+                assertEquals("marker",root.resolve("Download/marker.txt").readText())
+                assertEquals("earlier operation",root.resolve("prior-created.txt").readText())
+                assertEquals(2,queue.records().count{it.label=="Copy alpha.txt"&&it.state==FileOperationQueue.State.COMPLETED})
+            } finally {release.countDown()}
+        }
+
+    @Test fun queuedMovePartialFailureDoesNotClearReplacementClipboard() =
+        scenario(setup={it.resolve("Download/marker.txt").writeText("marker")}) { activity,deck,root ->
+            val entered=java.util.concurrent.CountDownLatch(1);val release=java.util.concurrent.CountDownLatch(1)
+            val queueMethod=MainActivity::class.java.getDeclaredMethod("queueLocal",String::class.java,kotlin.jvm.functions.Function0::class.java).apply{isAccessible=true}
+            val queue=MainActivity::class.java.getDeclaredField("operations").apply{isAccessible=true}.get(activity) as FileOperationQueue
+            fun action(label:String)=deck.page.descendants.firstOrNull{it.isShown&&it.contentDescription==label}
+            fun press(label:String){val v=await("actual $label"){action(label)};tap(v,v.width/2f)}
+            fun switch(offset:Int){deck.onSwitch(offset);main.idleFor(Duration.ofMillis(650))}
+            try {
+                tap(row(deck,"alpha.txt"),25f);tap(row(deck,"zeta.txt"),140f)
+                assertTrue(requireNotNull(action("Selected actions")).performClick())
+                queueMenuClick(await("actual group menu"){observedModal(activity) as? ViewGroup},"Move")
+                MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity)
+                main.idleFor(Duration.ofMillis(200))
+                val blocker:()->Unit={entered.countDown();check(release.await(30,java.util.concurrent.TimeUnit.SECONDS))}
+                queueMethod.invoke(activity,"Owned blocker",blocker);assertTrue(entered.await(5,java.util.concurrent.TimeUnit.SECONDS))
+                switch(1);row(deck,"marker.txt");press("Paste")
+                assertEquals(FileOperationQueue.State.QUEUED,queue.records().single{it.label=="Move 2 items"}.state)
+                assertNull("Original queued Move is reserved once",action("Paste"))
+                switch(-1);tap(row(deck,"Folder"),25f);press("Copy selected")
+                assertNotNull("Replacement clipboard independent of original queued Move",action("Paste"))
+                assertTrue(root.resolve("zeta.txt").renameTo(root.resolve("original-zeta.txt")))
+                root.resolve("zeta.txt").writeText("replacement")
+                release.countDown()
+                await("queued partial move settles"){Unit.takeIf{!queue.busy}}
+                assertEquals("alpha",root.resolve("Download/alpha.txt").readText())
+                assertFalse(root.resolve("alpha.txt").exists())
+                assertEquals("replacement",root.resolve("zeta.txt").readText())
+                assertEquals("zeta",root.resolve("original-zeta.txt").readText())
+                assertFalse(root.resolve("Download/zeta.txt").exists())
+                val failed=queue.records().single{it.label=="Move 2 items"}
+                assertEquals(FileOperationQueue.State.FAILED,failed.state)
+                assertTrue(failed.error.orEmpty().contains("Move 1 of 2"))
+                assertTrue(failed.error.orEmpty().contains(root.resolve("zeta.txt").path))
+                row(deck,"Folder");press("Paste")
+                await("replacement clipboard still pastes actual directory"){
+                    root.resolve("Folder (copy)/inside-owned.txt").takeIf{it.isFile&&!queue.busy}
+                }
+                assertEquals("nested",root.resolve("Folder (copy)/inside-owned.txt").readText())
+            }finally{release.countDown()}
+        }
+
+    @Test fun cancelledQueuedMoveCanBeReadmittedButReplacedDestinationCannotReceiveIt() =
+        scenario(setup={it.resolve("Download/marker.txt").writeText("marker")}) { activity,deck,root ->
+            val entered=java.util.concurrent.CountDownLatch(1);val release=java.util.concurrent.CountDownLatch(1)
+            val queueMethod=MainActivity::class.java.getDeclaredMethod("queueLocal",String::class.java,kotlin.jvm.functions.Function0::class.java).apply{isAccessible=true}
+            val queue=MainActivity::class.java.getDeclaredField("operations").apply{isAccessible=true}.get(activity) as FileOperationQueue
+            fun action(label:String)=deck.page.descendants.firstOrNull{it.isShown&&it.contentDescription==label}
+            fun press(label:String){val v=await("actual $label"){action(label)};tap(v,v.width/2f)}
+            try{
+                tap(row(deck,"alpha.txt"),25f)
+                assertTrue(requireNotNull(action("Selected actions")).performClick())
+                queueMenuClick(await("actual single selection menu"){observedModal(activity) as? ViewGroup},"Move")
+                MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity)
+                main.idleFor(Duration.ofMillis(200))
+                val blocker:()->Unit={entered.countDown();check(release.await(30,java.util.concurrent.TimeUnit.SECONDS))}
+                queueMethod.invoke(activity,"Owned blocker",blocker);assertTrue(entered.await(5,java.util.concurrent.TimeUnit.SECONDS))
+                deck.onSwitch(1);main.idleFor(Duration.ofMillis(650));row(deck,"marker.txt");press("Paste")
+                val first=queue.records().single{it.label=="Move alpha.txt"}
+                assertEquals(FileOperationQueue.State.QUEUED,first.state)
+                assertNull(action("Paste"))
+                assertTrue(requireNotNull(action("More options")).performClick())
+                queueMenuClick(await("operations menu"){observedModal(activity) as? ViewGroup},"File operations")
+                queueMenuClick(await("queued move menu"){observedModal(activity) as? ViewGroup},"Move alpha.txt · Queued")
+                queueMenuClick(await("operation actions"){observedModal(activity) as? ViewGroup},"Cancel queued operation")
+                assertEquals(FileOperationQueue.State.CANCELLED,queue.records().single{it.id==first.id}.state)
+                MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity)
+                main.idleFor(Duration.ofMillis(200))
+                press("Paste")
+                val second=queue.records().single{it.label=="Move alpha.txt"&&it.state==FileOperationQueue.State.QUEUED}
+                assertNotEquals(first.id,second.id)
+                val destination=root.resolve("Download");val previous=root.resolve("old-download")
+                assertTrue(destination.renameTo(previous));assertTrue(destination.mkdir())
+                release.countDown()
+                await("queued replacement destination settles"){Unit.takeIf{!queue.busy}}
+                assertEquals("alpha",root.resolve("alpha.txt").readText())
+                assertFalse(destination.resolve("alpha.txt").exists());assertFalse(previous.resolve("alpha.txt").exists())
+                assertEquals("marker",previous.resolve("marker.txt").readText())
+                val failed=queue.records().single{it.id==second.id}
+                assertEquals(FileOperationQueue.State.FAILED,failed.state)
+                assertTrue(failed.error.orEmpty().contains(destination.path))
+            }finally{release.countDown()}
+        }
+
     @Test @Config(qualifiers="w240dp-h800dp-mdpi") fun visiblePasteNarrow()=visiblePasteWidth(240)
     @Test @Config(qualifiers="w620dp-h800dp-mdpi") fun visiblePasteWide()=visiblePasteWidth(620)
     private fun visiblePasteWidth(w:Int) {scenario{activity,deck,_->

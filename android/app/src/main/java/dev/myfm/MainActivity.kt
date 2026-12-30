@@ -283,6 +283,11 @@ class MainActivity : ComponentActivity() {
         isVisible = false
     }
     private data class Clip(val source: Any, val name: String, val move: Boolean, val receipt: LocalFileReceipt? = null)
+    private data class PasteAdmission(val target: Any, val localReceipt: LocalFileReceipt?)
+    // Identity, not structural equality: a replacement clipboard is a new
+    // user action even when it contains the same displayed paths.
+    private val queuedMoveClipboards = java.util.Collections.newSetFromMap(
+        java.util.IdentityHashMap<List<Clip>,Boolean>())
     private var clipboard: List<Clip>? = null
         set(value) {
             field = value
@@ -1022,13 +1027,20 @@ class MainActivity : ComponentActivity() {
         return selectionReady && list.isEnabled && selection.canMapAvailable(p)
     }
 
-    private fun Browser.pasteTarget(clips: List<Clip>): Any? {
+    private fun PasteAdmission.canQueueLocal(clips: List<Clip>): Boolean =
+        target is File && localReceipt?.directory == true &&
+            clips.all { it.source is File && it.receipt != null }
+
+    private fun Browser.pasteTarget(clips: List<Clip>): PasteAdmission? {
         val p = boundPane ?: return null
-        if (clips.isEmpty() || writing || !selectionReady || !list.isEnabled || !canCreate ||
+        if (clips.isEmpty() || clips in queuedMoveClipboards || !selectionReady || !list.isEnabled || !canCreate ||
             p.trash || p.apps || p.archive != null || p.mode != Mode.Local || p.androidFolder() != null) return null
         val device = p.device
         if (device != null && clips.any { it.move && it.source is TrashItem }) return null
-        return device?.current?.uri ?: p.dir
+        val admission = PasteAdmission(device?.current?.uri ?: p.dir,localCreateReceipt.takeIf { device == null })
+        // Exact ordinary local files can join the existing FIFO. Other
+        // foreground-owned transports keep their original immediate path.
+        return admission.takeIf { !writing || it.canQueueLocal(clips) }
     }
 
     private fun Browser.createTarget(): Any? {
@@ -1077,10 +1089,11 @@ class MainActivity : ComponentActivity() {
         pasteFrom(this,clips,target)
     }
 
-    private fun pasteFrom(owner: Browser, clips: List<Clip>, target: Any) {
+    private fun pasteFrom(owner: Browser, clips: List<Clip>, admission: PasteAdmission) {
         if (owner !== browser || owner.boundPane !== current || deck.expanded ||
-            clipboard !== clips || owner.pasteTarget(clips) != target) return toast("Paste destination changed")
-        paste(clips,target)
+            clipboard !== clips || owner.pasteTarget(clips) != admission) return toast("Paste destination changed")
+        if (admission.canQueueLocal(clips)) queueExactLocalPaste(clips,admission)
+        else paste(clips,admission.target)
     }
 
     private fun Browser.renderHeader() {
@@ -2167,6 +2180,44 @@ class MainActivity : ComponentActivity() {
         } finally { extracted?.parentFile?.deleteRecursively() }
     }
 
+    private fun queueExactLocalPaste(clips: List<Clip>, admission: PasteAdmission) {
+        val destination = admission.target as File
+        val exact = requireNotNull(admission.localReceipt)
+        val moving = clips.any { it.move }
+        if (moving && !queuedMoveClipboards.add(clips)) return
+        val verb = if (clips.all { it.move }) "Move" else "Copy"
+        val label = "$verb ${if (clips.size == 1) clips.first().name else "${clips.size} items"}"
+        var completed = 0
+        fun release() {
+            queuedMoveClipboards.remove(clips)
+        }
+        val queued = writing
+        operations.enqueue(label,{
+            for (clip in clips) {
+                try {
+                    val observed = LocalFileReceipt.read(destination)
+                    // A preceding legitimate task can change directory mtime
+                    // or contents; only the original directory identity matters.
+                    check(observed?.key == exact.key && observed.directory &&
+                        destination.canonicalFile == destination.absoluteFile) { "Destination changed: ${destination.path}" }
+                    val original = clip.source as File
+                    check(LocalFileReceipt.read(original) == clip.receipt) { "Copied source changed: ${original.path}" }
+                    FileOps.paste(original,destination,clip.move)
+                    completed++
+                } catch (e: Exception) {
+                    if (e is CancellationException || clips.size == 1) throw e
+                    throw java.io.IOException("$verb $completed of ${clips.size}: ${e.message ?: "Operation failed"}",e)
+                }
+            }
+        },settled={
+            release()
+            if (completed > 0 && clipboard === clips && (completed != clips.size || moving))
+                clipboard = clips.drop(completed).takeIf { it.isNotEmpty() }
+        },cancelled={ release() })
+        if (queued) toast("Queued: $label")
+        drainOperations()
+    }
+
     private fun paste(clips: List<Clip>, target: Any) {
         require(clips.isNotEmpty())
         var completed = 0
@@ -2617,8 +2668,8 @@ class MainActivity : ComponentActivity() {
                     password(f)
                 }
             }
-            options += Action(Icon.ContentCopy,"Copy") { clipboard = listOf(Clip(f,f.name,false)) }
-            options += Action(Icon.ContentCut,"Move") { clipboard = listOf(Clip(f,f.name,true)) }
+            options += Action(Icon.ContentCopy,"Copy") { clipboard = listOf(Clip(f,f.name,false,entry.localReceipt)) }
+            options += Action(Icon.ContentCut,"Move") { clipboard = listOf(Clip(f,f.name,true,entry.localReceipt)) }
             options += Action(Icon.Edit,"Rename") { ask("Rename",f.name) { write { FileOps.rename(f,it) } } }
             options += Action(Icon.Save,"Compress") {
                 choose(Archives.writers.map { format ->

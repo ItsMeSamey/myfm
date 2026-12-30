@@ -8,7 +8,7 @@ internal class FileOperationQueue {
     }
     data class Record(val id: Long, val label: String, val state: State, val error: String? = null)
     class Work internal constructor(val id: Long, val label: String,
-        val run: () -> Unit, val done: () -> Unit, val settled: () -> Unit) {
+        val run: () -> Unit, val done: () -> Unit, val settled: () -> Unit, val cancelled: () -> Unit) {
         internal var state = State.QUEUED
     }
 
@@ -17,8 +17,8 @@ internal class FileOperationQueue {
     private val history = ArrayDeque<Record>()
     private var active: Work? = null
     val busy get() = active != null || waiting.isNotEmpty()
-    fun enqueue(label: String, run: () -> Unit, done: () -> Unit = {}, settled: () -> Unit = {}): Work =
-        Work(++sequence,label,run,done,settled).also(waiting::addLast)
+    fun enqueue(label: String, run: () -> Unit, done: () -> Unit = {}, settled: () -> Unit = {}, cancelled: () -> Unit = {}): Work =
+        Work(++sequence,label,run,done,settled,cancelled).also(waiting::addLast)
 
     fun startNext(): Work? {
         if (active != null) return null
@@ -42,6 +42,7 @@ internal class FileOperationQueue {
         val item = waiting.firstOrNull { it.id == id } ?: return false
         waiting.remove(item)
         record(item,State.CANCELLED)
+        item.cancelled()
         return true
     }
 

@@ -28,6 +28,22 @@ class FileOperationQueueTest {
         assertEquals(FileOperationQueue.State.CANCELLED,states.getValue("cancel").state)
     }
 
+    @Test fun cancelledQueuedWorkReleasesOnlyItsReservationExactlyOnce() {
+        val queue=FileOperationQueue()
+        val events=mutableListOf<String>()
+        val a=queue.enqueue("running",{events+="running"},settled={events+="settled running"})
+        assertSame(a,queue.startNext())
+        val b=queue.enqueue("move",{events+="unexpected write"},settled={events+="unexpected settlement"},
+            cancelled={events+="released move"})
+        assertFalse(queue.cancel(a.id));assertTrue(queue.pause(b.id))
+        assertTrue(queue.cancel(b.id));assertFalse(queue.cancel(b.id))
+        assertEquals(listOf("released move"),events)
+        a.run();a.settled();queue.finish(a)
+        assertEquals(listOf("released move","running","settled running"),events)
+        assertFalse(queue.busy)
+        assertEquals(FileOperationQueue.State.CANCELLED,queue.records().single{it.id==b.id}.state)
+    }
+
     @Test fun unpausedRequestsRunInFifoAndHistoryDoesNotRetainClosures() {
         val queue=FileOperationQueue()
         val jobs=(1..40).map { queue.enqueue("$it",{}) }
