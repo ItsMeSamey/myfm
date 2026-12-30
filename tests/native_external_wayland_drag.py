@@ -559,37 +559,43 @@ try:
         def mapped_popup(offset,label):
             def mapped():
                 data=tail(offset)
-                role=re.search(r"xdg_popup[#@](\d+)\.configure\(",data)
-                if not role:return None
-                surf=re.search(r"xdg_surface[#@](\d+)\.get_popup\(new id xdg_popup[#@]"+role.group(1)+r",",data)
+                surf=re.search(r"xdg_surface[#@](\d+)\.get_popup\(new id xdg_popup[#@](\d+),",data)
                 if not surf:return None
+                role=re.search(r"xdg_popup[#@]"+surf.group(2)+r"\.configure\(",data)
+                if not role:return None
                 obj=re.search(r"get_xdg_surface\(new id xdg_surface[#@]"+surf.group(1)+r", wl_surface[#@](\d+)\)",data)
                 if not obj:return None
                 later=data[role.end():]
-                return role.group(1) if re.search(r"wl_surface[#@]"+obj.group(1)+r"\.attach\(wl_buffer[#@]\d+",later) and re.search(r"wl_surface[#@]"+obj.group(1)+r"\.commit\(",later) else None
+                return surf.group(2) if re.search(r"wl_surface[#@]"+obj.group(1)+r"\.attach\(wl_buffer[#@]\d+",later) and re.search(r"wl_surface[#@]"+obj.group(1)+r"\.commit\(",later) else None
             return wait(mapped,label,3)
         def destroyed(offset,role):return re.search(r"xdg_popup[#@]"+role+r"\.destroy\(",tail(offset))
         def drag_once(cancel):
             click_at(blank,272);click_at(item,272);move(item);time.sleep(.1)
             base=stats();assert not base["drag_active"];offset=wire.stat().st_size
-            button(True)
+            down=True;button(True)
             try:
                 move(target)
                 wait(lambda:v if (v:=stats())["drags"]==base["drags"]+1 and v["drag_active"] and v["drag_icon_frames"]>base["drag_icon_frames"] else None,"actual fresh native drag and ghost")
-                wait(lambda:re.search(r"wl_data_source[#@]\d+\.action\(1\)",tail(offset)),"actual independent Copy action")
+                start=wait(lambda:re.search(r"wl_data_device[#@]\d+\.start_drag\((wl_data_source[#@]\d+),",tail(offset)),"exact native drag source")
+                owned=re.escape(start.group(1))
+                wait(lambda:re.search(owned+r"\.action\(1\)",tail(offset)),"actual independent Copy action on exact source")
                 if cancel:
                     key(1,True);key(1,False)
                     wait(lambda:not stats()["drag_active"],"actual native Escape cancellation")
-                    wait(lambda:re.search(r"wl_data_source[#@]\d+\.cancelled\(",tail(offset)),"actual cancelled source lifecycle")
-                    button(False)
+                    wait(lambda:re.search(owned+r"\.cancelled\(",tail(offset)),"actual cancelled source lifecycle")
+                    button(False);down=False
+                    assert not re.search(owned+r"\.dnd_finished\(",tail(offset))
                 else:
-                    button(False)
+                    button(False);down=False
                     wait(lambda:not stats()["drag_active"],"actual native successful retirement")
-                    wait(lambda:re.search(r"wl_data_source[#@]\d+\.dnd_finished\(",tail(offset)),"actual source finished")
+                    wait(lambda:re.search(owned+r"\.dnd_finished\(",tail(offset)),"actual source finished")
+                    assert not re.search(owned+r"\.cancelled\(",tail(offset))
             finally:
                 if stats()["drag_active"]:key(1,True);key(1,False)
-                button(False)
+                if down:button(False)
             assert stats()["drags"]==base["drags"]+1
+        capture=ipc("screenshot")["capture_id"];image=wait(lambda:ipc("screenshot_result",capture_id=capture).get("path"),"ordinary product geometry screenshot")
+        shutil.copyfile(image,root/"cancel-menu-before.png")
         drag_once(True)
         assert not result.exists() and not list(dst.iterdir()) and source_file.read_bytes()==body
         print("NATIVE_RELEASE_CANCEL_BEFORE_CONTEXT_PASS",flush=True)
@@ -597,6 +603,8 @@ try:
         # genuine stationary right press/release pairs. It may stay mapped
         # or be replaced, but it must never disappear without replacement.
         offset=wire.stat().st_size;click_at(folder,273);role=mapped_popup(offset,"first folder context after cancelled drag")
+        capture=ipc("screenshot")["capture_id"];image=wait(lambda:ipc("screenshot_result",capture_id=capture).get("path"),"actual folder menu screenshot")
+        shutil.copyfile(image,root/"cancel-menu-first-popup.png")
         for i in range(2):
             offset=wire.stat().st_size
             ipc("button",code=273,pressed=True);time.sleep(.06);ipc("button",code=273,pressed=False);time.sleep(.18)
