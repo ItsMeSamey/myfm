@@ -34,6 +34,7 @@ import android.net.Uri
 import android.os.*
 import android.provider.Settings
 import dev.myfm.centeral.Centeral
+import dev.myfm.centeral.LinkedIdentityChanged
 import dev.myfm.centeral.SafShareRegistry
 import dev.myfm.centeral.SafShareSelection
 import dev.myfm.centeral.inspectLinkedIdentity
@@ -174,6 +175,7 @@ class MainActivity : ComponentActivity() {
         var canCreate = false
         var hasSizes = false
         var load: Job? = null
+        var linkedReloadPending=false
         var cancel = AtomicBoolean()
         fun close() {
             cancel.set(true)
@@ -601,7 +603,16 @@ class MainActivity : ComponentActivity() {
             .put("trash",p.trash).put("trashPath",p.trashPath?.encode()).put("apps",p.apps).put("q",p.query).put("scroll",p.scroll).put("sort",p.sort).put("offset",p.offset).put("analysis",p.analysis).put("device",p.device?.encode()).put("archive",p.archive?.encode()))
         prefs.edit().putString("panes",state.toString()).putInt("index",index).apply()
     }
-    override fun onStop() { stopped = true; browsers.forEach { it.adapter.stopRemote(it.list) }; recent.clear(); super.onStop() }
+    override fun onStop() {
+        stopped = true
+        peerRequests.retire()
+        browsers.forEach {
+            it.adapter.stopRemote(it.list)
+            if(it.boundPane?.device!=null)it.linkedReloadPending=true
+        }
+        recent.clear()
+        super.onStop()
+    }
     override fun onPause() { remember(); save(); super.onPause() }
     override fun onResume() {
         super.onResume()
@@ -611,19 +622,22 @@ class MainActivity : ComponentActivity() {
         if (stopped) expireSizes()
         if (waiting) { waiting = false; reloadAll(); dashboard?.refreshIfNeeded(true) }
         else if (stopped) {
-            for (i in panes.indices) if (panes[i].analysis || panes[i].apps || browsers[i].hasSizes)
+            for (i in panes.indices) if (panes[i].analysis || panes[i].apps || browsers[i].hasSizes ||
+                i==index && browsers[i].linkedReloadPending)
                 browsers[i].loadPane(panes[i],false)
         }
         stopped = false
         deck.post { intro(); browser.scheduleFolderCounts(); browser.adapter.remoteVisible(browser.list) }
     }
-    override fun onDestroy() { transitions.close(); dismissModal(); browsers.forEach { it.close() }; access.close(); super.onDestroy() }
+    override fun onDestroy() { peerRequests.retire(); transitions.close(); dismissModal(); browsers.forEach { it.close() }; access.close(); super.onDestroy() }
     private fun select(i: Int) {
         dismissModal()
         remember()
         browser.adapter.stopRemote(browser.list)
         index = i
         deck.select(i)
+        // Hidden linked panes are refreshed on demand, not all at resume.
+        if(browser.linkedReloadPending && current.device!=null)browser.loadPane(current,false)
         browser.scheduleFolderCounts()
         browser.list.post { browser.adapter.remoteVisible(browser.list) }
         markSelection()
@@ -709,6 +723,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun Browser.loadPane(p: Pane, scan: Boolean, refreshArchive: Boolean = false) {
+        linkedReloadPending=false
         cancel.set(true)
         load?.cancel()
         val token = AtomicBoolean()
@@ -817,7 +832,15 @@ class MainActivity : ComponentActivity() {
                     rows = emptyList(); adapter.submit(rows); list.isEnabled = false; selectionReady = false
                     updateSelection()
                     if (scoped != null) permission("Allow folder access") { folderOptions(scoped,empty) }
-                    else permission(e.message ?: "Retry") { reload(refreshArchive=true) }
+                    else if (device!=null && e is LinkedIdentityChanged) {
+                        // The old opaque handles belong to a retired owner.
+                        // Offer a fresh roster and explicit selection, never
+                        // silently replay the old route under a new epoch.
+                        permission(requireNotNull(e.message)) {
+                            if(this===browser && boundPane===p && cancel===token && !token.get())
+                                showPage(true,forcePeerRefresh=true)
+                        }
+                    } else permission(e.message ?: "Retry") { reload(refreshArchive=true) }
                 }
             }
             finally { if (cancel === token) progress.visibility = View.INVISIBLE }
@@ -1517,7 +1540,7 @@ class MainActivity : ComponentActivity() {
 
     private fun showPreferences() = showPage(false)
     private fun showDevices() = showPage(true)
-    private fun showPage(devices: Boolean) {
+    private fun showPage(devices: Boolean,forcePeerRefresh:Boolean=false) {
         dismissModal()
         if (preferences != null) return
         remember()
@@ -1527,7 +1550,7 @@ class MainActivity : ComponentActivity() {
         deck.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         val page = Preferences(devices)
         preferences = page
-        page.refresh()
+        page.refresh(forcePeerRefresh)
         addContentView(page,ViewGroup.LayoutParams(-1,-1))
         page.requestApplyInsets()
         transitions.show(page,deck,Direction.FORWARD)
@@ -1597,10 +1620,10 @@ class MainActivity : ComponentActivity() {
             },-1,-2)
         }
 
-        fun refresh() {
+        fun refresh(forcePeerRefresh:Boolean=false) {
             if (devices) {
                 if (body.childCount == 0) body.addView(ProgressBar(context),-1,dp(40))
-                return refreshPeers()
+                return refreshPeers(forcePeerRefresh)
             }
             permissions.forEach { it() }
             for ((mode,row) in advanced) widgets.bindToggle(row,mode in connected,connecting == null)
@@ -1629,7 +1652,7 @@ class MainActivity : ComponentActivity() {
             fill(FilePullRefresh(context,colors,lifecycleScope,
                 { this@Preferences.takeIf { preferences === it && modal == null && help == null } },
                 { !scroll.canScrollVertically(-1) },{
-                    refresh()
+                    refresh(forcePeerRefresh=true)
                     if (devices) peerLoad else null
                 }).apply { addView(scroll,FrameLayout.LayoutParams(-1,-1)); attachIndicator() })
 
@@ -1894,12 +1917,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private val linkedHost by lazy { FrameLayout(this) }
-    private var peerLoad: Job? = null
+    private val peerRequests by lazy { PeerRosterLoad<List<DevicePath>>(lifecycleScope) }
+    private val peerLoad get()=peerRequests.job
 
-    private fun refreshPeers() {
-        if (peerLoad?.isActive == true) return
-        peerLoad = lifecycleScope.launch {
-            val result = withContext(Dispatchers.IO) { runCatching { catalog.all() } }
+    private fun refreshPeers(force:Boolean=false) {
+        peerRequests.refresh(force,{ signal -> catalog.all(signal=signal) }) { result ->
             linkedHost.removeAllViews()
             linkedHost.addView(peerRows(result,::browse),-1,-2)
             preferences?.takeIf { it.devices }?.showPeers(result)
@@ -1912,8 +1934,8 @@ class MainActivity : ComponentActivity() {
         when {
             result.exceptionOrNull() is SecurityException ->
                 group.row("Connect MySync",icon=glyph(Icon.Devices,colors.primary)) { requestCenteral() }
-            peers == null -> group.row(result.exceptionOrNull()?.message ?: "MySync unavailable",icon=glyph(Icon.RestartAlt,muted),onClick=::refreshPeers)
-            peers.isEmpty() -> group.row("No linked devices",icon=glyph(Icon.Devices,muted),onClick=::refreshPeers)
+            peers == null -> group.row(result.exceptionOrNull()?.message ?: "MySync unavailable",icon=glyph(Icon.RestartAlt,muted),onClick={refreshPeers(force=true)})
+            peers.isEmpty() -> group.row("No linked devices",icon=glyph(Icon.Devices,muted),onClick={refreshPeers(force=true)})
             else -> for (device in peers) {
                 val name = device.current.name
                 val icon = getDrawable(peerIcon(name))!!.mutate().apply { setTint(colors.primary) }
@@ -1976,7 +1998,7 @@ class MainActivity : ComponentActivity() {
                 thumbnails.invalidate()
                 val disk = storage.refresh()
                 refreshLocations()
-                refreshPeers()
+                refreshPeers(force=true)
                 val jobs = listOfNotNull(disk,peerLoad).filter { it.isActive }
                 if (jobs.isEmpty()) null else lifecycleScope.launch { jobs.joinAll() }
             }).apply { addView(scroll,FrameLayout.LayoutParams(-1,-1)); attachIndicator() })
@@ -2157,8 +2179,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private val centeralAccess = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-        peerLoad?.cancel()
-        refreshPeers()
+        refreshPeers(force=true)
         preferences?.takeUnless { it.devices }?.openDeviceAccess()
     }
 

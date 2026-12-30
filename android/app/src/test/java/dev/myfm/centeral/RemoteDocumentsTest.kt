@@ -231,6 +231,31 @@ class RemoteDocumentsTest {
         assertEquals(binds,bindCalls);assertEquals(stats,statCalls);assertEquals(2,digestCalls)
     }
 
+    @Test fun retiredTreeFailureSurvivesPrivateProviderAndFreshRosterIsExplicit() {
+        val successor=identity.copy(epoch="e".repeat(64))
+        val freshTree=Docs.buildTreeDocumentUri(authority,linkedTreeId(successor))
+        var attempts=0;var selected=0
+        val port=object:Folders by backend {
+            override fun bind(uri:android.net.Uri):Folders {
+                attempts++
+                requireCurrentLinkedOwner(linkedTreeIdentity(uri),successor)
+                selected++
+                return this
+            }
+        }
+        provider.folders=port
+        try {
+            assertThrows(LinkedIdentityChanged.Provider::class.java) { files.list(root) }
+            assertEquals(1,attempts);assertEquals(0,selected)
+            val fresh=DeviceCatalog(app).all(freshTree).single()
+            assertEquals(freshTree,fresh.tree)
+            assertEquals(peer,Docs.getDocumentId(fresh.current.uri))
+            assertEquals(2,attempts);assertEquals(1,selected)
+            assertThrows(LinkedIdentityChanged.Provider::class.java) { files.list(root) }
+            assertEquals(3,attempts);assertEquals(1,selected)
+        } finally { provider.folders=backend }
+    }
+
     @Test fun devicePartitionMountAndUnmount() {
         disk = partition()
         val device = DeviceCatalog(app).all(tree).single()

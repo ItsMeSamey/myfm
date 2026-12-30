@@ -33,6 +33,26 @@ class TypedLinkedBindingTest{
         assertNull(DevicePath.decode(JSONArray().put(legacy.toString()).put(JSONArray().put(Docs.buildDocumentUriUsingTree(legacy,"device").toString()).put("Old"))))
         assertThrows(IllegalArgumentException::class.java){Centeral(app).bind(Docs.buildTreeDocumentUri("foreign.provider",linkedTreeId(owner)))}
     }
+    @Test fun typedOwnerMismatchRequiresFreshSelectionRatherThanOldRetry() {
+        requireCurrentLinkedOwner(owner,owner)
+        assertThrows(LinkedIdentityChanged.Account::class.java) {
+            requireCurrentLinkedOwner(owner,owner.copy(local="e".repeat(64)))
+        }
+        assertThrows(LinkedIdentityChanged.Account::class.java) {
+            requireCurrentLinkedOwner(owner,owner.copy(account="e".repeat(64)))
+        }
+        assertThrows(LinkedIdentityChanged.Provider::class.java) {
+            requireCurrentLinkedOwner(owner,owner.copy(epoch="e".repeat(64)))
+        }
+        // A fresh selection is a different tree, not a changed old path.
+        val authority=app.packageName+".centeral"
+        val oldTree=Docs.buildTreeDocumentUri(authority,linkedTreeId(owner))
+        val fresh=owner.copy(epoch="e".repeat(64))
+        val freshTree=Docs.buildTreeDocumentUri(authority,linkedTreeId(fresh))
+        assertNotEquals(oldTree,freshTree)
+        assertEquals(owner,linkedTreeIdentity(oldTree))
+        assertEquals(fresh,linkedTreeIdentity(freshTree))
+    }
     @Test fun pendingExplicitPickerRestoresExactOldEpochOnly(){
         val pending=SafShareSelection(owner,true)
         assertEquals(pending,SafShareSelection.restore(pending.save()))

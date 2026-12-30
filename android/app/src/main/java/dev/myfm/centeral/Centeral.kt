@@ -33,8 +33,18 @@ internal fun linkedTreeIdentity(uri:Uri):Identity {
     require(parts.size==4 && parts[0]=="devices") { "Refresh the linked device after updating MySync" }
     return Identity(parts[1],parts[2],parts[3]).also { require(linkedTreeId(it)==tree) }
 }
-internal fun devicesTree(context:Context):Uri=
-    DocumentsContract.buildTreeDocumentUri(context.packageName+".centeral",linkedTreeId(inspectLinkedIdentity(context)))
+internal fun devicesTree(context:Context,signal:CancellationSignal?=null):Uri=
+    DocumentsContract.buildTreeDocumentUri(context.packageName+".centeral",linkedTreeId(inspectLinkedIdentity(context,signal)))
+
+/** A retired typed owner cannot be retried by reusing its old tree URI. */
+internal sealed class LinkedIdentityChanged(message:String):IOException(message) {
+    class Account:LinkedIdentityChanged("MySync account or device changed; choose a current device")
+    class Provider:LinkedIdentityChanged("MySync restarted; choose a current device")
+}
+internal fun requireCurrentLinkedOwner(expected:Identity,observed:Identity) {
+    if(expected.account!=observed.account || expected.local!=observed.local)throw LinkedIdentityChanged.Account()
+    if(expected.epoch!=observed.epoch)throw LinkedIdentityChanged.Provider()
+}
 
 internal fun <T> awaitLinked(call:Call<T>,signal:CancellationSignal?=null,discard:((T)->Unit)?=null):T {
     signal?.setOnCancelListener { call.cancel() }
@@ -48,8 +58,8 @@ internal fun <T> awaitLinked(call:Call<T>,signal:CancellationSignal?=null,discar
         }
         return when(result){
             is Result.Ok->result.value
-            Result.AccountChanged->throw IOException("MySync account or device changed; refresh linked devices")
-            Result.OwnerChanged->throw IOException("MySync provider restarted; refresh linked devices")
+            Result.AccountChanged->throw LinkedIdentityChanged.Account()
+            Result.OwnerChanged->throw LinkedIdentityChanged.Provider()
             Result.Unavailable->throw IOException("MySync service unavailable")
             Result.Rejected->throw IOException("MySync refused the linked operation")
             Result.Unknown->throw IOException("Linked operation outcome unknown; inspect before retrying")
@@ -92,7 +102,7 @@ internal class Centeral(private val context:Context,private val identity:Identit
     }
     override fun account(signal:CancellationSignal?):String {
         val expected=requireNotNull(identity)
-        exactLinkedIdentity(expected,inspectLinkedIdentity(context,signal))
+        requireCurrentLinkedOwner(expected,inspectLinkedIdentity(context,signal))
         return expected.account
     }
     private fun outcome(call:Call<FolderOutcome>,signal:CancellationSignal?=null):FolderOutcome {

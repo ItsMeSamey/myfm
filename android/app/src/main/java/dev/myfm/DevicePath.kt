@@ -2,6 +2,7 @@ package dev.myfm
 
 import android.content.Context
 import android.net.Uri
+import android.os.CancellationSignal
 import android.provider.DocumentsContract as Docs
 import org.json.JSONArray
 import dev.myfm.centeral.Folders
@@ -34,17 +35,18 @@ internal data class DevicePath(val tree: Uri, val path: List<Location>) {
 private val peer = Regex("[a-f0-9]{64}_[a-f0-9]{64}")
 
 internal class DeviceCatalog(private val context: Context) {
-    private val remote = RemoteFiles(context.contentResolver)
-
-    fun all(tree: Uri = dev.myfm.centeral.devicesTree(context)): List<DevicePath> {
-        require(tree.authority == context.packageName + ".centeral")
-        val account = dev.myfm.centeral.linkedTreeIdentity(tree).account
-        return remote.list(remote.root(tree)).mapNotNull { entry ->
+    fun all(tree: Uri? = null, signal:CancellationSignal?=null): List<DevicePath> {
+        signal?.throwIfCanceled()
+        val selected=tree ?: dev.myfm.centeral.devicesTree(context,signal)
+        val remote=RemoteFiles(context.contentResolver,queryCancellation=signal)
+        require(selected.authority == context.packageName + ".centeral")
+        val account = dev.myfm.centeral.linkedTreeIdentity(selected).account
+        return remote.list(remote.root(selected)).mapNotNull { entry ->
             val key = Docs.getDocumentId(entry.uri)
             if (entry.directory && peer.matches(key) && key.startsWith(account + "_"))
-                DevicePath(tree,listOf(Location(entry.uri,entry.name,entry.flags)))
+                DevicePath(selected,listOf(Location(entry.uri,entry.name,entry.flags)))
             else null
-        }.distinctBy { it.current.uri }.sortedBy { it.current.name.lowercase() }
+        }.distinctBy { it.current.uri }.sortedBy { it.current.name.lowercase() }.also { signal?.throwIfCanceled() }
     }
 }
 
