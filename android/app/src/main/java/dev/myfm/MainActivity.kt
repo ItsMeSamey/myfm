@@ -839,8 +839,10 @@ class MainActivity : ComponentActivity() {
                 if (cancel === token && !token.get() && boundPane === p) {
                     rows = emptyList(); adapter.submit(rows); list.isEnabled = false; selectionReady = false
                     updateSelection()
-                    if (scoped != null) permission("Allow folder access") { folderOptions(scoped,empty) }
-                    else if (device!=null && e is LinkedIdentityChanged) {
+                    if (scoped != null && e is ScopedFolderReadFailure) {
+                        if (e.accessDenied) permission("Allow folder access: "+requireNotNull(e.message)) { folderOptions(scoped,empty) }
+                        else permission(requireNotNull(e.message)) { reload(refreshArchive=true) }
+                    } else if (device!=null && e is LinkedIdentityChanged) {
                         // The old opaque handles belong to a retired owner.
                         // Offer a fresh roster and explicit selection, never
                         // silently replay the old route under a new epoch.
@@ -886,7 +888,9 @@ class MainActivity : ComponentActivity() {
             return appRows(AppSizes.scan(this,scan))
         }
         val files = when {
-            scoped != null -> androidEntries(readers,{ scoped.granted(contentResolver,p.dir) }) { access.list(p.dir,it) }
+            scoped != null -> androidEntries(readers,{ scoped.granted(contentResolver,p.dir) }) {
+                if (it == Mode.Local) access.listScopedLocal(p.dir) else access.list(p.dir,it)
+            }
             p.archive != null -> p.archive.source.tree(archiveCache).list(p.archive.folder)
             else -> access.list(p.dir,p.mode)
         }
@@ -960,9 +964,7 @@ class MainActivity : ComponentActivity() {
         layout.scrollToPositionWithOffset(p.scroll.coerceIn(0,maxOf(0,data.lastIndex)),p.offset)
         empty.setOnClickListener(null)
         empty.isClickable = false
-        val scoped = p.androidFolder()
-        if (scoped != null && data.isEmpty() && q.isBlank()) permission("Allow folder access") { folderOptions(scoped,empty) }
-        else if (data.isEmpty()) indicate(if (q.isBlank()) Icon.Folder else Icon.VisibilityOff,
+        if (data.isEmpty()) indicate(if (q.isBlank()) Icon.Folder else Icon.VisibilityOff,
             if (q.isBlank()) "Empty" else "No matches",muted)
         else empty.isVisible = false
         updatePaste()
@@ -1733,7 +1735,7 @@ class MainActivity : ComponentActivity() {
             try {
                 withContext(Dispatchers.IO) { folder.retain(contentResolver,tree) }
                 reloadAll()
-            } catch (e: Exception) { if (e !is CancellationException) toast("Folder unavailable. Try Shizuku or Files.") }
+            } catch (e: Exception) { if (e !is CancellationException) toast("Grant folder access: "+scopedFailureDetail(e)) }
         }
     }
 

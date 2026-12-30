@@ -253,6 +253,17 @@ class Access(private val activity: Activity, private val lostShizuku: () -> Unit
         }
     }
 
+    /** The protected-folder fallback must distinguish a real permission
+     * denial, missing directory and I/O failure; File.listFiles only says null.
+     * Same local read authority and Entry mapping, no elevated access. */
+    fun listScopedLocal(dir: File): List<Entry> = try {
+        java.nio.file.Files.newDirectoryStream(dir.toPath()).use { stream ->
+            stream.map { entry(it.toFile()) }
+        }
+    } catch (failure: java.nio.file.DirectoryIteratorException) {
+        throw failure.cause ?: failure
+    }
+
     fun list(dir: File, mode: Mode): List<Entry> {
         if (mode == Mode.Local) return children(dir).map(::entry)
         return remote(mode, LIST, dir) { input ->

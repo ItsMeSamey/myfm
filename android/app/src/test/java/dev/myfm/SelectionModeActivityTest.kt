@@ -239,6 +239,32 @@ class SelectionModeActivityTest {
         } finally {release.countDown()}
     }
 
+    @Test fun readableEmptyScopedFolderCanPullToRefreshWithoutPermissionPrompt() = scenario(
+        setup={ root -> check(File(root,"Android/data/owned").mkdirs()) }
+    ) { _,deck,root ->
+        tap(row(deck,"Android"),140f)
+        tap(row(deck,"data"),140f)
+        tap(row(deck,"owned"),140f)
+        val empty=await("successful empty protected folder") {
+            deck.page.descendants.firstOrNull { it.isShown && it.contentDescription=="Empty" }
+        }
+        assertFalse("Readable empty folder is not a permission action",empty.isClickable)
+        assertFalse(deck.page.descendants.any { it.isShown && it.contentDescription?.toString()?.startsWith("Allow folder access")==true })
+        File(root,"Android/data/owned/first.txt").writeText("owned refresh")
+        val surface=await("mounted protected folder pull surface") {
+            deck.page.descendants.filterIsInstance<FilePullRefresh>().firstOrNull { it.isShown && it.width>0 && it.height>225 }
+        }
+        val down=SystemClock.uptimeMillis()
+        for((action,y) in listOf(MotionEvent.ACTION_DOWN to 80f,MotionEvent.ACTION_MOVE to 150f,
+            MotionEvent.ACTION_MOVE to 225f,MotionEvent.ACTION_UP to 225f)) {
+            val event=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,surface.width/2f,y,0)
+            event.source=InputDevice.SOURCE_TOUCHSCREEN
+            try { surface.dispatchTouchEvent(event) } finally {event.recycle()}
+        }
+        row(deck,"first.txt")
+        assertFalse("Fresh actual listing retired the empty indicator",empty.isShown)
+        assertFalse(deck.page.descendants.any { it.isShown && it.contentDescription?.toString()?.startsWith("Allow folder access")==true })
+    }
     @Test fun selectedBodyDoesNotNavigateOrOpen(){scenario{activity,deck,root->
         val alpha=row(deck,"alpha.txt");tap(alpha,25f);assertTrue(alpha.isSelected)
         val folder=row(deck,"Folder");tap(folder,140f)

@@ -2,6 +2,13 @@ package dev.myfm
 
 import android.content.ContentResolver
 import android.content.Intent
+import android.database.Cursor
+import android.os.OperationCanceledException
+import android.os.RemoteException
+import java.nio.file.AccessDeniedException
+import java.nio.file.NoSuchFileException
+import java.nio.file.NotDirectoryException
+import kotlinx.coroutines.CancellationException
 import android.net.Uri
 import android.provider.DocumentsContract as Docs
 import android.provider.DocumentsContract.Document as Doc
@@ -58,34 +65,72 @@ internal data class AndroidFolder(val id: String, val root: String) {
         val uri = Docs.buildChildDocumentsUriUsingTree(tree,id)
         val columns = arrayOf(Doc.COLUMN_DOCUMENT_ID,Doc.COLUMN_DISPLAY_NAME,Doc.COLUMN_MIME_TYPE,
             Doc.COLUMN_SIZE,Doc.COLUMN_LAST_MODIFIED)
-        val cursor = resolver.query(uri,columns,null,null,null) ?: throw IOException("Folder unavailable")
-        return cursor.use {
-            val result = mutableListOf<Entry>()
-            while (it.moveToNext()) {
-                val name = it.getString(1) ?: continue
-                val child = it.getString(0)
-                if (name.isEmpty() || name == "." || name == ".." || '/' in name || child != "$id/$name") continue
-                result.add(Entry(File(dir,name),it.getString(2)==Doc.MIME_TYPE_DIR,it.getLong(3),it.getLong(4),
-                    document=Docs.buildDocumentUriUsingTree(tree,child)))
-            }
-            check(!it.extras.getBoolean(Docs.EXTRA_LOADING) && it.extras.getString(Docs.EXTRA_ERROR)==null)
-            result
-        }
+        return readAndroidFolderRows(resolver.query(uri,columns,null,null,null),tree,id,dir)
     }
 }
 
-// A successful empty directory is valid. Only access failures try the next reader.
+/** Read only a complete authorized provider listing. Empty is a valid
+ * successful result; loading/partial/error is never published as empty. */
+internal fun readAndroidFolderRows(cursor: Cursor?, tree: Uri, id: String, dir: File): List<Entry> {
+    if (cursor == null) throw IOException("Folder provider returned no listing cursor")
+    return cursor.use {
+        val result = mutableListOf<Entry>()
+        while (it.moveToNext()) {
+            val name = it.getString(1) ?: continue
+            val child = it.getString(0)
+            if (name.isEmpty() || name == "." || name == ".." || '/' in name || child != "$id/$name") continue
+            result.add(Entry(File(dir,name),it.getString(2)==Doc.MIME_TYPE_DIR,it.getLong(3),it.getLong(4),
+                document=Docs.buildDocumentUriUsingTree(tree,child)))
+        }
+        val extra = it.extras
+        val error = extra.getString(Docs.EXTRA_ERROR)
+        if (error != null) throw IOException("Folder provider error: "+error.ifBlank { "no error detail supplied" })
+        if (extra.getBoolean(Docs.EXTRA_LOADING)) throw IOException("Folder provider listing is incomplete (still loading)")
+        result
+    }
+}
+
+internal class ScopedFolderReadFailure(val accessDenied: Boolean, message: String, cause: Throwable) : IOException(message,cause)
+internal fun scopedFailureDetail(error: Throwable): String {
+    val detail = error.message?.takeIf { it.isNotBlank() }
+    val kind = when (error) {
+        is AccessDeniedException, is SecurityException -> "Access denied"
+        is NoSuchFileException -> "Folder not found"
+        is NotDirectoryException -> "Not a directory"
+        is RemoteException -> "Reader service error"
+        else -> null
+    }
+    return if (kind == null) detail ?: error.javaClass.simpleName
+        else if (detail == null) kind else "$kind: $detail"
+}
+
+// Preserve existing authorized-reader precedence and local visibility. A
+// complete empty list wins. If all attempts fail, surface an actual cause
+// rather than misclassifying any I/O failure as missing permission.
 internal fun androidEntries(enabled: Set<Mode>, granted: () -> List<Entry>?, read: (Mode) -> List<Entry>): List<Entry> {
+    val failures = mutableListOf<ScopedFolderReadFailure>()
+    fun record(route: String, failure: Exception) {
+        if (failure is CancellationException || failure is OperationCanceledException) throw failure
+        val denied = failure is SecurityException || failure is AccessDeniedException
+        failures += ScopedFolderReadFailure(denied,"$route: "+scopedFailureDetail(failure),failure)
+    }
     for (mode in listOf(Mode.Root,Mode.Shizuku)) {
         if (mode !in enabled) continue
         try { return read(mode) }
-        catch (_: IOException) {}
-        catch (_: SecurityException) {}
-        catch (_: android.os.RemoteException) {}
-        catch (_: IllegalStateException) {}
+        catch (failure: IOException) { record(mode.name,failure) }
+        catch (failure: SecurityException) { record(mode.name,failure) }
+        catch (failure: RemoteException) { record(mode.name,failure) }
+        catch (failure: IllegalStateException) { record(mode.name,failure) }
     }
     try { granted()?.let { return it } }
-    catch (_: IOException) {}
-    catch (_: RuntimeException) {}
-    return read(Mode.Local)
+    catch (failure: IOException) { record("Granted folder",failure) }
+    catch (failure: RuntimeException) { record("Granted folder",failure) }
+    try { return read(Mode.Local) }
+    catch (failure: IOException) { record("Local folder",failure) }
+    catch (failure: SecurityException) { record("Local folder",failure) }
+    // Prefer the first real non-permission failure in existing reader order;
+    // local denial must not overwrite an explicit provider I/O/partial error.
+    val primary = failures.firstOrNull { !it.accessDenied } ?: failures.first()
+    failures.filter { it !== primary }.forEach(primary::addSuppressed)
+    throw primary
 }

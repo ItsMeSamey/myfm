@@ -246,22 +246,54 @@ class SelectionRangeDeviceTest {
     @Test fun physicalOverviewAndDevicesAlsoRefresh(){
         val root=ownedUiRoot();files(root);val activity=launch(root,root.resolve("Other").apply{mkdir()})
         fun field(o:Any,name:String)=o.javaClass.getDeclaredField(name).apply{isAccessible=true}.get(o)
-        fun peerJob()=field(activity,"peerLoad") as? kotlinx.coroutines.Job
+        fun getter(o:Any,name:String)=o.javaClass.getDeclaredMethod(name).apply{isAccessible=true}.invoke(o)
+        // The current request is deliberately retired on completion; it is
+        // neither a backing field nor a retained completed Job. Observe the
+        // quiescent request owner plus a new actual published result view.
+        fun peerIdle()=getter(activity,"getPeerLoad")==null
+        fun rosterHost()=getter(activity,"getLinkedHost") as ViewGroup
+        fun publication(parent:ViewGroup,shown:Boolean):ViewGroup? {
+            val group=parent.getChildAt(0) as? ViewGroup ?: return null
+            if(!peerIdle() || !group.isAttachedToWindow || shown && !group.isShown) return null
+            val populated=group.descendants.any { row ->
+                if(shown && !row.isShown) false else row.createAccessibilityNodeInfo()?.let { node ->
+                    !node.text.isNullOrBlank() || !node.contentDescription.isNullOrBlank()
+                }==true
+            }
+            return group.takeIf { populated }
+        }
         fun dashboardJob()=field(requireNotNull(field(activity,"dashboard")),"work") as? kotlinx.coroutines.Job
         try{
             row(activity,"alpha.txt");hit(toolbar(activity,"Pane 1 of 2"));SystemClock.sleep(350);settle()
             val surface=await("overview refresh surface"){deck(activity).overview.descendants.filterIsInstance<FilePullRefresh>().firstOrNull{it.isShown&&it.height>0}}
-            val oldPeer=await("completed fixture peer query"){peerJob()?.takeUnless{it.isActive}}
             val oldDisk=await("overview storage query"){dashboardJob()}
+            val oldPeer=await("settled overview roster publication"){publication(rosterHost(),shown=true)}
             pull(surface)
             await("new storage query"){dashboardJob()?.takeIf{it!==oldDisk}}
-            await("new peer query"){peerJob()?.takeIf{it!==oldPeer}}
+            val newPeer=await("fresh overview roster publication"){publication(rosterHost(),shown=true)?.takeIf{it!==oldPeer}}
+            runner.runOnMainSync{assertNull("Old roster view retired",oldPeer.parent);assertSame(rosterHost(),newPeer.parent)}
             val overviewMore=await("overview more action"){deck(activity).overview.descendants.firstOrNull{it.isShown&&it.contentDescription=="More options"}}
             hit(overviewMore);menu("Devices");SystemClock.sleep(350);settle()
             val devicePage=await("devices page"){activity.findViewById<ViewGroup>(android.R.id.content).descendants.filterIsInstance<ViewGroup>().firstOrNull{it.isShown&&it.accessibilityPaneTitle=="Devices"}}
             val deviceSurface=await("devices refresh surface"){devicePage.descendants.filterIsInstance<FilePullRefresh>().firstOrNull{it.isShown&&it.height>0}}
-            val before=await("completed device query"){peerJob()?.takeUnless{it.isActive}}
-            pull(deviceSurface);await("new device query"){peerJob()?.takeIf{it!==before}}
+            val body=await("actual devices result body"){field(devicePage,"body") as? ViewGroup}
+            val before=await("settled device roster publication"){
+                val visible=publication(body,shown=true)
+                val overview=publication(rosterHost(),shown=false)
+                if(visible!=null&&overview!=null) visible to overview else null
+            }
+            pull(deviceSurface)
+            val after=await("fresh device and shared overview roster publication"){
+                val visible=publication(body,shown=true)
+                val overview=publication(rosterHost(),shown=false)
+                if(visible!=null&&overview!=null&&visible!==before.first&&overview!==before.second) visible to overview else null
+            }
+            runner.runOnMainSync{
+                assertNull("Old devices result retired",before.first.parent)
+                assertNull("Old shared roster retired",before.second.parent)
+                assertSame(body,after.first.parent)
+                assertSame(rosterHost(),after.second.parent)
+            }
             runner.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);SystemClock.sleep(350);settle()
             hit(overviewMore);menu("Settings");SystemClock.sleep(350);settle()
             val settingSurface=await("settings refresh surface"){
