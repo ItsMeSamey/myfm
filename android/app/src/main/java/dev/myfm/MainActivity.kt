@@ -785,6 +785,7 @@ class MainActivity : ComponentActivity() {
             filter(this,p)
         }
         if (cached != null) display(cached) else progress.visibility = View.VISIBLE
+        val loadingBrowser = this
         load = lifecycleScope.launch {
             try {
                 val entries = if (key != null) recent.get(key) { signal -> deviceRows(key,signal) }
@@ -837,7 +838,7 @@ class MainActivity : ComponentActivity() {
                         // Offer a fresh roster and explicit selection, never
                         // silently replay the old route under a new epoch.
                         permission(requireNotNull(e.message)) {
-                            if(this@loadPane===browser && boundPane===p && cancel===token && !token.get())
+                            if(loadingBrowser===browser && boundPane===p && cancel===token && !token.get())
                                 showPage(true,forcePeerRefresh=true)
                         }
                     } else permission(e.message ?: "Retry") { reload(refreshArchive=true) }
