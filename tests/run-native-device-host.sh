@@ -12,8 +12,9 @@ for helper in findmnt lsblk udisksctl systemctl; do cp "$script" "$work/$helper"
 # Only this private ABI fixture is substituted during host qualification.
 # Production executable itself must link the package's shared SONAME.
 readelf -d "$binary" | grep -F '[libmysync.so.1]'
-# Match the actual versioned imports of the candidate worker, rather than
-# accepting an unversioned DSO loader warning in exact stderr assertions.
+# Match the union of actual versioned imports of the worker and its GUI
+# module. Thumbnail loads the same GUI module via RTLD_NOW; uncalled GUI
+# methods are explicit fatal stubs in this private host fixture only.
 cat > "$work/mysync-fixture.map" <<'MAP'
 MYSYNC_1 {
  global:
@@ -27,15 +28,28 @@ MYSYNC_1 {
   mysync_v1_folder_frame_header;
   mysync_v1_folder_frame_raw;
   mysync_v1_folder_frame_free;
+  mysync_v1_cancel_new;
+  mysync_v1_cancel_request;
+  mysync_v1_cancel_free;
+  mysync_v1_folder_request;
+  mysync_v1_folder_browse_open_v2;
+  mysync_v1_folder_browse_wake;
+  mysync_v1_folder_browse_catalog_next;
+  mysync_v1_folder_browse_refresh;
+  mysync_v1_folder_browse_select;
+  mysync_v1_folder_browse_request;
+  mysync_v1_folder_browse_ack;
+  mysync_v1_folder_browse_close;
+  mysync_v1_folder_browse_free;
  local: *;
 };
 MAP
 cc -std=c11 -O2 -fPIC -shared -Wl,-soname,libmysync.so.1 -Wl,--version-script,"$work/mysync-fixture.map" tests/fixtures/native_device_host_api.c -o "$work/libmysync.so.1"
 # Exact imported ABI symbols are provided at their version; no host fallback.
-imports=$(readelf --dyn-syms --wide "$binary"|awk '$7=="UND" && $8 ~ /^mysync_v1_.*@MYSYNC_1$/{sub(/@MYSYNC_1$/,"",$8);print $8}'|sort -u)
+imports=$(readelf --dyn-syms --wide "$binary" "$(dirname "$binary")/libmyfm_gui.so"|awk '$7=="UND" && $8 ~ /^mysync_v1_.*@MYSYNC_1$/{sub(/@MYSYNC_1$/,"",$8);print $8}'|sort -u)
 exports=$(readelf --dyn-syms --wide "$work/libmysync.so.1"|awk '$7!="UND" && $8 ~ /^mysync_v1_.*@@MYSYNC_1$/{sub(/@@MYSYNC_1$/,"",$8);print $8}'|sort -u)
-[[ -n "$imports" && "$imports" == "$exports" && "$(wc -l <<<"$exports")" == 10 ]]
-echo EXACT_SYNTHETIC_HOST_ABI_MYSYNC_1_10_EXPORTS
+[[ -n "$imports" && "$imports" == "$exports" && "$(wc -l <<<"$exports")" == 23 ]]
+echo EXACT_SYNTHETIC_HOST_ABI_MYSYNC_1_23_CORE_GUI_EXPORTS
 optional=()
 for exe in ffmpeg pdftoppm busctl;do [[ ! -x /usr/bin/$exe ]] || optional+=(--ro-bind /usr/bin/$exe /usr/bin/$exe);done
 export MYFM_TEST_PARENT_MNT_NS=$(readlink /proc/self/ns/mnt)

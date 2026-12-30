@@ -45,10 +45,12 @@ def peer():
     assert digest==dict(id=original,size=8,version=version,sha256=hashlib.sha256(b'original').hexdigest()),digest
     require_denied(query('digest',original,size=7,version=version))
     thumb_version=query('stat',pic)['thumbnailVersion'];th=query('thumbnail',pic,edge=128,version=thumb_version)
+    assert 'png' in th,th
     png=base64.b64decode(th['png'],validate=True);assert png.startswith(b'\x89PNG\r\n\x1a\n') and th['version']==thumb_version,th
     require_denied(query('thumbnail',pic,edge=129,version=thumb_version))
     for name in sorted(optional):
         item=names[name];version=query('stat',item['id'])['thumbnailVersion'];thumb=query('thumbnail',item['id'],edge=128,version=version)
+        assert 'png' in thumb,thumb
         data=base64.b64decode(thumb['png'],validate=True);assert data.startswith(b'\x89PNG\r\n\x1a\n') and thumb['version']==version
         print('ACTUAL OPTIONAL HOST THUMBNAIL '+name,file=sys.stderr,flush=True)
     made=query('create',name='working.txt',mime='text/plain');working=made['id']

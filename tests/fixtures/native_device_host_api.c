@@ -88,3 +88,28 @@ mysync_status mysync_v1_folder_host_reply(const mysync_folder_host*h,mysync_canc
  f->meta=malloc((size_t)n);if(!f->meta){free(f);return MYSYNC_UNKNOWN;}memcpy(f->meta,receipt,(size_t)n);f->hlen=(size_t)n;*out=f;return MYSYNC_OK;
 }
 void mysync_v1_folder_host_free(mysync_folder_host*h){if(h){close(h->fd);free(h);}}
+
+/* The actual host thumbnail subprocess loads MyFM's standard GUI DSO with
+ * RTLD_NOW. Satisfy only its exact additional typed imports; these operations
+ * are not part of the host ABI fixture and must never actually execute.
+ * No forwarding to a real provider and no fabricated operation success. */
+static _Noreturn void unexpected_gui_api(const char *name){
+ fprintf(stderr,"Unexpected linked GUI API in host fixture: %s\n",name);
+ fflush(stderr);
+ _Exit(125);
+}
+#define UNUSED_GUI_API(result,name,...) result name(__VA_ARGS__){unexpected_gui_api(#name);}
+UNUSED_GUI_API(mysync_cancel*,mysync_v1_cancel_new,void)
+UNUSED_GUI_API(void,mysync_v1_cancel_request,mysync_cancel *cancel)
+UNUSED_GUI_API(void,mysync_v1_cancel_free,mysync_cancel *cancel)
+UNUSED_GUI_API(mysync_status,mysync_v1_folder_request,const mysync_client *client,mysync_cancel *cancel,const mysync_folder_query *query,mysync_slice raw,mysync_folder_frame **out)
+UNUSED_GUI_API(mysync_status,mysync_v1_folder_browse_open_v2,const mysync_client *client,mysync_cancel *cancel,mysync_folder_browse **browse,mysync_folder_frame **begin)
+UNUSED_GUI_API(mysync_status,mysync_v1_folder_browse_wake,const mysync_folder_browse *browse,mysync_cancel *cancel,mysync_slice device_id,mysync_slice request_id,mysync_folder_frame **out)
+UNUSED_GUI_API(mysync_status,mysync_v1_folder_browse_catalog_next,const mysync_folder_browse *browse,mysync_cancel *cancel,mysync_folder_frame **out)
+UNUSED_GUI_API(mysync_status,mysync_v1_folder_browse_refresh,const mysync_folder_browse *browse,mysync_cancel *cancel,mysync_folder_frame **begin)
+UNUSED_GUI_API(mysync_status,mysync_v1_folder_browse_select,const mysync_folder_browse *browse,mysync_cancel *cancel,mysync_slice selected_catalog_json,mysync_slice operation_namespace,uint64_t sequence,mysync_folder_frame **out)
+UNUSED_GUI_API(mysync_status,mysync_v1_folder_browse_request,const mysync_folder_browse *browse,mysync_cancel *cancel,uint64_t request_id,const mysync_folder_browse_query *query,mysync_folder_frame **out)
+UNUSED_GUI_API(mysync_status,mysync_v1_folder_browse_ack,const mysync_folder_browse *browse,mysync_cancel *cancel,uint64_t request_id,mysync_folder_frame **out)
+UNUSED_GUI_API(mysync_status,mysync_v1_folder_browse_close,const mysync_folder_browse *browse,mysync_cancel *cancel,mysync_folder_frame **out)
+UNUSED_GUI_API(void,mysync_v1_folder_browse_free,mysync_folder_browse *browse)
+#undef UNUSED_GUI_API
