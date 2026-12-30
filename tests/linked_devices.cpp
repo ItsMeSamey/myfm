@@ -241,10 +241,24 @@ int main() {
     for(const auto&bad:QList<QString>{QString(63,'a'),QString(65,'a'),QString(64,'A'),
             QString(64,'g'),v+"\n",v+"\r",QString(64,QChar(0xff41))})
         assert(!thumbnailVersion(bad));
-    int mixedListCalls=0;bool badDigest=false;
+    int mixedListCalls=0,refreshCalls=0;bool badDigest=false;
     request=[&](QJsonObject q)->QByteArray{
+        // A cached navigation error re-resolves the original displayed
+        // directory through roots and its exact peer; resolving the same
+        // opaque folder must rethrow the original malformed-digest error.
+        // Only this exact recovery is permitted; no new owner/data read.
+        if(q["op"]=="roots"){
+            assert(badDigest&&mixedListCalls==2&&refreshCalls==0&&q==QJsonObject({{"op","roots"}}));
+            ++refreshCalls;
+            return QJsonDocument(QJsonArray{QJsonObject{{"name","Phone"},{"id",validPeer},{"mime",directory},{"writable",false},{"size",0}}}).toJson();
+        }
+        if(q["op"]=="list"&&q["id"]==validPeer){
+            assert(badDigest&&mixedListCalls==2&&refreshCalls==1&&q==QJsonObject({{"op","list"},{"id",validPeer}}));
+            ++refreshCalls;
+            return QJsonDocument(QJsonArray{QJsonObject{{"name","Docs"},{"id",validPeer+".folder"},{"mime",directory},{"writable",false},{"size",0}}}).toJson();
+        }
         ++mixedListCalls;
-        assert(q["op"]=="list"&&q["id"]==validPeer+".folder");
+        assert(q==QJsonObject({{"op","list"},{"id",validPeer+".folder"}}));
         QJsonArray rows;
         for(int i=0;i<1024;++i){
             const auto label=QString("owned-%1.png").arg(i);
@@ -270,7 +284,9 @@ int main() {
     }
     badDigest=true;
     const auto rejected=list(docs,{validPeer+".folder",false});
-    assert(!rejected.error.isEmpty()&&rejected.thumbnailVersions.isEmpty()&&mixedListCalls==2);
+    assert(rejected.error=="Invalid device digest capability."&&rejected.thumbnailVersions.isEmpty()&&
+           mixedListCalls==2&&refreshCalls==2);
+    puts("ACTUAL_MALFORMED_DIGEST_ORIGINAL_OWNER_REFRESH_TWO_LISTINGS_TWO_CONTROL_NO_FALLBACK");
 
     QByteArray png=QByteArray::fromHex("89504e470d0a1a0a0000000d4948445200000080000000480802000000");
     png.append(QByteArray(10,'x')); // transport checks dimensions only; decoder validates image content
