@@ -83,7 +83,10 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope,
                     return
                 }
                 if (remote.flags and DocumentsContract.Document.FLAG_SUPPORTS_THUMBNAIL == 0) return
-                load(view,Key(remote.uri,remote.size)) { signal ->
+                // Generic SAF may supply a reliable modified timestamp.
+                // Same-size replacements must not reuse the old cached raster.
+                // Unknown metadata keeps its existing cache-key semantics.
+                load(view,Key(remote.uri,remote.size,remote.modifiedMillis?.takeIf { it>0 } ?: 0)) { signal ->
                     if (Build.VERSION.SDK_INT >= 29) appContext.contentResolver.loadThumbnail(remote.uri,size,signal)
                     else DocumentsContract.getDocumentThumbnail(appContext.contentResolver,remote.uri,Point(side,side),signal)
                 }
