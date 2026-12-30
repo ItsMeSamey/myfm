@@ -471,14 +471,14 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
                 let invalid_request = |reason: &str| -> Box<dyn std::error::Error> {
                     io::Error::new(io::ErrorKind::InvalidData, format!("Receive original linked-device request: {reason}")).into()
                 };
-                let header = frame.metadata().map_err(|_| invalid_request("invalid or oversized request metadata"))?;
+                let header = frame.metadata().map_err(|error| invalid_request(&error.to_string()))?;
                 if header["kind"] != "request" {
                     return Err(invalid_request("incorrect request frame kind"));
                 }
                 let id = header["request_id"].as_u64().filter(|id| *id != 0 && *id < i64::MAX as u64 + 1)
                     .ok_or_else(|| invalid_request("missing or invalid request sequence"))?;
                 let operation = field(&header, "operation").map_err(|_| invalid_request("missing request operation"))?;
-                let (metadata, raw) = match host.query(operation, frame.raw().map_err(|_| invalid_request("invalid or oversized raw request frame"))?) {
+                let (metadata, raw) = match host.query(operation, frame.raw().map_err(|error| invalid_request(&error.to_string()))?) {
                     Ok(result) => result,
                     Err(error) => {
                         let reason = error.to_string();

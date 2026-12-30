@@ -38,12 +38,14 @@ static mysync_folder_frame *metadata_frame(const char *body){
 uint32_t mysync_v1_abi_version(void){return 1;}
 mysync_status mysync_v1_client_open(mysync_cancel*c,mysync_client**out,mysync_identity*id){
  (void)c;*out=NULL;if(!access(ROOT "/identity-unavailable",F_OK))return MYSYNC_UNAVAILABLE;
+ if(!access(ROOT "/identity-empty-success",F_OK))return MYSYNC_OK;
  *out=calloc(1,sizeof(mysync_client));if(!*out)return MYSYNC_INTERNAL;
  memset(id->account,'a',64);memset(id->device,'0',64);return MYSYNC_OK;
 }
 void mysync_v1_client_free(mysync_client*c){free(c);}
 mysync_status mysync_v1_folder_host_open(const mysync_client*c,mysync_cancel*cancel,mysync_folder_host**out,mysync_folder_frame**err){
  (void)c;(void)cancel;*err=NULL;*out=NULL;
+ if(!access(ROOT "/claim-empty-success",F_OK))return MYSYNC_OK;
  if(!access(ROOT "/claim-refused",F_OK)){
   *err=metadata_frame("{\"kind\":\"error\",\"state\":\"refused\",\"error\":\"Original folder application registration revision changed\"}");
   return MYSYNC_REJECTED;
@@ -54,8 +56,16 @@ mysync_status mysync_v1_folder_host_open(const mysync_client*c,mysync_cancel*can
  mysync_folder_host*h=malloc(sizeof(*h));if(!h){close(fd);return MYSYNC_INTERNAL;}h->fd=fd;*out=h;return MYSYNC_OK;
 }
 void mysync_v1_folder_frame_free(mysync_folder_frame*f){if(f){free(f->meta);free(f->raw);free(f);}}
-mysync_slice mysync_v1_folder_frame_header(const mysync_folder_frame*f){return (mysync_slice){f->meta,f->hlen};}
-mysync_slice mysync_v1_folder_frame_raw(const mysync_folder_frame*f){return (mysync_slice){f->raw,f->rlen};}
+mysync_slice mysync_v1_folder_frame_header(const mysync_folder_frame*f){
+ if(!access(ROOT "/receive-null-metadata",F_OK))return (mysync_slice){NULL,17};
+ if(!access(ROOT "/receive-oversized-metadata",F_OK))return (mysync_slice){f->meta,600001};
+ return (mysync_slice){f->meta,f->hlen};
+}
+mysync_slice mysync_v1_folder_frame_raw(const mysync_folder_frame*f){
+ if(!access(ROOT "/receive-oversized-raw",F_OK))return (mysync_slice){f->raw,262145};
+ if(!access(ROOT "/receive-null-raw",F_OK))return (mysync_slice){NULL,17};
+ return (mysync_slice){f->raw,f->rlen};
+}
 mysync_status mysync_v1_folder_host_next(const mysync_folder_host*h,mysync_cancel*c,mysync_folder_frame**out){
  (void)c;*out=NULL;
  if(!access(ROOT "/receive-unknown",F_OK))return MYSYNC_UNKNOWN;

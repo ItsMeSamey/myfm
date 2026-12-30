@@ -199,6 +199,14 @@ def run():
     assert failed.returncode!=0 and failed.stderr.strip()=='MyFM device access failed: Open MySync client: MySync provider unavailable (MySync status 4)',failed.stderr
     print('NATIVE PROVIDER UNAVAILABLE PASS no legacy helper present')
     (ROOT/'identity-unavailable').unlink()
+    (ROOT/'identity-empty-success').touch()
+    failed=subprocess.run([str(binary),'devices','serve'],env=config,capture_output=True,text=True,timeout=12)
+    assert failed.returncode!=0 and failed.stderr.strip()=='MyFM device access failed: Open MySync client: success without client handle',failed.stderr
+    (ROOT/'identity-empty-success').unlink()
+    (ROOT/'claim-empty-success').touch()
+    failed=subprocess.run([str(binary),'devices','serve'],env=config,capture_output=True,text=True,timeout=12)
+    assert failed.returncode!=0 and failed.stderr.strip()=='MyFM device access failed: Claim linked-device host: success without host handle',failed.stderr
+    (ROOT/'claim-empty-success').unlink()
     (ROOT/'claim-refused').touch()
     failed=subprocess.run([str(binary),'devices','serve'],env=config,capture_output=True,text=True,timeout=12)
     assert failed.returncode!=0 and failed.stderr.strip()=='MyFM device access failed: Claim linked-device host: Original linked-device request refused (MySync status 2): Original folder application registration revision changed',failed.stderr
@@ -231,6 +239,18 @@ def run():
         meta=b'{"kind":"request","request_id":0,"operation":{"op":"roots"}}'
         CONNECTION.sendall(struct.pack('>I',len(meta))+meta+struct.pack('>I',0))
     diagnostic_host('malformed-sequence','MyFM device access failed: Receive original linked-device request: missing or invalid request sequence',malformed_request)
+    def request_frame(payload):
+        CONNECTION.sendall(struct.pack('>I',len(payload))+payload+struct.pack('>I',0))
+    def valid_request(_marker):
+        request_frame(b'{"kind":"request","request_id":1,"operation":{"op":"roots"}}')
+    for marker,reason in [
+        ('receive-null-metadata','MySync metadata has null data with length 17'),
+        ('receive-oversized-metadata','MySync metadata length 600001 exceeds 600000 byte limit'),
+        ('receive-null-raw','MySync raw request has null data with length 17'),
+        ('receive-oversized-raw','MySync raw request length 262145 exceeds 262144 byte limit'),
+    ]:
+        diagnostic_host(marker,'MyFM device access failed: Receive original linked-device request: '+reason,valid_request)
+    diagnostic_host('malformed-json','MyFM device access failed: Receive original linked-device request: MySync metadata JSON syntax error at line 1, column 2',lambda _: request_frame(b'{!secret'))
     def mutate_and_unknown(marker):
         root=line({'op':'roots'})[0]['id'];(ROOT/marker).touch()
         name=marker+'.txt';assert not (SHARED/name).exists()

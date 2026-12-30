@@ -202,30 +202,48 @@ impl<'a> Frame<'a> {
     fn from(api: &'a Api, ptr: *mut c_void) -> Option<Self> {
         NonNull::new(ptr).map(|ptr| Self { api, ptr })
     }
-    fn view(&self, method: View, max: usize) -> Result<&[u8]> {
+    fn view(&self, method: View, field: &'static str, max: usize) -> Result<&[u8]> {
         let value = unsafe { method(self.ptr.as_ptr()) };
+        validate_view(field, value, max)?;
         if value.len == 0 {
             return Ok(&[]);
-        }
-        if value.data.is_null() || value.len > max {
-            return Err(failure("Invalid native MySync frame bound"));
         }
         // The library owns this one allocation for exactly this Frame.
         Ok(unsafe { std::slice::from_raw_parts(value.data, value.len) })
     }
     pub(super) fn metadata(&self) -> Result<Value> {
-        Ok(serde_json::from_slice(
-            self.view(self.api.frame_header, 600000)?,
-        )?)
+        let bytes = self.view(self.api.frame_header, "metadata", 600000)?;
+        serde_json::from_slice(bytes).map_err(json_frame_error)
     }
     pub(super) fn raw(&self) -> Result<&[u8]> {
-        self.view(self.api.frame_raw, 262144)
+        self.view(self.api.frame_raw, "raw request", 262144)
     }
 }
 impl Drop for Frame<'_> {
     fn drop(&mut self) {
         unsafe { (self.api.frame_free)(self.ptr.as_ptr()) }
     }
+}
+// These checks never inspect invalid pointers or include input bytes in a
+// diagnostic. Numeric lengths, fixed field labels and parser position only.
+fn validate_view(field: &'static str, value: Slice, max: usize) -> Result<()> {
+    if value.len > max {
+        return Err(failure(format!("MySync {field} length {} exceeds {} byte limit", value.len, max)));
+    }
+    if value.len != 0 && value.data.is_null() {
+        return Err(failure(format!("MySync {field} has null data with length {}", value.len)));
+    }
+    Ok(())
+}
+fn json_frame_error(error: serde_json::Error) -> Box<dyn std::error::Error> {
+    use serde_json::error::Category;
+    let category = match error.classify() {
+        Category::Io => "I/O",
+        Category::Syntax => "syntax",
+        Category::Data => "data",
+        Category::Eof => "unexpected end",
+    };
+    failure(format!("MySync metadata JSON {category} error at line {}, column {}", error.line(), error.column()))
 }
 // Host operation stages are fixed local labels. Never print an opaque request,
 // peer/owner identity, raw frame, grant/path, or arbitrary provider text in
@@ -305,14 +323,32 @@ fn status_message(stage: HostStage, status: Status, provider_reason: Option<&str
     message
 }
 fn status_error(stage: HostStage, status: Status, frame: Option<&Frame<'_>>) -> Box<dyn std::error::Error> {
-    let metadata = frame.and_then(|f| f.metadata().ok());
-    let reason = metadata.as_ref().and_then(|v| v["error"].as_str());
-    failure(status_message(stage, status, reason))
+    match frame.map(Frame::metadata) {
+        Some(Err(error)) => failure(format!("{}; provider error frame: {error}", status_message(stage, status, None))),
+        metadata => {
+            let reason = metadata.as_ref().and_then(|v| v.as_ref().ok()).and_then(|v| v["error"].as_str());
+            failure(status_message(stage, status, reason))
+        }
+    }
 }
 #[cfg(test)]
 mod status_tests {
     use super::*;
 
+    #[test]
+    fn linked_host_bounds_and_json_errors_are_exact_without_data() {
+        let null = Slice { data: ptr::null(), len: 17 };
+        assert_eq!(validate_view("metadata", null, 600000).unwrap_err().to_string(),
+            "MySync metadata has null data with length 17");
+        let oversized = Slice { data: ptr::null(), len: 262145 };
+        assert_eq!(validate_view("raw request", oversized, 262144).unwrap_err().to_string(),
+            "MySync raw request length 262145 exceeds 262144 byte limit");
+        assert!(validate_view("raw request", Slice { data: ptr::null(), len: 0 }, 262144).is_ok());
+        let error = serde_json::from_slice::<Value>(b"{!secret").unwrap_err();
+        assert_eq!(json_frame_error(error).to_string(), "MySync metadata JSON syntax error at line 1, column 2");
+        let error = serde_json::from_slice::<Value>(b"{").unwrap_err();
+        assert_eq!(json_frame_error(error).to_string(), "MySync metadata JSON unexpected end error at line 1, column 1");
+    }
     #[test]
     fn linked_host_unknown_identifies_actual_ffi_stage() {
         for (stage, label, reason) in [
