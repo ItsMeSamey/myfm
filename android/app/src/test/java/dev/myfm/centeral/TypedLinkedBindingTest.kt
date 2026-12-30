@@ -2,7 +2,10 @@
 package dev.myfm.centeral
 
 import android.app.Application
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.content.SharedPreferences
 import android.net.Uri
 import android.provider.DocumentsContract as Docs
 import com.smallthingz.mysync.client.Identity
@@ -61,6 +64,85 @@ class TypedLinkedBindingTest{
         val restored=requireNotNull(SafShareSelection.restore(pending.save()))
         assertThrows(IllegalStateException::class.java){exactLinkedIdentity(restored.owner,owner.copy(epoch="e".repeat(64)))}
         assertTrue(app.contentResolver.persistedUriPermissions.isEmpty())
+    }
+    @Test fun currentGrantReadsOneExactFreshRecordWithoutEnumeratingOtherShares(){
+        val prefs=app.getSharedPreferences("linked-folder-grants",Application.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        val id="selected_share-with_separator"
+        val tree=Docs.buildTreeDocumentUri("owned.test.documents","selected")
+        val target=SafShareRegistry.Share(owner.account,owner.local,id,1,tree,"Selected",false)
+        fun key(row:SafShareRegistry.Share)="${row.account}_${row.local}_${row.id}"
+        val requested=key(target)
+        val reads=mutableListOf<String>()
+        var enumerations=0
+        // Delegate the actual Robolectric SharedPreferences implementation;
+        // count its public read entry points, not assumed timing or CPU.
+        val observed=object:SharedPreferences by prefs {
+            override fun getAll():MutableMap<String,*> {
+                enumerations++
+                return prefs.all
+            }
+            override fun getString(key:String?,defValue:String?):String? {
+                reads.add(requireNotNull(key))
+                return prefs.getString(key,defValue)
+            }
+        }
+        val context=object:ContextWrapper(app) {
+            override fun getApplicationContext():Context=this
+            override fun getSharedPreferences(name:String?,mode:Int):SharedPreferences{
+                assertEquals("linked-folder-grants",name)
+                return observed
+            }
+        }
+        val registry=SafShareRegistry(context)
+        try {
+            val edit=prefs.edit().putString(requested,target.json().toString())
+            // Same final ID under different fixed-width owner components
+            // must not collide with the requested record.
+            val foreignAccount=target.copy(account="d".repeat(64),revision=2)
+            val foreignDevice=target.copy(local="e".repeat(64),revision=3)
+            for(row in listOf(foreignAccount,foreignDevice))edit.putString(key(row),row.json().toString())
+            for(i in 0 until 128){
+                val row=target.copy(id="other_$i",tree=Docs.buildTreeDocumentUri("owned.test.documents","other-$i"))
+                edit.putString(key(row),row.json().toString())
+            }
+            assertTrue(edit.commit())
+            // Baseline API really enumerates one map per lookup and validates
+            // all rows. Then exercise 100MiB / 64KiB digest-fence-equivalent
+            // lookups through current(), with deterministic access counts.
+            repeat(2){assertEquals(target,registry.list(owner).single{it.id==id})}
+            assertEquals(2,enumerations)
+            assertTrue(reads.isEmpty())
+            enumerations=0
+            repeat(1600){assertEquals(target.grant(),registry.current(owner,id))}
+            assertEquals(0,enumerations)
+            assertEquals(List(1600){requested},reads)
+            assertEquals(foreignAccount.grant(),registry.current(owner.copy(account=foreignAccount.account),id))
+            assertEquals(foreignDevice.grant(),registry.current(owner.copy(local=foreignDevice.local),id))
+            assertNull(registry.current(owner.copy(local="f".repeat(64)),id))
+            assertNull(registry.current(owner,"selected_share-with_separator_suffix"))
+            assertEquals(target.grant(),registry.current(owner.copy(epoch="d".repeat(64)),id))
+            // Exact record replaced by a different revision or withdrawn:
+            // every lookup observes the current persisted record, not a cache.
+            val next=target.copy(revision=2,writable=true)
+            assertTrue(prefs.edit().putString(requested,next.json().toString()).commit())
+            assertEquals(next.grant(),registry.current(owner,id))
+            assertTrue(prefs.edit().remove(requested).commit())
+            assertNull(registry.current(owner,id))
+            assertTrue(prefs.edit().putString(requested,foreignDevice.json().toString()).commit())
+            assertThrows(IllegalStateException::class.java){registry.current(owner,id)}
+            assertTrue(prefs.edit().putString(requested,"{").commit())
+            assertThrows(org.json.JSONException::class.java){registry.current(owner,id)}
+            assertTrue(prefs.edit().putInt(requested,7).commit())
+            assertThrows(ClassCastException::class.java){registry.current(owner,id)}
+            // An unrelated invalid entry cannot authorize this lookup or
+            // shadow the valid exact key. Whole-registry enumeration still
+            // rejects malformed entries as before.
+            assertTrue(prefs.edit().putString(requested,target.json().toString()).putString("unrelated_corrupt","{").commit())
+            assertEquals(target.grant(),registry.current(owner,id))
+            assertThrows(org.json.JSONException::class.java){registry.list(owner)}
+            assertEquals(1,enumerations)
+        }finally{prefs.edit().clear().commit()}
     }
     @Test fun registryOnlyExplicitGrantAndExactAccountDeviceRevision(){
         val resolver=app.contentResolver

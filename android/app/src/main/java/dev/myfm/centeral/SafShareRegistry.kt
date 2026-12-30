@@ -41,7 +41,10 @@ internal class SafShareRegistry(context:Context) {
         fun json()=JSONObject().put("account",account).put("local",local).put("id",id)
             .put("revision",revision).put("tree",tree.toString()).put("label",label).put("writable",writable)
     }
-    private fun key(row:Share)="${row.account}_${row.local}_${row.id}"
+    // Account and local are fixed-width canonical 64-character hex identities;
+    // the final share ID is the untouched remainder (including '_' or '-').
+    private fun key(account:String,local:String,id:String)="${account}_${local}_${id}"
+    private fun key(row:Share)=key(row.account,row.local,row.id)
     private fun parse(value:String):Share=JSONObject(value).let{
         Share(it.getString("account"),it.getString("local"),it.getString("id"),it.getLong("revision"),
             Uri.parse(it.getString("tree")),it.getString("label"),it.getBoolean("writable"))
@@ -54,8 +57,16 @@ internal class SafShareRegistry(context:Context) {
     fun available(row:Share)=resolver.persistedUriPermissions.any{
         it.uri==row.tree&&it.isReadPermission&&(!row.writable||it.isWritePermission)
     }
-    fun current(owner:Identity,id:String):SafHostGrant? =
-        list(owner).singleOrNull{it.id==id}?.grant()
+    fun current(owner:Identity,id:String):SafHostGrant? = synchronized(lock){
+        // Read and validate only the exact record on every authority fence.
+        // The host independently rechecks the persisted Android URI permission;
+        // neither the record nor that permission is cached here.
+        val requested=key(owner.account,owner.local,id)
+        prefs.getString(requested,null)?.let(::parse)?.let{row->
+            check(key(row)==requested&&row.account==owner.account&&row.local==owner.local&&row.id==id)
+            row.grant()
+        }
+    }
     fun add(owner:Identity,tree:Uri,label:String,writable:Boolean,returnedFlags:Int):Share = synchronized(lock){
         val flags=Intent.FLAG_GRANT_READ_URI_PERMISSION or if(writable)Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0
         require(returnedFlags and flags==flags) {
