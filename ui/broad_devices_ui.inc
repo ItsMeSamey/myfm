@@ -63,7 +63,7 @@ void listBroadDevices(QString route,quint64 gen,bool record,int cursor){
 // peer identity; the service independently validates current roster/host.
 void openBroadPeer(const TypedLinkedListing::Row&row,bool newTab){
  if(!typedCatalog||row.kind!=TypedLinkedListing::Row::Kind::DeviceFiles)return;
- const auto *peer=typedCatalog->connectedPeer(row.peer);
+ const auto *peer=typedCatalog->connectedPeerAuthority(row.peerAuthority);
  if(!peer||row.handle!=typedCatalog->catalog.account+"_"+peer->peer)return;
  const auto route=LinkedDevices::child(LinkedDevices::sharedRoot,peer->route.section('/',-1));
  if(newTab)addTab(LinkedDevices::root);
@@ -83,11 +83,11 @@ void broadHighlightPeer(){
  const auto *peer=broadCurrentPeer();if(!peer||!linkedRoot||!side)return;
  QSignalBlocker block(side);
  for(int i=0;i<linkedRoot->childCount();++i){auto *item=linkedRoot->child(i);
-  if(item->data(0,typedPeerIdentityRole).toString()==peer->peer){side->setCurrentItem(item);return;}}
+  if(item->data(0,typedPeerIdentityRole).toString()==peer->peerAuthority){side->setCurrentItem(item);return;}}
 }
 void broadUp(){
  if(path.count('/')>1){navigate(LinkedDevices::up(path));return;}
- const auto *peer=broadCurrentPeer();if(peer)typedNavigatePeer(peer->route,peer->peer);else navigate(LinkedDevices::root);
+ const auto *peer=broadCurrentPeer();if(peer)typedNavigatePeer(peer->route,peer->peerAuthority);else navigate(LinkedDevices::root);
 }
 void activateBroadDevice(const QString&label,bool newTab=false){
  const auto *state=broadPage();if(!state)return;const auto route=LinkedDevices::child(path,label);

@@ -1,6 +1,7 @@
 // Build-local Window members for the existing linked route. The standard
 // reviewed retained helper is the only typed browser transport; no fallback
 // to the legacy per-operation / generic volume protocol.
+// Peer fields/history/sidebar store the full in-memory account+local+peer authority, not a raw peer ID.
 struct TypedNavigation{QString path;quint64 tab,generation;bool record,force;int cursor;std::optional<LinkedRouteOwner::Identity> explicitRoot;QString peer;bool wake=false;RetainedLinkedBrowse::PeerReadiness readiness=RetainedLinkedBrowse::PeerReadiness::Unknown;QString readinessReason;};
 struct TypedPaneState{
  std::shared_ptr<RetainedLinkedBrowse::Pane> pane;
@@ -46,6 +47,13 @@ std::optional<TypedLinkedListing::CatalogRoutes> typedCatalog;
 TypedLinkedListing::Listing typedVisible;
 std::optional<std::pair<QString,LinkedRouteOwner::Identity>> typedExplicitRoot;
 std::optional<std::pair<QString,QString>> typedExplicitPeer;
+using TypedCatalogOwner=std::pair<QString,QString>;
+struct TypedPendingPeerModel{
+ TypedNavigation navigation;std::shared_ptr<TypedPaneState> state;std::shared_ptr<RetainedLinkedBrowse::Pane> pane;
+ std::optional<TypedCatalogOwner> rootOwner;bool uncommitted;
+};
+std::optional<TypedPendingPeerModel> typedPendingPeerModel;
+
 static constexpr int typedPeerIdentityRole=Qt::UserRole+31;
 bool typedCatalogStale=false;
 struct TypedWakeSettlement{QDeadlineTimer deadline;RetainedLinkedBrowse::WakeReceipt receipt;};
@@ -61,7 +69,7 @@ static void detachTypedState(const std::shared_ptr<TypedPaneState>&state){
  if(!state)return;state->attached=false;state->queued.reset();if(state->pane&&!state->retainedClipboard.contains(state->pane.get()))state->pane->retire();
 }
 void retireTypedPane(quint64 tab){broadRetireTab(tab);detachTypedState(typedPanes.take(tab));}
-void retireTypedPanes(){cancelBroadListing();broadPanes.clear();for(auto state:typedPanes)detachTypedState(state);typedPanes.clear();if(catalogPane)catalogPane->retire();catalogPane.reset();typedCatalogWaiters.clear();typedCatalogBusy=false;++typedCatalogEpoch;}
+void retireTypedPanes(){typedPendingPeerModel.reset();cancelBroadListing();broadPanes.clear();for(auto state:typedPanes)detachTypedState(state);typedPanes.clear();if(catalogPane)catalogPane->retire();catalogPane.reset();typedCatalogWaiters.clear();typedCatalogBusy=false;++typedCatalogEpoch;}
 static QString typedPeerEmptyStatus(RetainedLinkedBrowse::PeerReadiness state,const QString&reason={}){
  using R=RetainedLinkedBrowse::PeerReadiness;
  if(reason=="root_unavailable")return "Connected · original reviewed root unavailable.";
@@ -85,13 +93,46 @@ void typedPeerSidebar(){
  // collapse distinct connected identities just because their display names match.
  if(typedCatalog)for(const auto &row:typedCatalog->peers.rows){
   
-  auto*peer=existing.take(row.peer);const bool fresh=!peer;if(fresh){peer=new QTreeWidgetItem(linkedRoot);peer->setData(0,typedPeerIdentityRole,row.peer);}
+  auto*peer=existing.take(row.peerAuthority);const bool fresh=!peer;if(fresh){peer=new QTreeWidgetItem(linkedRoot);peer->setData(0,typedPeerIdentityRole,row.peerAuthority);}
   if(fresh||peer->text(0)!=row.name){peer->setText(0,row.name);setSidebarIcon(peer,row.name.contains("android",Qt::CaseInsensitive)||row.name.startsWith("CM")?"smartphone":"computer",style()->standardIcon(QStyle::SP_ComputerIcon));}
   if(peer->data(0,Qt::UserRole)!=row.route)peer->setData(0,Qt::UserRole,row.route);
   const auto tip=typedCatalogStale?QStringLiteral("Last seen connected · refresh to check availability."):row.kind==TypedLinkedListing::Row::Kind::Setup?typedPeerEmptyStatus(row.readiness):QString();
   if(peer->toolTip(0)!=tip)peer->setToolTip(0,tip);
  }
  for(auto it=existing.cbegin();it!=existing.cend();++it)typedWakeSettling.remove(it.key());qDeleteAll(existing);linkedRoot->setExpanded(true);
+}
+bool typedPeerAdmitted(const QString&authority)const{return typedCatalog&&typedCatalog->connectedPeerAuthority(authority);}
+static QString typedPeerOwnerChanged(){return QStringLiteral("Original linked device owner changed. Select it again from Linked devices.");}
+QString typedPeerUnavailable(const QString&authority)const{
+ if(typedCatalog&&authority.startsWith(typedCatalog->catalog.account+typedCatalog->catalog.localDevice))
+  return QStringLiteral("Device is no longer connected. Refresh Devices and try again.");
+ return typedPeerOwnerChanged();
+}
+bool typedRootOwnerAdmitted(const std::optional<TypedCatalogOwner>&owner)const{
+ return !owner||(typedCatalog&&*owner==std::make_pair(typedCatalog->catalog.account,typedCatalog->catalog.localDevice));
+}
+void retireChangedPeerModel(){
+ if(!typedPendingPeerModel)return;
+ const auto &original=*typedPendingPeerModel;
+ if((original.navigation.peer.isEmpty()||typedPeerAdmitted(original.navigation.peer))&&typedRootOwnerAdmitted(original.rootOwner))return;
+ auto retired=std::exchange(typedPendingPeerModel,std::nullopt).value();
+ // Before Model::scheduleWork can apply: cancel exactly the current source
+ // load by its existing revision gate. A superseded navigation must not
+ // cancel a newer unrelated model. Model cancellation drops its completion.
+ if(typedCurrent(retired.navigation))model.cancelPendingLoad();
+ // Finish on the next GUI turn, after the current catalog callback has
+ // drained its original waiters; never reenter their shared queue here.
+ QMetaObject::invokeMethod(this,[this,retired=std::move(retired)]{
+  if(shuttingDown||!retired.state->attached)return;
+  if(typedCurrent(retired.navigation))typedFailure(retired.navigation,retired.navigation.peer.isEmpty()
+   ?QStringLiteral("Linked catalog owner changed. Refresh Devices."):typedPeerUnavailable(retired.navigation.peer));
+  if(retired.uncommitted&&retired.pane)retireUncommittedTypedRoot(retired.state,retired.pane);else typedComplete(retired.state);
+ },Qt::QueuedConnection);
+}
+void acceptTypedCatalog(quint64 epoch,TypedLinkedListing::CatalogRoutes catalog){
+ if(epoch<typedCatalogAccepted)return;
+ if(typedCatalog&&!TypedLinkedListing::sameCatalogOwner(typedCatalog->catalog,catalog.catalog))typedWakeSettling.clear();
+ typedCatalogAccepted=epoch;typedCatalog=std::move(catalog);typedCatalogStale=false;retireChangedPeerModel();typedPeerSidebar();
 }
 template<class Done>void typedCatalogRequest(const std::shared_ptr<RetainedLinkedBrowse::Pane>&pane,Done done){pane->catalog(std::move(done));}
 void refreshTypedCatalog(std::function<void(QString)> done={}){
@@ -100,7 +141,7 @@ void refreshTypedCatalog(std::function<void(QString)> done={}){
  QPointer<Window> self(this);typedCatalogRequest(catalogPane,[self,epoch](auto result){
   if(!self||self->shuttingDown)return;self->typedCatalogBusy=false;QString failure;
   if(auto error=std::get_if<QString>(&result)){failure=*error;self->catalogPane.reset();if(epoch>=self->typedCatalogAccepted){self->typedCatalogStale=true;self->typedPeerSidebar();}}
-  else try{auto catalog=TypedLinkedListing::CatalogRoutes::project(std::get<RetainedLinkedBrowse::Catalog>(std::move(result)));if(epoch>=self->typedCatalogAccepted){self->typedCatalogAccepted=epoch;self->typedCatalog=std::move(catalog);self->typedCatalogStale=false;self->typedPeerSidebar();}}
+  else try{auto catalog=TypedLinkedListing::CatalogRoutes::project(std::get<RetainedLinkedBrowse::Catalog>(std::move(result)));self->acceptTypedCatalog(epoch,std::move(catalog));}
   catch(const RetainedLinkedBrowse::Error&e){failure=e.message;self->catalogPane.reset();if(epoch>=self->typedCatalogAccepted){self->typedCatalogStale=true;self->typedPeerSidebar();}}
   auto waiters=std::exchange(self->typedCatalogWaiters,{});for(auto &done:waiters)if(done)done(failure);
  });
@@ -128,9 +169,29 @@ static void finishTypedRead(const QPointer<Window>&self,const std::shared_ptr<Ty
 void typedCommit(const TypedNavigation&r,QString canonical,TypedLinkedListing::Listing listing,const std::shared_ptr<TypedPaneState>&state,
                  std::optional<RetainedLinkedBrowse::DirectoryReceipt> directory={},bool uncommitted=false){
  if(!typedCurrent(r)){if(uncommitted&&state->pane)retireUncommittedTypedRoot(state,state->pane);else typedComplete(state);return;}
+ if(!r.peer.isEmpty()&&!typedPeerAdmitted(r.peer)){
+  typedFailure(r,typedPeerUnavailable(r.peer));if(uncommitted&&state->pane)retireUncommittedTypedRoot(state,state->pane);else typedComplete(state);return;
+ }
+ // The generic Devices root also has a catalog owner, even when it has
+ // no peer rows. Retain that provenance across the off-thread parse.
+ const auto rootOwner=r.path==LinkedDevices::root&&typedCatalog
+  ? std::make_optional(std::make_pair(typedCatalog->catalog.account,typedCatalog->catalog.localDevice))
+  : std::optional<TypedCatalogOwner>{};
  QPointer<Window> self(this);auto pane=state->pane;auto receipt=std::make_shared<TypedLinkedListing::Listing>(std::move(listing));
- model.load(receipt->packet,[self,r,canonical=std::move(canonical),receipt,state,pane,directory,uncommitted](bool ok){
-  if(!self)return;if(!self->typedCurrent(r)){if(uncommitted&&pane)self->retireUncommittedTypedRoot(state,pane);else self->typedComplete(state);return;}
+ if(!r.peer.isEmpty()||rootOwner)typedPendingPeerModel=TypedPendingPeerModel{r,state,pane,rootOwner,uncommitted};
+ model.load(receipt->packet,[self,r,canonical=std::move(canonical),receipt,state,pane,directory,uncommitted,rootOwner](bool ok){
+  if(!self)return;
+  if(self->typedPendingPeerModel&&self->typedPendingPeerModel->navigation.generation==r.generation)self->typedPendingPeerModel.reset();if(!self->typedCurrent(r)){if(uncommitted&&pane)self->retireUncommittedTypedRoot(state,pane);else self->typedComplete(state);return;}
+  const bool peerChanged=!r.peer.isEmpty()&&!self->typedPeerAdmitted(r.peer);
+  const bool rootChanged=!self->typedRootOwnerAdmitted(rootOwner);
+  if(peerChanged||rootChanged){
+   // Model::load applies the snapshot immediately before this callback
+   // on the GUI thread. Retire that packet before returning to the event
+   // loop; navigationFailed alone only clears local/MTP rows.
+   if(ok){self->typedVisible={};self->model.setMutationAllowed(false);self->model.clear();self->grid->selectionModel()->clear();self->gridDelegate->setRemoteListing(self->path,{},{});}
+   self->typedFailure(r,peerChanged?self->typedPeerUnavailable(r.peer):QStringLiteral("Linked catalog owner changed. Refresh Devices."));
+   if(uncommitted&&pane)self->retireUncommittedTypedRoot(state,pane);else self->typedComplete(state);return;
+  }
   if(!ok){self->typedFailure(r,"Invalid linked directory model");self->typedComplete(state);return;}
   // Only an accepted current navigation may rewrite that same historical
   // slot's presentation alias. Unknown legacy history never binds by name.
@@ -193,7 +254,7 @@ void typedOpenRoot(const std::shared_ptr<TypedPaneState>&state,const TypedNaviga
   if(auto error=std::get_if<QString>(&result)){self->typedFailure(r,*error);self->typedComplete(state);return;}
   try{auto catalog=TypedLinkedListing::CatalogRoutes::project(std::get<RetainedLinkedBrowse::Catalog>(std::move(result)));auto alias=catalog.currentAlias(owner);
    if(!alias){self->typedFailure(r,"Reviewed linked folder changed. Select it again.");self->typedComplete(state);return;}
-   if(epoch>=self->typedCatalogAccepted){self->typedCatalogAccepted=epoch;self->typedCatalog=catalog;self->typedCatalogStale=false;self->typedPeerSidebar();}
+   self->acceptTypedCatalog(epoch,catalog);
    const auto current=catalog.roots.value(*alias).identity;
    pane->open(current,self->typedOperationState(),[self,state,r,pane,alias=*alias](auto opened){
     if(!self||self->shuttingDown||self->typedPanes.value(r.tab)!=state||state->pane!=pane)return;
@@ -211,7 +272,7 @@ void typedResolvePeerAfterWake(const std::shared_ptr<TypedPaneState>&state,Typed
  QPointer<Window> self(this);refreshTypedCatalog([self,state,r,polls,deadline](QString error){
   if(!self||self->shuttingDown)return;if(!self->typedCurrent(r)){self->typedComplete(state);return;}
   if(!error.isEmpty()||!self->typedCatalog){self->typedFailure(r,error.isEmpty()?"Linked catalog unavailable":error);self->typedComplete(state);return;}
-  const auto*peer=self->typedCatalog->connectedPeer(r.peer);if(!peer){self->typedFailure(r,"Device is no longer connected. Refresh Devices and try again.");self->typedComplete(state);return;}
+  const auto*peer=self->typedCatalog->connectedPeerAuthority(r.peer);if(!peer){self->typedFailure(r,self->typedPeerUnavailable(r.peer));self->typedComplete(state);return;}
   const auto route=peer->route;auto ready=self->typedCatalog->exports.value(route);auto resolved=r;
   if(std::any_of(ready.rows.begin(),ready.rows.end(),[](const auto&row){return row.kind==TypedLinkedListing::Row::Kind::Export;})){
    // Advertisements can outlive host leases. Preserve the actual wake
@@ -228,11 +289,15 @@ void typedResolvePeerAfterWake(const std::shared_ptr<TypedPaneState>&state,Typed
 }
 void typedWakeSelectedPeer(const std::shared_ptr<TypedPaneState>&state,TypedNavigation r){
  if(!typedCurrent(r)){typedComplete(state);return;}auto pane=catalogPane;if(!pane){typedFailure(r,"Linked catalog unavailable");typedComplete(state);return;}
+ const auto *peer=typedCatalog?typedCatalog->connectedPeerAuthority(r.peer):nullptr;
+ if(!peer){typedFailure(r,typedPeerUnavailable(r.peer));typedComplete(state);return;}
  status->setText("Connected · starting shared folders…");QPointer<Window> self(this);const auto epoch=typedCatalogAccepted;
- pane->wakePeer(r.peer,[self,state,r,pane,epoch](auto result)mutable{
+ pane->wakePeer(peer->peer,[self,state,r,pane,epoch](auto result)mutable{
   if(!self||self->shuttingDown)return;
-  if(auto receipt=std::get_if<RetainedLinkedBrowse::WakeReceipt>(&result);receipt&&(receipt->state==RetainedLinkedBrowse::PeerReadiness::Starting||receipt->state==RetainedLinkedBrowse::PeerReadiness::Ready))self->typedWakeSettling.insert(r.peer,{QDeadlineTimer(4500),*receipt});
-  else self->typedWakeSettling.remove(r.peer);
+  if(self->catalogPane==pane&&self->typedPeerAdmitted(r.peer)){
+   if(auto receipt=std::get_if<RetainedLinkedBrowse::WakeReceipt>(&result);receipt&&(receipt->state==RetainedLinkedBrowse::PeerReadiness::Starting||receipt->state==RetainedLinkedBrowse::PeerReadiness::Ready))self->typedWakeSettling.insert(r.peer,{QDeadlineTimer(4500),*receipt});
+   else self->typedWakeSettling.remove(r.peer);
+  }
   // Transport retirement belongs to the original worker even if the user
   // switched tabs before its wake receipt. Don't leave a retired helper in
   // the shared catalog slot, or the next explicit navigation fails again.
@@ -240,6 +305,7 @@ void typedWakeSelectedPeer(const std::shared_ptr<TypedPaneState>&state,TypedNavi
   if(error&&self->catalogPane==pane){self->catalogPane.reset();if(self->typedCatalogAccepted<=epoch){self->typedCatalogStale=true;self->typedPeerSidebar();}}
   if(!self->typedCurrent(r)){self->typedComplete(state);return;}
   if(error){self->typedFailure(r,*error);self->typedComplete(state);return;}
+  if(!self->typedPeerAdmitted(r.peer)){self->typedFailure(r,self->typedPeerOwnerChanged());self->typedComplete(state);return;}
   const auto receipt=std::get<RetainedLinkedBrowse::WakeReceipt>(result);r.readiness=receipt.state;r.readinessReason=receipt.reason;self->typedResolvePeerAfterWake(state,r);
  });
 }
@@ -261,8 +327,8 @@ void startTypedNavigation(const std::shared_ptr<TypedPaneState>&state,const Type
   if(!error.isEmpty()||!typedCatalog){typedFailure(r,error.isEmpty()?"Linked catalog unavailable":error);typedComplete(state);return;}
   if(r.path==LinkedDevices::root){typedCommit(r,r.path,typedCatalog->peers,state);return;}
   if(!r.peer.isEmpty()){
-   const auto *selected=typedCatalog->connectedPeer(r.peer);
-   if(!selected){typedFailure(r,"Device is no longer connected. Refresh Devices and try again.");typedComplete(state);return;}
+   const auto *selected=typedCatalog->connectedPeerAuthority(r.peer);
+   if(!selected){typedFailure(r,typedPeerUnavailable(r.peer));typedComplete(state);return;}
    const auto route=selected->route;auto resolved=r;resolved.readiness=selected->readiness;
    if(r.wake&&typedCatalog->catalog.version==2){
     const auto settling=typedWakeSettling.constFind(r.peer);if(settling!=typedWakeSettling.cend()&&!settling->deadline.hasExpired()){resolved.readiness=settling->receipt.state;resolved.readinessReason=settling->receipt.reason;typedResolvePeerAfterWake(state,resolved,0,settling->deadline);return;}
@@ -270,7 +336,6 @@ void startTypedNavigation(const std::shared_ptr<TypedPaneState>&state,const Type
    }
    typedCommit(resolved,route,typedCatalog->exports.value(route),state);return;
   }
-  if(typedCatalog->exports.contains(r.path)){const auto *selected=typedCatalog->peerAt(r.path);if(selected){auto adopted=r;adopted.peer=selected->peer;adopted.readiness=selected->readiness;typedCommit(adopted,r.path,typedCatalog->exports.value(r.path),state);return;}}
   // A display-only saved/typed export path never chooses a same-name peer.
   typedFailure(r,"Select a reviewed folder from Linked devices.");typedComplete(state);
  };
@@ -295,7 +360,7 @@ void typedListDevices(QString path,quint64 id,bool record,int cursor,bool force)
  if(typedExplicitPeer&&typedExplicitPeer->first==path)peer=typedExplicitPeer->second;
  else if(cursor>=0&&state->peerHistory.contains(cursor)&&state->peerHistory.value(cursor).first==path)peer=state->peerHistory.value(cursor).second;
  else if(path==state->peerAlias)peer=state->peerId;
- else if(typedCatalog){if(const auto *selected=typedCatalog->peerAt(path))peer=selected->peer;}
+ else if(cursor<0&&typedCatalog){if(const auto *selected=typedCatalog->peerAt(path))peer=selected->peerAuthority;}
  const bool wake=typedExplicitPeer&&typedExplicitPeer->first==path;
  TypedNavigation r{std::move(path),tab,id,record,force,cursor,explicitRoot,peer,wake};
  if(state->busy){state->queued=r;return;}startTypedNavigation(state,r);
@@ -307,12 +372,13 @@ void typedNavigateExport(const QString&route,const RetainedLinkedBrowse::Identit
  typedExplicitRoot=std::make_pair(route,owner);if(newTab)addTab(route);else navigate(route,true,true);typedExplicitRoot.reset();
 }
 void typedNavigatePeer(const QString&route,const QString&peer,bool newTab=false){
+ if(!typedPeerAdmitted(peer)){status->setText(typedPeerUnavailable(peer));return;}
  typedExplicitPeer=std::make_pair(route,peer);if(newTab)addTab(route);else navigate(route,true,true);typedExplicitPeer.reset();
 }
 void typedActivateRow(const QString &label,bool newTab=false){
  const auto rowIndex=typedVisible.byName.constFind(label);if(rowIndex==typedVisible.byName.cend())return;const auto row=typedVisible.rows.value(*rowIndex);
  using K=TypedLinkedListing::Row::Kind;
- if(row.kind==K::Peer||row.kind==K::Setup){typedNavigatePeer(row.route,row.peer,newTab);return;}
+ if(row.kind==K::Peer||row.kind==K::Setup){typedNavigatePeer(row.route,row.peerAuthority,newTab);return;}
  if(row.kind==K::Export&&row.selection){typedNavigateExport(row.route,*row.selection,newTab);return;}
  if(row.kind==K::DeviceFiles){openBroadPeer(row,newTab);return;}
  if(row.kind!=K::Directory||!row.parent){status->setText("Use Properties to inspect this file.");return;}
@@ -392,6 +458,52 @@ void typedStatRow(const QString &label){
 // geometry hook. It neither selects rows nor navigates, overrides the helper,
 // reports source handles/guards/accounts, or runs during normal usage.
 public:
+ // Deterministic QA-only delayed native model parse; no provider request
+ // is synthesized by production, and the real DSO UI regression is separate.
+ void linkedPeerOwnerModelFixture(){
+  auto *ready=new QTimer(this);ready->setInterval(15);auto ticks=std::make_shared<int>(0);
+  connect(ready,&QTimer::timeout,this,[this,ready,ticks]{
+   if(++*ticks>500){ready->stop();qApp->exit(94);return;}
+   if(typedCatalogBusy||!stableRows()||model.rowCount()!=1||model.file(0)!="owner-origin.bin")return;
+   ready->stop();ready->deleteLater();
+   // Both peer exports and even an unselected catalog root have an owner.
+   auto phase=std::make_shared<int>(0);auto invalid=std::make_shared<bool>(false);
+   auto inspect=[this,invalid]{for(int i=0;i<model.rowCount();++i)if(model.file(i)!="owner-origin.bin")*invalid=true;};
+   connect(&model,&QAbstractItemModel::modelReset,this,inspect);
+   connect(&model,&QAbstractItemModel::rowsInserted,this,inspect);
+   connect(&model,&QAbstractItemModel::dataChanged,this,inspect);
+   auto step=std::make_shared<std::function<void()>>();std::weak_ptr<std::function<void()>> weak=step;
+   *step=[this,phase,invalid,weak]{
+    if(*phase==2){fprintf(stderr,"LINKED_OWNER_MODEL_PREAPPLY_RETIRED_BOTH_PASS\n");qApp->exit(*invalid?95:0);return;}
+    const bool rootPhase=*phase==1;
+    RetainedLinkedBrowse::Catalog old;old.version=2;old.account=QString(64,'a');old.localDevice=QString(64,'0');old.peers={{QString(64,'b'),"Old Fixture",false}};
+    auto successor=old;successor.account=QString(64,'e');successor.localDevice=QString(64,'1');successor.peers[0].name="Successor Fixture";
+    acceptTypedCatalog(++typedCatalogEpoch,TypedLinkedListing::CatalogRoutes::project(old));
+    const auto peer=typedCatalog->peers.rows.first();const auto target=rootPhase?LinkedDevices::root:peer.route;
+    auto listing=rootPhase?typedCatalog->peers:typedCatalog->exports.value(peer.route);
+    auto *pool=QThreadPool::globalInstance();if(!pool->waitForDone(5000)){qApp->exit(96);return;}
+    const auto threads=pool->maxThreadCount();pool->setMaxThreadCount(1);
+    auto started=std::make_shared<QSemaphore>(),gate=std::make_shared<QSemaphore>();
+    auto blocker=QtConcurrent::run([started,gate]{started->release();gate->acquire();});
+    if(!started->tryAcquire(1,5000)){gate->release();pool->setMaxThreadCount(threads);qApp->exit(97);return;}
+    auto state=typedPane(activeTabIdentity());state->busy=true;
+    TypedNavigation r{target,activeTabIdentity(),++generation,false,true,-1,std::nullopt,rootPhase?QString():peer.peerAuthority};
+    pending=target;model.setMutationAllowed(false);
+    typedCommit(r,target,std::move(listing),state);
+    const bool wasPending=typedPendingPeerModel.has_value();
+    acceptTypedCatalog(++typedCatalogEpoch,TypedLinkedListing::CatalogRoutes::project(successor));
+    const bool retiredBeforeRelease=!typedPendingPeerModel&&model.rowCount()==1&&model.file(0)=="owner-origin.bin";
+    gate->release();const bool parsed=pool->waitForDone(5000);pool->setMaxThreadCount(threads);
+    if(!wasPending||!retiredBeforeRelease||!parsed){qApp->exit(98);return;}
+    auto next=weak.lock();if(!next){qApp->exit(99);return;}
+    QTimer::singleShot(100,this,[this,phase,invalid,next,state,rootPhase]{
+     if(*invalid||state->busy||typedPendingPeerModel||model.rowCount()!=1||model.file(0)!="owner-origin.bin"||
+        !status->text().contains(rootPhase?"Linked catalog owner changed":"Original linked device owner changed")){qApp->exit(99);return;}
+     fprintf(stderr,"LINKED_OWNER_MODEL_PREAPPLY_%s_PASS\n",rootPhase?"ROOT":"PEER");++*phase;(*next)();
+    });
+   };(*step)();
+  });ready->start();
+ }
  void linkedBrowseObservationFixture(){
   const auto args=QCoreApplication::arguments();if(!args.contains("--linked-typed-observe"))return;
   const auto root=QDir(qEnvironmentVariable("MYFM_PRIVATE_DND_ROOT")).canonicalPath();
@@ -399,6 +511,7 @@ public:
   const auto proof=qEnvironmentVariable("MYFM_LINKED_OBSERVE_PATH");const QFileInfo target(proof),owned(root);
   struct stat st{};const auto native=QFile::encodeName(root);
   if(root.isEmpty()||runtime.isEmpty()||!runtime.startsWith(root+"/")||!owned.isDir()||::lstat(native.constData(),&st)!=0||st.st_uid!=::geteuid()||(st.st_mode&077)!=0||!target.isAbsolute()||target.isSymLink()||!target.absolutePath().startsWith(root+"/")||QDir(target.absolutePath()).canonicalPath()!=target.absolutePath()){qApp->exit(93);return;}
+  if(qEnvironmentVariable("MYFM_LINKED_OWNER_MODEL_TEST")=="1"){linkedPeerOwnerModelFixture();return;}
   const bool observeTasks=qEnvironmentVariable("MYFM_LINKED_OBSERVE_TASKS")=="1";
   auto *timer=new QTimer(this);timer->setInterval(50);auto ticks=std::make_shared<int>(0);
   connect(timer,&QTimer::timeout,this,[this,timer,ticks,proof,observeTasks]{
