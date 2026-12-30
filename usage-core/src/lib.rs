@@ -3764,6 +3764,7 @@ mod tests {
     use super::*;
     use std::os::{fd::AsRawFd, unix::ffi::OsStringExt};
 
+    static FIXTURE_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
@@ -3776,10 +3777,42 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let p = dir.join(format!("usage-test-{}-{nonce}", std::process::id()));
-            fs::create_dir(&p).unwrap();
-            Self(p)
+            Self::unique(&dir, nonce, &FIXTURE_SERIAL)
         }
+        fn unique(dir: &Path, nonce: u128, serial: &std::sync::atomic::AtomicU64) -> Self {
+            loop {
+                let sequence = serial.fetch_add(1, Ordering::Relaxed);
+                let p = dir.join(format!("usage-test-{}-{nonce}-{sequence}", std::process::id()));
+                match fs::create_dir(&p) {
+                    Ok(()) => return Self(p),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("cannot create owned usage fixture: {e}"),
+                }
+            }
+        }
+    }
+    #[test]
+    fn concurrent_usage_fixtures_with_same_clock_never_reuse_existing_directory() {
+        let root = Fixture::new();
+        let nonce = 7;
+        let occupied = root.0.join(format!("usage-test-{}-{nonce}-0", std::process::id()));
+        fs::create_dir(&occupied).unwrap();
+        fs::write(occupied.join("original"), b"untouched").unwrap();
+        let serial = std::sync::atomic::AtomicU64::new(0);
+        let children = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in 0..4 {
+                workers.push(scope.spawn(|| Fixture::unique(&root.0, nonce, &serial)));
+            }
+            workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+        });
+        let paths = children.iter().map(|child| &child.0).collect::<HashSet<_>>();
+        assert_eq!(paths.len(), children.len());
+        assert!(children.iter().all(|child| child.0 != occupied && child.0.is_dir()));
+        assert_eq!(fs::read(occupied.join("original")).unwrap().as_slice(), b"untouched");
+        drop(paths);
+        drop(children);
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
