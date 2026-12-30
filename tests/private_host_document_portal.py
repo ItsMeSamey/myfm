@@ -95,7 +95,7 @@ try:
     # mount the user's host home or any mounted volume into this release
     # fixture; bind only exact reviewed binaries, shared system libraries,
     # test code and the freshly owned synthetic portal directory.
-    if env["MYFM_TEST_EXTERNAL_CASES"] in ("out-multi-product","out-single-product"):
+    if env["MYFM_TEST_EXTERNAL_CASES"] in ("out-multi-product","out-single-product","out-cancel-menu-repeat-product"):
         assert len(child_args)==8 and child_args[0]=="python3" and pathlib.Path(child_args[1]).name=="native_external_wayland_drag.py"
         script=pathlib.Path(child_args[1]).resolve();gui,core,wm,peer,weston=map(lambda p:pathlib.Path(p).resolve(),child_args[3:])
         base=["--ro-bind","/usr","/usr","--ro-bind","/etc","/etc","--symlink","usr/bin","/bin","--symlink","usr/lib","/lib","--symlink","usr/lib","/lib64","--symlink","usr/bin","/sbin","--tmpfs","/sys"]

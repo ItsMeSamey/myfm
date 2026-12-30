@@ -529,6 +529,96 @@ try:
             stop(sender);wait(lambda:sid not in windows(),"incoming sender retired")
         stop(fmproc);wait(lambda:fmid not in windows(),"actual product client retired")
 
+    def product_cancel_menu_repeat():
+        # Real normal product, real private document portal and independent
+        # Qt recipient. No QA input hooks or synthetic native serials.
+        src=root/"cancel-menu-source";dst=root/"cancel-menu-destination"
+        src.mkdir();dst.mkdir();(src/"folder").mkdir()
+        source_file=src/"item-00.txt";body=b"owned cancel menu exact bytes\n";source_file.write_bytes(body)
+        (src/"folder/marker.txt").write_bytes(b"owned separate folder\n")
+        ready=root/"cancel-menu-peer.json";result=root/"cancel-menu-result.json"
+        caseenv=dict(clientenv,WAYLAND_DEBUG="client");caseenv.pop("MYFM_TEST_CORE",None)
+        fmproc,fmid=new_client([app,src],caseenv,"cancel-menu-fm",None)
+        extproc,extid=new_client([peer,root,ready,result,dst,"CANCEL_MENU_PEER","receive","copy"],caseenv,"cancel-menu-peer",ready)
+        maps=Path(f"/proc/{fmproc.pid}/maps").read_text()
+        assert "libmyfm_gui.so" in maps and "libQt6Widgets" in maps
+        ipc("focus",id=fmid);time.sleep(.45)
+        snapshot=windows();assert set(snapshot)=={fmid,extid}
+        rects={i:tuple(w["rect"]) for i,w in snapshot.items()}
+        x,y,w,h=rects[fmid];ex,ey,ew,eh=rects[extid];r=readjson(ready)
+        assert (ew,eh)==(r["width"],r["height"]) and w>=650 and h>=400
+        folder=(x+248,y+124);item=(x+370,y+106);blank=(x+w-45,y+h-80)
+        target=(ex+r["point"][0],ey+r["point"][1])
+        for at in (folder,item,blank):assert_hit(rects,fmid,at)
+        assert_hit(rects,extid,target)
+        wire=root/"cancel-menu-fm.log"
+        def tail(offset):return wire.read_bytes()[offset:].decode(errors="replace")
+        def click_at(at,code):
+            move(at);time.sleep(.08);ipc("button",code=code,pressed=True)
+            time.sleep(.06);ipc("button",code=code,pressed=False)
+        def mapped_popup(offset,label):
+            def mapped():
+                data=tail(offset)
+                role=re.search(r"xdg_popup[#@](\d+)\.configure\(",data)
+                if not role:return None
+                surf=re.search(r"xdg_surface[#@](\d+)\.get_popup\(new id xdg_popup[#@]"+role.group(1)+r",",data)
+                if not surf:return None
+                obj=re.search(r"get_xdg_surface\(new id xdg_surface[#@]"+surf.group(1)+r", wl_surface[#@](\d+)\)",data)
+                if not obj:return None
+                later=data[role.end():]
+                return role.group(1) if re.search(r"wl_surface[#@]"+obj.group(1)+r"\.attach\(wl_buffer[#@]\d+",later) and re.search(r"wl_surface[#@]"+obj.group(1)+r"\.commit\(",later) else None
+            return wait(mapped,label,3)
+        def destroyed(offset,role):return re.search(r"xdg_popup[#@]"+role+r"\.destroy\(",tail(offset))
+        def drag_once(cancel):
+            click_at(blank,272);click_at(item,272);move(item);time.sleep(.1)
+            base=stats();assert not base["drag_active"];offset=wire.stat().st_size
+            button(True)
+            try:
+                move(target)
+                wait(lambda:v if (v:=stats())["drags"]==base["drags"]+1 and v["drag_active"] and v["drag_icon_frames"]>base["drag_icon_frames"] else None,"actual fresh native drag and ghost")
+                wait(lambda:re.search(r"wl_data_source[#@]\d+\.action\(1\)",tail(offset)),"actual independent Copy action")
+                if cancel:
+                    key(1,True);key(1,False)
+                    wait(lambda:not stats()["drag_active"],"actual native Escape cancellation")
+                    wait(lambda:re.search(r"wl_data_source[#@]\d+\.cancelled\(",tail(offset)),"actual cancelled source lifecycle")
+                    button(False)
+                else:
+                    button(False)
+                    wait(lambda:not stats()["drag_active"],"actual native successful retirement")
+                    wait(lambda:re.search(r"wl_data_source[#@]\d+\.dnd_finished\(",tail(offset)),"actual source finished")
+            finally:
+                if stats()["drag_active"]:key(1,True);key(1,False)
+                button(False)
+            assert stats()["drags"]==base["drags"]+1
+        drag_once(True)
+        assert not result.exists() and not list(dst.iterdir()) and source_file.read_bytes()==body
+        print("NATIVE_RELEASE_CANCEL_BEFORE_CONTEXT_PASS",flush=True)
+        # Leave the first mapped folder popup active through two successive
+        # genuine stationary right press/release pairs. It may stay mapped
+        # or be replaced, but it must never disappear without replacement.
+        offset=wire.stat().st_size;click_at(folder,273);role=mapped_popup(offset,"first folder context after cancelled drag")
+        for i in range(2):
+            offset=wire.stat().st_size
+            ipc("button",code=273,pressed=True);time.sleep(.06);ipc("button",code=273,pressed=False);time.sleep(.18)
+            data=tail(offset)
+            old=bool(destroyed(offset,role))
+            fresh=bool(re.search(r"get_popup\(new id xdg_popup[#@]\d+",data))
+            assert not old or fresh,("cancelled drag left a broken popup chain",i,data)
+            if old:role=mapped_popup(offset,f"stationary replacement {i+2}")
+            else:assert not re.search(r"xdg_popup[#@]"+role+r"\.popup_done\(",data),data
+            print("NATIVE_RELEASE_CANCEL_CONTEXT_CHAIN",i+2,"replacement" if old else "retained",flush=True)
+        offset=wire.stat().st_size;key(1,True);key(1,False);wait(lambda:destroyed(offset,role),"actual folder popup dismissed")
+        # Move off the popup and use one ordinary fresh file drag; never
+        # retry if it fails, nor credit a canceled or malformed transfer.
+        assert not result.exists() and not list(dst.iterdir())
+        drag_once(False)
+        receipt=wait(lambda:readjson(result),"fresh independent receiver exact receipt")
+        assert receipt["action"]==1 and list(dst.iterdir())==[dst/source_file.name]
+        assert (dst/source_file.name).read_bytes()==source_file.read_bytes()==body
+        assert (src/"folder/marker.txt").read_bytes()==b"owned separate folder\n"
+        print("NATIVE_RELEASE_CANCEL_CONTEXT_FRESH_DRAG_PASS three real stationary context presses, exact one subsequent cross-app file and rendered ghost",flush=True)
+        stop(extproc);stop(fmproc);wait(lambda:extid not in windows() and fmid not in windows(),"owned product clients retired")
+
     # The guarded native test entry requires the readiness file's parent
     # to be a strict descendant of the fixture root. Keep these receipts
     # outside both visible source and destination trees.
@@ -537,6 +627,9 @@ try:
     if first_case in ("out-multi-product","out-single-product"):
         assert not raw_mode and not no_portal and not first_cross
         product_multi_repeat()
+    if first_case=="out-cancel-menu-repeat-product":
+        assert not raw_mode and not no_portal and not first_cross
+        product_cancel_menu_repeat()
     if os.environ.get("MYFM_TEST_EXTERNAL_CASES")=="out-multi-repeat":
         assert not raw_mode and not no_portal and not first_cross
         multi_repeat()
