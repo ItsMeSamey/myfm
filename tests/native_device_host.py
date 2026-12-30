@@ -196,8 +196,56 @@ def run():
     # precise native status propagates directly.
     (ROOT/'identity-unavailable').touch()
     failed=subprocess.run([str(binary),'devices','list'],env=config,capture_output=True,text=True,timeout=12)
-    assert failed.returncode!=0 and 'unavailable' in failed.stderr.lower(),failed.stderr
+    assert failed.returncode!=0 and failed.stderr.strip()=='MyFM device access failed: Open MySync client: MySync provider unavailable (MySync status 4)',failed.stderr
     print('NATIVE PROVIDER UNAVAILABLE PASS no legacy helper present')
+    (ROOT/'identity-unavailable').unlink()
+    (ROOT/'claim-refused').touch()
+    failed=subprocess.run([str(binary),'devices','serve'],env=config,capture_output=True,text=True,timeout=12)
+    assert failed.returncode!=0 and failed.stderr.strip()=='MyFM device access failed: Claim linked-device host: Original linked-device request refused (MySync status 2): Original folder application registration revision changed',failed.stderr
+    (ROOT/'claim-refused').unlink()
+    (ROOT/'hardware-phase').unlink()
+    cli('grant-write',str(SHARED))
+    def diagnostic_host(marker, expected, body=None):
+        global CONNECTION,REQUEST_ID
+        path=ROOT/'native-host.sock';assert not path.exists()
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as server:
+            server.bind(str(path));server.listen(1);server.settimeout(8)
+            if marker.startswith('receive-'):(ROOT/marker).touch()
+            service=subprocess.Popen([str(binary),'devices','serve'],env=config,stderr=subprocess.PIPE,text=True)
+            try:
+                CONNECTION,_=server.accept();CONNECTION.settimeout(8);REQUEST_ID=0
+                if body is not None:body(marker)
+                # Terminal original stream must retire; no duplicate reply,
+                # retry or helper can appear on this socket.
+                assert CONNECTION.recv(1)==b''
+                assert service.wait(timeout=12)!=0
+                assert service.stderr.read().strip()==expected
+            finally:
+                if CONNECTION is not None:CONNECTION.close();CONNECTION=None
+                if service.poll() is None:service.kill();service.wait(timeout=5)
+                (ROOT/marker).unlink(missing_ok=True)
+            path.unlink()
+    diagnostic_host('receive-unknown','MyFM device access failed: Receive original linked-device request: Original request reception unobserved (MySync status 3)')
+    diagnostic_host('receive-empty-success','MyFM device access failed: Receive original linked-device request: success without request frame')
+    def malformed_request(_marker):
+        meta=b'{"kind":"request","request_id":0,"operation":{"op":"roots"}}'
+        CONNECTION.sendall(struct.pack('>I',len(meta))+meta+struct.pack('>I',0))
+    diagnostic_host('malformed-sequence','MyFM device access failed: Receive original linked-device request: missing or invalid request sequence',malformed_request)
+    def mutate_and_unknown(marker):
+        root=line({'op':'roots'})[0]['id'];(ROOT/marker).touch()
+        name=marker+'.txt';assert not (SHARED/name).exists()
+        result=line({'op':'create','id':root,'name':name,'mime':'text/plain'})
+        assert result['name']==name and (SHARED/name).is_file(),result
+        if marker=='reply-settled-unknown':
+            (ROOT/marker).unlink()
+            # Only a subsequent independent command is allowed on the
+            # retained host after validated original unknown settlement.
+            rows=line({'op':'list','id':root})
+            assert sum(row['name']==name for row in rows)==1
+            CONNECTION.shutdown(socket.SHUT_WR)
+    diagnostic_host('reply-unknown','MyFM device access failed: Settle original linked-device reply: Original linked-device operation outcome unobserved (MySync status 3)',mutate_and_unknown)
+    diagnostic_host('reply-settled-unknown','MyFM linked request settlement: Settle original linked-device reply: Original linked-device operation outcome unobserved (MySync status 3): Original folder transport changed\nMyFM device access failed: Receive original linked-device request: MySync provider unavailable (MySync status 4)',mutate_and_unknown)
+    print('NATIVE HOST STAGE DIAGNOSTICS PASS actual host initial open/claim/receive/settle, malformed frame, unknown retirement and independent next after exact settlement')
     (SHARED/'denied').chmod(0o700)
 
 if __name__=='__main__':

@@ -1,6 +1,6 @@
 //! Exact installed shared library capability. MyFM local functions do not
 //! depend on provider availability, and linked commands have no CLI fallback.
-use super::{Result, denied, hex64};
+use super::{Result, hex64};
 use serde_json::Value;
 use std::{
     ffi::c_void,
@@ -94,9 +94,9 @@ impl Api {
         };
         let status = unsafe { (self.client_open)(ptr::null_mut(), &mut ptr, &mut id) };
         if status != 0 {
-            return Err(status_error(status, None));
+            return Err(status_error(HostStage::OpenClient, status, None));
         }
-        let ptr = NonNull::new(ptr).ok_or_else(denied)?;
+        let ptr = NonNull::new(ptr).ok_or_else(|| failure("Open MySync client: success without client handle"))?;
         let client = Client {
             api: self,
             ptr,
@@ -125,11 +125,11 @@ impl Client<'_> {
         };
         let frame = Frame::from(self.api, error);
         if status != 0 {
-            return Err(status_error(status, frame.as_ref()));
+            return Err(status_error(HostStage::ClaimHost, status, frame.as_ref()));
         }
         Ok(Host {
             client: self,
-            ptr: NonNull::new(host).ok_or_else(denied)?,
+            ptr: NonNull::new(host).ok_or_else(|| failure("Claim linked-device host: success without host handle"))?,
         })
     }
 }
@@ -149,9 +149,9 @@ impl Host<'_> {
             unsafe { (self.client.api.host_next)(self.ptr.as_ptr(), ptr::null_mut(), &mut frame) };
         let frame = Frame::from(self.client.api, frame);
         if status != 0 {
-            return Err(status_error(status, frame.as_ref()));
+            return Err(status_error(HostStage::ReceiveRequest, status, frame.as_ref()));
         }
-        frame.ok_or_else(denied)
+        frame.ok_or_else(|| failure("Receive original linked-device request: success without request frame"))
     }
     pub(super) fn reply(&self, id: u64, metadata: &[u8], raw: &[u8]) -> Result<bool> {
         let mut frame = ptr::null_mut();
@@ -182,11 +182,11 @@ impl Host<'_> {
         {
             eprintln!(
                 "MyFM linked request settlement: {}",
-                status_error(status, frame.as_ref())
+                status_error(HostStage::ReplySettlement, status, frame.as_ref())
             );
             return Ok(false);
         }
-        Err(status_error(status, frame.as_ref()))
+        Err(status_error(HostStage::ReplySettlement, status, frame.as_ref()))
     }
 }
 impl Drop for Host<'_> {
@@ -227,25 +227,116 @@ impl Drop for Frame<'_> {
         unsafe { (self.api.frame_free)(self.ptr.as_ptr()) }
     }
 }
-fn status_error(status: Status, frame: Option<&Frame<'_>>) -> Box<dyn std::error::Error> {
-    let precise = frame.and_then(|f| f.metadata().ok()).and_then(|v| {
-        v["error"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
-            .map(str::to_owned)
-    });
-    let reason = precise.unwrap_or_else(|| {
-        match status {
-            2 => "Original linked-device request refused",
-            3 => "Original linked-device operation outcome unobserved",
-            4 => "MySync provider unavailable",
-            5 => "Invalid linked-device request",
-            6 => "Original linked-device request cancelled",
-            7 => "Original MySync account changed",
-            8 => "Original linked-device host already owned",
-            _ => "MySync native linked-device failure",
+// Host operation stages are fixed local labels. Never print an opaque request,
+// peer/owner identity, raw frame, grant/path, or arbitrary provider text in
+// the user service journal. Preserve exact known provider diagnostics.
+#[derive(Clone, Copy)]
+enum HostStage {
+    OpenClient,
+    ClaimHost,
+    ReceiveRequest,
+    ReplySettlement,
+}
+impl HostStage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::OpenClient => "Open MySync client",
+            Self::ClaimHost => "Claim linked-device host",
+            Self::ReceiveRequest => "Receive original linked-device request",
+            Self::ReplySettlement => "Settle original linked-device reply",
         }
-        .into()
-    });
-    failure(reason)
+    }
+}
+fn known_provider_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "Original linked-folder host already connected"
+            | "Original folder account/device changed"
+            | "Original folder provider stopping"
+            | "Original folder provider generation changed"
+            | "Original folder application registration absent"
+            | "Original folder registration unavailable"
+            | "Original folder application registration changed"
+            | "Original folder application registration revision changed"
+            | "Original folder application binding invalid"
+            | "Original folder application binding changed"
+            | "Original folder application retired"
+            | "Original folder retirement monitor unavailable"
+            | "Original folder session generation or grant changed"
+            | "Original folder session disappeared"
+            | "Original folder session route changed"
+            | "Original folder session route unavailable"
+            | "Original folder session target changed"
+            | "Original folder session context changed"
+            | "Original folder transport changed"
+            | "Original folder request timed out"
+            | "Original folder response session closed"
+            | "Original linked-folder operation timed out; outcome unobserved"
+            | "Original linked-folder session acceptance timed out"
+    )
+}
+fn status_message(stage: HostStage, status: Status, provider_reason: Option<&str>) -> String {
+    let reason = match status {
+        1 => "Original linked-device resource absent",
+        2 => "Original linked-device request refused",
+        3 => match stage {
+            HostStage::OpenClient => "Original client-open outcome unobserved",
+            HostStage::ClaimHost => "Original host-claim outcome unobserved",
+            HostStage::ReceiveRequest => "Original request reception unobserved",
+            HostStage::ReplySettlement => "Original linked-device operation outcome unobserved",
+        },
+        4 => "MySync provider unavailable",
+        5 => "Invalid linked-device request",
+        6 => "Original linked-device request cancelled",
+        7 => "Original MySync account changed",
+        8 => "Original linked-device host already owned",
+        9 => "MySync internal linked-device failure",
+        _ => "MySync native linked-device failure",
+    };
+    let mut message = format!("{}: {} (MySync status {})", stage.label(), reason, status);
+    if let Some(detail) = provider_reason {
+        if known_provider_reason(detail) {
+            message.push_str(": ");
+            message.push_str(detail);
+        } else {
+            message.push_str("; provider detail omitted");
+        }
+    }
+    message
+}
+fn status_error(stage: HostStage, status: Status, frame: Option<&Frame<'_>>) -> Box<dyn std::error::Error> {
+    let metadata = frame.and_then(|f| f.metadata().ok());
+    let reason = metadata.as_ref().and_then(|v| v["error"].as_str());
+    failure(status_message(stage, status, reason))
+}
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn linked_host_unknown_identifies_actual_ffi_stage() {
+        for (stage, label, reason) in [
+            (HostStage::OpenClient, "Open MySync client", "Original client-open outcome unobserved"),
+            (HostStage::ClaimHost, "Claim linked-device host", "Original host-claim outcome unobserved"),
+            (HostStage::ReceiveRequest, "Receive original linked-device request", "Original request reception unobserved"),
+            (HostStage::ReplySettlement, "Settle original linked-device reply", "Original linked-device operation outcome unobserved"),
+        ] {
+            assert_eq!(
+                status_message(stage, 3, None),
+                format!("{label}: {reason} (MySync status 3)")
+            );
+        }
+    }
+    #[test]
+    fn linked_host_known_reason_is_exact_and_opaque_data_not_logged() {
+        assert_eq!(
+            status_message(HostStage::ClaimHost, 2, Some("Original folder application registration revision changed")),
+            "Claim linked-device host: Original linked-device request refused (MySync status 2): Original folder application registration revision changed"
+        );
+        for detail in ["/private/file", "secret123", "Original folder application retired: secret123", "line\nbreak", &"a".repeat(64)] {
+            let message = status_message(HostStage::ReplySettlement, 3, Some(detail));
+            assert_eq!(message, "Settle original linked-device reply: Original linked-device operation outcome unobserved (MySync status 3); provider detail omitted");
+            assert!(!message.contains(detail));
+        }
+    }
 }
