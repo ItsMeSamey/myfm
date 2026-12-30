@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Centeral owns account checks, device discovery and opaque document handles.
 #include "linked_devices.hpp"
+#include "linked_route_owner.hpp"
 #ifndef MYFM_DEVICE_TEST
 #include "mysync_folder_api.hpp"
 #endif
@@ -16,7 +17,7 @@ namespace LinkedDevices {
 static CopyNamePlanner copyNamePlanner=nullptr;
 void setCopyNamePlanner(CopyNamePlanner planner){copyNamePlanner=planner;}
 static bool thumbnailVersion(const QString &value) {
-    return QRegularExpression("^[0-9a-f]{64}$").match(value).hasMatch();
+    return LinkedRouteOwner::hex64(value);
 }
 static const QString directory = "vnd.android.document/directory";
 static constexpr int block = 256 * 1024;

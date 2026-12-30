@@ -233,6 +233,45 @@ int main() {
     assert(names.size()==5 && names.value("extensionless")=="application/pdf" && names.value("slides.pptx")=="application/zip");
     for(const auto&name:QList<QByteArray>{"unknown","malformed","oversized"})assert(names.contains(name)&&names.value(name).isEmpty());
 
+    // Device list parses exactly 1024 owned synthetic rows, mixing real
+    // lowercase SHA-256 receipts and invalid/absent thumbnail capabilities.
+    // An invalid digest remains an explicit error, never a stream fallback.
+    assert(thumbnailVersion(v)&&thumbnailVersion(QString(64,'0'))&&
+           thumbnailVersion(QString(64,'f')));
+    for(const auto&bad:QList<QString>{QString(63,'a'),QString(65,'a'),QString(64,'A'),
+            QString(64,'g'),v+"\n",v+"\r",QString(64,QChar(0xff41))})
+        assert(!thumbnailVersion(bad));
+    int mixedListCalls=0;bool badDigest=false;
+    request=[&](QJsonObject q)->QByteArray{
+        ++mixedListCalls;
+        assert(q["op"]=="list"&&q["id"]==validPeer+".folder");
+        QJsonArray rows;
+        for(int i=0;i<1024;++i){
+            const auto label=QString("owned-%1.png").arg(i);
+            QJsonObject row{{"name",label},{"id",validPeer+".item-"+QString::number(i)},
+                {"mime","image/png"},{"writable",false},{"size",100}};
+            switch(i%4){
+            case 0:row["digestVersion"]=badDigest&&i==0?v+"\n":v;row["thumbnailVersion"]=v;break;
+            case 1:row["thumbnailVersion"]=v.toUpper();break;
+            case 2:row["thumbnailVersion"]=v+"\n";break;
+            case 3:row["digestVersion"]=v;break;
+            }
+            rows.append(row);
+        }
+        return QJsonDocument(rows).toJson();
+    };
+    const auto mixed=list(docs,{validPeer+".folder",false});
+    assert(mixed.error.isEmpty()&&mixed.names.size()==1024&&mixed.ids.size()==1024&&
+           mixed.thumbnailVersions.size()==256&&mixedListCalls==1);
+    for(int i=0;i<1024;++i){
+        const auto path=docs+"/"+QString("owned-%1.png").arg(i);
+        assert(mixed.ids.contains(path));
+        assert(mixed.thumbnailVersions.value(path)==(i%4==0?v:QString()));
+    }
+    badDigest=true;
+    const auto rejected=list(docs,{validPeer+".folder",false});
+    assert(!rejected.error.isEmpty()&&rejected.thumbnailVersions.isEmpty()&&mixedListCalls==2);
+
     QByteArray png=QByteArray::fromHex("89504e470d0a1a0a0000000d4948445200000080000000480802000000");
     png.append(QByteArray(10,'x')); // transport checks dimensions only; decoder validates image content
     int thumbCalls=0;bool oversized=false;
@@ -244,6 +283,7 @@ int main() {
     auto stopped=std::make_shared<ListingRead>();assert(stopped->cancel());
     assert(thumbnail(id,v,stopped).bytes.isEmpty() && thumbCalls==0);
     assert(thumbnail("invalid",v,std::make_shared<ListingRead>()).bytes.isEmpty() && thumbCalls==0);
+    assert(thumbnail(id,v+"\n",std::make_shared<ListingRead>()).bytes.isEmpty() && thumbCalls==0);
     assert(thumbnail(id,v,std::make_shared<ListingRead>()).bytes==png && thumbCalls==1);
     oversized=true;
     assert(thumbnail(id,v,std::make_shared<ListingRead>()).bytes.isEmpty() && thumbCalls==2);
