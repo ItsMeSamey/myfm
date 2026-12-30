@@ -837,7 +837,7 @@ class MainActivity : ComponentActivity() {
                         // Offer a fresh roster and explicit selection, never
                         // silently replay the old route under a new epoch.
                         permission(requireNotNull(e.message)) {
-                            if(this===browser && boundPane===p && cancel===token && !token.get())
+                            if(this@loadPane===browser && boundPane===p && cancel===token && !token.get())
                                 showPage(true,forcePeerRefresh=true)
                         }
                     } else permission(e.message ?: "Retry") { reload(refreshArchive=true) }
