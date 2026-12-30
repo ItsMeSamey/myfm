@@ -2,7 +2,7 @@
 pkgname=itsmesamey.myfm
 conflicts=('myfm')
 pkgver=0.1.0
-pkgrel=116
+pkgrel=117
 pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
@@ -111,6 +111,8 @@ check(){
  "$sandbox/task_panel"
  c++ -std=c++20 "$frontend/tests/grid_interaction.cpp" -o "$sandbox/grid-interaction"
  "$sandbox/grid-interaction"
+ c++ -std=c++20 -fPIC -O1 "$frontend/tests/primary_release_activation.cpp" -o "$sandbox/primary-release-activation" $(pkg-config --cflags --libs Qt6Widgets Qt6Concurrent Qt6Network Qt6DBus) || return 1
+ "$sandbox/primary-release-activation" || return 1
  c++ -std=c++20 -fPIC "$frontend/tests/drag_lease_retirement.cpp" -o "$sandbox/drag-lease-retirement" $(pkg-config --cflags --libs Qt6Widgets Qt6Concurrent Qt6Network Qt6DBus)
  TMPDIR="$sandbox" python3 -B tests/drag_lease_retirement.py "$startdir/target/qa/myfm" "$sandbox/drag-lease-retirement"
  TMPDIR="$sandbox" python3 -B "$frontend/tests/drag_retirement_deadline.py" "$startdir/target/qa/myfm" "$sandbox/drag-lease-retirement"
