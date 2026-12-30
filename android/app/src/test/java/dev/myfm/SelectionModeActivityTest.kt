@@ -458,6 +458,52 @@ class SelectionModeActivityTest {
             }finally{release.countDown()}
         }
 
+    @Test fun queuedPartialMoveWithUnchangedClipboardRetainsOnlyUnfinishedSuffix() =
+        scenario(setup={it.resolve("Download/marker.txt").writeText("marker")}) { activity,deck,root ->
+            val entered=java.util.concurrent.CountDownLatch(1);val release=java.util.concurrent.CountDownLatch(1)
+            val queueMethod=MainActivity::class.java.getDeclaredMethod("queueLocal",String::class.java,kotlin.jvm.functions.Function0::class.java).apply{isAccessible=true}
+            val queue=MainActivity::class.java.getDeclaredField("operations").apply{isAccessible=true}.get(activity) as FileOperationQueue
+            fun action(label:String)=deck.page.descendants.firstOrNull{it.isShown&&it.contentDescription==label}
+            fun press(label:String){val v=await("actual $label"){action(label)};tap(v,v.width/2f)}
+            val second=root.resolve("zeta.txt");val originalReceipt=requireNotNull(LocalFileReceipt.read(second))
+            try {
+                tap(row(deck,"alpha.txt"),25f);tap(row(deck,"zeta.txt"),140f)
+                assertTrue(requireNotNull(action("Selected actions")).performClick())
+                queueMenuClick(await("actual group menu"){observedModal(activity) as? ViewGroup},"Move")
+                MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity)
+                main.idleFor(Duration.ofMillis(200))
+                val blocker:()->Unit={entered.countDown();check(release.await(30,java.util.concurrent.TimeUnit.SECONDS))}
+                queueMethod.invoke(activity,"Owned blocker",blocker);assertTrue(entered.await(5,java.util.concurrent.TimeUnit.SECONDS))
+                deck.onSwitch(1);main.idleFor(Duration.ofMillis(650));row(deck,"marker.txt");press("Paste")
+                assertEquals(FileOperationQueue.State.QUEUED,queue.records().single{it.label=="Move 2 items"}.state)
+                assertNull("Original queued Move cannot be admitted twice",action("Paste"))
+                val parked=root.resolve("parked-zeta.txt")
+                assertTrue(second.renameTo(parked));second.writeText("replacement")
+                release.countDown()
+                await("partial move settles"){Unit.takeIf{!queue.busy}}
+                assertEquals("alpha",root.resolve("Download/alpha.txt").readText())
+                assertFalse(root.resolve("alpha.txt").exists())
+                assertFalse(root.resolve("Download/zeta.txt").exists())
+                assertEquals("replacement",second.readText())
+                val failed=queue.records().single{it.label=="Move 2 items"}
+                assertEquals(FileOperationQueue.State.FAILED,failed.state)
+                assertTrue(failed.error.orEmpty().contains("Move 1 of 2"))
+                // A separate external edit puts the original exact unfinished
+                // inode back. User clicks the real Paste again; no automatic retry.
+                assertTrue(second.renameTo(root.resolve("replacement-zeta.txt")))
+                assertTrue(parked.renameTo(second));assertEquals(originalReceipt,LocalFileReceipt.read(second))
+                row(deck,"marker.txt");press("Paste")
+                await("unfinished suffix only receives explicit second paste"){Unit.takeIf{!queue.busy}}
+                assertEquals("zeta",root.resolve("Download/zeta.txt").readText())
+                assertFalse(second.exists())
+                assertEquals("alpha",root.resolve("Download/alpha.txt").readText())
+                assertEquals("replacement",root.resolve("replacement-zeta.txt").readText())
+                assertEquals(FileOperationQueue.State.COMPLETED,queue.records().single{it.label=="Move zeta.txt"}.state)
+                assertEquals(1,queue.records().count{it.label=="Move 2 items"})
+                row(deck,"marker.txt");assertNull("Successful suffix move clears original clipboard",action("Paste"))
+            }finally{release.countDown()}
+        }
+
     @Test fun cancelledQueuedMoveCanBeReadmittedButReplacedDestinationCannotReceiveIt() =
         scenario(setup={it.resolve("Download/marker.txt").writeText("marker")}) { activity,deck,root ->
             val entered=java.util.concurrent.CountDownLatch(1);val release=java.util.concurrent.CountDownLatch(1)
