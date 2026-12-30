@@ -148,12 +148,40 @@ pub(super) struct Opened {
     pub info: Metadata,
     pub binding: String,
 }
+#[derive(Debug)]
+pub(super) struct ListingParentChanged;
+impl std::fmt::Display for ListingParentChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("linked directory changed or became inaccessible during listing")
+    }
+}
+impl std::error::Error for ListingParentChanged {}
 pub(super) fn opened(
     home: &Path,
     root: &str,
     parts: &[String],
     write: bool,
     volume: bool,
+) -> Result<Opened> {
+    opened_inner(home, root, parts, write, volume, None)
+}
+pub(super) fn opened_listing_child(
+    home: &Path,
+    root: &str,
+    parts: &[String],
+    volume: bool,
+    parent: (u64, u64),
+) -> Result<Opened> {
+    require(!parts.is_empty())?;
+    opened_inner(home, root, parts, false, volume, Some(parent))
+}
+fn opened_inner(
+    home: &Path,
+    root: &str,
+    parts: &[String],
+    write: bool,
+    volume: bool,
+    listing_parent: Option<(u64, u64)>,
 ) -> Result<Opened> {
     let path = Path::new(root);
     let exact = path.components().collect::<PathBuf>();
@@ -192,7 +220,15 @@ pub(super) fn opened(
             require(Path::new("/").join(parts.join("/")).starts_with(home))?;
         }
     }
-    for name in parts {
+    for (index, name) in parts.iter().enumerate() {
+        // The final child must be opened from the same directory inode
+        // that supplied the listing names. The metadata is already held
+        // from the original root/ancestor mount checks, with no new stat.
+        if index + 1 == parts.len()
+            && listing_parent.is_some_and(|expected| identity(&info) != expected)
+        {
+            return Err(ListingParentChanged.into());
+        }
         file = open_at(
             &file,
             std::ffi::OsStr::new(confined_name(name, volume)?),

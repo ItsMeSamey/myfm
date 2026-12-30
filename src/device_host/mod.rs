@@ -275,6 +275,11 @@ impl DeviceHost {
                         child.push(name.clone());
                         let target = subpath(root, &child);
                         if self.boundaries.contains(&target) {
+                            // A separately granted mounted root retains its
+                            // own exact binding, but the enumerated parent
+                            // must still be the original admitted directory.
+                            self.resolve(key, &grants, false, false)
+                                .map_err(|_| fs::ListingParentChanged)?;
                             let target = as_path(&target)?;
                             return self.volume_entry(
                                 target,
@@ -282,15 +287,25 @@ impl DeviceHost {
                                 Some(&name),
                             );
                         }
-                        let opened = fs::opened(&self.home, root, &child, false, volume)?;
+                        let opened = fs::opened_listing_child(
+                            &self.home, root, &child, volume, s.node.identity,
+                        )?;
                         require(text(grant, "binding")? == opened.binding)?;
                         self.entry(root, &child, &opened.info, grant, None)
                     })();
-                    if let Ok(row) = row {
-                        out.push(row);
-                        require(out.len() <= 1024)?;
+                    match row {
+                        Ok(row) => {
+                            out.push(row);
+                            require(out.len() <= 1024)?;
+                        }
+                        Err(error) if error.is::<fs::ListingParentChanged>() => return Err(error),
+                        Err(_) => {} // retain existing per-entry inaccessible filtering
                     }
                 }
+                // Also retire an empty/partially inaccessible listing if
+                // the admitted directory is no longer at its original path.
+                self.resolve(key, &grants, false, false)
+                    .map_err(|_| fs::ListingParentChanged)?;
                 Ok(json!(out))
             }
             "digest" if !directory => {
