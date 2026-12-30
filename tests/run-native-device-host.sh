@@ -12,7 +12,30 @@ for helper in findmnt lsblk udisksctl systemctl; do cp "$script" "$work/$helper"
 # Only this private ABI fixture is substituted during host qualification.
 # Production executable itself must link the package's shared SONAME.
 readelf -d "$binary" | grep -F '[libmysync.so.1]'
-cc -std=c11 -O2 -fPIC -shared -Wl,-soname,libmysync.so.1 tests/fixtures/native_device_host_api.c -o "$work/libmysync.so.1"
+# Match the actual versioned imports of the candidate worker, rather than
+# accepting an unversioned DSO loader warning in exact stderr assertions.
+cat > "$work/mysync-fixture.map" <<'MAP'
+MYSYNC_1 {
+ global:
+  mysync_v1_abi_version;
+  mysync_v1_client_open;
+  mysync_v1_client_free;
+  mysync_v1_folder_host_open;
+  mysync_v1_folder_host_next;
+  mysync_v1_folder_host_reply;
+  mysync_v1_folder_host_free;
+  mysync_v1_folder_frame_header;
+  mysync_v1_folder_frame_raw;
+  mysync_v1_folder_frame_free;
+ local: *;
+};
+MAP
+cc -std=c11 -O2 -fPIC -shared -Wl,-soname,libmysync.so.1 -Wl,--version-script,"$work/mysync-fixture.map" tests/fixtures/native_device_host_api.c -o "$work/libmysync.so.1"
+# Exact imported ABI symbols are provided at their version; no host fallback.
+imports=$(readelf --dyn-syms --wide "$binary"|awk '$7=="UND" && $8 ~ /^mysync_v1_.*@MYSYNC_1$/{sub(/@MYSYNC_1$/,"",$8);print $8}'|sort -u)
+exports=$(readelf --dyn-syms --wide "$work/libmysync.so.1"|awk '$7!="UND" && $8 ~ /^mysync_v1_.*@@MYSYNC_1$/{sub(/@@MYSYNC_1$/,"",$8);print $8}'|sort -u)
+[[ -n "$imports" && "$imports" == "$exports" && "$(wc -l <<<"$exports")" == 10 ]]
+echo EXACT_SYNTHETIC_HOST_ABI_MYSYNC_1_10_EXPORTS
 optional=()
 for exe in ffmpeg pdftoppm busctl;do [[ ! -x /usr/bin/$exe ]] || optional+=(--ro-bind /usr/bin/$exe /usr/bin/$exe);done
 export MYFM_TEST_PARENT_MNT_NS=$(readlink /proc/self/ns/mnt)

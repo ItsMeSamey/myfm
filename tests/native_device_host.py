@@ -174,7 +174,15 @@ def run():
                 process=pathlib.Path(f'/proc/{service.pid}');assert (process/'exe').resolve()==binary.resolve()
                 maps=(process/'maps').read_text();assert 'libmysync.so.1' in maps and not any(n in maps for n in ('libQt6','libmyfm_gui','libEGL','libGLX'))
                 assert not (process/'task'/str(service.pid)/'children').read_text().strip()
-                keys={'Rss','Pss','Private_Clean','Private_Dirty'};memory={line.split(':',1)[0]:int(line.split(':',1)[1]) for line in (process/'smaps_rollup').read_text().splitlines() if line.split(':',1)[0] in keys}
+                keys={'Rss','Pss','Private_Clean','Private_Dirty'};memory={}
+                for line in (process/'smaps_rollup').read_text().splitlines():
+                    key,sep,value=line.partition(':')
+                    if key not in keys:continue
+                    assert sep==':' and key not in memory,line
+                    amount,unit=value.split()
+                    assert unit=='kB' and amount.isdecimal(),line
+                    memory[key]=int(amount)
+                assert set(memory)==keys,memory
                 (ROOT/(stem+'-memory.json')).write_text(json.dumps(memory))
                 peer();CONNECTION.close();CONNECTION=None
                 # Provider terminal unavailability retires original host;
