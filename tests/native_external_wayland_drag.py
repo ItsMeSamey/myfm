@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import shlex
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -581,6 +582,12 @@ try:
             # triggering inner MyWM screenshot mode or suppressing the ghost.
             assert release_observable and host.poll() is None
             assert (runtime/"outer").is_socket() and (runtime/"outer").stat().st_uid==os.getuid()
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as check:
+                check.settimeout(2);check.connect(str(runtime/"outer"))
+                pid,uid,_gid=struct.unpack("3i",check.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+                assert pid==host.pid and uid==os.getuid(),"private outer capture owner mismatch"
+            outputs=ipc("outputs");assert len(outputs)==1 and outputs[0]["rect"]==[0,0,1600,900] and outputs[0]["scale"]==1
+            assert ipc("pointer_position")=={"x":target[0],"y":target[1]}
             folder=root/f"outer-{label}";folder.mkdir(mode=0o700)
             ce=dict(we,WAYLAND_DISPLAY="outer",HOME=str(folder))
             subprocess.run([base/"bin/weston-screenshooter","--source-type=framebuffer","--buffer-type=shm"],
@@ -599,8 +606,9 @@ try:
             assert ex<=rx and ey<=ry and rx+rw<=ex+ew and ry+rh<=ey+eh
             raw=subprocess.check_output(["/usr/bin/ffmpeg","-v","error","-threads","1","-i",str(image),
                 "-filter_threads","1","-vf",f"crop={rw}:{rh}:{rx}:{ry}:exact=1",
-                "-frames:v","1","-f","rawvideo","-pix_fmt","rgb24","-threads","1","pipe:1"],env=ce,timeout=6)
+                "-frames:v","1","-f","rawvideo","-pix_fmt","rgb24","-threads","1","pipe:1"],env=dict(env,HOME=str(folder)),timeout=6)
             assert len(raw)==rw*rh*3
+            assert ipc("pointer_position")=={"x":target[0],"y":target[1]}
             return raw
         def release_drag_once(cancel):
             tag="cancel" if cancel else "finish"
