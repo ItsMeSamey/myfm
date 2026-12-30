@@ -347,21 +347,38 @@ fn normalize_device_rows(rows:Vec<Value>)->Result<Vec<Value>,String>{
     }
     Ok(output)
 }
+const DEVICE_TREE_ARGS: &[&str] = &[
+    "-J",
+    "--tree", // PATH alone does not request a nested block-device tree.
+    "-o",
+    "PATH,TYPE,FSTYPE,LABEL,SIZE,MOUNTPOINTS,RM,TRAN,ROTA",
+];
 fn device_list() -> Result<Vec<Value>, String> {
-    let raw = run(
-        "lsblk",
-        &[
-            "-J",
-            "--tree", // PATH alone does not request a nested block-device tree.
-            "-o",
-            "PATH,TYPE,FSTYPE,LABEL,SIZE,MOUNTPOINTS,RM,TRAN,ROTA",
-        ],
-    )?;
-    let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let raw=run("lsblk",DEVICE_TREE_ARGS)?;
+    let v:Value=serde_json::from_str(&raw).map_err(|e|e.to_string())?;
+    device_rows(&v,&PathBuf::from(env::var_os("HOME").unwrap_or_default()),device_usage)
+}
+fn device_rows_without_usage(v:&Value,home:&Path)->Result<Vec<Value>,String>{
+    device_rows(v,home,|_|(0,0,0))
+}
+fn device_usage(mount:&str)->(u64,u64,u64){
+    if let Ok(c)=std::ffi::CString::new(mount) {
+        let mut stat=std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        if !mount.is_empty()&&unsafe{libc::statvfs(c.as_ptr(),stat.as_mut_ptr())}==0 {
+            let st=unsafe{stat.assume_init()};
+            let block=st.f_frsize as u64;
+            return (st.f_blocks as u64*block,(st.f_blocks-st.f_bfree) as u64*block,st.f_bavail as u64*block);
+        }
+    }
+    (0,0,0)
+}
+// Shared exact block topology normalization. Only the local presentation
+// asks for filesystem space usage; host disk authority does not consume it.
+fn device_rows(v:&Value,home:&Path,mut usage:impl FnMut(&str)->(u64,u64,u64))->Result<Vec<Value>,String>{
     validate_block_tree(&v["blockdevices"])?;
     fn walk(v: &Value, out: &mut Vec<Value>, inherited_removable:bool,
             inherited_transport:&str, inherited_rotational:Option<bool>, home:&Path,
-            remove_target:&str, remove_kind:&str, remove_ready:bool) {
+            remove_target:&str, remove_kind:&str, remove_ready:bool,usage:&mut impl FnMut(&str)->(u64,u64,u64)) {
         if let Some(a) = v.as_array() {
             for d in a {
                 let transport=d["tran"].as_str().filter(|s|!s.is_empty()).unwrap_or(inherited_transport);
@@ -383,32 +400,15 @@ fn device_list() -> Result<Vec<Value>, String> {
                         .as_array()
                         .and_then(|a| a.iter().find_map(Value::as_str))
                         .unwrap_or("");
-                    let (total, used, available) = if let Ok(c) = std::ffi::CString::new(mount) {
-                        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-                        if !mount.is_empty()
-                            && unsafe { libc::statvfs(c.as_ptr(), stat.as_mut_ptr()) } == 0
-                        {
-                            let st = unsafe { stat.assume_init() };
-                            let block = st.f_frsize as u64;
-                            (
-                                st.f_blocks as u64 * block,
-                                (st.f_blocks - st.f_bfree) as u64 * block,
-                                st.f_bavail as u64 * block,
-                            )
-                        } else {
-                            (0, 0, 0)
-                        }
-                    } else {
-                        (0, 0, 0)
-                    };
+                    let (total,used,available)=if mount.is_empty(){(0,0,0)}else{usage(mount)};
                     out.push(json!({"total":total,"used":used,"available":available,"path":d["path"],"label":d["label"].as_str().filter(|s|!s.is_empty()).map(str::to_owned).unwrap_or_else(||if mount=="/"{"Root".into()}else{format!("{} Drive",d["size"].as_str().unwrap_or(""))}),"removable":removable,"size":d["size"],"filesystem":fs,"mount":mount,"eject_kind":kind,"eject_target":target,"eject_ready":ready&&!target.is_empty()&&!kind.is_empty(),"icon":device_icon(d["path"].as_str().unwrap_or(""),d["type"].as_str().unwrap_or(""),transport,rotational,removable,mount),"protected":d["mountpoints"].as_array().is_some_and(|a|a.iter().filter_map(Value::as_str).any(|m|matches!(m,"/"|"/boot"|"/boot/efi"|"/home"|"/usr"|"/var")||(!m.is_empty()&&home.starts_with(Path::new(m)))))}));
                 }
-                walk(&d["children"], out,removable,transport,rotational,home,target,kind,ready);
+                walk(&d["children"], out,removable,transport,rotational,home,target,kind,ready,usage);
             }
         }
     }
     let mut out = Vec::new();
-    walk(&v["blockdevices"], &mut out,false,"",None,&PathBuf::from(env::var_os("HOME").unwrap_or_default()),"","",false);
+    walk(&v["blockdevices"],&mut out,false,"",None,home,"","",false,&mut usage);
     normalize_device_rows(out)
 }
 fn devices() -> Result<(), String> {

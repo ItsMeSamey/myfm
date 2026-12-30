@@ -83,7 +83,18 @@ def peer():
     (ROOT/'provider-pass').write_text('NATIVE DEVICE HOST PASS actual account grant, roots/list/stat, file read/write/truncate/create/rename/delete, digest, PNG thumbnail, exact trash/restore/delete, denial and stale identities, live revoke\n')
 
 def hardware_peer():
-    def roots():return [r for r in line({'op':'roots'}) if r['id']!='trash']
+    def observations():
+        path=ROOT/'owned-lsblk-calls.jsonl'
+        return [json.loads(row) for row in path.read_text().splitlines()] if path.exists() else []
+    def roots():
+        before=len(observations())
+        rows=[r for r in line({'op':'roots'}) if r['id']!='trash']
+        observed=observations()[before:]
+        # Two independent topology snapshots, both started directly by
+        # the exact synthetic host service (not a self-executed GUI worker).
+        assert len(observed)==2 and [r['kind'] for r in observed]==['tree','flat'],observed
+        assert observed[0]['parent']==observed[1]['parent'] and all(r['command']==['/inputs/myfm','devices','serve'] for r in observed),observed
+        return rows
     def q(op,row,**fields):return line(dict(op=op,id=row['id'],**fields))
     home,disk=roots();assert home['name']=='Home' and not disk['partition']['mounted'],(home,disk)
     require_denied(q('mount',{'id':'untrusted'}));mounted=q('mount',disk);assert mounted['ok'],mounted
@@ -95,6 +106,7 @@ def hardware_peer():
     # reported by the synthetic platform inventory, without another action.
     (ROOT/'disk-replaced').touch();require_denied(q('mount',disk));assert not (ROOT/'disk-mounted').exists()
     (ROOT/'hardware-pass').write_text('NATIVE DEVICE HARDWARE PASS actual worker mount/unmount route through private platform stub, root alias, managed ownership, stale replacement and refusal\n')
+    print("EXACT_HOST_ROOTS_TWO_LSBLK_SNAPSHOTS_SAME_ORIGINAL_HOST_NO_SELF_EXEC")
 
 def mount_id(path):
     fd=os.open(path,os.O_PATH|os.O_DIRECTORY)
@@ -111,6 +123,16 @@ def platform_findmnt():
 def platform_lsblk():
     rows=[]
     if (ROOT/'hardware-phase').exists():
+        args=sys.argv[1:]
+        tree=['-J','--tree','-o','PATH,TYPE,FSTYPE,LABEL,SIZE,MOUNTPOINTS,RM,TRAN,ROTA']
+        flat=['-blJ','-o','PATH,TYPE,UUID,PARTUUID,MAJ:MIN,SIZE,RO,MOUNTPOINTS']
+        assert args in (tree,flat),args
+        # Only the owned private fixture parent; never inspect actual host
+        # processes. The stub is bound solely in the existing pid namespace.
+        parent=os.getppid()
+        cmd=pathlib.Path(f'/proc/{parent}/cmdline').read_bytes().rstrip(b'\0').decode().split('\0')
+        with (ROOT/'owned-lsblk-calls.jsonl').open('a') as out:
+            out.write(json.dumps(dict(kind='flat' if args==flat else 'tree',parent=parent,command=cmd))+'\n')
         mount=str(HOME/'Downloads') if (ROOT/'disk-mounted').exists() else None
         rows.append(dict(path='/dev/test',type='part',fstype='ext4',label='My Disk',size=4000 if '-blJ' in sys.argv else '4K',mountpoints=[mount],rm=False,tran='usb',rota=False,ro=False,uuid='replacement' if (ROOT/'disk-replaced').exists() else 'tests-disk',partuuid='tests-part',**{'maj:min':'9:2'}))
     print(json.dumps(dict(blockdevices=rows)))

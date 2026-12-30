@@ -5,13 +5,14 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, process::Command};
 pub(super) type Disks = BTreeMap<String, Value>;
 pub(super) fn partitions() -> Result<Disks> {
-    let devices = command::json(command::core(&["devices"])?, 5)?;
-    let by_path: BTreeMap<&str, &Value> = devices
-        .as_array()
-        .ok_or_else(denied)?
-        .iter()
-        .filter_map(|d| d.get("path").and_then(Value::as_str).map(|p| (p, d)))
-        .collect();
+    // Retain both independent bounded observations. The first is the same
+    // validated tree topology used by the GUI, without launching ourselves
+    // or reading filesystem space data that this host never consumes.
+    let mut tree_cmd = Command::new("/usr/bin/lsblk");
+    tree_cmd.args(crate::DEVICE_TREE_ARGS);
+    let tree = command::json(tree_cmd, 5)?;
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let devices = crate::device_rows_without_usage(&tree, &home)?;
     let mut cmd = Command::new("/usr/bin/lsblk");
     cmd.args([
         "-blJ",
@@ -19,6 +20,12 @@ pub(super) fn partitions() -> Result<Disks> {
         "PATH,TYPE,UUID,PARTUUID,MAJ:MIN,SIZE,RO,MOUNTPOINTS",
     ]);
     let raw = command::json(cmd, 5)?;
+    partitions_from_rows(&devices, &raw)
+}
+fn partitions_from_rows(devices:&[Value],raw:&Value)->Result<Disks>{
+    let by_path:BTreeMap<&str,&Value>=devices.iter()
+        .filter_map(|d| d.get("path").and_then(Value::as_str).map(|p|(p,d)))
+        .collect();
     let rows = raw["blockdevices"].as_array().ok_or_else(denied)?;
     let mut out = Disks::new();
     for row in rows {
@@ -172,5 +179,73 @@ impl DeviceHost {
             .find(|r| r["partition"]["device"].as_str() == Some(device))
             .ok_or_else(denied)?;
         Ok(json!({"ok":true,"id":it["id"]}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree_row(path:&str,label:&str,mount:&str)->Value{
+        json!({"path":path,"type":"part","fstype":"ext4","label":label,"size":"1G",
+            "mountpoints":if mount.is_empty(){json!([])}else{json!([mount])},"rm":false,"tran":null,"rota":false})
+    }
+    fn flat_row(path:&str,uuid:&str,mount:&str,ro:bool)->Value{
+        json!({"path":path,"type":"part","uuid":uuid,"partuuid":uuid,
+            "maj:min":"8:0","size":1073741824u64,"ro":ro,
+            "mountpoints":if mount.is_empty(){json!([])}else{json!([mount])}})
+    }
+    #[test]
+    fn host_without_usage_matches_normal_topology_and_exact_independent_disk_observation(){
+        // Only synthetic in-memory metadata; no actual disks or paths opened.
+        let shared=tree_row("/dev/dm-1","Shared","/mnt/shared");
+        let root=tree_row("/dev/root","Root","/");
+        let home=tree_row("/dev/home","Home","/mnt/home");
+        let offline=tree_row("/dev/offline","Offline","");
+        let moved=tree_row("/dev/moved","Moved","/mnt/old");
+        let changed=tree_row("/dev/appeared","Appeared","");
+        let tree=json!({"blockdevices":[
+            {"path":"/dev/a","type":"disk","mountpoints":[],"children":[root,shared.clone(),home]},
+            {"path":"/dev/b","type":"disk","mountpoints":[],"children":[shared,offline,moved,changed]}
+        ]});
+        let mut measured=Vec::new();
+        let home_path=Path::new("/mnt/home/owned");
+        let gui=crate::device_rows(&tree,home_path,|m|{
+            measured.push(m.to_string());(100,20,80)
+        }).unwrap();
+        assert_eq!(measured,["/","/mnt/shared","/mnt/home","/mnt/shared","/mnt/old"]);
+        let host=crate::device_rows_without_usage(&tree,home_path).unwrap();
+        assert_eq!(gui.len(),6);
+        let mut baseline=gui.clone();
+        for row in &mut baseline {
+            for k in ["total","used","available"]{row[k]=json!(0);}
+        }
+        assert_eq!(host,baseline);
+        let flat=json!({"blockdevices":[
+            flat_row("/dev/root","root","/",false),
+            flat_row("/dev/home","home","/mnt/home",false),
+            flat_row("/dev/dm-1","shared","/mnt/shared",true),
+            flat_row("/dev/offline","offline","",false),
+            flat_row("/dev/moved","moved","/mnt/new",false),
+            flat_row("/dev/appeared","appeared","/mnt/new",false),
+            flat_row("/dev/other","other","",false)
+        ]});
+        let old=partitions_from_rows(&gui,&flat).unwrap();
+        let new=partitions_from_rows(&host,&flat).unwrap();
+        assert_eq!(old,new);
+        assert_eq!(new.len(),4);
+        let by_path:BTreeMap<_,_>=new.values().map(|v|(v["dev"].as_str().unwrap(),v)).collect();
+        assert_eq!(by_path["/dev/dm-1"]["label"],"Shared");
+        assert_eq!(by_path["/dev/dm-1"]["ro"],true);
+        assert_eq!(by_path["/dev/root"]["protected"],true);
+        assert_eq!(by_path["/dev/home"]["protected"],true);
+        assert_eq!(by_path["/dev/offline"]["path"],"");
+        assert_eq!(by_path["/dev/offline"]["protected"],false);
+        assert!(!by_path.contains_key("/dev/moved")&&!by_path.contains_key("/dev/appeared")&&!by_path.contains_key("/dev/other"));
+        // The old normalized tree gate must still refuse contradictory
+        // duplicate identity before examining any later flat observation.
+        let mut conflict=tree.clone();
+        conflict["blockdevices"][1]["children"][0]["label"]=json!("Contradictory");
+        assert!(crate::device_rows_without_usage(&conflict,home_path).is_err());
     }
 }
