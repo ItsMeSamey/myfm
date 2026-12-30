@@ -75,7 +75,7 @@ private data class Pane(var dir: File, var mode: Mode = Mode.Local, var apps: Bo
                         var query: String = "", var scroll: Int = 0, var sort: Int = 0, var offset: Int = 0, var analysis: Boolean = false, val device: DevicePath? = null,
                         val archive: ArchiveLocation? = null, val previous: Pane? = null, val trash: Boolean = false, val trashPath: TrashPath? = null)
 private data class Row(val name: String, val info: String, val bytes: Long, val icon: Icon,
-                       val entry: Entry? = null, val app: AppUsage? = null, val remote: RemoteEntry? = null, val discarded: TrashItem? = null, val folder: Boolean = false, val partial: Boolean = false, val date: String = "", val approximate: Boolean = false)
+                       val entry: Entry? = null, val app: AppUsage? = null, val remote: RemoteEntry? = null, val discarded: TrashItem? = null, val folder: Boolean = false, val partial: Boolean = false, val approximate: Boolean = false)
 private typealias Action = Triple<Icon,String,()->Unit>
 
 class MainActivity : ComponentActivity() {
@@ -840,12 +840,10 @@ class MainActivity : ComponentActivity() {
                                  diagnostic: suspend (String,String) -> Unit,
                                  preview: suspend (List<Row>) -> Unit): List<Row> {
         if (p.trash) {
-            val dates = java.text.DateFormat.getDateInstance(java.text.DateFormat.SHORT)
             return (p.trashPath?.let { SharedTrash.children(this,it) } ?: SharedTrash.displayed(this)).map {
                 val dir = it.file.isDirectory
                 Row(it.originalName,if(it.receipt == null) "Unavailable" else "",if (dir || it.receipt == null) -1 else it.file.length(),
-                    if (dir) Icon.Folder else Icon.Delete,discarded=it,folder=dir,
-                    date=if(it.receipt == null) "" else dates.format(java.util.Date(it.trashedAt)))
+                    if (dir) Icon.Folder else Icon.Delete,discarded=it,folder=dir)
             }
         }
         if (p.apps) {
@@ -864,7 +862,6 @@ class MainActivity : ComponentActivity() {
         val path = if (p.analysis && p.mode == Mode.Local && scoped == null && p.archive == null) p.dir.canonicalPath else null
         val saved = path?.let { history.read(it,files) }
         fun format(sizes: Map<String,Long>, partial: Set<String> = emptySet(), approximate: Boolean = false, details: Map<String,String> = emptyMap()): List<Row> {
-            val dates = java.text.DateFormat.getDateInstance(java.text.DateFormat.SHORT)
             val data = files.filter { !it.file.name.equals(".MyFM-Trash",true) && (hidden || !it.file.name.startsWith('.')) }.map {
                 val icon = when {
                     it.directory -> Icon.Folder
@@ -877,7 +874,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 Row(it.file.name,details[it.file.name].orEmpty(),if (it.directory) sizes[it.file.name] ?: -1 else it.size,icon,it,partial=it.file.name in partial,
-                    date=if(it.modified <= 0) "" else dates.format(java.util.Date(it.modified)), approximate=approximate && it.directory && it.file.name in sizes)
+                    approximate=approximate && it.directory && it.file.name in sizes)
             }
             return when {
                 p.analysis || p.sort == 1 -> data.sortedByDescending { it.bytes }
@@ -1287,6 +1284,7 @@ class MainActivity : ComponentActivity() {
 
     private inner class Rows(private val owner: Browser) : RecyclerView.Adapter<Cell>() {
         private val folderCounts=android.util.LruCache<FolderCountKey,FolderCountObservation>(128)
+        private val dates=ListingDates()
         private fun clearCount(holder: Cell) {
             holder.countRequest=null
             holder.countJob?.cancel();holder.countJob=null
@@ -1319,7 +1317,9 @@ class MainActivity : ComponentActivity() {
         private fun trailing(holder: Cell,row: Row,width: Int) {
             val actual=if(width>0)width else dp(resources.configuration.screenWidthDp)
             holder.bytes.text=if(row.app!=null || row.remote?.partition!=null) knownSize(row)
-                else if(actual>=dp(350)) row.date else ""
+                else dates.trailing(actual,dp(350)) {
+                    row.discarded?.takeIf { it.receipt != null }?.trashedAt ?: row.entry?.modified?.takeIf { it > 0 }
+                }
             holder.bytes.isVisible=holder.bytes.text.isNotEmpty()
         }
         private fun showSecondary(holder: Cell,value: String) {
@@ -1413,6 +1413,7 @@ class MainActivity : ComponentActivity() {
             stopRemote(owner.list)
             maximum = if (chart) (items.maxOfOrNull { it.bytes } ?: 0L).coerceAtLeast(1) else 0L
             data = items
+            dates.reset()
             notifyDataSetChanged()
             owner.scheduleFolderCounts()
         }
