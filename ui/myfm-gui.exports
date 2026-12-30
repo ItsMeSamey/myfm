@@ -1,0 +1,6 @@
+{
+    global:
+        myfm_qt_main_v2;
+    local:
+        *;
+};

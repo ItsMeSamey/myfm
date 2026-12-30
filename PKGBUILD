@@ -45,6 +45,13 @@ check(){
  # worker and GUI module. Package consumes only normal release artifacts.
  MYFM_BUILD_JOBS=1 ./build-qa.sh || return 1
  [[ -x build/qa/myfm && -f build/qa/libmyfm_gui.so && build/qa/myfm -ef target/qa/myfm ]] || return 1
+ # Both normal and private QA use the same exact executable-owned loader ABI.
+ local module exported
+ for module in build/libmyfm_gui.so build/qa/libmyfm_gui.so;do
+  exported=$(nm -D --defined-only --format=posix "$module") || return 1
+  [[ "$(printf '%s\n' "$exported" | awk '{print $1}')" == myfm_qt_main_v2 ]] || return 1
+  [[ "$(printf '%s\n' "$exported" | awk '{print $2}')" == T ]] || return 1
+ done
  local sandbox; sandbox=$(mktemp -d "$startdir/.tmp/pkg-test.XXXXXX")
  # Never inherit host Wayland/GTK theme plugins in the offscreen checks.
  unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET QT_QPA_PLATFORMTHEME GDK_BACKEND QT_STYLE_OVERRIDE MYFM_TEST_PLATFORM
