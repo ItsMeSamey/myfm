@@ -44,12 +44,12 @@ class RemoteDocumentsTest {
     private var thumbVersion:String?=null
     private var bytes = "old".toByteArray()
     private val backend = object : Folders {
-        override fun account() = current
+        override fun account(signal: CancellationSignal?) = current
         override fun bind(uri: android.net.Uri): Folders { exactLinkedIdentity(identity,linkedTreeIdentity(uri));return this }
         override fun write(id:String,offset:Long,bytes:ByteArray):Int {
             val pos=offset.toInt();this@RemoteDocumentsTest.bytes=this@RemoteDocumentsTest.bytes.copyOf(maxOf(this@RemoteDocumentsTest.bytes.size,pos+bytes.size));bytes.copyInto(this@RemoteDocumentsTest.bytes,pos);return bytes.size
         }
-        override fun list(id: String?) = when (id) {
+        override fun list(id: String?, signal: CancellationSignal?) = when (id) {
             null -> JSONArray().put(stat(listed))
             peer -> JSONArray().put(stat(if (disk?.optBoolean("mounted") == true) volume else share))
             share -> JSONArray().apply { if (name != null) put(stat(note)) }
@@ -127,6 +127,48 @@ class RemoteDocumentsTest {
         assertEquals(thumbVersion,files.list(parent).single().thumbnailVersion)
         thumbVersion="b".repeat(64)
         assertEquals(thumbVersion,files.stat(noteUri).thumbnailVersion)
+    }
+
+    @Test fun listingSignalReachesOriginalBackendAndRejectsPartialResult() {
+        val signal=CancellationSignal()
+        var accounts=0;var lists=0
+        val cancellable=object:Folders by backend {
+            override fun account(signalArg: CancellationSignal?):String {
+                assertSame(signal,signalArg);accounts++
+                return backend.account(signalArg)
+            }
+            override fun list(id: String?,signalArg: CancellationSignal?):JSONArray {
+                assertSame(signal,signalArg);lists++
+                signal.cancel()
+                return backend.list(id,signalArg)
+            }
+            override fun bind(uri: android.net.Uri): Folders {
+                backend.bind(uri);return this
+            }
+        }
+        provider.folders=cancellable
+        try {
+            val children=Docs.buildChildDocumentsUriUsingTree(tree,Docs.getDocumentId(root))
+            assertThrows(android.os.OperationCanceledException::class.java) {
+                provider.query(children,null,android.os.Bundle.EMPTY,signal).close()
+            }
+            assertEquals(1,accounts);assertEquals(1,lists)
+            assertThrows(android.os.OperationCanceledException::class.java) {
+                provider.query(children,null,android.os.Bundle.EMPTY,signal).close()
+            }
+            val cancelled=RemoteFiles(app.contentResolver,centeralAuthority=authority,queryCancellation=signal)
+            assertThrows(android.os.OperationCanceledException::class.java) { cancelled.list(root) }
+            assertEquals(1,accounts);assertEquals(1,lists)
+        } finally { provider.folders=backend }
+    }
+
+    @Test fun thumbnailVersionIsExactlyAsciiLowerHex() {
+        val valid="0123456789abcdef".repeat(4)
+        assertTrue(isThumbnailVersion(valid))
+        for (invalid in listOf("",valid.dropLast(1),valid+"0",valid.uppercase(),
+            valid.replace('a','Ａ'),valid.replace('0','٠'),valid.replace('a','\u0000'))) {
+            assertFalse(isThumbnailVersion(invalid))
+        }
     }
 
     @Test fun devicePartitionMountAndUnmount() {

@@ -7,6 +7,7 @@ import android.provider.DocumentsContract.Document as Doc
 import dev.myfm.centeral.PARTITION
 import dev.myfm.centeral.TRASH
 import dev.myfm.centeral.THUMBNAIL_VERSION
+import dev.myfm.centeral.isThumbnailVersion
 import org.json.JSONObject
 import java.io.*
 import java.nio.file.Files
@@ -85,6 +86,7 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
     private fun isRoot(uri: Uri) = Docs.isTreeUri(uri) && uri == root(uri)
 
     private fun query(uri: Uri): List<RemoteEntry> {
+        queryCancellation?.throwIfCanceled()
         checkAccess()
         // Private capabilities belong only to our Centeral document provider.
         // Other providers may reject unknown projection columns or return
@@ -101,6 +103,7 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
             val thumb = if (centeralProvider) it.getColumnIndex(THUMBNAIL_VERSION) else -1
             val modified = it.getColumnIndex(Doc.COLUMN_LAST_MODIFIED)
             while (it.moveToNext()) {
+                if ((rows.size and 63) == 0) queryCancellation?.throwIfCanceled()
                 val id = requireNotNull(it.getString(0))
                 val name = requireNotNull(it.getString(1))
                 val mime = requireNotNull(it.getString(2))
@@ -110,7 +113,7 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
                     if (it.isNull(3)) -1 else it.getLong(3), mime, it.getInt(4),
                     if (disk >= 0 && !it.isNull(disk)) Partition.parse(it.getString(disk)) else null,
                     trash >= 0 && it.getInt(trash) == 2, trash >= 0 && it.getInt(trash) == 1,
-                    if(thumb>=0 && !it.isNull(thumb)) it.getString(thumb).takeIf { v -> v.matches(Regex("[a-f0-9]{64}")) } else null,
+                    if(thumb>=0 && !it.isNull(thumb)) it.getString(thumb).takeIf(::isThumbnailVersion) else null,
                     if(modified>=0 && !it.isNull(modified)) it.getLong(modified).takeIf { v -> v > 0 } else null)
             }
             it.extras.getString(Docs.EXTRA_ERROR)?.let { message -> throw IOException(message) }

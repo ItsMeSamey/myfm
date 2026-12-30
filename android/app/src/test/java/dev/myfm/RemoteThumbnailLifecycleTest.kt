@@ -43,10 +43,10 @@ class RemoteThumbnailLifecycleTest {
         val calls=java.util.concurrent.CopyOnWriteArrayList<String>()
         val active=AtomicInteger();val maximum=AtomicInteger()
         val linked=object:Folders {
-            override fun account()=error("Unexpected account")
+            override fun account(signal: CancellationSignal?)=error("Unexpected account")
             override fun bind(uri:android.net.Uri):Folders=this
             override fun write(id:String,offset:Long,bytes:ByteArray):Int=error("Unexpected write")
-            override fun list(id:String?):JSONArray=error("Unexpected list")
+            override fun list(id:String?,signal:CancellationSignal?):JSONArray=error("Unexpected list")
             override fun stat(id:String,signal:CancellationSignal?):JSONObject=error("Unexpected stat")
             override fun read(id:String,offset:Long,length:Int,signal:CancellationSignal?):ByteArray=error("Unexpected original read")
             override fun change(op:String,id:String,fields:JSONObject.()->Unit):JSONObject=error("Unexpected change")
@@ -104,10 +104,10 @@ class RemoteThumbnailLifecycleTest {
         val cancelled = CountDownLatch(1)
         val finished = CountDownLatch(1)
         val linked = object: Folders {
-            override fun account() = error("No account request")
+            override fun account(signal: CancellationSignal?) = error("No account request")
             override fun bind(uri:android.net.Uri):Folders=this
             override fun write(id:String,offset:Long,bytes:ByteArray):Int=error("Unexpected write")
-            override fun list(id: String?): JSONArray = error("No list request")
+            override fun list(id: String?,signal: CancellationSignal?): JSONArray = error("No list request")
             override fun stat(id: String, signal: CancellationSignal?): JSONObject = error("No stat request")
             override fun read(id: String, offset: Long, length: Int, signal: CancellationSignal?): ByteArray {
                 originalReads.incrementAndGet()

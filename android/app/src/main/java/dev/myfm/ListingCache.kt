@@ -1,39 +1,88 @@
 package dev.myfm
 
-import java.util.concurrent.ExecutionException
-import java.util.concurrent.FutureTask
+import android.os.CancellationSignal
+import kotlinx.coroutines.*
 
-internal class ListingCache<K,V>(private val now: () -> Long) {
-    private class Page<V>(val task: FutureTask<List<V>>, var time: Long? = null)
-    private val pages = LinkedHashMap<K, Page<V>>(16, .75f, true)
+/** Completed pages are bounded LRU entries; active reads belong to their
+ * current waiters, never to an evictable cache slot or retired navigation. */
+internal class ListingCache<K,V>(private val scope: CoroutineScope, private val now: () -> Long) {
+    private class Page<V>(val rows: List<V>, val time: Long)
+    private class Read<V> {
+        val signal = CancellationSignal()
+        val result = CompletableDeferred<List<V>>()
+        var waiters = 0
+    }
+    private val pages = LinkedHashMap<K,Page<V>>(16,.75f,true)
+    private val active = HashMap<K,Read<V>>()
 
-    @Synchronized fun clear() = pages.clear()
-
-    @Synchronized fun peek(key: K): List<V>? {
-        val page = pages[key] ?: return null
-        return if (now() - (page.time ?: return null) < 30_000) page.task.get() else null
+    fun clear() {
+        val retired = synchronized(this) {
+            pages.clear()
+            active.values.toList().also { active.clear() }
+        }
+        retired.forEach(::retire)
     }
 
-    fun get(key: K, read: () -> List<V>): List<V> {
-        val page = synchronized(this) {
-            val old = pages[key]
-            if (old != null && old.time?.let { now() - it >= 2_000 } != true) old
-            else Page(FutureTask(read)).also {
-                pages[key] = it
-                if (pages.size > 16) pages.remove(pages.keys.first())
-            }
+    @Synchronized fun peek(key: K): List<V>? =
+        pages[key]?.takeIf { now()-it.time < 30_000 }?.rows
+
+    suspend fun get(key: K, read: (CancellationSignal) -> List<V>): List<V> {
+        currentCoroutineContext().ensureActive()
+        var start = false
+        val original = synchronized(this) {
+            pages[key]?.takeIf { now()-it.time < 2_000 }?.let { return it.rows }
+            pages.remove(key)
+            (active[key] ?: Read<V>().also { active[key]=it; start=true }).also { ++it.waiters }
         }
-        page.task.run()
         try {
-            val rows = page.task.get()
-            synchronized(this) {
-                if (page.time == null) page.time = now()
-                if (rows.size > 1024) pages.remove(key,page)
+            if (start) {
+                val producer = scope.launch(Dispatchers.IO) {
+                    try {
+                        original.signal.throwIfCanceled()
+                        val rows = read(original.signal)
+                        original.signal.throwIfCanceled()
+                        synchronized(this@ListingCache) {
+                            if (active[key] === original) {
+                                active.remove(key)
+                                if (rows.size <= 1024) {
+                                    pages[key] = Page(rows,now())
+                                    if (pages.size > 16) pages.remove(pages.keys.first())
+                                }
+                                original.result.complete(rows)
+                            }
+                        }
+                    } catch (failure: Exception) {
+                        synchronized(this@ListingCache) {
+                            if (active[key] === original) active.remove(key)
+                        }
+                        original.result.completeExceptionally(failure)
+                    }
+                }
+                // Also handles cancellation before the producer starts.
+                producer.invokeOnCompletion { failure ->
+                    if (failure != null) {
+                        synchronized(this) {
+                            if (active[key] === original) active.remove(key)
+                        }
+                        original.result.completeExceptionally(failure)
+                    }
+                }
             }
-            return rows
-        } catch (e: ExecutionException) {
-            synchronized(this) { pages.remove(key,page) }
-            throw e.cause ?: e
+            return original.result.await()
+        } finally {
+            val last = synchronized(this) {
+                --original.waiters
+                if (original.waiters == 0 && active[key] === original) {
+                    active.remove(key)
+                    true
+                } else false
+            }
+            if (last) retire(original)
         }
+    }
+
+    private fun retire(original: Read<V>) {
+        original.result.cancel()
+        original.signal.cancel()
     }
 }

@@ -69,9 +69,9 @@ internal fun exactLinkedIdentity(expected:Identity,observed:Identity) {
 }
 
 internal interface Folders {
-    fun account():String
+    fun account(signal:CancellationSignal?=null):String
     fun bind(uri:Uri):Folders
-    fun list(id:String?):JSONArray
+    fun list(id:String?,signal:CancellationSignal?=null):JSONArray
     fun stat(id:String,signal:CancellationSignal?=null):JSONObject
     fun read(id:String,offset:Long,length:Int,signal:CancellationSignal?):ByteArray
     fun write(id:String,offset:Long,bytes:ByteArray):Int
@@ -88,9 +88,9 @@ internal class Centeral(private val context:Context,private val identity:Identit
         require(uri.authority==context.packageName+".centeral")
         return Centeral(context,linkedTreeIdentity(uri))
     }
-    override fun account():String {
+    override fun account(signal:CancellationSignal?):String {
         val expected=requireNotNull(identity)
-        exactLinkedIdentity(expected,inspectLinkedIdentity(context))
+        exactLinkedIdentity(expected,inspectLinkedIdentity(context,signal))
         return expected.account
     }
     private fun outcome(call:Call<FolderOutcome>,signal:CancellationSignal?=null):FolderOutcome {
@@ -99,8 +99,10 @@ internal class Centeral(private val context:Context,private val identity:Identit
             if(result.uncertain) "Linked operation outcome unknown: ${result.message}. Inspect before retrying." else result.message)
         return result
     }
-    override fun list(id:String?):JSONArray =
-        (outcome(if(id==null)client().roots() else client().list(id)) as FolderOutcome.Rows).rows
+    override fun list(id:String?,signal:CancellationSignal?):JSONArray {
+        signal?.throwIfCanceled()
+        return (outcome(if(id==null)client().roots() else client().list(id),signal) as FolderOutcome.Rows).rows
+    }
     override fun stat(id:String,signal:CancellationSignal?):JSONObject {
         signal?.throwIfCanceled()
         return (outcome(client().stat(id),signal) as FolderOutcome.Entry).row

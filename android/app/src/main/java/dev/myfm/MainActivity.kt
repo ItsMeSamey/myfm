@@ -114,7 +114,7 @@ class MainActivity : ComponentActivity() {
         @Volatile var localRootEnabled = false
     }
     private var stopped = false
-    private val recent = ListingCache<ViewKey,Row>(SystemClock::elapsedRealtime)
+    private val recent by lazy { ListingCache<ViewKey,Row>(lifecycleScope,SystemClock::elapsedRealtime) }
     private val reads = Dispatchers.IO.limitedParallelism(2)
     private val folderCountReads = Dispatchers.IO.limitedParallelism(2)
 
@@ -772,10 +772,11 @@ class MainActivity : ComponentActivity() {
         if (cached != null) display(cached) else progress.visibility = View.VISIBLE
         load = lifecycleScope.launch {
             try {
-                val entries = withContext(if (key == null) reads else Dispatchers.IO) {
+                val entries = if (key != null) recent.get(key) { signal -> deviceRows(key,signal) }
+                else withContext(reads) {
                     // Opening nested archives can hold their index monitor; do not wait on UI.
                     if (refreshArchive) p.archive?.source?.refresh()
-                    if (key == null) readRows(p,scan,token,scoped,readers,diagnostic={ status,detail ->
+                    readRows(p,scan,token,scoped,readers,diagnostic={ status,detail ->
                         withContext(Dispatchers.Main) {
                             if(cancel === token && !token.get() && boundPane === p) { scanStatus=status;scanDetail=detail }
                         }
@@ -787,7 +788,6 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
-                    else recent.get(key) { deviceRows(key) }
                 }
                 if (cancel !== token || token.get() || boundPane !== p) return@launch
                 val pruned = selection.reconcile(p,entries.asSequence().mapNotNull { row ->
@@ -824,10 +824,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun deviceRows(key: ViewKey): List<Row> {
-        val entries = remote.list(key.uri).filter { it.partition != null || key.hidden || !it.name.startsWith('.') }
+    private fun deviceRows(key: ViewKey, signal: CancellationSignal): List<Row> {
+        val entries = RemoteFiles(contentResolver,centeralAuthority=packageName+".centeral",queryCancellation=signal).list(key.uri).filter { it.partition != null || key.hidden || !it.name.startsWith('.') }
         val ordered = if (key.sort == 1) entries.sortedByDescending { it.partition?.bytes ?: it.size } else
             entries.sortedWith(compareBy<RemoteEntry> { !it.directory }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+        signal.throwIfCanceled()
         return ordered.map {
             val disk = it.partition
             val info = disk?.let { part -> "${part.device} · ${part.filesystem}" } ?: ""

@@ -20,6 +20,8 @@ private val columns = arrayOf(Doc.COLUMN_DOCUMENT_ID, Doc.COLUMN_DISPLAY_NAME, D
     Doc.COLUMN_FLAGS, Doc.COLUMN_SIZE)
 private val device = Regex("[a-f0-9]{64}_[a-f0-9]{64}")
 private val item = Regex("${device.pattern}\\.[a-zA-Z0-9_-]{1,128}")
+internal fun isThumbnailVersion(value: String): Boolean =
+    value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
 private val io by lazy { Handler(HandlerThread("Centeral files").apply { start() }.looper) }
 
 private fun validName(name: String) = name.isNotEmpty() && name != "." && name != ".." &&
@@ -39,7 +41,8 @@ class RemoteDocuments : ContentProvider() {
         if (Binder.getCallingUid() != Process.myUid()) throw SecurityException("MyFM only")
     }
 
-    private fun id(uri: Uri, children: Boolean = false): Pair<String,Folders> {
+    private fun id(uri: Uri, children: Boolean = false, signal: CancellationSignal? = null): Pair<String,Folders> {
+        signal?.throwIfCanceled()
         val tree = Docs.getTreeDocumentId(uri)
         val identity = linkedTreeIdentity(uri)
         val account = identity.account
@@ -49,32 +52,46 @@ class RemoteDocuments : ContentProvider() {
         require(uri == if (children) Docs.buildChildDocumentsUriUsingTree(base, doc)
             else Docs.buildDocumentUriUsingTree(base, doc))
         if (children || doc == tree || !item.matches(doc)) owner()
-        if (doc == tree) require(account == bound.account())
+        if (doc == tree) require(account == bound.account(signal))
         else require(doc.startsWith(account + "_") && (device.matches(doc) || item.matches(doc)))
         // Centeral checks the live account and linked peer on each non-root operation.
         return doc to bound
     }
 
     override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
-                       selectionArgs: Array<out String>?, sortOrder: String?): MatrixCursor {
+                       selectionArgs: Array<out String>?, sortOrder: String?): MatrixCursor =
+        queryRows(uri,projection,null)
+
+    override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
+                       selectionArgs: Array<out String>?, sortOrder: String?, cancellationSignal: CancellationSignal?): MatrixCursor =
+        queryRows(uri,projection,cancellationSignal)
+
+    override fun query(uri: Uri, projection: Array<out String>?, queryArgs: Bundle?,
+                       cancellationSignal: CancellationSignal?): MatrixCursor =
+        queryRows(uri,projection,cancellationSignal)
+
+    private fun queryRows(uri: Uri, projection: Array<out String>?, signal: CancellationSignal?): MatrixCursor {
         val children = uri.lastPathSegment == "children"
-        val (doc,folders) = id(uri, children)
+        val (doc,folders) = id(uri, children, signal)
         val root = doc == Docs.getTreeDocumentId(uri)
         val cursor = MatrixCursor(projection ?: columns)
         try {
             if (children) {
-                val entries = folders.list(doc.takeUnless { root })
+                val entries = folders.list(doc.takeUnless { root },signal)
+                val accountPrefix = if (root) linkedTreeIdentity(uri).account + "_" else ""
                 for (i in 0 until entries.length()) {
+                    if ((i and 63) == 0) signal?.throwIfCanceled()
                     val row = entries.getJSONObject(i)
                     val key = row.getString("id")
-                    if (root) require(device.matches(key) && key.startsWith(linkedTreeIdentity(uri).account + "_"))
+                    if (root) require(device.matches(key) && key.startsWith(accountPrefix))
                     else require(item.matches(key) && key.substringBefore('.') == doc.substringBefore('.'))
                     cursor.entry(row, device.matches(doc))
                 }
             } else if (root) {
                 cursor.newRow().add(Doc.COLUMN_DOCUMENT_ID, doc).add(Doc.COLUMN_DISPLAY_NAME, "Devices")
                     .add(Doc.COLUMN_MIME_TYPE, Doc.MIME_TYPE_DIR).add(Doc.COLUMN_FLAGS, 0)
-            } else cursor.entry(folders.stat(doc))
+            } else cursor.entry(folders.stat(doc,signal))
+            signal?.throwIfCanceled()
             return cursor
         } catch (failure: Throwable) { cursor.close(); throw failure }
     }
@@ -94,7 +111,7 @@ class RemoteDocuments : ContentProvider() {
             if (disk == null && row.optBoolean("delete", true)) flags = flags or Doc.FLAG_SUPPORTS_DELETE
         }
         val thumbnail=row.optString("thumbnailVersion").takeIf {
-            !dir && item.matches(key) && !row.optBoolean("trashed") && it.matches(Regex("[a-f0-9]{64}"))
+            !dir && item.matches(key) && !row.optBoolean("trashed") && isThumbnailVersion(it)
         }
         newRow().add(Doc.COLUMN_DOCUMENT_ID, key).add(Doc.COLUMN_DISPLAY_NAME, name)
             .add(Doc.COLUMN_MIME_TYPE, mime).add(Doc.COLUMN_FLAGS, flags)
