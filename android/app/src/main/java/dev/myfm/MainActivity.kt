@@ -112,6 +112,7 @@ class MainActivity : ComponentActivity() {
     private data class ViewKey(val uri: Uri, val sort: Int, val hidden: Boolean)
     private companion object {
         val history = SizeHistory()
+        private val selectionPayload = Any()
         @Volatile var localRootEnabled = false
     }
     private var stopped = false
@@ -166,7 +167,7 @@ class MainActivity : ComponentActivity() {
         val selectionClear = this@MainActivity.iconAction(Icon.Close,"Clear selection",ink) {
             if (browsers.getOrNull(index) === this@Browser && boundPane === panes.getOrNull(index) && !deck.expanded) {
                 boundPane?.let(selection::clear)
-                adapter.notifyDataSetChanged()
+                adapter.selectionChanged()
                 updateSelection()
             }
         }
@@ -836,7 +837,7 @@ class MainActivity : ComponentActivity() {
                 }) { !hidden && it.name.startsWith('.') }
                 selectionReady = true
                 if (!list.isEnabled || rows != entries) display(entries)
-                else if (pruned) adapter.notifyDataSetChanged()
+                else if (pruned) adapter.selectionChanged()
                 updateSelection()
                 val createAllowed = p.archive == null && (device == null || device.path.size > 1 &&
                     (device.current.flags ?: withContext(Dispatchers.IO) { remote.stat(device.current.uri).flags }) and Doc.FLAG_DIR_SUPPORTS_CREATE != 0)
@@ -1123,7 +1124,7 @@ class MainActivity : ComponentActivity() {
 
     private fun Browser.clearSelection() {
         boundPane?.let(selection::clear)
-        adapter.notifyDataSetChanged()
+        adapter.selectionChanged()
         updateSelection()
     }
 
@@ -1147,7 +1148,7 @@ class MainActivity : ComponentActivity() {
         if (!selection.stageAvailable(p,{ row -> row.copyClip(p)?.let { if (move) it.copy(move=true) else it } }) {
                 clipboard = it
             }) return
-        adapter.notifyDataSetChanged()
+        adapter.selectionChanged()
         updateSelection()
         val clips = requireNotNull(clipboard)
         toast(if (move) "Selected ${clips.size} items to move"
@@ -1436,7 +1437,7 @@ class MainActivity : ComponentActivity() {
                     val key = row.selectionKey() ?: return true
                     if (owner.selection.contains(pane,key)) owner.groupActions(anchor,anchor.pressOrigin)
                     else if (owner.selection.extend(pane,key,data.mapNotNull { r -> r.selectionKey()?.let { it to r } })) {
-                        notifyDataSetChanged()
+                        selectionChanged()
                         owner.updateSelection()
                     }
                     return true
@@ -1466,6 +1467,11 @@ class MainActivity : ComponentActivity() {
         private var data = listOf<Row>()
         private var maximum = 0L
         var direct = false
+        fun selectionChanged() {
+            // Selection changes never change listing data, content receipts,
+            // thumbnail versions or folder-count ownership.
+            if(data.isNotEmpty())notifyItemRangeChanged(0,data.size,selectionPayload)
+        }
         fun submit(items: List<Row>, chart: Boolean = false) {
             // Retire visible remote owners before changing the adapter snapshot,
             // not later when RecyclerView eventually rebinds its old holders.
@@ -1511,6 +1517,18 @@ class MainActivity : ComponentActivity() {
             holder.group.addOnLayoutChangeListener { _,left,_,right,_,oldLeft,_,oldRight,_ ->
                 if(right-left!=oldRight-oldLeft)holder.metadataRow?.let { trailing(holder,it,right-left) }
             }
+        }
+        override fun onBindViewHolder(holder: Cell, i: Int, payloads: MutableList<Any>) {
+            val row=data.getOrNull(i)
+            // RecyclerView may drop payloads for detached holders, merge
+            // them with a real update or recycle a previous row. Keep only
+            // the exact already bound immutable row and actual position.
+            // Its remote version and folder receipt are part of that row.
+            if(payloads.isNotEmpty() && payloads.all { it===selectionPayload } &&
+                row!=null && holder.bindingAdapterPosition==i && holder.metadataRow===row &&
+                holder.remoteRow===(if(row.remote!=null)row else null)) {
+                bindSelected(holder,row)
+            } else onBindViewHolder(holder,i)
         }
         override fun onBindViewHolder(holder: Cell, i: Int) = with(holder) {
             val r = data[i]

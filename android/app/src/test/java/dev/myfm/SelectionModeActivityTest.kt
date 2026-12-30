@@ -9,6 +9,15 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.TextView
+import android.widget.ImageView
+import android.os.CancellationSignal
+import kotlinx.coroutines.*
+import dev.myfm.centeral.Folders
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import androidx.core.view.descendants
 import androidx.recyclerview.widget.RecyclerView
 import org.junit.Assert.*
@@ -94,6 +103,112 @@ class SelectionModeActivityTest {
         assertFalse("Replacing data retires owner before RecyclerView rebind",bound.getBoolean(holder))
         update.invoke(adapter,holder)
         assertFalse("Late pre-rebind callback cannot re-admit stale row",bound.getBoolean(holder))
+    }}
+
+    @Test fun selectionPayloadPreservesExactPendingThumbnailAndFolderCountOwners() { scenario { activity,deck,_ ->
+        row(deck,"Folder")
+        val browser=MainActivity::class.java.getDeclaredMethod("getBrowser").apply{isAccessible=true}.invoke(activity)
+        val adapter=browser.javaClass.getDeclaredField("adapter").apply{isAccessible=true}.get(browser)
+        val list=browser.javaClass.getDeclaredField("list").apply{isAccessible=true}.get(browser) as RecyclerView
+        val data=adapter.javaClass.getDeclaredField("data").apply{isAccessible=true}
+        val rowClass=Class.forName("dev.myfm.Row")
+        val nameField=rowClass.getDeclaredField("name").apply{isAccessible=true}
+        val folderRow=(data.get(adapter) as List<*>).filterNotNull().single{nameField.get(it)=="Folder"}
+        val remoteId="a".repeat(64)+"_"+"b".repeat(64)+".owned"
+        val uri=android.provider.DocumentsContract.buildDocumentUri(activity.packageName+".centeral",remoteId)
+        val firstVersion="a".repeat(64);val secondVersion="b".repeat(64)
+        val entry=RemoteEntry(uri,"owned-remote.png",false,10,"image/png",0,thumbnailVersion=firstVersion)
+        val ctor=rowClass.declaredConstructors.single{it.parameterCount==11}.apply{isAccessible=true}
+        fun remoteRow(doc:RemoteEntry)=ctor.newInstance(doc.name,"",doc.size,smallthingz.ui.icons.MaterialRoundedIcon.FormatListBulleted,
+            null,null,doc,null,false,false,false)
+        val remote=remoteRow(entry)
+        val submit=adapter.javaClass.getDeclaredMethod("submit",List::class.java,Boolean::class.javaPrimitiveType).apply{isAccessible=true}
+
+        // Retain the actual loader and its visible row ownership, only replace
+        // the remote port in this owned fixture. No real device or source read.
+        val started=CountDownLatch(1);val release=CountDownLatch(1);val cancelled=AtomicInteger()
+        val requests=AtomicInteger();val nextStarted=CountDownLatch(1)
+        val linked=object:Folders {
+            override fun account(signal:CancellationSignal?)=error("Unexpected account")
+            override fun bind(uri:android.net.Uri):Folders=this
+            override fun write(id:String,offset:Long,bytes:ByteArray):Int=error("Unexpected write")
+            override fun list(id:String?,signal:CancellationSignal?):JSONArray=error("Unexpected list")
+            override fun stat(id:String,signal:CancellationSignal?):JSONObject=error("Unexpected stat")
+            override fun read(id:String,offset:Long,length:Int,signal:CancellationSignal?):ByteArray=error("Unexpected original read")
+            override fun change(op:String,id:String,fields:JSONObject.()->Unit):JSONObject=error("Unexpected change")
+            override fun thumbnail(id:String,version:String,signal:CancellationSignal?):ByteArray {
+                assertEquals(remoteId,id);requests.incrementAndGet()
+                if(version==firstVersion) {
+                    requireNotNull(signal).setOnCancelListener{cancelled.incrementAndGet()}
+                    started.countDown();check(release.await(15,TimeUnit.SECONDS))
+                    signal.throwIfCanceled()
+                }else{
+                    assertEquals(secondVersion,version);nextStarted.countDown()
+                }
+                error("Owned synthetic host response, no implicit retry")
+            }
+        }
+        val scope=CoroutineScope(SupervisorJob()+Dispatchers.Main)
+        val loader=Thumbnails(activity,scope,linked)
+        val oldLoader=MainActivity::class.java.getDeclaredMethod("getThumbnails").apply{isAccessible=true}.invoke(activity) as Thumbnails
+        val delegate=MainActivity::class.java.getDeclaredField("thumbnails\$delegate").apply{isAccessible=true}
+        oldLoader.invalidate()
+        delegate.set(activity,lazyOf(loader))
+        // Occupy the exact two local folder-count dispatcher lanes only in this
+        // controlled fixture; the real folder count job will be queued.
+        val countDispatcher=MainActivity::class.java.getDeclaredField("folderCountReads").apply{isAccessible=true}.get(activity) as CoroutineDispatcher
+        val countEntered=CountDownLatch(2);val countRelease=CountDownLatch(1)
+        repeat(2){scope.launch(countDispatcher){countEntered.countDown();check(countRelease.await(15,TimeUnit.SECONDS))}}
+        try {
+            assertTrue(countEntered.await(5,TimeUnit.SECONDS))
+            // The initial real listing may already have completed its count.
+            // Evict through the actual invalidation path before the new owner.
+            adapter.javaClass.getDeclaredMethod("clearFolderCounts").apply{isAccessible=true}.invoke(adapter)
+            submit.invoke(adapter,listOf(folderRow,remote),false)
+            val folder=row(deck,"Folder");val visible=row(deck,entry.name)
+            val folderHolder=list.getChildViewHolder(folder);val remoteHolder=list.getChildViewHolder(visible)
+            val countRequestField=folderHolder.javaClass.getDeclaredField("countRequest").apply{isAccessible=true}
+            val countJobField=folderHolder.javaClass.getDeclaredField("countJob").apply{isAccessible=true}
+            val originalCount=await("queued actual folder count"){countRequestField.get(folderHolder)}
+            val originalJob=countJobField.get(folderHolder) as Job
+            val bound=remoteHolder.javaClass.getDeclaredField("thumbBound").apply{isAccessible=true}
+            main.idle();assertTrue(started.await(5,TimeUnit.SECONDS))
+            assertTrue(bound.getBoolean(remoteHolder));assertEquals(1,requests.get())
+            fun preserved(){
+                assertSame(folderHolder,list.getChildViewHolder(row(deck,"Folder")))
+                assertSame(remoteHolder,list.getChildViewHolder(row(deck,entry.name)))
+                assertSame(originalCount,countRequestField.get(folderHolder))
+                assertSame(originalJob,countJobField.get(folderHolder));assertFalse(originalJob.isCancelled)
+                assertTrue(bound.getBoolean(remoteHolder));assertEquals(1,requests.get());assertEquals(0,cancelled.get())
+            }
+            fun selectRange(){
+                tap(row(deck,"Folder"),25f)
+                tap(row(deck,entry.name),140f,ViewConfiguration.getLongPressTimeout().toLong()+150)
+                assertTrue(row(deck,"Folder").isSelected);assertTrue(row(deck,entry.name).isSelected)
+                preserved()
+            }
+            selectRange()
+            val clear=requireNotNull(action("Clear selection"));tap(clear,clear.width/2f)
+            assertFalse(row(deck,"Folder").isSelected);assertFalse(row(deck,entry.name).isSelected)
+            preserved()
+            selectRange()
+            val copy=requireNotNull(action("Copy selected"));tap(copy,copy.width/2f)
+            assertFalse(row(deck,"Folder").isSelected);assertFalse(row(deck,entry.name).isSelected)
+            preserved()
+            // An actual new adapter snapshot/version must still retire both
+            // old owners immediately, before RecyclerView rebinds.
+            submit.invoke(adapter,listOf(folderRow,remoteRow(entry.copy(thumbnailVersion=secondVersion))),false)
+            assertTrue(originalJob.isCancelled);assertNull(countRequestField.get(folderHolder))
+            assertFalse(bound.getBoolean(remoteHolder));assertEquals(1,cancelled.get())
+            release.countDown();countRelease.countDown()
+            row(deck,entry.name);main.idle();assertTrue(nextStarted.await(5,TimeUnit.SECONDS))
+            assertEquals(2,requests.get())
+            println("ACTUAL_SELECTION_PAYLOAD_OWNERS_PRESERVED_RANGE_CLEAR_COPY_AND_TRUE_VERSION_RETIRED")
+        }finally{
+            release.countDown();countRelease.countDown()
+            loader.invalidate();scope.cancel()
+            delegate.set(activity,lazyOf(oldLoader))
+        }
     }}
 
     private fun observedModal(activity:MainActivity)=MainActivity::class.java.getDeclaredField("modal").apply{isAccessible=true}.get(activity)
