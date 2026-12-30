@@ -112,7 +112,7 @@ class LinkedFolderHostService:Service(){
             exactLinkedIdentity(lease.demand.owner,inspectLinkedIdentity(this,lease.startup))
             check(live(lease)&&verifyLinkedHostCaller(this,uid)){"Original MySync caller changed"}
             val registry=SafShareRegistry(this)
-            if(registry.list(lease.demand.owner).none(registry::available)){
+            if(registry.availableShares(registry.list(lease.demand.owner)).isEmpty()){
                 if(live(lease))emit(lease.reply,lease.demand,Wire.State.NoGrants,"No folders are shared on this device")
                 clear(lease);return
             }

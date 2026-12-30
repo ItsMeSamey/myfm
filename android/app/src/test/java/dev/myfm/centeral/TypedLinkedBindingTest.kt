@@ -144,6 +144,48 @@ class TypedLinkedBindingTest{
             assertEquals(1,enumerations)
         }finally{prefs.edit().clear().commit()}
     }
+    @Test fun broadGrantAvailabilityUsesOneFreshPermissionSnapshot(){
+        val resolver=app.contentResolver
+        val prefs=app.getSharedPreferences("linked-folder-grants",Application.MODE_PRIVATE)
+        prefs.edit().clear().commit();resolver.persistedUriPermissions.clear()
+        val registry=SafShareRegistry(app)
+        val read=Intent.FLAG_GRANT_READ_URI_PERMISSION
+        val write=Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        var snapshots=0
+        val observed={snapshots++;resolver.persistedUriPermissions}
+        try {
+            val grants=(0 until 32).map{i->
+                val tree=Docs.buildTreeDocumentUri("owned.test.documents","root-$i")
+                val writable=i%2==0
+                registry.add(owner,tree,"Root $i",writable,read or (if(writable)write else 0))
+            }
+            val rows=registry.list(owner)
+            assertEquals(32,rows.size)
+            assertEquals(rows,registry.availableShares(rows,observed))
+            assertEquals(1,snapshots)
+            // Actual Robolectric persisted grant list changes: original read
+            // revoked, previously writable grant now only readable. A second
+            // broad operation must observe both changes, not reuse a cache.
+            val removed=grants[1]
+            val downgraded=grants[0]
+            resolver.persistedUriPermissions.removeAll{it.uri==removed.tree||it.uri==downgraded.tree}
+            resolver.takePersistableUriPermission(downgraded.tree,read)
+            val expected=rows.filter{it!=removed&&it!=downgraded}
+            assertEquals(expected,rows.filter(registry::available))
+            assertEquals(expected,registry.availableShares(rows,observed))
+            assertEquals(2,snapshots)
+            assertFalse(registry.available(removed))
+            assertFalse(registry.available(downgraded))
+            assertTrue(registry.available(grants[2]))
+            assertEquals(emptyList<SafShareRegistry.Share>(),registry.availableShares(emptyList(),observed))
+            assertEquals(2,snapshots)
+            assertThrows(SecurityException::class.java){
+                registry.availableShares(rows){throw SecurityException("Owned grant lookup unavailable")}
+            }
+            assertEquals(expected,registry.availableShares(rows,observed))
+            assertEquals(3,snapshots)
+        }finally{prefs.edit().clear().commit();resolver.persistedUriPermissions.clear()}
+    }
     @Test fun registryOnlyExplicitGrantAndExactAccountDeviceRevision(){
         val resolver=app.contentResolver
         val prefs=app.getSharedPreferences("linked-folder-grants",Application.MODE_PRIVATE)

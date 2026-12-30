@@ -18,7 +18,7 @@ internal class SafFolderHostRegistry(private val resolver:ContentResolver,
         signal?.throwIfCanceled()
         val response=if(q.opt("op")=="roots") {
             require(q.length()==1&&raw.isEmpty())
-            val current=shares.list(owner).filter(shares::available)
+            val current=shares.availableShares(shares.list(owner))
             val wanted=current.associateBy{it.id}
             active.entries.removeAll{(id,host)->wanted[id]?.grant()!=host.grant}
             val rows=JSONArray()

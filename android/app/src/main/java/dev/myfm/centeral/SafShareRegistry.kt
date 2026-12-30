@@ -57,6 +57,22 @@ internal class SafShareRegistry(context:Context) {
     fun available(row:Share)=resolver.persistedUriPermissions.any{
         it.uri==row.tree&&it.isReadPermission&&(!row.writable||it.isWritePermission)
     }
+    // One fresh OS permission snapshot for broad discovery only, not a
+    // cached authority lease. Individual active hosts still recheck the
+    // exact current grant revision and persisted OS permission on each fence.
+    internal fun availableShares(rows:List<Share>,
+        permissions:()->List<android.content.UriPermission> = {resolver.persistedUriPermissions}):List<Share> {
+        if(rows.isEmpty())return emptyList()
+        val readable=HashSet<Uri>()
+        val writable=HashSet<Uri>()
+        for(permission in permissions()){
+            if(permission.isReadPermission){
+                readable.add(permission.uri)
+                if(permission.isWritePermission)writable.add(permission.uri)
+            }
+        }
+        return rows.filter{it.tree in (if(it.writable)writable else readable)}
+    }
     fun current(owner:Identity,id:String):SafHostGrant? = synchronized(lock){
         // Read and validate only the exact record on every authority fence.
         // The host independently rechecks the persisted Android URI permission;
