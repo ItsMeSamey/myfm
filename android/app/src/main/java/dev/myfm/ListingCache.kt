@@ -7,16 +7,18 @@ import kotlinx.coroutines.*
  * current waiters, never to an evictable cache slot or retired navigation. */
 internal class ListingCache<K,V>(private val scope: CoroutineScope, private val now: () -> Long) {
     private class Page<V>(val rows: List<V>, val time: Long)
-    private class Read<V> {
+    private class Read<V>(val generation: Any) {
         val signal = CancellationSignal()
         val result = CompletableDeferred<List<V>>()
         var waiters = 0
     }
     private val pages = LinkedHashMap<K,Page<V>>(16,.75f,true)
     private val active = HashMap<K,Read<V>>()
+    private var generation = Any()
 
     fun clear() {
         val retired = synchronized(this) {
+            generation = Any()
             pages.clear()
             active.values.toList().also { active.clear() }
         }
@@ -32,25 +34,31 @@ internal class ListingCache<K,V>(private val scope: CoroutineScope, private val 
         val original = synchronized(this) {
             pages[key]?.takeIf { now()-it.time < 2_000 }?.let { return it.rows }
             pages.remove(key)
-            (active[key] ?: Read<V>().also { active[key]=it; start=true }).also { ++it.waiters }
+            (active[key] ?: Read<V>(generation).also { active[key]=it; start=true }).also { ++it.waiters }
         }
         try {
             if (start) {
                 val producer = scope.launch(Dispatchers.IO) {
                     try {
+                        // A clear/last waiter may retire this lazy worker before it starts.
+                        if (!synchronized(this@ListingCache) { active[key] === original }) return@launch
                         original.signal.throwIfCanceled()
                         val rows = read(original.signal)
                         original.signal.throwIfCanceled()
-                        synchronized(this@ListingCache) {
-                            if (active[key] === original) {
+                        val publish = synchronized(this@ListingCache) {
+                            if (active[key] !== original) false
+                            else {
                                 active.remove(key)
                                 if (rows.size <= 1024) {
                                     pages[key] = Page(rows,now())
                                     if (pages.size > 16) pages.remove(pages.keys.first())
                                 }
-                                original.result.complete(rows)
+                                true
                             }
                         }
+                        // Completing a Deferred may resume an unconfined waiter
+                        // immediately. No callback runs inside the cache monitor.
+                        if (publish) original.result.complete(rows)
                     } catch (failure: Exception) {
                         synchronized(this@ListingCache) {
                             if (active[key] === original) active.remove(key)
@@ -68,7 +76,17 @@ internal class ListingCache<K,V>(private val scope: CoroutineScope, private val 
                     }
                 }
             }
-            return original.result.await()
+            fun checkGeneration() {
+                if (!synchronized(this) { generation === original.generation })
+                    throw CancellationException("Listing generation retired")
+            }
+            val rows = try { original.result.await() }
+                catch (failure: Exception) { checkGeneration();throw failure }
+            currentCoroutineContext().ensureActive()
+            // A clear can occur after publication but before this continuation
+            // runs. The old result/exception must not reach the new navigation.
+            checkGeneration()
+            return rows
         } finally {
             val last = synchronized(this) {
                 --original.waiters
