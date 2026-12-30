@@ -83,7 +83,9 @@ class PeerRosterVisibilityTest {
             run(a,deck){
                 c.pause().stop()
                 assertNull(job(a))
-                c.restart().start().resume()
+                // Robolectric4.15.1 SDK35 restart calls performRestart(true),
+                // which already invokes the actual Activity start transition.
+                c.restart().resume()
             }
         } finally {
             c.pause().stop().destroy()
