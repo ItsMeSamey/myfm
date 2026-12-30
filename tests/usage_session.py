@@ -194,3 +194,93 @@ with tempfile.TemporaryDirectory(dir=root / ".tmp") as directory:
     finally:
         s.close()
 print("Shared usage worker: overlapping tabs, hardlinks, pause/stop/resume, exact invalidation, stale requests, raw names and zero idle wakes PASS")
+
+
+# Keep two overlapping real subscriptions warm in ONE persistent usage
+# worker, then send exactly the recursive receipt emitted by the actual
+# controlled deletion worker. Never force a new subscribe or refresh;
+# both original views must settle to real survivors while the task fails.
+with tempfile.TemporaryDirectory(dir=root / ".tmp", prefix="usage-partial-delete-") as directory:
+    parent = pathlib.Path(directory) / "parent"
+    partial = parent / "partial"
+    partial.mkdir(parents=True)
+    (partial / "one").mkdir()
+    (partial / "two").mkdir()
+    # Actual native enumeration order, never assume alphabetical order.
+    order = list(partial.iterdir())
+    assert len(order) == 2
+    removed, blocked = order
+    vanished = removed / "vanished.bin"
+    survivor = blocked / "survivor.bin"
+    vanished.write_bytes(b"x" * 8192)
+    survivor.write_bytes(b"retained exact contents")
+    blocked.chmod(0o500)
+    assert list(partial.iterdir()) == order
+
+    def identity(path):
+        m = path.lstat()
+        return f"{m.st_dev}:{m.st_ino}:{m.st_ctime_ns//1_000_000_000}:{m.st_ctime_ns%1_000_000_000}:{m.st_size}:{m.st_mode}"
+
+    def totals(paths):
+        stats = [path.lstat() for path in paths]
+        return sum(m.st_size for m in stats), sum(m.st_blocks * 512 for m in stats), len(stats)
+
+    def row_totals(row):
+        return row["apparent"], row["allocated"], row["items"]
+
+    s = Session()
+    try:
+        s.subscribe(1, parent, 1)
+        s.subscribe(2, partial, 2)
+        s.wait(lambda: s.states.get(1) == "complete" and s.states.get(2) == "complete")
+        assert set(s.named(1)) == {"partial"}
+        assert set(s.named(2)) == {removed.name, blocked.name}
+        prior = totals([partial, removed, vanished, blocked, survivor])
+        assert row_totals(s.named(1)["partial"]) == prior
+        assert row_totals(s.named(2)[removed.name]) == totals([removed, vanished])
+        assert row_totals(s.named(2)[blocked.name]) == totals([blocked, survivor])
+        requests = dict(s.requests)
+
+        worker = subprocess.Popen([binary, "--core", "mutation-batch-task"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            receipt = dict(op="delete", paths=[str(partial)], identities=[identity(partial)])
+            worker.stdin.write(json.dumps(receipt, separators=(",", ":")) + "\n")
+            worker.stdin.flush()  # retain original owner pipe through terminal
+            code = worker.wait(timeout=20)
+            lines = worker.stdout.read().splitlines()
+            error = worker.stderr.read()
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+                worker.wait()
+            worker.stdin.close()
+            worker.stdout.close()
+            worker.stderr.close()
+        assert code != 0 and "os error 13" in error and survivor.name in error, error
+        counts = [tuple(map(int, line.split()[1:])) for line in lines if line.startswith("delete-progress ")]
+        assert counts and counts[-1] == (5, 2, 1), counts
+        assert not removed.exists() and not vanished.exists()
+        assert partial.is_dir() and blocked.is_dir() and survivor.read_bytes() == b"retained exact contents"
+        changes = [json.loads(line[8:]) for line in lines if line.startswith("changed ")]
+        assert changes == [{"path": str(partial), "recursive": True}], changes
+        # The production Qt readProgress handler forwards this exact
+        # recursive changed receipt to UsageSession::invalidate. Exercise
+        # the real worker JSONL route without a new GUI QA hook or Qt build.
+        for change in changes:
+            s.send(op="invalidate", **change)
+        expected = totals([partial, blocked, survivor])
+        survivor_totals = totals([blocked, survivor])
+        s.wait(lambda: s.states.get(1) == "complete" and s.states.get(2) == "complete"
+               and set(s.named(1)) == {"partial"} and set(s.named(2)) == {blocked.name}
+               and row_totals(s.named(1)["partial"]) == expected
+               and row_totals(s.named(2)[blocked.name]) == survivor_totals)
+        assert s.requests == requests  # no resubscribe or forced scan
+        assert s.named(1)["partial"]["items"] == s.named(2)[blocked.name]["items"] + 1
+        assert s.named(1)["partial"]["errors"] == s.named(2)[blocked.name]["errors"] == 0
+        assert prior[2] - expected[2] == 2
+        print("WARM_PARENT_CHILD_PARTIAL_DELETE_EXACT_SURVIVORS_PASS",
+              "before", prior, "after", expected, "task_counts", counts[-1], flush=True)
+    finally:
+        s.close()
+        blocked.chmod(0o700)

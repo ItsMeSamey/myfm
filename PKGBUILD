@@ -2,7 +2,7 @@
 pkgname=itsmesamey.myfm
 conflicts=('myfm')
 pkgver=0.1.0
-pkgrel=117
+pkgrel=118
 pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
@@ -51,6 +51,8 @@ check(){
  export MYFM_TEST_TRASH_HOME_ONLY=1 XDG_CONFIG_HOME="$sandbox/config" XDG_STATE_HOME="$sandbox/state" XDG_DATA_HOME="$sandbox/data" XDG_CACHE_HOME="$sandbox/cache" QT_QPA_PLATFORM=offscreen
  # Linked host native unit tests are part of the Rust test above.
  python3 -B tests/desktop_cli.py || return 1
+ mkdir -m700 "$sandbox/partial-delete" || return 1
+ python3 -I -B tests/delete_progress_partial.py "$startdir/target/release/myfm" "$sandbox/partial-delete" || return 1
  c++ -std=c++20 -fPIC -I"$frontend" tests/linked_devices.cpp -o "$sandbox/linked_devices" $(pkg-config --cflags --libs Qt6Widgets Qt6Concurrent) || return 1
  "$sandbox/linked_devices" || return 1
  c++ -std=c++20 -fPIC -I"$frontend" tests/linked_typed_route_owner.cpp -o "$sandbox/linked_typed_route_owner" $(pkg-config --cflags --libs Qt6Core) || return 1

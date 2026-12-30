@@ -356,3 +356,93 @@ fn linked_list_rejects_nested_parent_substitution_after_opening_original() {
     assert_ne!(successor_row, original_row);
     assert_eq!(f.query("stat", &successor_row, json!({})).unwrap()["size"], 11);
 }
+
+
+#[test]
+fn thumbnail_decoder_availability_is_lazy_per_actual_listing() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let mut f = Fixture::new();
+    let video = Arc::new(AtomicBool::new(true));
+    let pdf = Arc::new(AtomicBool::new(false));
+    let video_calls = Arc::new(AtomicUsize::new(0));
+    let pdf_calls = Arc::new(AtomicUsize::new(0));
+    f.host.thumbnail_probe = Some(Arc::new({
+        let (video, pdf, video_calls, pdf_calls) =
+            (video.clone(), pdf.clone(), video_calls.clone(), pdf_calls.clone());
+        move |path| match path {
+            "/usr/bin/ffmpeg" => {
+                video_calls.fetch_add(1, Ordering::Relaxed);
+                video.load(Ordering::Relaxed)
+            }
+            "/usr/bin/pdftoppm" => {
+                pdf_calls.fetch_add(1, Ordering::Relaxed);
+                pdf.load(Ordering::Relaxed)
+            }
+            _ => panic!("unexpected decoder probe: {path}"),
+        }
+    }));
+    let root = f.root();
+    // Exactly the existing maximum listing batch, not an invented pagination
+    // route. Owned zero-byte files only; never invoke a decoder.
+    for i in 0..1024 {
+        disk::write(f.root.join(format!("video-{i:04}.MP4")), b"").unwrap();
+    }
+    let first = f.query("list", &root, json!({})).unwrap();
+    assert_eq!(first.as_array().unwrap().len(), 1024);
+    assert_eq!(video_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(pdf_calls.load(Ordering::Relaxed), 0);
+    for row in first.as_array().unwrap() {
+        let name = text(row, "name").unwrap();
+        let expected = thumbnail::version(&disk::metadata(f.root.join(name)).unwrap());
+        assert_eq!(row["thumbnailVersion"], expected);
+    }
+    video.store(false, Ordering::Relaxed);
+    let second = f.query("list", &root, json!({})).unwrap();
+    assert_eq!(second.as_array().unwrap().len(), 1024);
+    assert_eq!(video_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(pdf_calls.load(Ordering::Relaxed), 0);
+    for old in first.as_array().unwrap() {
+        let same = second.as_array().unwrap().iter().find(|r| r["id"] == old["id"]).unwrap();
+        let mut expected = old.clone();
+        expected.as_object_mut().unwrap().remove("thumbnailVersion");
+        assert_eq!(same, &expected);
+    }
+    // Separate mixed listing on the same host; a new request observes
+    // current video and PDF availability, built-in image and unknown kinds
+    // never invoke either executable probe.
+    for row in second.as_array().unwrap() {
+        disk::remove_file(f.root.join(text(row, "name").unwrap())).unwrap();
+    }
+    for name in ["one.mp4", "two.WEBM", "one.pdf", "two.PDF", "image.png", "plain.txt"] {
+        disk::write(f.root.join(name), b"owned").unwrap();
+    }
+    pdf.store(true, Ordering::Relaxed);
+    let mixed = f.query("list", &root, json!({})).unwrap();
+    assert_eq!(mixed.as_array().unwrap().len(), 6);
+    assert_eq!(video_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(pdf_calls.load(Ordering::Relaxed), 1);
+    for row in mixed.as_array().unwrap() {
+        let name = text(row, "name").unwrap();
+        let expected = matches!(name, "one.pdf" | "two.PDF" | "image.png");
+        assert_eq!(row.get("thumbnailVersion").is_some(), expected);
+        if expected {
+            let version = thumbnail::version(&disk::metadata(f.root.join(name)).unwrap());
+            assert_eq!(row["thumbnailVersion"], version);
+        }
+    }
+    // STAT shares the exact version for an admitted thumbnail and digest.
+    // An unsupported file still independently advertises the digest.
+    for row in mixed.as_array().unwrap() {
+        let name = text(row, "name").unwrap();
+        let stat = f.query("stat", text(row, "id").unwrap(), json!({})).unwrap();
+        assert_eq!(stat.get("thumbnailVersion"), row.get("thumbnailVersion"));
+        let version = thumbnail::version(&disk::metadata(f.root.join(name)).unwrap());
+        assert_eq!(stat["digestVersion"], version);
+        if let Some(v) = stat.get("thumbnailVersion") {
+            assert_eq!(v, &stat["digestVersion"]);
+        }
+    }
+}

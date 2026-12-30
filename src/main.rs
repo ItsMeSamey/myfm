@@ -755,6 +755,7 @@ fn batch_impl_admitted(op:&str,dest:&str,paths:&[String],bytes:bool,control:Opti
                 break;
             }
         }
+        let deleted_before=deletion.as_ref().map_or(0,|p|p.deleted);
         let mut cancelled_copy=false;
         let mut actual_target=None;
         let mut attempted_target=None;
@@ -876,6 +877,14 @@ fn batch_impl_admitted(op:&str,dest:&str,paths:&[String],bytes:bool,control:Opti
             if let Some(target)=attempted_target.as_ref(){
                 if op=="move"{println!("changed {}",json!({"path":p,"recursive":true}));}
                 println!("changed {}",json!({"path":target.to_string_lossy(),"recursive":true}));
+            }
+            // A failed controlled recursive delete may already have
+            // unlinked descendants. Invalidate only if this exact item's
+            // actual deletion receipt advanced; no-effect stale/denied
+            // selections do not dirty the cache, and success below emits
+            // the normal single recursive receipt.
+            if op=="delete"&&deletion.as_ref().is_some_and(|progress|progress.deleted>deleted_before){
+                println!("changed {}",json!({"path":p,"recursive":true}));
             }
         }
         if success&&bytes { match op {

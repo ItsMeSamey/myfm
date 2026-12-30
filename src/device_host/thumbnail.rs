@@ -27,13 +27,53 @@ fn video(ext: &str) -> Option<&'static str> {
 fn executable(path: &str) -> bool {
     std::ffi::CString::new(path).is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::X_OK) } == 0)
 }
+// Decoder presence is only a listing hint. One fresh, lazy snapshot
+// per list avoids an access() syscall for every video/PDF row, while an
+// actual thumbnail request independently checks today's decoder.
+#[derive(Default)]
+pub(super) struct Availability {
+    video: Option<bool>,
+    pdf: Option<bool>,
+    #[cfg(test)]
+    pub(super) probe: Option<std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+}
+impl Availability {
+    fn executable(&self, path: &str) -> bool {
+        #[cfg(test)]
+        if let Some(probe) = &self.probe {
+            return probe(path);
+        }
+        executable(path)
+    }
+    pub(super) fn supported(&mut self, name: &str) -> bool {
+        let ext = extension(name);
+        if matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "avif" | "tiff" | "tif"
+        ) {
+            return true;
+        }
+        if video(&ext).is_some() {
+            if let Some(present) = self.video {
+                return present;
+            }
+            let present = self.executable("/usr/bin/ffmpeg");
+            self.video = Some(present);
+            return present;
+        }
+        if ext == "pdf" {
+            if let Some(present) = self.pdf {
+                return present;
+            }
+            let present = self.executable("/usr/bin/pdftoppm");
+            self.pdf = Some(present);
+            return present;
+        }
+        false
+    }
+}
 pub(super) fn supported(name: &str) -> bool {
-    let ext = extension(name);
-    matches!(
-        ext.as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "avif" | "tiff" | "tif"
-    ) || video(&ext).is_some() && executable("/usr/bin/ffmpeg")
-        || ext == "pdf" && executable("/usr/bin/pdftoppm")
+    Availability::default().supported(name)
 }
 pub(super) fn version(m: &Metadata) -> String {
     let ns = |s: i64, n: i64| s as i128 * 1_000_000_000 + n as i128;

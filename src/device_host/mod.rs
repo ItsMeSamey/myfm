@@ -110,6 +110,8 @@ struct DeviceHost {
     notice_at: Option<Instant>,
     #[cfg(test)]
     list_before_child: Option<Box<dyn FnOnce()>>,
+    #[cfg(test)]
+    thumbnail_probe: Option<std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>>,
 }
 impl DeviceHost {
     fn new(home: PathBuf, account: &str, automatic: bool, hardware: bool) -> Result<Self> {
@@ -132,7 +134,20 @@ impl DeviceHost {
             notice_at: None,
             #[cfg(test)]
             list_before_child: None,
+            #[cfg(test)]
+            thumbnail_probe: None,
         })
+    }
+    fn decoder_availability(&self) -> thumbnail::Availability {
+        #[cfg(not(test))]
+        let availability = thumbnail::Availability::default();
+        #[cfg(test)]
+        let availability = {
+            let mut value = thumbnail::Availability::default();
+            value.probe = self.thumbnail_probe.clone();
+            value
+        };
+        availability
     }
     fn entry(
         &mut self,
@@ -141,6 +156,18 @@ impl DeviceHost {
         info: &Metadata,
         grant: &Value,
         alias: Option<&str>,
+    ) -> Result<Value> {
+        let mut availability = self.decoder_availability();
+        self.entry_with_availability(root, parts, info, grant, alias, &mut availability)
+    }
+    fn entry_with_availability(
+        &mut self,
+        root: &str,
+        parts: &[String],
+        info: &Metadata,
+        grant: &Value,
+        alias: Option<&str>,
+        availability: &mut thumbnail::Availability,
     ) -> Result<Value> {
         require(info.is_dir() || info.is_file() && info.nlink() == 1)?;
         let name = parts
@@ -169,7 +196,7 @@ impl DeviceHost {
         let writable = bool_field(grant, "writable");
         let mutable = writable && !parts.is_empty();
         let mut out = json!({"name":name,"id":key,"mime":if info.is_dir(){DIR.to_owned()}else{mime(name)},"size":info.size(),"writable":writable,"rename":mutable,"delete":mutable,"move":mutable,"trash":mutable});
-        if !info.is_dir() && thumbnail::supported(name) {
+        if !info.is_dir() && availability.supported(name) {
             out["thumbnailVersion"] = json!(thumbnail::version(info));
         }
         Ok(out)
@@ -257,12 +284,18 @@ impl DeviceHost {
             "stat" => {
                 let mut row = self.entry(root, parts, &s.info, grant, s.node.alias.as_deref())?;
                 if !directory && s.info.size() <= DIGEST_MAX {
-                    row["digestVersion"] = json!(thumbnail::version(&s.info));
+                    // Both capabilities attest exactly this same metadata.
+                    let version = row
+                        .get("thumbnailVersion")
+                        .cloned()
+                        .unwrap_or_else(|| json!(thumbnail::version(&s.info)));
+                    row["digestVersion"] = version;
                 }
                 Ok(row)
             }
             "list" if directory => {
                 let mut out = Vec::new();
+                let mut availability = self.decoder_availability();
                 for entry in fs::names(&s.file)? {
                     let row = (|| -> Result<Value> {
                         let name = entry?;
@@ -291,7 +324,7 @@ impl DeviceHost {
                             &self.home, root, &child, volume, s.node.identity,
                         )?;
                         require(text(grant, "binding")? == opened.binding)?;
-                        self.entry(root, &child, &opened.info, grant, None)
+                        self.entry_with_availability(root, &child, &opened.info, grant, None, &mut availability)
                     })();
                     match row {
                         Ok(row) => {
