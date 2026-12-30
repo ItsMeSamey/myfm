@@ -7,7 +7,15 @@ pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt inte
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
 license=('MIT')
-depends=('libmysync>=1.0.0-3' 'libmysync.so=1-64' 'mysync-client-abi=1' 'mysync-client-folder=1' 'mysync-ore1-folder=1' 'mysync-client-folder-wake=1' 'mysync-ore1-folder-wake=1' 'qt6-base' 'qt6-svg' 'libmtp' 'libarchive' 'glibc' 'libgcc' 'libstdc++' 'coreutils' 'util-linux' 'glib2' 'xdg-utils' 'udisks2' 'systemd' 'xz' 'gzip' 'bzip2' 'zstd' 'hicolor-icon-theme')
+# Optional private distribution build only. The local artifact declares
+# the actual glibc DT_RELR loader floor; default/public recipe is unchanged.
+_glibc_dep=glibc
+if [[ "${MY_LOCAL_RELR:-0}" == 1 ]];then
+ [[ "${MY_LOCAL_PACKAGE:-0}" == 1 ]] || return 1
+ _glibc_dep='glibc>=2.36'
+fi
+depends=('libmysync>=1.0.0-3' 'libmysync.so=1-64' 'mysync-client-abi=1' 'mysync-client-folder=1' 'mysync-ore1-folder=1' 'mysync-client-folder-wake=1' 'mysync-ore1-folder-wake=1' 'qt6-base' 'qt6-svg' 'libmtp' 'libarchive' "$_glibc_dep" 'libgcc' 'libstdc++' 'coreutils' 'util-linux' 'glib2' 'xdg-utils' 'udisks2' 'systemd' 'xz' 'gzip' 'bzip2' 'zstd' 'hicolor-icon-theme')
+unset _glibc_dep
 makedepends=('python' 'rust' 'gcc' 'make' 'binutils' 'pkgconf')
 checkdepends=('bubblewrap')
 optdepends=('breeze-icons: KDE Breeze MIME and folder icons' 'ffmpeg: video thumbnails' 'poppler: PDF thumbnails' 'itsmesamey.myterm: default terminal integration' 'polkit: optional native administrator deletion authorization' 'fuse3: optional archive drag streaming')
@@ -33,13 +41,25 @@ _stage_myfm_ui(){
 build(){
  cd "$startdir" || return 1
  _stage_myfm_ui || return 1
- cargo build --locked --offline --release -p myfm-core -p myfm-ui; mkdir -p build; cd build; qmake6 ../myfm.pro; make; ln -f ../target/release/myfm myfm; }
+ if [[ "${MY_LOCAL_RELR:-0}" == 1 ]];then
+  cargo rustc --locked --offline --release -p myfm-core --bin myfm -- -C link-arg=-Wl,-z,pack-relative-relocs || return 1
+  cargo build --locked --offline --release -p myfm-ui || return 1
+ else
+  cargo build --locked --offline --release -p myfm-core -p myfm-ui || return 1
+ fi
+ mkdir -p build; cd build; qmake6 ../myfm.pro; make; ln -f ../target/release/myfm myfm; }
 check(){
  cd "$startdir" || return 1
  _stage_myfm_ui || return 1
  local frontend="$SMALLTHINGZ_UI/native/applications/myfm"
  mkdir -p .tmp
  python3 -B tests/stage_ui.py
+ if [[ "${MY_LOCAL_RELR:-0}" == 1 ]];then
+  local dynamic versions
+  dynamic=$(readelf -dW target/release/myfm) || return 1
+  versions=$(readelf -VW target/release/myfm) || return 1
+  [[ "$dynamic" == *'(RELR)'* && "$versions" == *GLIBC_ABI_DT_RELR* ]] || return 1
+ fi
  cargo test --locked --offline -p myfm-core -p myfm-ui -p myfm-usage
  # Unconditional GUI checks require the same exact uninstalled QA
  # worker and GUI module. Package consumes only normal release artifacts.
