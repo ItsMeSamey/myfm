@@ -75,6 +75,8 @@ internal interface Folders {
     fun stat(id:String,signal:CancellationSignal?=null):JSONObject
     fun read(id:String,offset:Long,length:Int,signal:CancellationSignal?):ByteArray
     fun write(id:String,offset:Long,bytes:ByteArray):Int
+    fun digest(id:String,size:Long,version:String,signal:CancellationSignal?=null):String =
+        throw UnsupportedOperationException("Remote digest unavailable")
     fun thumbnail(id:String,version:String,signal:CancellationSignal?):ByteArray =
         throw UnsupportedOperationException("Remote thumbnail unavailable")
     fun change(op:String,id:String,fields:JSONObject.()->Unit={}):JSONObject
@@ -113,6 +115,10 @@ internal class Centeral(private val context:Context,private val identity:Identit
     }
     override fun write(id:String,offset:Long,bytes:ByteArray):Int=
         (outcome(client().write(id,offset,bytes)) as FolderOutcome.Written).count
+    override fun digest(id:String,size:Long,version:String,signal:CancellationSignal?):String {
+        signal?.throwIfCanceled()
+        return (outcome(client().digest(id,size,version),signal) as FolderOutcome.Digest).sha256
+    }
     override fun thumbnail(id:String,version:String,signal:CancellationSignal?):ByteArray {
         signal?.throwIfCanceled()
         return (outcome(client().thumbnail(id,version),signal) as FolderOutcome.Thumbnail).bytes

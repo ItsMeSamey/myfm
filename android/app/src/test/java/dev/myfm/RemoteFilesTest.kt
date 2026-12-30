@@ -101,6 +101,155 @@ class RemoteFilesTest {
         assertEquals("content",b.resolve("data").readText())
     }
 
+    private open class DigestVolume : Volume() {
+        var reads=0;var writes=0;var digests=0;var removes=0
+        override fun read(ref: String): InputStream { reads++;return super.read(ref) }
+        override fun write(ref: String): OutputStream { writes++;return super.write(ref) }
+        override fun remove(ref:String) { removes++;super.remove(ref) }
+        override fun digest(item:Item<String>,expectedSize:Long):ByteArray? {
+            digests++
+            val md=java.security.MessageDigest.getInstance("SHA-256")
+            var total=0L
+            super.read(item.ref).use { input ->
+                val buffer=ByteArray(64*1024)
+                while(true) {
+                    val n=input.read(buffer);if(n<0)break
+                    total+=n;md.update(buffer,0,n)
+                }
+            }
+            assertEquals(expectedSize,total)
+            return md.digest()
+        }
+    }
+
+    @Test fun digestVerificationAvoidsRemoteReadbackWithoutDuplicateWrites() {
+        val source=tmp.newFile("owned").apply { writeBytes(ByteArray(512*1024+7){it.toByte()}) }
+        val remote=DigestVolume()
+        val dest=File(transfer(LocalStore,source,remote,tmp.newFolder("target").path,false))
+        assertEquals(1,remote.writes);assertEquals(1,remote.digests);assertEquals(0,remote.reads)
+        assertArrayEquals(source.readBytes(),dest.readBytes())
+    }
+
+    @Test fun unsupportedDigestFallsBackToOrdinaryReadBeforeAnyAttempt() {
+        val source=tmp.newFile("owned").apply { writeText("actual bytes") }
+        val remote=object:DigestVolume() {
+            override fun digest(item:Item<String>,expectedSize:Long):ByteArray? = null
+        }
+        val dest=File(transfer(LocalStore,source,remote,tmp.newFolder("target").path,false))
+        assertEquals(1,remote.writes);assertEquals(0,remote.digests);assertEquals(1,remote.reads)
+        assertArrayEquals(source.readBytes(),dest.readBytes())
+    }
+
+    @Test fun failedOrIncorrectDigestNeverReadsAgainOrDeletesSource() {
+        for (unknown in listOf(false,true)) {
+            val source=tmp.newFile("owned-$unknown").apply { writeText("actual bytes") }
+            val target=tmp.newFolder("target-$unknown")
+            val remote=object:DigestVolume() {
+                override fun digest(item:Item<String>,expectedSize:Long):ByteArray {
+                    digests++
+                    if (unknown) throw IOException("Original digest outcome unknown")
+                    return ByteArray(32)
+                }
+            }
+            assertTrue(runCatching { transfer(LocalStore,source,remote,target.path,true) }.isFailure)
+            assertEquals(1,remote.writes);assertEquals(1,remote.digests);assertEquals(0,remote.reads)
+            assertEquals("actual bytes",source.readText())
+            assertFalse(target.resolve(source.name).exists())
+        }
+    }
+
+    @Test fun remoteMoveRechecksDigestBeforeDeletingExactSource() {
+        for (changed in listOf(false,true)) {
+            val source=tmp.newFile("owned-$changed").apply { writeText("actual bytes") }
+            val target=tmp.newFolder("receive-$changed")
+            val remote=object:DigestVolume() {
+                override fun digest(item:Item<String>,expectedSize:Long):ByteArray? {
+                    val original=super.digest(item,expectedSize)
+                    return if(changed)ByteArray(32) else original
+                }
+            }
+            val result=runCatching { transfer(remote,source.path,LocalStore,target,true) }
+            assertEquals(!changed,result.isSuccess)
+            assertEquals(1,remote.reads);assertEquals(1,remote.digests)
+            assertEquals(if(changed)0 else 1,remote.removes)
+            assertEquals(changed,source.exists())
+            assertEquals("actual bytes",target.resolve(source.name).readText())
+        }
+    }
+
+    // A generated immutable 100MiB byte stream, independent server-side
+    // verification, and explicit simulated wire counts. No disk or giant buffer.
+    private class VirtualVolume(private val label:String,source:Boolean,
+                                private val supportsDigest:Boolean):Store<String> {
+        companion object { const val FILE_SIZE=100L*1024*1024 }
+        private var present=source
+        private var size=if(source)FILE_SIZE else 0L
+        var wireRead=0L;var wireWrite=0L;var wireDigest=0L;var digestCalls=0
+        var writes=0
+        override fun info(ref:String):Item<String> {
+            if(ref=="root")return Item(ref,"$label/root","root",true,-1)
+            check(ref=="file" && present)
+            return Item(ref,"$label/file","file",false,size)
+        }
+        override fun children(dir:String)=if(present)listOf(info("file")) else emptyList()
+        override fun create(dir:String,source:Item<*>):Item<String> {
+            check(dir=="root" && source.name=="file" && !present)
+            present=true;size=0;return info("file")
+        }
+        private fun generated(countWire:Boolean):InputStream=object:InputStream() {
+            var left=size
+            override fun read():Int {
+                if(left==0L)return -1
+                left--;if(countWire)wireRead++;return 0x5a
+            }
+            override fun read(b:ByteArray,off:Int,len:Int):Int {
+                if(left==0L)return -1
+                val count=minOf(left,len.toLong()).toInt()
+                b.fill(0x5a,off,off+count);left-=count
+                if(countWire)wireRead+=count
+                return count
+            }
+        }
+        override fun read(ref:String):InputStream { info(ref);return generated(true) }
+        override fun write(ref:String):OutputStream {
+            info(ref);writes++
+            return object:OutputStream() {
+                override fun write(b:Int) { check(b==0x5a);size++;wireWrite++ }
+                override fun write(b:ByteArray,off:Int,len:Int) {
+                    for(i in off until off+len)check(b[i]==0x5a.toByte())
+                    size+=len;wireWrite+=len
+                }
+            }
+        }
+        override fun digest(item:Item<String>,expectedSize:Long):ByteArray? {
+            if(!supportsDigest)return null
+            check(info(item.ref)==item && size==expectedSize)
+            digestCalls++
+            val md=java.security.MessageDigest.getInstance("SHA-256")
+            generated(false).use { input ->
+                val buffer=ByteArray(64*1024)
+                while(true){val n=input.read(buffer);if(n<0)break;md.update(buffer,0,n)}
+            }
+            wireDigest+=64 // canonical lowercase SHA-256 hex response body only
+            return md.digest()
+        }
+        override fun remove(ref:String) { info(ref);present=false }
+    }
+
+    @Test fun synthetic100MiBExactWireTrafficComparedToLegacyVerification() {
+        val n=VirtualVolume.FILE_SIZE
+        for (digest in listOf(false,true)) {
+            val source=VirtualVolume("source",true,false)
+            val dest=VirtualVolume("dest",false,digest)
+            assertEquals("file",transfer(source,"file",dest,"root",false))
+            assertEquals(n,source.wireRead);assertEquals(n,dest.wireWrite);assertEquals(1,dest.writes)
+            assertEquals(n,dest.info("file").size)
+            assertEquals(if(digest)0L else n,dest.wireRead)
+            assertEquals(if(digest)64L else 0L,dest.wireDigest)
+            assertEquals(if(digest)1 else 0,dest.digestCalls)
+        }
+    }
+
     @Test fun exportOnlyToAnEmptyDocument() {
         val a = tmp.newFile("original").apply { writeText("source") }
         val b = tmp.newFile("renamed").apply { writeText("keep") }

@@ -7,7 +7,9 @@ import android.provider.DocumentsContract.Document as Doc
 import dev.myfm.centeral.PARTITION
 import dev.myfm.centeral.TRASH
 import dev.myfm.centeral.THUMBNAIL_VERSION
-import dev.myfm.centeral.isThumbnailVersion
+import dev.myfm.centeral.isCanonicalHex64
+import dev.myfm.centeral.Folders
+import dev.myfm.centeral.linkedTreeIdentity
 import org.json.JSONObject
 import java.io.*
 import java.nio.file.Files
@@ -51,6 +53,8 @@ internal interface Store<T> {
     fun create(dir: T, source: Item<*>): Item<T>
     fun read(ref: T): InputStream
     fun write(ref: T): OutputStream
+    /** Null only when no digest was attempted. An admitted failure must propagate. */
+    fun digest(item: Item<T>, expectedSize: Long): ByteArray? = null
     fun preserveFileTime(ref: T, source: Item<*>) {}
     fun remove(ref: T)
 }
@@ -82,6 +86,11 @@ internal object LocalStore : Store<File> {
 class RemoteFiles(private val resolver: ContentResolver, private val checkAccess: () -> Unit = {},
                   private val centeralAuthority: String? = null,
                   private val queryCancellation: android.os.CancellationSignal? = null) {
+    // Only the in-app linked-device route receives this direct typed port.
+    // Generic SAF providers and externally granted documents keep stream verification.
+    private var linkedDigestFolders: Folders? = null
+    internal constructor(resolver: ContentResolver, centeralAuthority: String, folders: Folders) :
+        this(resolver,centeralAuthority=centeralAuthority) { linkedDigestFolders=folders }
     fun root(tree: Uri): Uri = Docs.buildDocumentUriUsingTree(tree, Docs.getTreeDocumentId(tree))
     private fun isRoot(uri: Uri) = Docs.isTreeUri(uri) && uri == root(uri)
 
@@ -113,7 +122,7 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
                     if (it.isNull(3)) -1 else it.getLong(3), mime, it.getInt(4),
                     if (disk >= 0 && !it.isNull(disk)) Partition.parse(it.getString(disk)) else null,
                     trash >= 0 && it.getInt(trash) == 2, trash >= 0 && it.getInt(trash) == 1,
-                    if(thumb>=0 && !it.isNull(thumb)) it.getString(thumb).takeIf(::isThumbnailVersion) else null,
+                    if(thumb>=0 && !it.isNull(thumb)) it.getString(thumb).takeIf(::isCanonicalHex64) else null,
                     if(modified>=0 && !it.isNull(modified)) it.getLong(modified).takeIf { v -> v > 0 } else null)
             }
             it.extras.getString(Docs.EXTRA_ERROR)?.let { message -> throw IOException(message) }
@@ -187,6 +196,8 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
             make(dir, source.name, if (source.dir) Doc.MIME_TYPE_DIR else source.mime).item()
         override fun read(ref: Uri) = resolver.openInputStream(ref) ?: throw IOException("Cannot open source")
         override fun write(ref: Uri) = resolver.openOutputStream(ref, "wt") ?: throw IOException("Cannot open destination")
+        override fun digest(item: Item<Uri>, expectedSize: Long): ByteArray? =
+            linkedDigestFolders?.let { linkedDigest(item,expectedSize,requireNotNull(centeralAuthority),it,checkAccess,queryCancellation) }
         override fun remove(ref: Uri) = removeEmpty(stat(ref))
     }
 
@@ -214,6 +225,47 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
             else -> transfer(remote, source as Uri, remote, parent as Uri, move, checkAccess = checkAccess)
         }
     }
+}
+
+// The direct digest route has exactly the same tree/item shape as the
+// private Documents provider. It cannot be selected by a generic SAF URI.
+private val linkedDigestItem = Regex("[a-f0-9]{64}_[a-f0-9]{64}\\.[a-zA-Z0-9_-]{1,128}")
+internal fun linkedDigest(
+    item: Item<Uri>, expectedSize: Long, authority: String, folders: Folders,
+    checkAccess: () -> Unit = {}, signal: android.os.CancellationSignal? = null
+): ByteArray? {
+    val uri=item.ref
+    if (uri.authority != authority || expectedSize !in 0L..256L*1024*1024) return null
+    signal?.throwIfCanceled()
+    checkAccess()
+    val identity=linkedTreeIdentity(uri)
+    val id=Docs.getDocumentId(uri)
+    val tree=Docs.buildTreeDocumentUri(authority,Docs.getTreeDocumentId(uri))
+    require(uri==Docs.buildDocumentUriUsingTree(tree,id) && linkedDigestItem.matches(id) &&
+        id.startsWith(identity.account+"_") && item.id==(authority to id) && !item.dir) {
+        "Invalid linked verification item"
+    }
+    val original=folders.bind(uri)
+    val row=original.stat(id,signal)
+    check(row.getString("id")==id && row.getString("name")==item.name &&
+        row.getString("mime")==item.mime) {
+        "Linked verification item changed"
+    }
+    // Unsupported capability is an honest pre-attempt fallback, not a
+    // reason to ignore a malformed or failed positive digest receipt.
+    signal?.throwIfCanceled()
+    checkAccess()
+    if (!row.has("digestVersion")) return null
+    check(row.getLong("size")==expectedSize && item.size==expectedSize) { "Linked digest size changed" }
+    val version=row.get("digestVersion") as? String
+    check(version!=null && isCanonicalHex64(version)) { "Invalid linked digest version" }
+    signal?.throwIfCanceled()
+    checkAccess()
+    val sha=original.digest(id,expectedSize,version,signal)
+    check(isCanonicalHex64(sha)) { "Invalid linked digest receipt" }
+    signal?.throwIfCanceled()
+    checkAccess()
+    return sha.hexToByteArray()
 }
 
 // Mirror the desktop local copy-name sequence. Android's Linux local filenames use
@@ -373,8 +425,9 @@ internal fun <S,D> transfer(from: Store<S>, source: S, to: Store<D>, parent: D, 
             val item = tree[i].item
             val actual = to.info(dest.ref)
             check(actual.id == dest.id && actual.name == dest.name && actual.dir == item.dir) { "Destination changed" }
-            if (!item.dir) check(stream(to.read(dest.ref), null, item.size).contentEquals(hashes[i])) {
-                "Verification failed: ${item.name}"
+            if (!item.dir) {
+                val verified=to.digest(actual,item.size) ?: stream(to.read(dest.ref),null,item.size)
+                check(verified.contentEquals(hashes[i])) { "Verification failed: ${item.name}" }
             }
         }
     } catch (error: Exception) {
@@ -394,8 +447,10 @@ internal fun <S,D> transfer(from: Store<S>, source: S, to: Store<D>, parent: D, 
             checkAccess()
             val item = tree[i].item
             check(from.info(item.ref) == item) { "Source changed" }
-            if (!item.dir) check(stream(from.read(item.ref), null, item.size).contentEquals(hashes[i])) { "Source changed" }
-            else check(from.children(item.ref).isEmpty()) { "Source folder changed" }
+            if (!item.dir) {
+                val verified=from.digest(item,item.size) ?: stream(from.read(item.ref),null,item.size)
+                check(verified.contentEquals(hashes[i])) { "Source changed" }
+            } else check(from.children(item.ref).isEmpty()) { "Source folder changed" }
             checkAccess()
             check(from.info(item.ref) == item) { "Source changed" }
             from.remove(item.ref)

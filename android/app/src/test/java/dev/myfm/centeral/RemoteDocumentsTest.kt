@@ -7,6 +7,8 @@ import android.provider.DocumentsContract as Docs
 import android.provider.DocumentsContract.Document as Doc
 import android.system.ErrnoException
 import dev.myfm.RemoteFiles
+import dev.myfm.Item
+import dev.myfm.linkedDigest
 import dev.myfm.DeviceCatalog
 import dev.myfm.changePartition
 import org.json.JSONArray
@@ -164,11 +166,69 @@ class RemoteDocumentsTest {
 
     @Test fun thumbnailVersionIsExactlyAsciiLowerHex() {
         val valid="0123456789abcdef".repeat(4)
-        assertTrue(isThumbnailVersion(valid))
+        assertTrue(isCanonicalHex64(valid))
         for (invalid in listOf("",valid.dropLast(1),valid+"0",valid.uppercase(),
             valid.replace('a','Ａ'),valid.replace('0','٠'),valid.replace('a','\u0000'))) {
-            assertFalse(isThumbnailVersion(invalid))
+            assertFalse(isCanonicalHex64(invalid))
         }
+    }
+
+    @Test fun directDigestUsesOnlyExactCurrentOwnerItemSizeAndVersion() {
+        name="sample.txt"
+        val actual=java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+        val hash=actual.toHexString()
+        val version="a".repeat(64)
+        var advertised:String?=version
+        var reportedSize=bytes.size.toLong()
+        var bindCalls=0;var statCalls=0;var digestCalls=0
+        var failure:Exception?=null
+        val port=object:Folders by backend {
+            override fun bind(uri:android.net.Uri):Folders {
+                backend.bind(uri);bindCalls++;return this
+            }
+            override fun stat(id:String,signal:CancellationSignal?):JSONObject {
+                assertEquals(note,id);statCalls++
+                return backend.stat(id,signal).apply {
+                    put("size",reportedSize)
+                    advertised?.let { put("digestVersion",it) }
+                }
+            }
+            override fun digest(id:String,size:Long,versionArg:String,signal:CancellationSignal?):String {
+                digestCalls++
+                assertEquals(note,id);assertEquals(bytes.size.toLong(),size);assertEquals(version,versionArg)
+                failure?.let { throw it }
+                return hash
+            }
+        }
+        val item=Item(noteUri,authority to note,requireNotNull(name),false,bytes.size.toLong(),"text/plain")
+        assertArrayEquals(actual,linkedDigest(item,item.size,authority,port))
+        assertEquals(1,bindCalls);assertEquals(1,statCalls);assertEquals(1,digestCalls)
+        // An absent capability is the only ordinary fallback for an eligible linked file.
+        advertised=null;reportedSize=-1
+        assertNull(linkedDigest(item,item.size,authority,port))
+        assertEquals(1,digestCalls)
+        advertised=version;reportedSize=item.size+1
+        assertThrows(IllegalStateException::class.java) { linkedDigest(item,item.size,authority,port) }
+        reportedSize=item.size;advertised="A".repeat(64)
+        assertThrows(IllegalStateException::class.java) { linkedDigest(item,item.size,authority,port) }
+        assertEquals(1,digestCalls)
+        advertised=version;failure=java.io.IOException("Original digest outcome unknown")
+        val rejected=assertThrows(java.io.IOException::class.java) { linkedDigest(item,item.size,authority,port) }
+        assertSame(failure,rejected);assertEquals(2,digestCalls)
+        // Neither a forged owned URI nor a generic SAF provider can open the typed port.
+        val binds=bindCalls;val stats=statCalls
+        val forged=noteUri.buildUpon().appendQueryParameter("extra","value").build()
+        assertThrows(IllegalArgumentException::class.java) { linkedDigest(item.copy(ref=forged),item.size,authority,port) }
+        val wrongId="e".repeat(64)+"_"+"b".repeat(64)+".note"
+        val wrong=Docs.buildDocumentUriUsingTree(tree,wrongId)
+        assertThrows(IllegalArgumentException::class.java) { linkedDigest(item.copy(ref=wrong,id=authority to wrongId),item.size,authority,port) }
+        val stale=Docs.buildTreeDocumentUri(authority,linkedTreeId(identity.copy(epoch="e".repeat(64))))
+        val staleUri=Docs.buildDocumentUriUsingTree(stale,note)
+        assertThrows(IllegalStateException::class.java) { linkedDigest(item.copy(ref=staleUri),item.size,authority,port) }
+        val generic=Docs.buildDocumentUriUsingTree(Docs.buildTreeDocumentUri("other.provider","tree"),"file")
+        assertNull(linkedDigest(item.copy(ref=generic),item.size,authority,port))
+        assertNull(linkedDigest(item,256L*1024*1024+1,authority,port))
+        assertEquals(binds,bindCalls);assertEquals(stats,statCalls);assertEquals(2,digestCalls)
     }
 
     @Test fun devicePartitionMountAndUnmount() {

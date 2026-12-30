@@ -285,7 +285,7 @@ class MainActivity : ComponentActivity() {
             field = value
             browsers.forEach { it.updatePaste() }
         }
-    private val remote by lazy { RemoteFiles(contentResolver,centeralAuthority=packageName+".centeral") }
+    private val remote by lazy { RemoteFiles(contentResolver,packageName+".centeral",Centeral(applicationContext)) }
     private val catalog by lazy { DeviceCatalog(this) }
     private val thumbnails by lazy { Thumbnails(this,lifecycleScope) }
     private var hidden = true

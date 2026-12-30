@@ -20,7 +20,7 @@ private val columns = arrayOf(Doc.COLUMN_DOCUMENT_ID, Doc.COLUMN_DISPLAY_NAME, D
     Doc.COLUMN_FLAGS, Doc.COLUMN_SIZE)
 private val device = Regex("[a-f0-9]{64}_[a-f0-9]{64}")
 private val item = Regex("${device.pattern}\\.[a-zA-Z0-9_-]{1,128}")
-internal fun isThumbnailVersion(value: String): Boolean =
+internal fun isCanonicalHex64(value: String): Boolean =
     value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
 private val io by lazy { Handler(HandlerThread("Centeral files").apply { start() }.looper) }
 
@@ -111,7 +111,7 @@ class RemoteDocuments : ContentProvider() {
             if (disk == null && row.optBoolean("delete", true)) flags = flags or Doc.FLAG_SUPPORTS_DELETE
         }
         val thumbnail=row.optString("thumbnailVersion").takeIf {
-            !dir && item.matches(key) && !row.optBoolean("trashed") && isThumbnailVersion(it)
+            !dir && item.matches(key) && !row.optBoolean("trashed") && isCanonicalHex64(it)
         }
         newRow().add(Doc.COLUMN_DOCUMENT_ID, key).add(Doc.COLUMN_DISPLAY_NAME, name)
             .add(Doc.COLUMN_MIME_TYPE, mime).add(Doc.COLUMN_FLAGS, flags)
