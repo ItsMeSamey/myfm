@@ -148,9 +148,13 @@ try:
     modules=backend.parent
     we=dict(env,LD_LIBRARY_PATH=f"{base}/lib:{base}/lib/weston",
             WESTON_MODULE_MAP=f"headless-backend.so={backend};pixman-renderer.so={modules}/pixman-renderer.so;kiosk-shell.so={base}/lib/weston/kiosk-shell.so")
+    release_observable=first_case=="out-cancel-menu-repeat-product-release-observable"
+    # Only the restricted synthetic headless outer output gets capture.
+    # MyWM's own screenshot action deliberately suppresses drag preview.
+    outer_capture=["--debug"] if release_observable else []
     host=launch([base/"bin/weston","--backend=headless","--renderer=pixman","--shell=kiosk",
                  "--socket=outer","--width=1600","--height=900","--no-config","--idle-time=0",
-                 f"--log={root}/weston-render.log"],we,"weston")
+                 f"--log={root}/weston-render.log",*outer_capture],we,"weston")
     wait(lambda:(runtime/"outer").is_socket(),"private Weston")
     nested=launch([wm],dict(env,WAYLAND_DISPLAY="outer"),"wm")
     def ctl_ready():
@@ -167,7 +171,10 @@ try:
         assert reply["ok"],reply
         return reply["result"]
     stats_socket=runtime/f"mywm-{display}.stats"
-    wait(lambda:stats_socket.is_socket(),"private MyWM statistics")
+    if release_observable:
+        assert not stats_socket.exists(),"normal release run cannot depend on debug statistics"
+    else:
+        wait(lambda:stats_socket.is_socket(),"private MyWM statistics")
     def stats():
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
             s.settimeout(4);s.connect(str(stats_socket))
@@ -569,6 +576,76 @@ try:
                 return surf.group(2) if re.search(r"wl_surface[#@]"+obj.group(1)+r"\.attach\(wl_buffer[#@]\d+",later) and re.search(r"wl_surface[#@]"+obj.group(1)+r"\.commit\(",later) else None
             return wait(mapped,label,3)
         def destroyed(offset,role):return re.search(r"xdg_popup[#@]"+role+r"\.destroy\(",tail(offset))
+        def outer_pixels(label):
+            # Weston captures the actual submitted nested output, without
+            # triggering inner MyWM screenshot mode or suppressing the ghost.
+            assert release_observable and host.poll() is None
+            assert (runtime/"outer").is_socket() and (runtime/"outer").stat().st_uid==os.getuid()
+            folder=root/f"outer-{label}";folder.mkdir(mode=0o700)
+            ce=dict(we,WAYLAND_DISPLAY="outer",HOME=str(folder))
+            subprocess.run([base/"bin/weston-screenshooter","--source-type=framebuffer","--buffer-type=shm"],
+                           env=ce,cwd=folder,check=True,timeout=6,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            images=list(folder.glob("wayland-screenshot-*.png"))
+            assert len(images)==1 and images[0].is_file() and not images[0].is_symlink(),images
+            image=images[0]
+            with image.open("rb") as f:head=f.read(24)
+            assert head[:8]==b"\x89PNG\r\n\x1a\n" and head[12:16]==b"IHDR"
+            width=int.from_bytes(head[16:20],"big");height=int.from_bytes(head[20:24],"big")
+            assert (width,height)==(1600,900),(width,height)
+            # The private nested kiosk fills the output. Probe the inner
+            # ghost's card away from cursor hotspot and 28x22 fallback outline.
+            # Exact target peer is static and does not paint drag hover state.
+            rx,ry=target[0]+48,target[1]+16;rw,rh=44,25
+            assert ex<=rx and ey<=ry and rx+rw<=ex+ew and ry+rh<=ey+eh
+            raw=subprocess.check_output(["/usr/bin/ffmpeg","-v","error","-threads","1","-i",str(image),
+                "-filter_threads","1","-vf",f"crop={rw}:{rh}:{rx}:{ry}:exact=1",
+                "-frames:v","1","-f","rawvideo","-pix_fmt","rgb24","-threads","1","pipe:1"],env=ce,timeout=6)
+            assert len(raw)==rw*rh*3
+            return raw
+        def release_drag_once(cancel):
+            tag="cancel" if cancel else "finish"
+            click_at(blank,272);click_at(item,272);move(target);time.sleep(.12)
+            assert {i:tuple(v["rect"]) for i,v in windows().items()}==rects
+            baseline=outer_pixels(tag+"-before")
+            move(item);time.sleep(.1);offset=wire.stat().st_size
+            down=True;button(True)
+            terminal=False
+            try:
+                move(target)
+                start=wait(lambda:re.search(r"wl_data_device[#@]\d+\.start_drag\((wl_data_source[#@]\d+), wl_surface[#@]\d+, (wl_surface[#@]\d+),",tail(offset)),"actual native drag source and icon surface")
+                owned=re.escape(start.group(1));icon=re.escape(start.group(2))
+                def mapped_icon():
+                    data=tail(offset)
+                    attached=re.search(icon+r"\.attach\(wl_buffer[#@]\d+",data)
+                    return attached and re.search(icon+r"\.commit\(",data[attached.end():])
+                wait(mapped_icon,"exact native drag icon buffer attached then committed")
+                wait(lambda:re.search(owned+r"\.action\(1\)",tail(offset)),"actual independent Copy action on exact source")
+                assert {i:tuple(v["rect"]) for i,v in windows().items()}==rects
+                held=outer_pixels(tag+"-held")
+                assert {i:tuple(v["rect"]) for i,v in windows().items()}==rects
+                changed=sum(held[i:i+3]!=baseline[i:i+3] for i in range(0,len(held),3))
+                assert changed>=32 and len({held[i:i+3] for i in range(0,len(held),3)})>1,("no real ghost beyond fallback/cursor",tag,changed)
+                assert not result.exists() and not list(dst.iterdir()) and source_file.read_bytes()==body
+                if cancel:
+                    key(1,True);key(1,False)
+                    wait(lambda:re.search(owned+r"\.cancelled\(",tail(offset)),"actual cancelled source lifecycle")
+                    terminal=True;button(False);down=False
+                    assert not re.search(owned+r"\.dnd_finished\(",tail(offset))
+                else:
+                    button(False);down=False
+                    wait(lambda:re.search(owned+r"\.dnd_finished\(",tail(offset)),"actual source finished")
+                    terminal=True
+                    assert not re.search(owned+r"\.cancelled\(",tail(offset))
+                assert len(re.findall(r"wl_data_device[#@]\d+\.start_drag\(",tail(offset)))==1
+                # Exact same synthetic point after physical release, with
+                # no ghost and no unrelated tile/peer redraw in the ROI.
+                time.sleep(.12)
+                after=outer_pixels(tag+"-retired")
+                assert after==baseline,("native ghost pixels retained or peer changed",tag)
+                print("NATIVE_RELEASE_OUTER_GHOST_PIXELS",tag,changed,hashlib.sha256(baseline).hexdigest(),hashlib.sha256(held).hexdigest(),flush=True)
+            finally:
+                if not terminal:key(1,True);key(1,False)
+                if down:button(False)
         def drag_once(cancel):
             click_at(blank,272);click_at(item,272);move(item);time.sleep(.1)
             base=stats();assert not base["drag_active"];offset=wire.stat().st_size
@@ -596,7 +673,7 @@ try:
             assert stats()["drags"]==base["drags"]+1
         capture=ipc("screenshot")["capture_id"];image=wait(lambda:ipc("screenshot_result",capture_id=capture).get("path"),"ordinary product geometry screenshot")
         shutil.copyfile(image,root/"cancel-menu-before.png")
-        drag_once(True)
+        (release_drag_once if release_observable else drag_once)(True)
         assert not result.exists() and not list(dst.iterdir()) and source_file.read_bytes()==body
         print("NATIVE_RELEASE_CANCEL_BEFORE_CONTEXT_PASS",flush=True)
         # Leave the first mapped folder popup active through two successive
@@ -619,7 +696,7 @@ try:
         # Move off the popup and use one ordinary fresh file drag; never
         # retry if it fails, nor credit a canceled or malformed transfer.
         assert not result.exists() and not list(dst.iterdir())
-        drag_once(False)
+        (release_drag_once if release_observable else drag_once)(False)
         receipt=wait(lambda:readjson(result),"fresh independent receiver exact receipt")
         assert receipt["action"]==1 and list(dst.iterdir())==[dst/source_file.name]
         assert (dst/source_file.name).read_bytes()==source_file.read_bytes()==body
@@ -635,7 +712,7 @@ try:
     if first_case in ("out-multi-product","out-single-product"):
         assert not raw_mode and not no_portal and not first_cross
         product_multi_repeat()
-    if first_case=="out-cancel-menu-repeat-product":
+    if first_case in ("out-cancel-menu-repeat-product","out-cancel-menu-repeat-product-release-observable"):
         assert not raw_mode and not no_portal and not first_cross
         product_cancel_menu_repeat()
     if os.environ.get("MYFM_TEST_EXTERNAL_CASES")=="out-multi-repeat":
