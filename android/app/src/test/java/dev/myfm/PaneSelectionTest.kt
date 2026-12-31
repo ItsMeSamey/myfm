@@ -11,6 +11,26 @@ class PaneSelectionTest {
     private fun remote(provider:String,id:String) = Item(FileSelectionKey("remote","content://$provider/document/$id",false),id)
     private fun snapshot(vararg items:Item) = items.asSequence().map { it.key to it }
 
+    @Test fun refreshStopsAtLastSelectedKeyAndKeepsFirstMatch() {
+        val owner = Pane("/source")
+        val selection = PaneSelection<Pane,FileSelectionKey,Item> { _,item -> item.copyable }
+        val first = file("one")
+        val second = file("two")
+        val updated = first.copy(name="updated")
+        selection.bind(owner)
+        selection.toggle(owner,first.key,first)
+        selection.toggle(owner,second.key,second)
+        val listing = sequence {
+            yield(updated.key to updated)
+            yield(first.key to first.copy(copyable=false))
+            yield(second.key to second)
+            error("A fully matched selection must not scan the tail")
+        }
+        assertFalse(selection.reconcile(owner,listing) { error("Nothing missing") })
+        assertEquals(listOf(updated,second),selection.available(owner))
+        assertTrue(selection.canMapAvailable(owner))
+    }
+
     @Test fun iconToggleMultiSelectionAndSeparatePaneOwners() {
         val a = Pane("/source")
         val b = Pane("/source") // duplicated pane: equal route but different owner

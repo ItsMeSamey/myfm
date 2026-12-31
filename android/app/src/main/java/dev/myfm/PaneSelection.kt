@@ -98,8 +98,11 @@ internal class PaneSelection<O : Any,K : Any,V : Any>(
         if (this.owner !== owner || items.isEmpty()) return false
         revision++
         val missing = items.keys.toMutableSet()
-        for ((key,value) in rows) if (missing.remove(key))
+        for ((key,value) in rows) if (missing.remove(key)) {
             replace(key,Selected(value,eligible(owner,value)))
+            // The first match wins. Avoid constructing keys for the rest of a large listing.
+            if (missing.isEmpty()) return false
+        }
         var removed = false
         for (key in missing) {
             val item = items.getValue(key)
