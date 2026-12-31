@@ -88,7 +88,6 @@ class Desktop:
             display = wait(ctl_ready,"private MyWM socket")
             self.ctl = self.runtime/f"mywm-{display}.ctl"
             self.stats_socket=self.runtime/f"mywm-{display}.stats"
-            wait(lambda:self.stats_socket.is_socket(),"private MyWM statistics")
             # Wait for the real parent output configure; initial winit
             # observation can precede the actual scale event.
             if self.live_topology:
@@ -127,6 +126,7 @@ class Desktop:
         return reply["result"]
 
     def stats(self):
+        wait(lambda:self.stats_socket.is_socket(),"private MyWM statistics")
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
             s.settimeout(4);s.connect(str(self.stats_socket))
             return json.loads(s.makefile().read())

@@ -149,7 +149,8 @@ try:
     modules=backend.parent
     we=dict(env,LD_LIBRARY_PATH=f"{base}/lib:{base}/lib/weston",
             WESTON_MODULE_MAP=f"headless-backend.so={backend};pixman-renderer.so={modules}/pixman-renderer.so;kiosk-shell.so={base}/lib/weston/kiosk-shell.so")
-    release_observable=first_case=="out-cancel-menu-repeat-product-release-observable"
+    private_bus_case=first_case=="out-cancel-menu-repeat-product-release-private-bus"
+    release_observable=private_bus_case or first_case=="out-cancel-menu-repeat-product-release-observable"
     # Only the restricted synthetic headless outer output gets capture.
     # MyWM's own screenshot action deliberately suppresses drag preview.
     outer_capture=["--debug"] if release_observable else []
@@ -538,7 +539,7 @@ try:
         stop(fmproc);wait(lambda:fmid not in windows(),"actual product client retired")
 
     def product_cancel_menu_repeat():
-        # Real normal product, real private document portal and independent
+        # Ordinary release, explicit private bus or document portal and independent
         # Qt recipient. No QA input hooks or synthetic native serials.
         src=root/"cancel-menu-source";dst=root/"cancel-menu-destination"
         src.mkdir();dst.mkdir();(src/"folder").mkdir()
@@ -610,6 +611,19 @@ try:
             assert len(raw)==rw*rh*3
             assert ipc("pointer_position")=={"x":target[0],"y":target[1]}
             return raw
+        def visible_ghost(tag,baseline):
+            # Copy negotiation is not a frame fence. Sample the actual outer
+            # surface until paint, without retrying the pointer gesture.
+            begin=time.monotonic()
+            for n in range(8):
+                held=outer_pixels(f"{tag}-held-{n}")
+                changed=sum(held[i:i+3]!=baseline[i:i+3] for i in range(0,len(held),3))
+                elapsed=time.monotonic()-begin
+                if changed>=32 and len({held[i:i+3] for i in range(0,len(held),3)})>1:
+                    print("NATIVE_RELEASE_GHOST_OBSERVED",tag,n+1,round(elapsed*1000),"ms including capture",flush=True)
+                    return held,changed
+                if elapsed>=1:break
+            raise AssertionError(("no real ghost beyond fallback/cursor",tag,changed))
         def release_drag_once(cancel):
             tag="cancel" if cancel else "finish"
             click_at(blank,272);click_at(item,272);move(target);time.sleep(.12)
@@ -629,10 +643,8 @@ try:
                 wait(mapped_icon,"exact native drag icon buffer attached then committed")
                 wait(lambda:re.search(owned+r"\.action\(1\)",tail(offset)),"actual independent Copy action on exact source")
                 assert {i:tuple(v["rect"]) for i,v in windows().items()}==rects
-                held=outer_pixels(tag+"-held")
+                held,changed=visible_ghost(tag,baseline)
                 assert {i:tuple(v["rect"]) for i,v in windows().items()}==rects
-                changed=sum(held[i:i+3]!=baseline[i:i+3] for i in range(0,len(held),3))
-                assert changed>=32 and len({held[i:i+3] for i in range(0,len(held),3)})>1,("no real ghost beyond fallback/cursor",tag,changed)
                 assert not result.exists() and not list(dst.iterdir()) and source_file.read_bytes()==body
                 if cancel:
                     key(1,True);key(1,False)
@@ -710,6 +722,60 @@ try:
         assert (dst/source_file.name).read_bytes()==source_file.read_bytes()==body
         assert (src/"folder/marker.txt").read_bytes()==b"owned separate folder\n"
         print("NATIVE_RELEASE_CANCEL_CONTEXT_FRESH_DRAG_PASS three real stationary context presses, exact one subsequent cross-app file and rendered ghost",flush=True)
+        if private_bus_case:
+            # Dismiss and reopen on an actual blank area before starting a
+            # fresh drag from the release to a separate Qt test peer.
+            for i in range(3):
+                offset=wire.stat().st_size;click_at(blank,273)
+                role=mapped_popup(offset,f"blank after successful drag {i+1}")
+                offset=wire.stat().st_size;key(1,True);key(1,False)
+                wait(lambda:destroyed(offset,role),"blank popup dismissed")
+            print("NATIVE_RELEASE_POST_DROP_BLANK_REPEAT_PASS",flush=True)
+            stop(extproc);wait(lambda:extid not in windows(),"retire first recipient")
+            ipc("workspace",bank="normal",slot=2);time.sleep(.45)
+            dst=root/"workspace-destination";dst.mkdir()
+            ready=root/"workspace-peer.json";result=root/"workspace-result.json"
+            extproc,extid=new_client([peer,root,ready,result,dst,"WORKSPACE_PEER","receive","copy"],caseenv,"workspace-peer",ready)
+            time.sleep(.45)
+            def single_window(ident):
+                snapshot=windows()
+                assert set(snapshot)=={ident},snapshot
+                return tuple(snapshot[ident]["rect"])
+            ex,ey,ew,eh=single_window(extid)
+            r=readjson(ready)
+            assert (ew,eh)==(r["width"],r["height"])
+            target=(ex+r["point"][0],ey+r["point"][1])
+            move(target);time.sleep(.12)
+            baseline=outer_pixels("workspace-before")
+            ipc("workspace",bank="normal",slot=1);time.sleep(.45)
+            x,y,w,h=single_window(fmid)
+            item=(x+370,y+106);blank=(x+w-45,y+h-80)
+            click_at(blank,272);move(item);time.sleep(.10)
+            offset=wire.stat().st_size;button(True)
+            try:
+                move((item[0]+32,item[1]))
+                start=wait(lambda:re.search(r"wl_data_device[#@]\d+\.start_drag\((wl_data_source[#@]\d+), wl_surface[#@]\d+, wl_surface[#@]\d+,",tail(offset)),"workspace drag admission")
+                owned=re.escape(start.group(1))
+                # Use the normal workspace keybinding during the pointer grab.
+                key(125,True);key(3,True);key(3,False);key(125,False)
+                time.sleep(.45)
+                assert single_window(extid)==(ex,ey,ew,eh)
+                assert not re.search(owned+r"\.cancelled\(",tail(offset)),"workspace switch cancelled original drag"
+                move(target)
+                wait(lambda:re.search(r"wl_data_offer[#@]\d+\.accept\(\d+, .text/uri-list", (root/"workspace-peer.log").read_text()),"workspace peer accepted URI")
+                wait(lambda:re.search(owned+r"\.action\(1\)",tail(offset)),"workspace Copy action")
+                _,changed=visible_ghost("workspace",baseline)
+                assert not result.exists() and not list(dst.iterdir())
+            finally:button(False)
+            wait(lambda:re.search(owned+r"\.dnd_finished\(",tail(offset)),"workspace source finished")
+            assert not re.search(owned+r"\.cancelled\(",tail(offset))
+            assert len(re.findall(r"wl_data_device[#@]\d+\.start_drag\(",tail(offset)))==1
+            receipt=wait(lambda:readjson(result),"workspace destination receipt")
+            assert receipt["action"]==1 and list(dst.iterdir())==[dst/source_file.name]
+            assert (dst/source_file.name).read_bytes()==source_file.read_bytes()==body
+            time.sleep(.15)
+            assert outer_pixels("workspace-retired")==baseline
+            print("NATIVE_RELEASE_WORKSPACE_COPY_PASS",changed,"ghost pixels, one start, exact bytes",flush=True)
         stop(extproc);stop(fmproc);wait(lambda:extid not in windows() and fmid not in windows(),"owned product clients retired")
 
     # The guarded native test entry requires the readiness file's parent
@@ -720,7 +786,10 @@ try:
     if first_case in ("out-multi-product","out-single-product"):
         assert not raw_mode and not no_portal and not first_cross
         product_multi_repeat()
-    if first_case in ("out-cancel-menu-repeat-product","out-cancel-menu-repeat-product-release-observable"):
+    if private_bus_case:
+        assert controlled_portal and no_portal and not raw_mode and not first_cross
+        product_cancel_menu_repeat()
+    elif first_case in ("out-cancel-menu-repeat-product","out-cancel-menu-repeat-product-release-observable"):
         assert not raw_mode and not no_portal and not first_cross
         product_cancel_menu_repeat()
     if os.environ.get("MYFM_TEST_EXTERNAL_CASES")=="out-multi-repeat":
