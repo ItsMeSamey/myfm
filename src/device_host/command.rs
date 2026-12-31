@@ -85,6 +85,9 @@ fn finish(
             }
         }
         drop(pipe);
+        // EOF can precede process exit. Skip pidfd_open for an already
+        // reaped helper and keep the original deadline and fallback cadence.
+        let mut waiter = None;
         loop {
             if let Some(status) = child.try_wait()? {
                 return Ok((status, out));
@@ -92,7 +95,8 @@ fn finish(
             if Instant::now() >= deadline {
                 return Err(expired().into());
             }
-            std::thread::sleep(Duration::from_millis(5));
+            waiter.get_or_insert_with(|| crate::ChildExitWait::new(&child))
+                .until_with_fallback(deadline, Duration::from_millis(5));
         }
     })();
     if result.is_err() {
@@ -174,4 +178,29 @@ pub(super) fn capture_file(
         return Err(io::Error::other(format!("{program}: {status}")).into());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn early_output_close_keeps_exit_status_and_timeout() {
+        let spawn = |script: &str| {
+            Command::new("/bin/sh")
+                .args(["-c", script])
+                .process_group(0)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let child = spawn("printf result; exec 1>&-; sleep 0.01; exit 7");
+        let (status, bytes) = finish(child, 6, Duration::from_secs(3), None).unwrap();
+        assert_eq!(bytes, b"result");
+        assert_eq!(status.code(), Some(7));
+
+        let child = spawn("exec 1>&-; exec sleep 10");
+        let error = finish(child, 6, Duration::from_millis(100), None).unwrap_err();
+        assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::TimedOut);
+    }
 }

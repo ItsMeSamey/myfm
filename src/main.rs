@@ -580,15 +580,15 @@ fn owned_copy_io(child:&std::process::Child)->Option<(u64,u64)>{
 // fixed 30ms tail (especially noticeable across many small files) without
 // shortening the actual byte-reporting cadence. Restricted/older kernels
 // retain the bounded fallback, and Child remains the sole status reaper.
-struct CopyChildWait {
+struct ChildExitWait {
     pidfd:Option<std::os::fd::OwnedFd>,
 }
-fn copy_wait_timeout_ms(delay:std::time::Duration)->i32 {
+fn child_wait_timeout_ms(delay:std::time::Duration)->i32 {
     // Round UP so the last fractional millisecond does not busy-poll.
     let rounding=if delay.subsec_nanos()%1_000_000==0 {0}else{1};
     delay.as_millis().saturating_add(rounding).min(i32::MAX as u128) as i32
 }
-impl CopyChildWait {
+impl ChildExitWait {
     fn new(child:&std::process::Child)->Self {
         use std::os::fd::{FromRawFd,OwnedFd};
         let raw=unsafe{libc::syscall(libc::SYS_pidfd_open,child.id(),0)};
@@ -597,13 +597,16 @@ impl CopyChildWait {
     // Return true only on actual exit readiness. A deadline or signal
     // interruption returns to try_wait; do not reap/signal from poll.
     fn until(&mut self,deadline:std::time::Instant)->bool {
+        self.until_with_fallback(deadline,std::time::Duration::from_millis(30))
+    }
+    fn until_with_fallback(&mut self,deadline:std::time::Instant,fallback:std::time::Duration)->bool {
         use std::os::fd::AsRawFd;
-        use std::time::{Duration,Instant};
+        use std::time::Instant;
         let delay=deadline.saturating_duration_since(Instant::now());
         if delay.is_zero(){return false;}
         if let Some(fd)=self.pidfd.as_ref(){
             let mut event=libc::pollfd{fd:fd.as_raw_fd(),events:libc::POLLIN,revents:0};
-            let result=unsafe{libc::poll(&mut event,1,copy_wait_timeout_ms(delay))};
+            let result=unsafe{libc::poll(&mut event,1,child_wait_timeout_ms(delay))};
             if result>0&&event.revents&(libc::POLLERR|libc::POLLNVAL)==0
                 &&event.revents&(libc::POLLIN|libc::POLLHUP)!=0 {return true;}
             if result==0||(result<0&&io::Error::last_os_error().kind()==io::ErrorKind::Interrupted) {return false;}
@@ -611,13 +614,13 @@ impl CopyChildWait {
             // fallback. Recompute remaining time after any blocked poll.
             self.pidfd=None;
         }
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(30)));
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()).min(fallback));
         false
     }
 }
 fn wait_unknown_copy(child:&mut std::process::Child,control:&task_control::Control)->Result<std::process::ExitStatus,String>{
     use std::time::{Duration,Instant};
-    let mut wait=CopyChildWait::new(child);
+    let mut wait=ChildExitWait::new(child);
     let mut next=Instant::now();let mut previous=None;
     loop{
         if let Some(status)=child.try_wait().map_err(|e|e.to_string())?{return Ok(status);}
@@ -639,7 +642,7 @@ fn wait_unknown_copy(child:&mut std::process::Child,control:&task_control::Contr
 }
 fn wait_transfer(child:&mut std::process::Child,dst:&Path,interval:Option<std::time::Duration>,mut progress:impl FnMut(&Path),io_control:Option<&task_control::Control>)->Result<std::process::ExitStatus,String>{
     let status=if let Some(interval)=interval {
-        let mut wait=CopyChildWait::new(child);
+        let mut wait=ChildExitWait::new(child);
         let mut next_report=std::time::Instant::now();
         loop {
             if let Some(status)=child.try_wait().map_err(|e|e.to_string())? {break status;}
@@ -664,17 +667,17 @@ mod copy_child_wait_tests {
     use std::{io::Write,process::{Command,Stdio},time::{Duration,Instant}};
     #[test]
     fn copy_wait_rounds_up_and_bounds_poll_timeout() {
-        assert_eq!(copy_wait_timeout_ms(Duration::ZERO),0);
-        assert_eq!(copy_wait_timeout_ms(Duration::from_nanos(1)),1);
-        assert_eq!(copy_wait_timeout_ms(Duration::from_millis(30)),30);
-        assert_eq!(copy_wait_timeout_ms(Duration::from_micros(30_001)),31);
-        assert_eq!(copy_wait_timeout_ms(Duration::MAX),i32::MAX);
+        assert_eq!(child_wait_timeout_ms(Duration::ZERO),0);
+        assert_eq!(child_wait_timeout_ms(Duration::from_nanos(1)),1);
+        assert_eq!(child_wait_timeout_ms(Duration::from_millis(30)),30);
+        assert_eq!(child_wait_timeout_ms(Duration::from_micros(30_001)),31);
+        assert_eq!(child_wait_timeout_ms(Duration::MAX),i32::MAX);
     }
     #[test]
     fn copy_wait_uses_owned_pidfd_exit_readiness_and_exact_status() {
         let mut child=Command::new("/usr/bin/bash").args(["-c","read -r line; exit 7"])
             .stdin(Stdio::piped()).spawn().unwrap();
-        let mut waiter=CopyChildWait::new(&child);
+        let mut waiter=ChildExitWait::new(&child);
         let supported=waiter.pidfd.is_some();
         drop(child.stdin.take());
         let deadline=Instant::now()+Duration::from_secs(5);
@@ -691,7 +694,7 @@ mod copy_child_wait_tests {
             println!("MYFM_COPY_PIDFD_UNAVAILABLE_FALLBACK");
         }
         assert_eq!(status.code(),Some(7));
-        let mut fallback=CopyChildWait{pidfd:None};
+        let mut fallback=ChildExitWait{pidfd:None};
         assert!(!fallback.until(Instant::now()));
     }
     #[test]

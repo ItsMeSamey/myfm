@@ -299,6 +299,7 @@ int main() {
     auto stopped=std::make_shared<ListingRead>();assert(stopped->cancel());
     assert(thumbnail(id,v,stopped).bytes.isEmpty() && thumbCalls==0);
     assert(thumbnail("invalid",v,std::make_shared<ListingRead>()).bytes.isEmpty() && thumbCalls==0);
+    assert(thumbnail(id+"\n",v,std::make_shared<ListingRead>()).bytes.isEmpty() && thumbCalls==0);
     assert(thumbnail(id,v+"\n",std::make_shared<ListingRead>()).bytes.isEmpty() && thumbCalls==0);
     assert(thumbnail(id,v,std::make_shared<ListingRead>()).bytes==png && thumbCalls==1);
     oversized=true;

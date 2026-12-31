@@ -266,8 +266,9 @@ Listing list(const QString &path, const Folder &hint,const std::shared_ptr<Listi
 }
 
 ThumbnailData thumbnail(const QString &id,const QString &version,const std::shared_ptr<ListingRead>&read) {
-    if((read&&!read->admitted()) || !thumbnailVersion(version) ||
-        !QRegularExpression("^[a-f0-9]{64}_[a-f0-9]{64}\\.[a-zA-Z0-9_-]{1,128}$").match(id).hasMatch())return {};
+    static const QRegularExpression documentId(QRegularExpression::anchoredPattern(
+        QStringLiteral("[a-f0-9]{64}_[a-f0-9]{64}\\.[a-zA-Z0-9_-]{1,128}")));
+    if((read&&!read->admitted()) || !thumbnailVersion(version) || !documentId.match(id).hasMatch())return {};
     const QJsonObject q{{"op","thumbnail"},{"id",id},{"edge",128},{"version",version}};
     ThumbnailData receipt;auto &data=receipt.bytes;
 #ifdef MYFM_DEVICE_TEST
