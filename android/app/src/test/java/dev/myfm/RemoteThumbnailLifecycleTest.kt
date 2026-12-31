@@ -56,6 +56,7 @@ class RemoteThumbnailLifecycleTest {
                 try {
                     if(name=="first") { firstStarted.countDown();check(releaseFirst.await(5,TimeUnit.SECONDS)) }
                     if(name=="last") lastStarted.countDown()
+                    if(name=="platform") throw android.os.OperationCanceledException()
                     if(name=="cancelled") throw kotlinx.coroutines.CancellationException("Host retired request")
                     error("Opaque host response error; no implicit retry")
                 } finally { active.decrementAndGet() }
@@ -107,6 +108,13 @@ class RemoteThumbnailLifecycleTest {
             loader.bind(view,remote=interrupted)
             awaitIdle()
             assertEquals(2,calls.count { it=="cancelled" })
+            val platform=entry("platform")
+            repeat(2) {
+                loader.bind(view,remote=platform)
+                loader.bind(other,remote=platform)
+                awaitIdle()
+            }
+            assertEquals("Explicit demand after Android cancellation",2,calls.count { it=="platform" })
         }finally{releaseFirst.countDown();loader.invalidate();scope.cancel();file.delete()}
     }
 

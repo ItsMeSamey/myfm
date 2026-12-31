@@ -131,14 +131,18 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope,
                     ensureActive()
                     if (key.source is File && !key.source.isFile) null else decode(request.signal)
                 }
-            } catch (e: CancellationException) {
-                // The producer may retire while multiple rows are still bound.
-                // A late cancellation must not evict a replacement request.
-                if (pending.remove(key,request)) {
-                    for (target in request.views) bindings.remove(target,request)
+            } catch (e: Exception) {
+                if (e !is CancellationException && e !is android.os.OperationCanceledException) null
+                else {
+                    // The producer may retire while multiple rows are still bound.
+                    // A late cancellation must not evict a replacement request.
+                    if (pending.remove(key,request)) {
+                        for (target in request.views) bindings.remove(target,request)
+                    }
+                    if (e is CancellationException) throw e
+                    return@launch
                 }
-                throw e
-            } catch (_: Exception) { null }
+            }
             if (pending[key] !== request) return@launch
             pending.remove(key)
             if (bitmap != null) cache.put(key,bitmap) else misses.put(key,SystemClock.elapsedRealtime()+30000L)
