@@ -211,6 +211,39 @@ impl Transition {
         };
         let a = &t.old;
         let b = &t.new;
+        // Resorts and hidden-file toggles share the immutable arena. Its
+        // indices identify entries exactly, even when MTP names repeat.
+        if Arc::ptr_eq(&a.set, &b.set) {
+            if a.rows == b.rows {
+                t.mode = SAME;
+                return t;
+            }
+            let (long, short, kind) = if a.rows.len() > b.rows.len() {
+                (&a.rows, &b.rows, REMOVE)
+            } else {
+                (&b.rows, &a.rows, INSERT)
+            };
+            if long.len() == short.len() || long.len() - short.len() > MAX_CHANGES {
+                return t;
+            }
+            // A visibility-only change preserves the order of every retained
+            // row. A simultaneous reorder still requires a model reset.
+            let mut retained = short.iter().peekable();
+            let edits = long.iter().map(|id| retained.next_if_eq(&id).is_none());
+            let Some(mut ops) = runs(edits, kind) else {
+                return t;
+            };
+            if retained.next().is_some() || t.rows.try_reserve_exact(long.len()).is_err() {
+                return t;
+            }
+            if kind == REMOVE {
+                ops.reverse();
+            }
+            t.rows.extend_from_slice(&a.rows);
+            t.ops = ops;
+            t.mode = INCREMENTAL;
+            return t;
+        }
         if a.rows.len() == b.rows.len()
             && a.rows
                 .iter()
@@ -538,6 +571,21 @@ mod tests {
         let f = Snapshot::sorted(set.clone(), false, 1, true);
         assert_eq!(names(&f), vec![b"z", b"b", b"a", b"A"]);
         assert_eq!(Snapshot::sorted(set, true, 0, false).rows.len(), 5);
+    }
+    #[test]
+    fn shared_arena_visibility_preserves_exact_indices_and_order() {
+        let all = snapshot(&[b".x", b"a", b"b", b".y"]);
+        let visible = Arc::new(Snapshot::sorted(all.set.clone(), false, 0, false));
+        let reversed = Arc::new(Snapshot::sorted(all.set.clone(), false, 0, true));
+        assert_eq!(Transition::new(all.clone(), reversed.clone()).mode, RESET);
+        assert_eq!(Transition::new(visible.clone(), reversed).mode, RESET);
+        assert_eq!(Transition::new(all.clone(), all.clone()).mode, SAME);
+        for (old, new) in [(&all, &visible), (&visible, &all)] {
+            let mut t = Transition::new(old.clone(), new.clone());
+            assert_eq!(t.mode, INCREMENTAL);
+            while t.step() {}
+            assert!(t.rows.iter().map(|i| i & !NEW).eq(new.rows.iter().copied()));
+        }
     }
     #[test]
     fn incremental_remove_insert_matches_every_intermediate() {
