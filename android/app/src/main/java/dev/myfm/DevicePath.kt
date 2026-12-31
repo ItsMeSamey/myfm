@@ -74,10 +74,18 @@ internal fun RemoteFiles.changePartition(bridge: Folders, root: DevicePath, entr
 }
 
 
-// The wire listing contains all entries regardless of the presentation.
-// Keep its exact owner-bound URI and metadata; only order and filter locally.
+private val linkedByName = compareBy<RemoteEntry> { !it.directory }
+    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
+private val linkedBySize = Comparator<RemoteEntry> { a,b ->
+    (b.partition?.bytes ?: b.size).compareTo(a.partition?.bytes ?: a.size)
+}
+
+// A cache observation may simultaneously feed several pane orders. Only
+// sort a private copy. Filtering already creates one, so sort it in place.
 internal fun presentLinkedEntries(entries: List<RemoteEntry>, sort: Int, hidden: Boolean): List<RemoteEntry> {
-    val visible=if(hidden)entries else entries.filter { it.partition!=null || !it.name.startsWith('.') }
-    return if(sort==1)visible.sortedByDescending { it.partition?.bytes ?: it.size } else
-        visible.sortedWith(compareBy<RemoteEntry> { !it.directory }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+    val order = if (sort == 1) linkedBySize else linkedByName
+    if (hidden) return entries.sortedWith(order)
+    val visible = entries.filterTo(ArrayList()) { it.partition != null || !it.name.startsWith('.') }
+    visible.sortWith(order)
+    return visible
 }

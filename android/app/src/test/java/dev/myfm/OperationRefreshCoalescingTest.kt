@@ -90,6 +90,62 @@ class OperationRefreshCoalescingTest {
     private fun jobs(a:MainActivity)=browsers(a).map{field<Job?>(it,"load")}
     private fun loaded(a:MainActivity)=browsers(a).all{field<RecyclerView>(it,"list").isEnabled && field<Job?>(it,"load")?.isActive!=true}
 
+    private fun clipFor(file:File,receipt:LocalFileReceipt?):Any =
+        Class.forName("dev.myfm.MainActivity\$Clip").getDeclaredConstructor(
+            Any::class.java,String::class.java,Boolean::class.javaPrimitiveType,LocalFileReceipt::class.java)
+            .apply { isAccessible=true }.newInstance(file,file.name,false,receipt)
+
+    private fun publishClipboard(a:MainActivity,clips:List<Any>) {
+        a.javaClass.getDeclaredMethod("setClipboard",List::class.java)
+            .apply { isAccessible=true }.invoke(a,clips)
+    }
+
+    @Test fun pausedOnlyQueueDoesNotHideForegroundPaste()=scenario { a,deck,root,paths ->
+        await("initial listings"){loaded(a)}
+        deck.onSwitch(2);main.idleFor(Duration.ofMillis(650))
+        val queue=field<FileOperationQueue>(a,"operations")
+        val paused=queue.enqueue("paused",{error("must remain paused")})
+        assertTrue(queue.pause(paused.id))
+        val source=root.resolve("foreground.txt").apply { writeText("owned") }
+        // Without an exact receipt this paste cannot queue behind a writer.
+        publishClipboard(a,listOf(clipFor(source,null)))
+        val paste=field<View>(browsers(a)[2],"pasteHeader")
+        assertTrue("Only a paused task exists, unrelated Paste should be available",paste.isShown)
+        assertTrue(paste.performClick())
+        await("foreground paste settled"){queue.records().any{it.state==FileOperationQueue.State.COMPLETED}}
+        assertEquals("owned",paths[2].resolve(source.name).readText())
+        assertEquals(FileOperationQueue.State.PAUSED,queue.record(paused.id)?.state)
+        assertTrue(queue.cancel(paused.id))
+        assertFalse(queue.busy)
+    }
+
+    @Test fun clipboardEligibilityIsBoundedAcrossPaneUpdatesAndRetiresOnReplacement()=scenario { a,_,root,_ ->
+        await("initial listings"){loaded(a)}
+        val queue=field<FileOperationQueue>(a,"operations")
+        val work=queue.enqueue("held",{})
+        assertSame(work,queue.startNext())
+        val file=root.resolve("source").apply { writeText("owned") }
+        val exact=clipFor(file,requireNotNull(LocalFileReceipt.read(file)))
+        val owners=browsers(a)
+        val update=a.javaClass.getDeclaredMethod("updatePaste",owners.first().javaClass).apply{isAccessible=true}
+        val clips=object:AbstractList<Any>(){
+            override val size=16_384
+            var reads=0
+            override fun get(index:Int):Any {reads++;return exact}
+        }
+        try {
+            val begin=System.nanoTime()
+            publishClipboard(a,clips)
+            val initial=clips.reads
+            repeat(20){for(owner in owners)update.invoke(a,owner)}
+            println("PASTE_ADMISSION panes=${owners.size} initial=$initial total=${clips.reads} us=${(System.nanoTime()-begin)/1000}")
+            assertTrue(field<View>(owners[0],"pasteHeader").isShown)
+            assertEquals(clips.size,clips.reads)
+            publishClipboard(a,listOf(clipFor(file,null)))
+            assertFalse("Replacement must not inherit queue admission",field<View>(owners[0],"pasteHeader").isShown)
+        } finally {queue.finish(work)}
+    }
+
     @Test fun listingCompletionKeepsActiveTransferFeedbackAndNavigation()=scenario { a,deck,_,_ ->
         await("initial listings"){loaded(a)}
         val owner=browsers(a)[0]

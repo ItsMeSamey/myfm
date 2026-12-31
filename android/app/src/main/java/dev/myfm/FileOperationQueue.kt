@@ -16,6 +16,10 @@ internal class FileOperationQueue {
     private val waiting = ArrayDeque<Work>()
     private val history = ArrayDeque<Record>()
     private var active: Work? = null
+    private var paused = 0
+    // Paused work still owns its reservations, but cannot block unrelated
+    // foreground writes. The toolbar asks this for every visible pane.
+    val hasRunnableWork get() = active != null || waiting.size > paused
     val busy get() = active != null || waiting.isNotEmpty()
     val hasRecords get() = busy || history.isNotEmpty()
 
@@ -29,7 +33,7 @@ internal class FileOperationQueue {
         Work(++sequence,label,run,done,settled,cancelled).also(waiting::addLast)
 
     fun startNext(): Work? {
-        if (active != null) return null
+        if (active != null || waiting.size == paused) return null
         // Pausing a queued item leaves it in its original position, but eligible later work can run.
         val index = waiting.indexOfFirst { it.state == State.QUEUED }
         if (index < 0) return null
@@ -43,6 +47,7 @@ internal class FileOperationQueue {
     fun resume(id: Long): Boolean = change(id,State.PAUSED,State.QUEUED)
     private fun change(id: Long, from: State, to: State): Boolean {
         val item = waiting.firstOrNull { it.id == id && it.state == from } ?: return false
+        paused += if (to == State.PAUSED) 1 else -1
         item.state = to
         return true
     }
@@ -51,6 +56,7 @@ internal class FileOperationQueue {
         val index = waiting.indexOfFirst { it.id == id }
         if (index < 0) return false
         val item = waiting.removeAt(index)
+        if (item.state == State.PAUSED) paused--
         record(item,State.CANCELLED)
         item.cancelled()
         return true

@@ -182,6 +182,25 @@ class DocumentTransferTest {
     }
 
 
+    @Test fun linkedPresentationKeepsExactHandlesAndStableTiesAcrossOrders() {
+        fun row(name:String,size:Long,id:String,disk:Partition?=null)=RemoteEntry(
+            Docs.buildDocumentUri(authority,id),name,disk!=null,size,"text/plain",0,disk)
+        val a=row("a",42,"first")
+        val same=row("A",42,"second")
+        val unknown=row("z",-1,"unknown")
+        val hidden=row(".private",Long.MAX_VALUE,"hidden")
+        val volume=row(".mounted",-1,"mount",Partition("device","fs",Long.MAX_VALUE-1,true,false))
+        val observation=listOf(unknown,hidden,a,volume,same)
+        val names=presentLinkedEntries(observation,0,false)
+        assertEquals(listOf(volume,a,same,unknown),names)
+        val sizes=presentLinkedEntries(observation,1,true)
+        assertEquals(listOf(hidden,volume,a,same,unknown),sizes)
+        assertEquals(listOf(volume,a,same,unknown),presentLinkedEntries(observation,1,false))
+        assertSame(a,names[1])
+        assertSame(same,sizes[3])
+        assertEquals(listOf(unknown,hidden,a,volume,same),observation)
+    }
+
     @Test fun sameOwnerListingSharesRealProviderReadAcrossSortAndHiddenWhileOwnerAndAgeRemainDistinct() = runBlocking {
         val started=CountDownLatch(1);val finish=CountDownLatch(1)
         val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)

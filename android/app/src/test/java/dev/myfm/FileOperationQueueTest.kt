@@ -4,6 +4,31 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class FileOperationQueueTest {
+    @Test fun admissionTracksOnlyActiveAndEligibleWorkWithoutReleasingPausedReservations() {
+        val q=FileOperationQueue()
+        val first=q.enqueue("first",{})
+        val second=q.enqueue("second",{})
+        assertTrue(q.pause(first.id))
+        assertTrue(q.hasRunnableWork)
+        assertTrue(q.pause(second.id))
+        assertFalse(q.hasRunnableWork)
+        assertTrue(q.busy)
+        assertFalse(q.pause(first.id))
+        assertTrue(q.cancel(second.id))
+        assertFalse(q.hasRunnableWork)
+        val foreground=q.enqueue("foreground",{})
+        assertSame(foreground,q.startNext())
+        assertTrue(q.hasRunnableWork)
+        assertTrue(q.resume(first.id))
+        assertNull(q.startNext())
+        q.finish(foreground)
+        assertTrue(q.hasRunnableWork)
+        assertSame(first,q.startNext())
+        q.finish(first)
+        assertFalse(q.hasRunnableWork)
+        assertFalse(q.busy)
+    }
+
     @Test fun recordLookupTracksCurrentStateAndHistoryEviction() {
         val q=FileOperationQueue()
         assertFalse(q.hasRecords)

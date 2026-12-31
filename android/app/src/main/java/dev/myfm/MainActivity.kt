@@ -302,9 +302,40 @@ class MainActivity : ComponentActivity() {
     // user action even when it contains the same displayed paths.
     private val queuedMoveClipboards = java.util.Collections.newSetFromMap(
         java.util.IdentityHashMap<List<Clip>,Boolean>())
+    private class ClipboardPolicy(clips: List<Clip>) {
+        val exactLocal: Boolean
+        val trashMove: Boolean
+        val anyMove: Boolean
+        val allMove: Boolean
+        init {
+            var exact = true
+            var trash = false
+            var move = false
+            var copy = false
+            for (clip in clips) {
+                if (clip.source !is File || clip.receipt == null) exact = false
+                if (clip.move) {
+                    move = true
+                    if (clip.source is TrashItem) trash = true
+                } else copy = true
+            }
+            exactLocal = exact
+            trashMove = trash
+            anyMove = move
+            allMove = !copy
+        }
+    }
+    // The immutable snapshot is shared by all panes. Cache only its shape,
+    // never filesystem authorization or a destination receipt.
+    private var clipboardPolicy: ClipboardPolicy? = null
+    private fun policyFor(clips: List<Clip>): ClipboardPolicy {
+        check(clips === clipboard)
+        return clipboardPolicy ?: ClipboardPolicy(clips).also { clipboardPolicy = it }
+    }
     private var clipboard: List<Clip>? = null
         set(value) {
             field = value
+            clipboardPolicy = null
             browsers.forEach { it.updatePaste() }
         }
     private val remote by lazy { RemoteFiles(contentResolver,packageName+".centeral",Centeral(applicationContext)) }
@@ -316,7 +347,7 @@ class MainActivity : ComponentActivity() {
     private var waiting = false
     private val operations = FileOperationQueue()
     private var operationDrain: Job? = null
-    private val writing get() = operations.busy
+    private val writing get() = operations.hasRunnableWork
     private val connected = mutableSetOf(Mode.Local).apply { if (localRootEnabled) add(Mode.Root) }
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
     private fun size(n: Long) = Formatter.formatShortFileSize(this,n)
@@ -1063,13 +1094,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun Row.copyClip(p: Pane): Clip? = when (copyKind(p)) {
-        CopyKind.TRASH -> requireNotNull(discarded).let { Clip(it,it.originalName,false) }
-        CopyKind.REMOTE -> requireNotNull(remote).let { Clip(it.uri,it.name,false) }
+    private fun Row.copyClip(p: Pane, move: Boolean): Clip? = when (copyKind(p)) {
+        CopyKind.TRASH -> requireNotNull(discarded).let { Clip(it,it.originalName,move) }
+        CopyKind.REMOTE -> requireNotNull(remote).let { Clip(it.uri,it.name,move) }
         CopyKind.ARCHIVE -> requireNotNull(entry).let {
-            Clip(ArchiveLocation(requireNotNull(p.archive).source,it.file.path),it.file.name,false)
+            Clip(ArchiveLocation(requireNotNull(p.archive).source,it.file.path),it.file.name,move)
         }
-        CopyKind.LOCAL -> requireNotNull(entry).let { Clip(it.file,it.file.name,false,it.localReceipt) }
+        CopyKind.LOCAL -> requireNotNull(entry).let { Clip(it.file,it.file.name,move,it.localReceipt) }
         null -> null
     }
 
@@ -1080,14 +1111,14 @@ class MainActivity : ComponentActivity() {
 
     private fun PasteAdmission.canQueueLocal(clips: List<Clip>): Boolean =
         target is File && localReceipt?.directory == true &&
-            clips.all { it.source is File && it.receipt != null }
+            policyFor(clips).exactLocal
 
     private fun Browser.pasteTarget(clips: List<Clip>): PasteAdmission? {
         val p = boundPane ?: return null
-        if (clips.isEmpty() || clips in queuedMoveClipboards || !selectionReady || !list.isEnabled || !canCreate ||
+        if (clips !== clipboard || clips.isEmpty() || clips in queuedMoveClipboards || !selectionReady || !list.isEnabled || !canCreate ||
             p.trash || p.apps || p.archive != null || p.mode != Mode.Local || p.androidFolder() != null) return null
         val device = p.device
-        if (device != null && clips.any { it.move && it.source is TrashItem }) return null
+        if (device != null && policyFor(clips).trashMove) return null
         val admission = PasteAdmission(device?.current?.uri ?: p.dir,localCreateReceipt.takeIf { device == null })
         // Exact ordinary local files can join the existing FIFO. Other
         // foreground-owned transports keep their original immediate path.
@@ -1182,7 +1213,7 @@ class MainActivity : ComponentActivity() {
             !selectionReady || !list.isEnabled) return
         // Stage all clips before retiring the current selection. The normal/search header
         // then exposes Paste immediately without changing any other pane's selection.
-        if (!selection.stageAvailable(p,{ row -> row.copyClip(p)?.let { if (move) it.copy(move=true) else it } }) {
+        if (!selection.stageAvailable(p,{ row -> row.copyClip(p,move) }) {
                 clipboard = it
             }) return
         adapter.selectionChanged()
@@ -1200,8 +1231,7 @@ class MainActivity : ComponentActivity() {
         fun stillCurrent() = this === browser && p === current && selectionReady && list.isEnabled && !deck.expanded && selection.revision == revision
         fun guarded(block: () -> Unit): () -> Unit = { if (stillCurrent()) block() else toast("Selection changed") }
         val options = mutableListOf<Action>()
-        val clips = selected.mapNotNull { it.copyClip(p) }
-        if (clips.size == selected.size) options += Action(Icon.ContentCopy,"Copy",guarded { copySelection() })
+        if (canCopySelection()) options += Action(Icon.ContentCopy,"Copy",guarded { copySelection() })
         val local = selected.mapNotNull { r -> r.entry?.takeIf { p.archive == null && p.mode == Mode.Local && it.reader == Mode.Local && it.document == null } }
         val trash = selected.mapNotNull { it.discarded?.takeIf { item -> item.receipt != null } }
         val docs = selected.mapNotNull { it.remote?.takeIf { d -> !d.bin && d.partition == null } }
@@ -1902,7 +1932,7 @@ class MainActivity : ComponentActivity() {
             val owner = browser
             clipboard?.let { clips -> owner.pasteTarget(clips)?.let { target ->
                 val name = if (clips.size == 1) clips.first().name else "${clips.size} items"
-                items += Action(if (clips.all { it.move }) Icon.ContentCut else Icon.ContentCopy,"Paste $name") {
+                items += Action(if (policyFor(clips).allMove) Icon.ContentCut else Icon.ContentCopy,"Paste $name") {
                     pasteFrom(owner,clips,target)
                 }
             } }
@@ -2276,9 +2306,9 @@ class MainActivity : ComponentActivity() {
     private fun queueExactLocalPaste(clips: List<Clip>, admission: PasteAdmission) {
         val destination = admission.target as File
         val exact = requireNotNull(admission.localReceipt)
-        val moving = clips.any { it.move }
+        val moving = policyFor(clips).anyMove
         if (moving && !queuedMoveClipboards.add(clips)) return
-        val verb = if (clips.all { it.move }) "Move" else "Copy"
+        val verb = if (policyFor(clips).allMove) "Move" else "Copy"
         val label = "$verb ${if (clips.size == 1) clips.first().name else "${clips.size} items"}"
         val batch = PasteBatch(clips,verb)
         fun release() {
@@ -2311,9 +2341,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun paste(clips: List<Clip>, target: Any) {
-        val batch = PasteBatch(clips,if (clips.all { it.move }) "Moved" else "Copied")
+        val policy = policyFor(clips)
+        val batch = PasteBatch(clips,if (policy.allMove) "Moved" else "Copied")
         write({ batch.run { pasteOne(it,target) } },{},{
-            settlePaste(clips,batch,clips.any { it.move })
+            settlePaste(clips,batch,policy.anyMove)
         })
     }
 

@@ -137,6 +137,7 @@ class SelectionModeActivityTest {
         // Retain the actual loader and its visible row ownership, only replace
         // the remote port in this owned fixture. No real device or source read.
         val started=CountDownLatch(1);val release=CountDownLatch(1);val cancelled=AtomicInteger()
+        val cancelDelivered=CountDownLatch(1)
         val requests=AtomicInteger();val nextStarted=CountDownLatch(1)
         val linked=object:Folders {
             override fun account(signal:CancellationSignal?)=error("Unexpected account")
@@ -149,7 +150,7 @@ class SelectionModeActivityTest {
             override fun thumbnail(id:String,version:String,signal:CancellationSignal?):ByteArray {
                 assertEquals(remoteId,id);requests.incrementAndGet()
                 if(version==firstVersion) {
-                    requireNotNull(signal).setOnCancelListener{cancelled.incrementAndGet()}
+                    requireNotNull(signal).setOnCancelListener{cancelled.incrementAndGet();cancelDelivered.countDown()}
                     started.countDown();check(release.await(15,TimeUnit.SECONDS))
                     signal.throwIfCanceled()
                 }else{
@@ -254,7 +255,10 @@ class SelectionModeActivityTest {
             // old owners immediately, before RecyclerView rebinds.
             submit.invoke(adapter,listOf(folderRow,remoteRow(entry.copy(thumbnailVersion=secondVersion))),false)
             assertTrue(originalJob.isCancelled);assertNull(countRequestField.get(folderHolder))
-            assertFalse(bound.getBoolean(remoteHolder));assertEquals(1,cancelled.get())
+            assertFalse(bound.getBoolean(remoteHolder))
+            // Ownership ends synchronously. Provider cancellation runs on IO.
+            assertTrue(cancelDelivered.await(5,TimeUnit.SECONDS))
+            assertEquals(1,cancelled.get())
             release.countDown();countRelease.countDown()
             row(deck,entry.name);main.idle();assertTrue(nextStarted.await(5,TimeUnit.SECONDS))
             assertEquals(2,requests.get())
@@ -558,7 +562,8 @@ class SelectionModeActivityTest {
             assertNotNull(toolbar("Paste"))
             switch(1);assertTrue("Other pane's selection survives staging",row(deck,"marker.txt").isSelected)
             press("Clear selection");press("Paste")
-            await("actual copied bytes"){root.resolve("Download/alpha.txt").takeIf { it.isFile }}
+            // Creation precedes the first write. Wait for the actual payload.
+            await("actual copied bytes"){root.resolve("Download/alpha.txt").takeIf { it.isFile && it.length()==5L }}
             assertEquals("alpha",root.resolve("Download/alpha.txt").readText());assertTrue(root.resolve("alpha.txt").isFile)
             row(deck,"alpha.txt")
             switch(-1);tap(row(deck,"Folder"),25f);tap(row(deck,"zeta.txt"),140f)
@@ -580,7 +585,7 @@ class SelectionModeActivityTest {
             main.idleFor(Duration.ofMillis(200))
             assertFalse(row(deck,"Folder").isSelected);assertFalse(row(deck,"zeta.txt").isSelected)
             switch(1);press("Paste")
-            await("actual moved group"){root.resolve("Download/Folder/inside-owned.txt").takeIf{it.isFile && root.resolve("Download/zeta.txt").isFile}}
+            await("actual moved group"){root.resolve("Download/Folder/inside-owned.txt").takeIf{it.isFile && root.resolve("Download/zeta.txt").isFile && !root.resolve("Folder").exists() && !root.resolve("zeta.txt").exists()}}
             assertEquals("nested",root.resolve("Download/Folder/inside-owned.txt").readText())
             assertEquals("zeta",root.resolve("Download/zeta.txt").readText())
             assertFalse(root.resolve("Folder").exists());assertFalse(root.resolve("zeta.txt").exists())
