@@ -108,7 +108,6 @@ class MainActivity : ComponentActivity() {
     private val title get() = browser.title
     private val search get() = browser.search
     private val searchHeader get() = browser.searchHeader
-    private val progress get() = browser.progress
     private companion object {
         val history = SizeHistory()
         private val selectionPayload = Any()
@@ -136,6 +135,20 @@ class MainActivity : ComponentActivity() {
         val entryMotion = NativeScreenTransition(list)
         val empty = ImageView(this@MainActivity)
         val progress = ProgressBar(this@MainActivity,null,android.R.attr.progressBarStyleHorizontal)
+        // A directory read, archive preview and transfer can overlap. Each
+        // completion only releases its own demand on this pane's indicator.
+        private var listingProgress = false
+        private var activeTasks = 0
+        private fun renderProgress() {
+            progress.visibility = if (listingProgress || activeTasks > 0) View.VISIBLE else View.INVISIBLE
+        }
+        fun listingProgress(visible: Boolean) {
+            listingProgress = visible
+            renderProgress()
+        }
+        fun beginTask() { activeTasks++; renderProgress() }
+        fun endTask() { check(activeTasks > 0); activeTasks--; renderProgress() }
+
         val search = widgets.input()
         val header = line()
         val searchHeader = line()
@@ -805,7 +818,7 @@ class MainActivity : ComponentActivity() {
         list.isEnabled = false
         updateSelection()
         empty.isVisible = false
-        progress.visibility = View.INVISIBLE
+        listingProgress(false)
         if (p.apps && !AppSizes.allowed(this@MainActivity))
             return permission("Allow usage access") { settings(Settings.ACTION_USAGE_ACCESS_SETTINGS) }
         if (!p.apps && p.mode !in connected)
@@ -828,7 +841,7 @@ class MainActivity : ComponentActivity() {
             search.isEnabled = true
             filter(this,p)
         }
-        if (cached != null) display(cached) else progress.visibility = View.VISIBLE
+        if (cached != null) display(cached) else listingProgress(true)
         val loadingBrowser = this
         load = lifecycleScope.launch {
             try {
@@ -851,7 +864,7 @@ class MainActivity : ComponentActivity() {
                         withContext(Dispatchers.Main) {
                             if (cancel === token && !token.get() && (!p.apps || AppSizes.allowed(this@MainActivity))) {
                                 display(snapshot)
-                                progress.visibility = View.INVISIBLE
+                                listingProgress(false)
                             }
                         }
                     }
@@ -900,7 +913,7 @@ class MainActivity : ComponentActivity() {
                     } else permission(e.message ?: "Retry") { reload(refreshArchive=true) }
                 }
             }
-            finally { if (cancel === token) progress.visibility = View.INVISIBLE }
+            finally { if (cancel === token) listingProgress(false) }
         }
     }
 
@@ -2567,16 +2580,16 @@ class MainActivity : ComponentActivity() {
             if (source.depth >= 8) return toast("Too many nested archives")
             return enterArchive(ArchiveLocation(ArchiveSource(path,source)),separate)
         }
-        val marker = progress
-        marker.visibility = View.VISIBLE
+        val owner = browser
         lifecycleScope.launch {
+            owner.beginTask()
             try {
                 val file = withContext(Dispatchers.IO) { source.tree(archiveCache).materialize(path,archiveCache) }
                 if (current === pane && resumed && !deck.expanded) {
                     if (external) Preview.external(this@MainActivity,file) else Preview.open(this@MainActivity,file)
                 }
             } catch (e: Exception) { if (e !is CancellationException) toast(e.message ?: "Cannot open") }
-            finally { marker.visibility = View.INVISIBLE }
+            finally { owner.endTask() }
         }
     }
 
@@ -2666,8 +2679,8 @@ class MainActivity : ComponentActivity() {
         operationDrain = lifecycleScope.launch {
             while (isActive && !isDestroyed) {
                 val task = operations.startNext() ?: break
-                val marker = progress
-                marker.visibility = View.VISIBLE
+                val owner = browser
+                owner.beginTask()
                 var failure: String? = null
                 var interrupted = false
                 try {
@@ -2686,7 +2699,7 @@ class MainActivity : ComponentActivity() {
                     try { task.settled() }
                     catch (e: Exception) { failure = failure ?: (e.message ?: e.javaClass.simpleName) }
                     operations.finish(task,failure,interrupted)
-                    marker.visibility = View.INVISIBLE
+                    owner.endTask()
                     recent.clear(); expireSizes()
                     if (!isDestroyed) refreshAfterOperation()
                 }

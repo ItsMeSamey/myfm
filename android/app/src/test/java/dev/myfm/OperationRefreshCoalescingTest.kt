@@ -90,7 +90,40 @@ class OperationRefreshCoalescingTest {
     private fun jobs(a:MainActivity)=browsers(a).map{field<Job?>(it,"load")}
     private fun loaded(a:MainActivity)=browsers(a).all{field<RecyclerView>(it,"list").isEnabled && field<Job?>(it,"load")?.isActive!=true}
 
-    @Test fun linkedRowClickImmediatelyShowsShellAndAllowsSwitchBeforeReply()=scenario { a,deck,_,_ ->
+    @Test fun listingCompletionKeepsActiveTransferFeedbackAndNavigation()=scenario { a,deck,_,_ ->
+        await("initial listings"){loaded(a)}
+        val owner=browsers(a)[0]
+        val marker=field<View>(owner,"progress")
+        val queue=field<FileOperationQueue>(a,"operations")
+        val started=CountDownLatch(1)
+        val finish=CountDownLatch(1)
+        queue.enqueue("held transfer",{
+            started.countDown()
+            check(finish.await(20,TimeUnit.SECONDS))
+        })
+        try {
+            a.javaClass.getDeclaredMethod("drainOperations").apply{isAccessible=true}.invoke(a)
+            await("transfer admitted"){started.count==0L && marker.isShown}
+            val old=jobs(a)[0]
+            a.javaClass.getDeclaredMethod("refreshListing",owner.javaClass).apply{isAccessible=true}.invoke(a,owner)
+            await("folder read completed"){jobs(a)[0]!==old && loaded(a)}
+            assertTrue(queue.busy)
+            assertTrue("Refresh hid the still-running transfer",marker.isShown)
+            deck.onSwitch(2);main.idleFor(Duration.ofMillis(650))
+            assertTrue(field<RecyclerView>(browsers(a)[2],"list").isShown)
+            assertFalse(field<View>(browsers(a)[2],"progress").isShown)
+            deck.onSwitch(-2);main.idleFor(Duration.ofMillis(650))
+            assertTrue(marker.isShown)
+            finish.countDown()
+            await("settled and refreshed"){!queue.busy && loaded(a)}
+            assertFalse(marker.isShown)
+        } finally {finish.countDown()}
+    }
+
+    @Test fun linkedRowClickImmediatelyShowsShellAndAllowsSwitchBeforeReply()=linkedRowClick(false)
+    @Test fun leaveLinkedFolderDuringLoadCancelsLastWaiterAndRejectsLateRows()=linkedRowClick(true)
+
+    private fun linkedRowClick(leaveFolder:Boolean)=scenario { a,deck,_,_ ->
         await("initial listings"){loaded(a)}
         val owner=browsers(a)[0]
         val list=field<RecyclerView>(owner,"list")
@@ -103,10 +136,14 @@ class OperationRefreshCoalescingTest {
         val started=CountDownLatch(1)
         val release=CountDownLatch(1)
         val scope=kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO)
-        scope.launch {
-            cache.get(child) {
+        val cancelled=CountDownLatch(1)
+        val returned=CountDownLatch(1)
+        val seed=scope.launch {
+            cache.get(child) { signal ->
+                signal.setOnCancelListener { cancelled.countDown() }
                 started.countDown()
                 check(release.await(10,TimeUnit.SECONDS))
+                returned.countDown()
                 listOf(RemoteEntry(child.buildUpon().appendPath("file").build(),"ready.txt",false,1,"text/plain",0))
             }
         }
@@ -126,6 +163,24 @@ class OperationRefreshCoalescingTest {
             assertEquals(0,list.adapter!!.itemCount)
             assertTrue(jobs(a)[0]?.isActive==true)
             println("Linked click to loading shell ${shellUs}us")
+            // The browser is now the sole waiter on the exact transport.
+            seed.cancel()
+            await("synthetic seed detached"){seed.isCompleted}
+            assertEquals(1L,cancelled.count)
+            if (leaveFolder) {
+                val old=requireNotNull(jobs(a)[0])
+                a.javaClass.getDeclaredMethod("browse",DevicePath::class.java).apply{isAccessible=true}
+                    .invoke(a,DevicePath(parent,listOf(Location(parent,"Root",0))))
+                await("parent restored while child read held"){old.isCancelled && list.isEnabled && "Child" in rowNames(a,0)}
+                assertTrue(cancelled.await(5,TimeUnit.SECONDS))
+                release.countDown()
+                assertTrue(returned.await(5,TimeUnit.SECONDS))
+                main.idleFor(Duration.ofMillis(300))
+                assertNull(cache.peek(child))
+                assertEquals(setOf("Child"),rowNames(a,0))
+                assertFalse(field<View>(owner,"progress").isShown)
+                return@scenario
+            }
             deck.onSwitch(2)
             main.idleFor(Duration.ofMillis(650))
             val sibling=field<RecyclerView>(browsers(a)[2],"list")
