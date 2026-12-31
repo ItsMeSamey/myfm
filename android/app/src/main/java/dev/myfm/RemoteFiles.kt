@@ -106,6 +106,14 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
         val columns = if (centeralProvider) baseColumns + arrayOf(PARTITION, TRASH, THUMBNAIL_VERSION) else baseColumns
         val cursor = resolver.query(uri, columns, android.os.Bundle.EMPTY, queryCancellation) ?: throw IOException("Provider unavailable")
         return cursor.use {
+            // Providers may reorder projections or omit optional metadata.
+            // Resolve the contract once per cursor, never by row position.
+            val idColumn = it.getColumnIndexOrThrow(Doc.COLUMN_DOCUMENT_ID)
+            val nameColumn = it.getColumnIndexOrThrow(Doc.COLUMN_DISPLAY_NAME)
+            val mimeColumn = it.getColumnIndexOrThrow(Doc.COLUMN_MIME_TYPE)
+            val sizeColumn = it.getColumnIndex(Doc.COLUMN_SIZE)
+            val flagsColumn = it.getColumnIndex(Doc.COLUMN_FLAGS)
+            val tree = Docs.isTreeUri(uri)
             val rows = mutableListOf<RemoteEntry>()
             val disk = if (centeralProvider) it.getColumnIndex(PARTITION) else -1
             val trash = if (centeralProvider) it.getColumnIndex(TRASH) else -1
@@ -113,13 +121,14 @@ class RemoteFiles(private val resolver: ContentResolver, private val checkAccess
             val modified = it.getColumnIndex(Doc.COLUMN_LAST_MODIFIED)
             while (it.moveToNext()) {
                 if ((rows.size and 63) == 0) queryCancellation?.throwIfCanceled()
-                val id = requireNotNull(it.getString(0))
-                val name = requireNotNull(it.getString(1))
-                val mime = requireNotNull(it.getString(2))
-                val ref = if (Docs.isTreeUri(uri)) Docs.buildDocumentUriUsingTree(uri,id)
+                val id = requireNotNull(it.getString(idColumn))
+                val name = requireNotNull(it.getString(nameColumn))
+                val mime = requireNotNull(it.getString(mimeColumn))
+                val ref = if (tree) Docs.buildDocumentUriUsingTree(uri,id)
                     else Docs.buildDocumentUri(requireNotNull(uri.authority), id)
                 rows += RemoteEntry(ref, name, mime == Doc.MIME_TYPE_DIR,
-                    if (it.isNull(3)) -1 else it.getLong(3), mime, it.getInt(4),
+                    if (sizeColumn < 0 || it.isNull(sizeColumn)) -1 else it.getLong(sizeColumn), mime,
+                    if (flagsColumn < 0 || it.isNull(flagsColumn)) 0 else it.getInt(flagsColumn),
                     if (disk >= 0 && !it.isNull(disk)) Partition.parse(it.getString(disk)) else null,
                     trash >= 0 && it.getInt(trash) == 2, trash >= 0 && it.getInt(trash) == 1,
                     if(thumb>=0 && !it.isNull(thumb)) it.getString(thumb).takeIf(::isCanonicalHex64) else null,

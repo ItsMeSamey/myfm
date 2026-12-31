@@ -242,7 +242,7 @@ class MainActivity : ComponentActivity() {
                         current.query = it.toString()
                         current.scroll = 0
                         current.offset = 0
-                        filter(this@Browser,current)
+                        if (list.isEnabled) filter(this@Browser,current)
                     }
                 }
             }
@@ -925,10 +925,15 @@ class MainActivity : ComponentActivity() {
                 updatePaste()
                 scheduleFolderCounts()
                 if (p === current && !deck.expanded) entryMotion.transitionTo(p.archive ?: p.device?.current?.uri ?: (p.dir to p.apps))
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
-                if (cancel === token && !token.get() && boundPane === p) {
+            } catch (e: Exception) {
+                // Retiring a pane cancels its own job. An independently retired
+                // provider may instead leave a live pane needing an explicit retry.
+                currentCoroutineContext().ensureActive()
+                if (cancel === token && !token.get() && boundPane === p && !linkedReloadPending) {
                     rows = emptyList(); adapter.submit(rows); list.isEnabled = false; selectionReady = false
+                    search.isEnabled = false
+                    canCreate = false
+                    localCreateReceipt = null
                     updateSelection()
                     if (scoped != null && e is ScopedFolderReadFailure) {
                         if (e.accessDenied) permission("Allow folder access: "+requireNotNull(e.message)) { folderOptions(scoped,empty) }
@@ -941,7 +946,10 @@ class MainActivity : ComponentActivity() {
                             if(loadingBrowser===browser && boundPane===p && cancel===token && !token.get())
                                 showPage(true,forcePeerRefresh=true)
                         }
-                    } else permission(e.message ?: "Retry") { reload(refreshArchive=true) }
+                    } else permission(if (e.isOperationCancellation()) "Retry" else e.message ?: "Retry") {
+                        if (loadingBrowser === browser && boundPane === p && cancel === token && !token.get())
+                            reload(refreshArchive=true)
+                    }
                 }
             }
             finally { if (cancel === token) listingProgress(false) }

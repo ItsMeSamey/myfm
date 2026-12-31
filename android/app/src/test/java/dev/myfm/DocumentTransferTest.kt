@@ -36,6 +36,7 @@ class DocumentTransferTest {
     private val deletes = mutableListOf<String>()
     private var beforeList: (String) -> Unit = {}
     private var beforeStat: (String,Int) -> Unit = { _,_ -> }
+    private var reorderColumns=false
     private val provider = object : DocumentsProvider() {
         private val files = mutableMapOf(namespace to dir,desktop to dir.resolve("device").apply { mkdir() },
             laptop to dir.resolve("laptop").apply { mkdir() })
@@ -43,7 +44,7 @@ class DocumentTransferTest {
         override fun queryRoots(projection: Array<out String>?) = MatrixCursor(arrayOf("root_id"))
         override fun isChildDocument(parent: String, id: String) = parent == namespace && id in files
         private fun cursor(columns: Array<out String>?, ids: Collection<String>) =
-            MatrixCursor(requireNotNull(columns)).apply {
+            MatrixCursor(requireNotNull(columns).let { if(reorderColumns) it.reversedArray() else it }).apply {
                 assertFalse(columns.any { it in setOf(dev.myfm.centeral.PARTITION,dev.myfm.centeral.TRASH,dev.myfm.centeral.THUMBNAIL_VERSION) })
                 for (id in ids) {
                     val file = files.getValue(id)
@@ -87,6 +88,22 @@ class DocumentTransferTest {
             writePermission = readPermission
         })
         ShadowContentResolver.registerProviderInternal(authority,provider)
+    }
+
+    @Test fun reorderedProviderProjectionKeepsIdentityTypeAndCapabilities() {
+        try {
+            attachProvider()
+            val remote=RemoteFiles(app.contentResolver)
+            val tree=Docs.buildTreeDocumentUri(authority,namespace)
+            val root=remote.root(tree)
+            val expected=remote.list(root)
+            reorderColumns=true
+            val actual=remote.list(root)
+            assertEquals(expected,actual)
+            assertEquals(expected.first(),remote.stat(expected.first().uri))
+            assertEquals(2,lists[namespace])
+            assertEquals(1,stats[desktop])
+        } finally { dir.deleteRecursively() }
     }
 
     @Test fun moveRoundTrip() {

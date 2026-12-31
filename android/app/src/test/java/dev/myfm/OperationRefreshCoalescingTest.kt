@@ -248,6 +248,48 @@ class OperationRefreshCoalescingTest {
         } finally { release.countDown();scope.cancel() }
     }
 
+    @Test fun linkedProducerCancellationLeavesAnActionableRetryOnTheCurrentPane()=scenario { a,_,_,_ ->
+        await("initial listings"){loaded(a)}
+        val owner=browsers(a)[0]
+        val list=field<RecyclerView>(owner,"list")
+        val uri=android.net.Uri.parse("content://dev.myfm.centeral/tree/test/document/interrupted")
+        val cache=field<Lazy<ListingCache<android.net.Uri,RemoteEntry>>>(a,"recent\$delegate").value
+        val started=CountDownLatch(1)
+        val release=CountDownLatch(1)
+        val scope=kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO)
+        scope.launch {
+            cache.get(uri){
+                started.countDown()
+                check(release.await(10,TimeUnit.SECONDS))
+                throw kotlinx.coroutines.CancellationException("owned producer ended")
+            }
+        }
+        try {
+            assertTrue(started.await(5,TimeUnit.SECONDS))
+            a.javaClass.getDeclaredMethod("browse",DevicePath::class.java).apply{isAccessible=true}
+                .invoke(a,DevicePath(uri,listOf(Location(uri,"Interrupted",0))))
+            val job=requireNotNull(jobs(a)[0])
+            assertTrue(job.isActive)
+            release.countDown()
+            await("interrupted provider settled"){job.isCompleted}
+            main.idleFor(Duration.ofMillis(300))
+            assertFalse(field<View>(owner,"progress").isShown)
+            assertFalse(list.isEnabled)
+            val retry=field<View>(owner,"empty")
+            assertTrue("An active pane cannot remain blank after provider cancellation",retry.isShown && retry.isClickable)
+            assertEquals("Retry",retry.contentDescription)
+            val search=field<android.widget.EditText>(owner,"search")
+            search.setText("old")
+            search.text.clear()
+            assertTrue("Closing search must preserve retry",retry.isShown && retry.isClickable)
+            val fresh=RemoteEntry(uri,"retried.txt",false,42,"text/plain",0)
+            kotlinx.coroutines.runBlocking { cache.get(uri){listOf(fresh)} }
+            assertTrue(retry.performClick())
+            await("one explicit retry restores usable folder"){list.isEnabled && rowNames(a,0)==setOf("retried.txt")}
+            assertFalse(retry.isShown)
+        } finally {release.countDown();scope.cancel()}
+    }
+
     @Test fun pullRefreshReadmitsRetiredLinkedPaneOnlyWhenVisible()=scenario { a,deck,_,_ ->
         await("initial listings"){loaded(a)}
         val owner=browsers(a)[8]
