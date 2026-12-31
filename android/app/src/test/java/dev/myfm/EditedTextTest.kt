@@ -30,6 +30,26 @@ class EditedTextTest {
         assertThrows(IllegalStateException::class.java){EditedText.decode(max).encode("é".repeat(max.size))}
     }
 
+    @Test fun stableParentAliasSavesButRetargetedAliasCannotReplaceEitherFile() {
+        val dir=Files.createTempDirectory("myfm-alias").toFile()
+        try {
+            val first=dir.resolve("first").apply{mkdir()}
+            val second=dir.resolve("second").apply{mkdir()}
+            val alias=Files.createSymbolicLink(dir.resolve("alias").toPath(),first.toPath())
+            val file=alias.resolve("draft").toFile().apply{writeText("original")}
+            val saved=EditedText.open(file).save(file,"edited"){}
+            assertEquals("edited",first.resolve("draft").readText())
+            // Even an identical inode and identical bytes must not redirect Save.
+            Files.createLink(second.resolve("draft").toPath(),first.resolve("draft").toPath())
+            Files.delete(alias)
+            Files.createSymbolicLink(alias,second.toPath())
+            assertThrows(IllegalStateException::class.java){saved.save(file,"discard"){}}
+            assertEquals("edited",file.readText())
+            assertEquals("edited",first.resolve("draft").readText())
+            Files.delete(alias)
+        } finally {dir.deleteRecursively()}
+    }
+
     @Test fun atomicSaveRejectsCancellationSameSizeRewriteReplacementAndSymlink() {
         val dir=Files.createTempDirectory("myfm-text").toFile()
         try {

@@ -11,7 +11,7 @@ import java.nio.file.StandardCopyOption.*
 /** Complete snapshot only. Never let a truncated display become a save source. */
 internal class EditedText private constructor(
     val value: String, private val original: ByteArray, private val encoding: Charset,
-    private val prefix: Int, private val receipt: LocalFileReceipt?
+    private val prefix: Int, private val receipt: LocalFileReceipt?, private val target: File?
 ) {
     companion object {
         const val LIMIT = 1024 * 1024
@@ -26,14 +26,17 @@ internal class EditedText private constructor(
             }
         }
         fun open(file: File): EditedText {
+            // Android aliases /data/user/0 to /data/data. Pin the resolved parent,
+            // while retaining the leaf for the no-follow receipt and byte checks.
+            val target = File(file.absoluteFile.parentFile!!.canonicalFile,file.name)
             val before = LocalFileReceipt.read(file)
             val bytes = file.inputStream().use(::read)
             check(before == LocalFileReceipt.read(file) && (before == null || bytes.size.toLong() == before.size)) {
                 "File changed while opening"
             }
-            return decode(bytes,before)
+            return decode(bytes,before,target)
         }
-        fun decode(bytes: ByteArray, receipt: LocalFileReceipt? = null): EditedText {
+        fun decode(bytes: ByteArray, receipt: LocalFileReceipt? = null, target: File? = null): EditedText {
             require(bytes.size <= LIMIT)
             fun starts(vararg prefix: Int) = bytes.size >= prefix.size &&
                 prefix.indices.all { (bytes[it].toInt() and 255) == prefix[it] }
@@ -46,7 +49,7 @@ internal class EditedText private constructor(
             }
             val text = encoding.newDecoder().decode(ByteBuffer.wrap(bytes,skip,bytes.size-skip)).toString()
             check('\u0000' !in text) { "Binary data. Use Open with." }
-            return EditedText(text,bytes,encoding,skip,receipt)
+            return EditedText(text,bytes,encoding,skip,receipt,target)
         }
     }
 
@@ -62,10 +65,11 @@ internal class EditedText private constructor(
 
     fun save(file: File, text: String, checkActive: () -> Unit): EditedText {
         val bytes = encode(text)
-        val path = file.toPath()
+        val destination = checkNotNull(target)
+        val path = destination.toPath()
         fun verify() {
-            check(receipt != null && file.absoluteFile == file.canonicalFile &&
-                LocalFileReceipt.read(file) == receipt && file.canWrite() &&
+            check(receipt != null && file.canonicalFile == destination && !Files.isSymbolicLink(file.toPath()) &&
+                LocalFileReceipt.read(destination) == receipt && destination.canWrite() &&
                 Files.newInputStream(path,NOFOLLOW_LINKS).use(::read).contentEquals(original)) {
                 "Original changed or is read-only. Use Save as."
             }
@@ -80,6 +84,6 @@ internal class EditedText private constructor(
             checkActive()
             Files.move(temp,path,ATOMIC_MOVE,REPLACE_EXISTING)
         } finally { Files.deleteIfExists(temp) }
-        return decode(bytes,LocalFileReceipt.read(file))
+        return decode(bytes,LocalFileReceipt.read(destination),destination)
     }
 }
