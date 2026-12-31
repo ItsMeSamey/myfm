@@ -210,7 +210,7 @@ std::optional<int> dispatch(int &argc, char **argv) {
             reply += socket.readAll();
         }
         reply += socket.readAll();
-        if (!reply.endsWith('\n')) return fail("MyFM disconnected before reporting the result.");
+        if (!reply.endsWith('\n')) return fail("MyFm disconnected before reporting the result.");
         if (reply.startsWith('!')) return fail(QString::fromUtf8(reply.mid(1)).trimmed());
         if (!reply.startsWith('+')) return fail("Invalid response.");
         return print({{},reply.mid(1,reply.size()-2)});

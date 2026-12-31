@@ -286,7 +286,19 @@ replace('operationTasks.finish(next,false,"Synthetic terminal failure");\n  QApp
   while(isVisible()&&deviceDeadline.elapsed()<3000){QApplication::processEvents();QThread::msleep(1);}
   if(deviceReceipt->done!=1||deviceReceipt->error!=QStringLiteral("Synthetic linked-device failure"))return 16;
   QApplication::processEvents();""")
+# Keep the settings namespace, desktop ID and foreground bus lease stable.
+after('app.setApplicationName("myfm");', 'app.setApplicationDisplayName("MyFm");')
+replace('setWindowTitle("myfm");', 'setWindowTitle(QGuiApplication::applicationDisplayName());')
+replace('setWindowTitle(p.startsWith("mtp:/")?label+QStringLiteral(" — myfm"):QStringLiteral("myfm"))',
+        'setWindowTitle((p.startsWith("mtp:/")?label+QStringLiteral(" — "):QString())+QGuiApplication::applicationDisplayName())')
+replace('#include "operation_task_panel.hpp"', '#include "myfm-operation-task-panel.hpp"')
 main = text
+text = source.with_name("operation_task_panel.hpp").read_text()
+replace('QStringLiteral("MyFM"),uint(0)', 'QGuiApplication::applicationDisplayName(),uint(0)')
+replace('tr("Open MyFM Tasks for details.")', 'tr("Open %1 Tasks for details.").arg(QGuiApplication::applicationDisplayName())')
+tasks = output.with_name("myfm-operation-task-panel.hpp")
+if not tasks.exists() or tasks.read_text() != text:
+    tasks.write_text(text)
 text = source.with_name("usage_panel.hpp").read_text()
 replace("struct Row{quint64 node=0,allocated=0,apparent=0,items=0,errors=0;QString name;bool dir=false,done=false,safe=false,excluded=false;};",
         "using Row=UsageSnapshotRow;")

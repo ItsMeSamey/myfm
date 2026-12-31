@@ -29,13 +29,13 @@ fn run(args: Vec<OsString>) -> Result<i32, String> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&path)
-        .map_err(|e| format!("Open MyFM GUI module {}: {e}", path.display()))?;
+        .map_err(|e| format!("Open MyFm GUI module {}: {e}", path.display()))?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
     let installed = path.starts_with("/usr/lib/myfm");
     let uid = unsafe { libc::geteuid() };
     if !meta.is_file() || meta.mode() & 0o022 != 0 || meta.uid() != if installed { 0 } else { uid }
     {
-        return Err("MyFM GUI module ownership or mode is invalid".into());
+        return Err("MyFm GUI module ownership or mode is invalid".into());
     }
     let fd = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
     let handle = unsafe { libc::dlopen(fd.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
@@ -67,7 +67,7 @@ fn run(args: Vec<OsString>) -> Result<i32, String> {
 fn dlerror() -> String {
     let ptr = unsafe { libc::dlerror() };
     if ptr.is_null() {
-        "MyFM GUI module unavailable".into()
+        "MyFm GUI module unavailable".into()
     } else {
         unsafe { CStr::from_ptr(ptr) }
             .to_string_lossy()

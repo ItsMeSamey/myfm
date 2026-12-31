@@ -79,13 +79,13 @@ impl DeviceHost {
                 "org.freedesktop.Notifications",
                 "Notify",
                 "susssasa{sv}i",
-                "MyFM",
+                "MyFm",
                 "0",
                 "system-file-manager",
                 "Linked device requested deletion",
             ])
             .arg(format!(
-                "{}\nReview in MyFM on this PC. Nothing was deleted.",
+                "{}\nReview in MyFm on this PC. Nothing was deleted.",
                 html(&path.to_string_lossy())
             ))
             .args(["0", "0", "12000"]);

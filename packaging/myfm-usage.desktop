@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=MyFM Size Analysis
+Name=MyFm Size Analysis
 GenericName=Disk Usage Analyzer
 Comment=Analyze folder and filesystem sizes
 Exec=myfm --usage

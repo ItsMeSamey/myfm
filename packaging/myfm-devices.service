@@ -1,5 +1,5 @@
 [Unit]
-Description=MyFM linked device access
+Description=MyFm linked device access
 Wants=centeral-provider.service
 After=centeral-provider.service
 PartOf=centeral-provider.service

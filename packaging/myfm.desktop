@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=MyFM
+Name=MyFm
 GenericName=File Manager
 Comment=Browse, search and manage files
 Exec=myfm %f

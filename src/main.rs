@@ -922,9 +922,9 @@ fn main() -> ExitCode {
     let mode=raw.get(1).and_then(|s|s.to_str());
     if mode==Some("--version")&&raw.len()==2{println!("myfm 0.1.0");return ExitCode::SUCCESS;}
     if !matches!(mode,Some("--core"|"devices"|"--devices-digest-worker")){return gui::main(raw);}
-    let a:Vec<String>=match raw.into_iter().map(std::ffi::OsString::into_string).collect::<Result<_,_>>(){Ok(v)=>v,Err(_)=>{eprintln!("MyFM command requires UTF-8 arguments");return ExitCode::FAILURE;}};
+    let a:Vec<String>=match raw.into_iter().map(std::ffi::OsString::into_string).collect::<Result<_,_>>(){Ok(v)=>v,Err(_)=>{eprintln!("MyFm command requires UTF-8 arguments");return ExitCode::FAILURE;}};
     match a.get(1).map(String::as_str){
-        Some("devices")=>match device_host::run(&a[2..]){Ok(())=>ExitCode::SUCCESS,Err(e)=>{eprintln!("MyFM device access failed: {e}");ExitCode::FAILURE}},
+        Some("devices")=>match device_host::run(&a[2..]){Ok(())=>ExitCode::SUCCESS,Err(e)=>{eprintln!("MyFm device access failed: {e}");ExitCode::FAILURE}},
         Some("--devices-digest-worker")=>match a.get(2).and_then(|s|s.parse().ok()).filter(|_|a.len()==3){Some(size) if device_host::digest_worker(size).is_ok()=>ExitCode::SUCCESS,_=>ExitCode::FAILURE},
         Some("--core")=>core_main(std::iter::once(a[0].clone()).chain(a.into_iter().skip(2)).collect()),
         _=>ExitCode::FAILURE
@@ -969,7 +969,7 @@ fn core_main(a:Vec<String>)->ExitCode{
             "mtp-detect" => mtp("detect", "", ""),
             "mtp-session" => mtp_session::run(arg(2)?),
             "mtp-get" => mtp("get", arg(2)?, arg(3)?),
-            "mtp-put" | "mtp-mkdir" | "mtp-rename" | "mtp-delete" => Err("MTP writes require an admitted mtp-session; reopen the device in MyFM".into()),
+            "mtp-put" | "mtp-mkdir" | "mtp-rename" | "mtp-delete" => Err("MTP writes require an admitted mtp-session; reopen the device in MyFm".into()),
             "devices" => devices(),
             "usage" => usage::scan(Path::new(arg(2)?)).map_err(ioerr),
             "usage-session" => usage_shared::session().map_err(ioerr),
