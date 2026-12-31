@@ -11,6 +11,7 @@ struct TypedPaneState{
  QHash<int,RetainedLinkedBrowse::DirectoryReceipt> history;
  QHash<int,std::pair<QString,QString>> peerHistory;QString peerAlias,peerId;
  std::optional<TypedNavigation> queued;
+ QPointer<QTimer> wakeDelay;
  std::optional<std::pair<QString,LinkedRouteOwner::Identity>> pendingRoot;
  bool busy=false,attached=true;quint64 openedSerial=0;
  QHash<const RetainedLinkedBrowse::Pane*,int> retainedClipboard;
@@ -66,7 +67,9 @@ bool typedCurrent(const TypedNavigation&r)const{return !shuttingDown&&activeTabI
 QString typedOperationState()const{auto location=QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);return location.isEmpty()?QString():location+"/linked-browse-operation.json";}
 std::shared_ptr<TypedPaneState> typedPane(quint64 tab){auto &entry=typedPanes[tab];if(!entry)entry=std::make_shared<TypedPaneState>();return entry;}
 static void detachTypedState(const std::shared_ptr<TypedPaneState>&state){
- if(!state)return;state->attached=false;state->queued.reset();if(state->pane&&!state->retainedClipboard.contains(state->pane.get()))state->pane->retire();
+ if(!state)return;
+ if(state->wakeDelay){state->wakeDelay->stop();state->wakeDelay->deleteLater();state->wakeDelay=nullptr;}
+ state->attached=false;state->queued.reset();if(state->pane&&!state->retainedClipboard.contains(state->pane.get()))state->pane->retire();
 }
 void retireTypedPane(quint64 tab){broadRetireTab(tab);detachTypedState(typedPanes.take(tab));}
 void retireTypedPanes(){typedPendingPeerModel.reset();cancelBroadListing();broadPanes.clear();for(auto state:typedPanes)detachTypedState(state);typedPanes.clear();if(catalogPane)catalogPane->retire();catalogPane.reset();typedCatalogWaiters.clear();typedCatalogBusy=false;++typedCatalogEpoch;}
@@ -286,7 +289,16 @@ void typedResolvePeerAfterWake(const std::shared_ptr<TypedPaneState>&state,Typed
   }
   // Readiness can settle asynchronously. Refresh the read-only catalog at
   // most three further times; do not issue another wake or block the GUI.
-  if((r.readiness==RetainedLinkedBrowse::PeerReadiness::Starting||r.readiness==RetainedLinkedBrowse::PeerReadiness::Ready)&&polls<3&&!deadline.hasExpired()){QTimer::singleShot(750,self,[self,state,r,polls,deadline]{if(!self||self->shuttingDown)return;if(!self->typedCurrent(r)){self->typedComplete(state);return;}self->typedResolvePeerAfterWake(state,r,polls+1,deadline);});return;}
+  if((r.readiness==RetainedLinkedBrowse::PeerReadiness::Starting||r.readiness==RetainedLinkedBrowse::PeerReadiness::Ready)&&polls<3&&!deadline.hasExpired()){
+   auto *timer=new QTimer(self);timer->setSingleShot(true);state->wakeDelay=timer;
+   QObject::connect(timer,&QTimer::timeout,self,[self,state,r,polls,deadline,timer]{
+    timer->deleteLater();state->wakeDelay=nullptr;
+    if(!self||self->shuttingDown)return;
+    if(!self->typedCurrent(r)){self->typedComplete(state);return;}
+    self->typedResolvePeerAfterWake(state,r,polls+1,deadline);
+   });
+   timer->start(750);return;
+  }
   if(peer->readiness!=RetainedLinkedBrowse::PeerReadiness::Unknown)resolved.readiness=peer->readiness;
   else if(resolved.readiness==RetainedLinkedBrowse::PeerReadiness::Ready)resolved.readiness=RetainedLinkedBrowse::PeerReadiness::Starting;
   self->typedCommit(resolved,route,std::move(ready),state);
@@ -368,6 +380,12 @@ void typedListDevices(QString path,quint64 id,bool record,int cursor,bool force)
  else if(cursor<0&&typedCatalog){if(const auto *selected=typedCatalog->peerAt(path))peer=selected->peerAuthority;}
  const bool wake=typedExplicitPeer&&typedExplicitPeer->first==path;
  TypedNavigation r{std::move(path),tab,id,record,force,cursor,explicitRoot,peer,wake};
+ // During the read-only delay no worker owns the pane. A new navigation
+ // can take it immediately without waiting up to 750 ms for an obsolete poll.
+ if(state->wakeDelay){
+  state->wakeDelay->stop();state->wakeDelay->deleteLater();state->wakeDelay=nullptr;
+  state->busy=false;state->queued.reset();
+ }
  if(state->busy){state->queued=r;return;}startTypedNavigation(state,r);
 }
 bool typedRefreshPeer(){const auto state=typedPanes.value(activeTabIdentity());if(!state||state->peerAlias!=path||state->peerId.isEmpty())return false;
