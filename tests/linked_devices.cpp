@@ -288,6 +288,28 @@ int main() {
            mixedListCalls==2&&refreshCalls==2);
     puts("ACTUAL_MALFORMED_DIGEST_ORIGINAL_OWNER_REFRESH_TWO_LISTINGS_TWO_CONTROL_NO_FALLBACK");
 
+    // A peer or volume label collision is display-only. Ordinary folder
+    // names must never alias, including repeated rows for the same item.
+    auto collision=[](QString other){
+        auto row=[](QString id){return QJsonObject{{"name","Phone"},{"id",id},{"mime",directory}};};
+        return QJsonDocument(QJsonArray{row("first"),row(other)}).toJson();
+    };
+    request=[&](QJsonObject){return collision("second");};
+    auto peers=list(root);
+    assert(peers.error.isEmpty()&&peers.names.size()==2&&peers.names[0]!=peers.names[1]);
+    assert(peers.ids.value(child(root,peers.names[0]))=="first");
+    assert(peers.ids.value(child(root,peers.names[1]))=="second");
+    request=[&](QJsonObject query){
+        if(query["op"]=="stat")return QJsonDocument(QJsonObject{
+            {"name","Docs"},{"id",validPeer+".folder"},{"mime",directory}
+        }).toJson();
+        assert(query["op"]=="list");
+        return collision("second");
+    };
+    assert(list(docs,{validPeer+".folder",false},{},true).error=="Ambiguous device filename.");
+    request=[&](QJsonObject){return collision("first");};
+    assert(list(root).error=="Duplicate device name.");
+
     QByteArray png=QByteArray::fromHex("89504e470d0a1a0a0000000d4948445200000080000000480802000000");
     png.append(QByteArray(10,'x')); // transport checks dimensions only; decoder validates image content
     int thumbCalls=0;bool oversized=false;

@@ -23,14 +23,16 @@ void startBroadNavigation(BroadNavigation r){
  auto *watch=new QFutureWatcher<LinkedDevices::Listing>(this);broadWatcher=watch;
  QPointer<Window> self(this);
  connect(watch,&QFutureWatcherBase::finished,this,[self,r,watch,original]{
-  auto listing=watch->result();watch->deleteLater();
+  auto listing=watch->future().takeResult();watch->deleteLater();
   if(!self||self->broadWatcher!=watch||self->broadRead!=original)return;
   self->broadWatcher=nullptr;self->broadRead.reset();
   if(self->broadCurrent(r)&&original->admitted()){
    if(!listing.error.isEmpty())self->navigationFailed(r.generation,listing.error);
    else{
     auto payload=std::make_shared<LinkedDevices::Listing>(std::move(listing));
-    self->model.load(payload->packet,[self,r,payload](bool accepted){
+    // The model owns the parse input. Keep only the operation receipts
+    // on the tab after accepting it, without pinning the packet as well.
+    self->model.load(std::move(payload->packet),[self,r,payload](bool accepted){
      if(!self||!self->broadCurrent(r))return;
      if(!accepted){self->navigationFailed(r.generation,"Invalid device folder listing");return;}
      auto &state=self->broadPanes[r.tab];

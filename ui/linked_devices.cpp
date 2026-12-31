@@ -160,19 +160,30 @@ static QList<Node> children(const Node &parent,const std::shared_ptr<ListingRead
     const auto query=routeTop(parent.path) ? QJsonObject{{"op","roots"}} : QJsonObject{{"op","list"},{"id",parent.id}};
     const auto doc=listingRequest(query,read);
     require(doc.isArray(),"Invalid device listing.");
-    QHash<QString,int> counts;
-    for (auto row:doc.array()) {
+    const auto rows=doc.array();
+    const bool trash=parent.trash();
+    QSet<QString> names,duplicates;
+    // Bound speculative capacity until the response rows are validated.
+    const auto initial=qMin(rows.size(),qsizetype(16384));
+    names.reserve(initial);
+    result.reserve(initial);
+    for (const auto row:rows) {
         if(read&&!read->admitted())throw QStringLiteral("Linked device listing cancelled");
         auto item=parse(row.toObject(),parent.path);
-        require(item.trashed==parent.trash(),"Unexpected Trash entry.");
-        ++counts[item.name];
-        result << item;
+        require(item.trashed==trash,"Unexpected Trash entry.");
+        const auto before=names.size();
+        names.insert(item.name);
+        if(names.size()==before)duplicates.insert(item.name);
+        result.append(std::move(item));
     }
-    QSet<QString> names;
+    // parse() already validated each component. Only colliding display
+    // names require a second pass to validate the disambiguated labels.
+    if(duplicates.isEmpty())return result;
+    require(parent.path.count('/')<=1 || trash,"Ambiguous device filename.");
+    names.clear();
     for (auto &item : result) {
         if(read&&!read->admitted())throw QStringLiteral("Linked device listing cancelled");
-        if (counts.value(item.name)>1) {
-            require(parent.path.count('/')<=1 || parent.trash(),"Ambiguous device filename.");
+        if (duplicates.contains(item.name)) {
             item.name+=" ("+QString::fromLatin1(QCryptographicHash::hash(item.id.toUtf8(),QCryptographicHash::Sha256).toHex().left(8))+")";
             item.path=child(parent.path,item.name);
         }
@@ -229,6 +240,9 @@ Listing list(const QString &path, const Folder &hint,const std::shared_ptr<Listi
         out.trash=folder.trash();
         out.writable=folder.writable;
         if (!routeTop(path)) out.folders.insert(path,Folder{folder.id,folder.writable});
+        out.names.reserve(rows.size());
+        out.ids.reserve(rows.size());
+        out.packet.reserve(4+32*rows.size());
         QByteArray names;
         // The same little-endian directory packet consumed by myfm_snapshot_parse.
         QDataStream data(&out.packet,QIODevice::WriteOnly);
