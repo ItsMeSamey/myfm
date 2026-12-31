@@ -28,6 +28,9 @@
         <provider android:name=".centeral.RemoteDocuments"
             android:authorities="${applicationId}.centeral" android:exported="false"
             android:grantUriPermissions="true" />
+        <activity android:name=".DocumentViewer" android:exported="false"
+            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden"
+            android:windowSoftInputMode="adjustResize" />
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

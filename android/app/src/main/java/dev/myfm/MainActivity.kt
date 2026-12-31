@@ -1667,12 +1667,12 @@ class MainActivity : ComponentActivity() {
                     r.remote?.trashed == true -> documentActions(r.remote,group)
                     r.remote?.partition?.mounted == false -> documentActions(r.remote,group)
                     r.remote != null -> if (r.remote.directory) browse(requireNotNull(current.device).enter(r.remote))
-                        else openDocument(r.remote)
+                        else if (!Preview.document(this@MainActivity,r.remote.uri,r.remote.name,r.remote.mime)) openDocument(r.remote)
                     r.app != null -> settings(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,r.app.id)
                     e == null -> Unit
                     current.archive != null -> openMember(e)
                     e.directory -> navigate(e.file)
-                    e.document != null -> openGranted(e)
+                    e.document != null -> if (!Preview.document(this@MainActivity,e.document,e.file.name,Preview.mime(e.file))) openGranted(e)
                     Archives.supports(e.file) && e.reader == Mode.Local && current.mode == Mode.Local -> enterArchive(ArchiveLocation(ArchiveSource(e.file.path)))
                     else -> open(e.file,mode=e.reader)
                 }
@@ -1884,6 +1884,18 @@ class MainActivity : ComponentActivity() {
                 reloadAll()
             } catch (e: Exception) { if (e !is CancellationException) toast("Grant folder access: "+scopedFailureDetail(e)) }
         }
+    }
+
+    private var viewerOpen=false
+    private val viewerResult=registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        viewerOpen=false
+        if(result.resultCode==RESULT_OK){ recent.clear();expireSizes();refreshAfterOperation() }
+    }
+    internal fun showViewer(request:Intent) {
+        if(viewerOpen || !resumed || isFinishing)return
+        viewerOpen=true
+        try { viewerResult.launch(request) }
+        catch(e:RuntimeException){viewerOpen=false;toast("Cannot open document")}
     }
 
     private fun openGranted(entry: Entry) {
@@ -2645,10 +2657,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun open(file: File, external: Boolean = false, mode: Mode = current.mode) {
+        val pane=current
         lifecycleScope.launch {
             try {
                 val source = withContext(Dispatchers.IO) { access.readable(file,mode) }
-                if (external) Preview.external(this@MainActivity,source) else Preview.open(this@MainActivity,source)
+                if(current !== pane || !resumed || deck.expanded)return@launch
+                if (external) Preview.external(this@MainActivity,source) else Preview.open(this@MainActivity,source,mode==Mode.Local && pane.mode==Mode.Local)
             } catch (e: Exception) { if (e !is CancellationException) toast(e.message ?: "Cannot open") }
         }
     }
@@ -2809,6 +2823,8 @@ class MainActivity : ComponentActivity() {
                     password(f)
                 }
             }
+            if (!entry.directory && Preview.mime(f)=="application/octet-stream")
+                options += Action(Icon.Edit,"Edit as text") { Preview.document(this,android.net.Uri.fromFile(f),f.name,"text/plain",true) }
             options += Action(Icon.ContentCopy,"Copy") { clipboard = listOf(Clip(f,f.name,false,entry.localReceipt)) }
             options += Action(Icon.ContentCut,"Move") { clipboard = listOf(Clip(f,f.name,true,entry.localReceipt)) }
             options += Action(Icon.Edit,"Rename") { ask("Rename",f.name) { write { FileOps.rename(f,it) } } }

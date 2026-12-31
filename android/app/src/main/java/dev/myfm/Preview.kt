@@ -2,10 +2,6 @@ package dev.myfm
 
 import android.app.Activity
 import android.content.Intent
-import android.graphics.*
-import android.graphics.drawable.Animatable
-import android.graphics.pdf.PdfRenderer
-import android.os.ParcelFileDescriptor
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
@@ -51,15 +47,27 @@ object Preview {
         }
     }
 
-    fun open(activity: ComponentActivity, file: File) {
-        val type = mime(file)
-        val kind = when (type) {
-            "application/pdf" -> "pdf"
-            "application/json", "application/xml", "application/javascript" -> "text"
-            else -> type.substringBefore('/')
-        }
-        if (kind !in listOf("image", "pdf", "text", "audio", "video")) return external(activity, file)
-        Viewer(activity, file).display(kind)
+    private fun kind(type:String) = when(type.substringBefore(';').lowercase()){
+        "application/pdf" -> "pdf"
+        "application/json","application/xml","application/javascript" -> "text"
+        else -> type.substringBefore('/').lowercase()
+    }
+
+    internal fun document(activity:MainActivity,uri:android.net.Uri,name:String,mime:String,editable:Boolean=false):Boolean {
+        val type=if(mime=="application/octet-stream") mime(File(name)) else mime
+        val kind=kind(type)
+        if(kind !in listOf("image","pdf","text"))return false
+        activity.showViewer(Intent(activity,DocumentViewer::class.java).setDataAndType(uri,type)
+            .putExtra("name",name).putExtra("kind",kind).putExtra("editable",editable))
+        return true
+    }
+
+    internal fun open(activity:MainActivity,file:File,editable:Boolean=false) {
+        val type=mime(file)
+        if(document(activity,android.net.Uri.fromFile(file),file.name,type,editable))return
+        val kind=kind(type)
+        if(kind=="audio" || kind=="video") Viewer(activity,file).display(kind)
+        else external(activity,file)
     }
 
     private class Viewer(val host: ComponentActivity, val file: File) : DefaultLifecycleObserver {
@@ -111,12 +119,7 @@ object Preview {
             content.addView(root,-1,-1)
             root.requestApplyInsets()
             host.lifecycle.addObserver(this)
-            when (kind) {
-                "audio", "video" -> play(kind == "audio")
-                "pdf" -> pdf()
-                "text" -> textPreview()
-                else -> image()
-            }
+            play(kind=="audio")
         }
 
         private fun dismiss() {
@@ -136,93 +139,6 @@ object Preview {
             if (!isShowing) return
             dismiss()
             external(host, file)
-        }
-
-        private fun <T> load(read: () -> T, bind: (T) -> Unit) = scope.launch {
-            busy.visibility = View.VISIBLE
-            try {
-                bind(withContext(Dispatchers.IO) { read() })
-                busy.visibility = View.GONE
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                fallback()
-            }
-        }
-
-        private fun image() = load({
-            ImageDecoder.decodeDrawable(ImageDecoder.createSource(file)) { decoder, info, _ ->
-                val side = maxOf(info.size.width, info.size.height)
-                decoder.setTargetSampleSize((side - 1) / 2560 + 1)
-            }
-        }) { drawable ->
-            body.addView(ImageView(context).apply { setImageDrawable(drawable) })
-            if (drawable is Animatable) {
-                drawable.start()
-                scope.launch { try { awaitCancellation() } finally { drawable.stop() } }
-            }
-        }
-
-        private fun textPreview() = load({
-            val limit = 256 * 1024
-            val bytes = ByteArray(limit + 1)
-            var n = 0
-            file.inputStream().use { input ->
-                while (n < bytes.size) {
-                    val read = input.read(bytes, n, bytes.size - n)
-                    if (read <= 0) break
-                    n += read
-                }
-            }
-            String(bytes, 0, minOf(n, limit), Charsets.UTF_8) + if (n > limit) "\n… [Preview truncated]" else ""
-        }) { value ->
-            body.addView(ScrollView(context).apply {
-                addView(label(value).apply {
-                    typeface = Typeface.MONOSPACE
-                    setTextIsSelectable(true)
-                    textSize = 14f
-                    setPadding(dp(16), dp(8), dp(16), dp(16))
-                })
-            })
-        }
-
-        private fun pdf() {
-            val view = ImageView(context)
-            body.addView(view, 0)
-            val count = label("")
-            var index = 0
-            lateinit var prev: View
-            lateinit var next: View
-            fun render(page: Int) {
-                prev.isEnabled = false
-                next.isEnabled = false
-                load({
-                    ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
-                        PdfRenderer(fd).use { pdf ->
-                            pdf.openPage(page).use { p ->
-                                val scale = 2400f / maxOf(p.width, p.height)
-                                val bmp = Bitmap.createBitmap(maxOf(1, (p.width * scale).toInt()),
-                                    maxOf(1, (p.height * scale).toInt()), Bitmap.Config.ARGB_8888)
-                                bmp.eraseColor(Color.WHITE)
-                                p.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                bmp to pdf.pageCount
-                            }
-                        }
-                    }
-                }) { (bmp, pages) ->
-                    index = page
-                    view.setImageBitmap(bmp)
-                    count.text = "  ${page + 1} / $pages  "
-                    prev.isEnabled = page > 0
-                    next.isEnabled = page + 1 < pages
-                    prev.alpha = if (prev.isEnabled) 1f else .3f
-                    next.alpha = if (next.isEnabled) 1f else .3f
-                }
-            }
-            prev = button(Icon.ArrowBack, "Previous page") { render(index - 1) }
-            next = button(Icon.ArrowBack, "Next page") { render(index + 1) }.apply { rotation = 180f }
-            root.addView(row().apply { addView(prev); addView(count); addView(next) })
-            render(0)
         }
 
         private fun play(audio: Boolean) {

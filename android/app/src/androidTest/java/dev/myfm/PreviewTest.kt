@@ -6,7 +6,9 @@ import android.graphics.pdf.PdfDocument
 import android.os.SystemClock
 import android.view.ViewGroup
 import android.view.inspector.WindowInspector
-import android.widget.ImageView
+import android.graphics.Color
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
 import android.widget.TextView
 import android.widget.VideoView
 import androidx.core.view.descendants
@@ -32,9 +34,23 @@ class PreviewTest {
             val pdf = File(dir,"page.pdf")
             val doc = PdfDocument()
             try {
-                doc.finishPage(doc.startPage(PdfDocument.PageInfo.Builder(96,96,1).create()))
+                for ((i,color) in listOf(Color.RED,Color.BLUE,Color.GREEN).withIndex()) {
+                    val p=doc.startPage(PdfDocument.PageInfo.Builder(if(i==1)192 else 96,96,i+1).create())
+                    p.canvas.drawColor(color)
+                    doc.finishPage(p)
+                }
                 pdf.outputStream().use(doc::writeTo)
             } finally { doc.close() }
+            PdfRenderer(ParcelFileDescriptor.open(pdf,ParcelFileDescriptor.MODE_READ_ONLY)).use { renderer ->
+                val pages=PdfPages(renderer)
+                check(pages.count==3)
+                for(i in listOf(2,0,1,0)) {
+                    val rendered=pages.render(i,480).bitmap
+                    check(rendered.height==if(i==1)240 else 480)
+                    check(rendered.getPixel(10,10)==listOf(Color.RED,Color.BLUE,Color.GREEN)[i])
+                    rendered.recycle()
+                }
+            }
             val media = listOf("silent.mp4","silent.m4a").map { name ->
                 File(dir,name).apply {
                     runner.context.assets.open(name).use { src -> outputStream().use { src.copyTo(it) } }
@@ -52,9 +68,16 @@ class PreviewTest {
                         val close = views.firstOrNull { it.contentDescription == "Close" } ?: return@runOnMainSync
                         success = when (file) {
                             text -> views.any { it is TextView && it.text.contains("preview fixture") }
-                            image -> views.any { it is ImageView && it.drawable?.intrinsicWidth == 88 }
-                            pdf -> views.any { it is TextView && it.text.contains("1 / 1") }
+                            image -> views.filterIsInstance<DocumentSurface>().any { it.window.aspect(0)==.75f }
+                            pdf -> views.filterIsInstance<DocumentSurface>().any { it.window.pages==3 && it.window.measured(0) }
                             else -> views.any { it is VideoView && it.isPlaying && it.currentPosition > 0 }
+                        }
+                        if(success && (file==image || file==pdf)) {
+                            val surface=views.filterIsInstance<DocumentSurface>().single()
+                            check(views.first { it.contentDescription=="Zoom in" }.performClick())
+                            check(surface.window.zoom>1f)
+                            check(views.first { it.contentDescription==if(file==image)"Fit image" else "Fit page" }.performClick())
+                            check(surface.window.zoom<=1f)
                         }
                         if (success) close.performClick()
                     }
