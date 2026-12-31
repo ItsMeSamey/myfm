@@ -34,10 +34,16 @@ after(' void setDirectory(QString p){','\n  if(remoteThumbnails)remoteThumbnails
 replace(' void setExposed(bool exposed){\n  if(!visual->setOpen(exposed))return;', ' void setExposed(bool exposed){\n  if(remoteThumbnails)remoteThumbnails->setExposed(exposed);\n  if(!visual->setOpen(exposed))return;')
 replace(' void retire(){visual->setOpen(false);retired_=true;stopThumbnailObservation();',' void retire(){if(remoteThumbnails)remoteThumbnails->retire();visual->setOpen(false);retired_=true;stopThumbnailObservation();')
 after(' explicit GridDelegate(QObject*p):QStyledItemDelegate(p){','if(auto*v=qobject_cast<QListView*>(p))remoteThumbnails=new RemoteThumbnailGrid(v,this);')
+# Only a completed same-source preference resort may reuse the listing
+# after a model reset. Source loads wait for their own accepted receipt.
+after(' std::function<void()> mimeRefillRequested;', '\n std::function<void()> resortApplied;')
+after('appliedSpec=spec;', 'if(!loading&&resortApplied)resortApplied();')
+after('gridDelegate=new GridDelegate(grid);', 'model.resortApplied=[this]{if(broadPage())gridDelegate->resumeRemoteResort();};')
 # A remote render uses the same icon rectangle and falls back to ordinary glyphs.
 replace('if(thumb&&!thumb->isNull()){auto scaled=thumb->size();', 'if(remoteThumbnails&&remoteThumbnails->paint(p,ir,name,i)){}else if(thumb&&!thumb->isNull()){auto scaled=thumb->size();')
 # Public API in the GridDelegate before existing setDirectory.
-replace(' void setDirectory(QString p){', """ void setRemoteListing(const QString&p,const QHash<QString,QString>&ids,const QHash<QString,QString>&versions){if(remoteThumbnails)remoteThumbnails->setListing(p,ids,versions);}
+replace(' void setDirectory(QString p){', """ void resumeRemoteResort(){if(remoteThumbnails)remoteThumbnails->resumeAfterResort();}
+ void setRemoteListing(const QString&p,const QHash<QString,QString>&ids,const QHash<QString,QString>&versions){if(remoteThumbnails)remoteThumbnails->setListing(p,ids,versions);}
  void setDirectory(QString p){""")
 after('menu->setObjectName("mainMenu");',"""
  auto*remotePreview=menu->addAction("Remote Thumbnails");liveActionIcon(remotePreview,"view-preview",QStyle::SP_FileIcon);remotePreview->setCheckable(true);
