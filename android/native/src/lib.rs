@@ -94,6 +94,24 @@ impl Cache {
     }
 }
 
+// Keep the JNI wire format without materializing a second tree of JSON
+// values (including a heap allocation for each three-element row).
+type Sizes = HashMap<u64, (String, u64, u32)>;
+
+#[derive(serde::Serialize)]
+struct ScanResult<'a> {
+    errors: u32,
+    status: &'static str,
+    message: Option<String>,
+    diagnostics: HashMap<&'a str, String>,
+    #[serde(serialize_with = "serialize_rows")]
+    rows: &'a Sizes,
+}
+
+fn serialize_rows<S: serde::Serializer>(rows: &Sizes, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(rows.values())
+}
+
 impl Scanner {
     fn read(
         &mut self,
@@ -147,7 +165,7 @@ impl Scanner {
                         sizes.insert(
                             row.node,
                             (
-                                row.name.to_string_lossy().into_owned(),
+                                row.name.into_string().unwrap_or_else(|raw| raw.to_string_lossy().into_owned()),
                                 row.apparent,
                                 row.errors,
                             ),
@@ -182,10 +200,21 @@ impl Scanner {
                             self.retry.push(path.join(name));
                             attributed += u64::from(*count);
                         }
-                        let issues=diagnostics.into_iter().filter_map(|d| sizes.get(&d.node).map(|row| (row.0.clone(),d.message))).collect::<HashMap<_,_>>();
-                        let state=match status {Status::Complete=>"complete",Status::Partial=>"partial",_=>"error"};
-                        let json = serde_json::json!({"errors": errors,"status":state,"message":message,"diagnostics":issues,"rows":sizes.into_values().collect::<Vec<_>>()});
-                        return Ok((json.to_string(), attributed == u64::from(errors),
+                        let result = ScanResult {
+                            errors,
+                            status: match status {
+                                Status::Complete => "complete",
+                                Status::Partial => "partial",
+                                _ => "error",
+                            },
+                            message,
+                            diagnostics: diagnostics.into_iter().filter_map(|d| {
+                                sizes.get(&d.node).map(|row| (row.0.as_str(), d.message))
+                            }).collect(),
+                            rows: &sizes,
+                        };
+                        let json = serde_json::to_string(&result).map_err(|e| e.to_string())?;
+                        return Ok((json, attributed == u64::from(errors),
                             status == Status::Complete));
                     }
                     if matches!(status, Status::Error | Status::Stopped) {
@@ -241,6 +270,28 @@ pub extern "system" fn Java_dev_myfm_Scanner_scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scan_wire_preserves_names_counts_and_diagnostics() {
+        let name = "文📂\n\"\\";
+        let sizes = Sizes::from([(7, (name.to_owned(), u64::MAX, 3))]);
+        let result = ScanResult {
+            errors: 3,
+            status: "partial",
+            message: None,
+            diagnostics: HashMap::from([(name, "unreadable".to_owned())]),
+            rows: &sizes,
+        };
+        let text = serde_json::to_string(&result).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            serde_json::json!({
+                "errors": 3, "status": "partial", "message": null,
+                "diagnostics": {(name): "unreadable"},
+                "rows": [[name, u64::MAX, 3]]
+            })
+        );
+    }
+
     #[test]
     fn nested_size_and_cancel() {
         let cache = Cache::default();

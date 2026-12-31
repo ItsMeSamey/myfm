@@ -4,7 +4,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 // Only sizes are retained. Names and regular file sizes come from live listings.
 internal class SizeHistory(private val limit: Int = 32768) {
-    private data class Measure(val modified: Long, val bytes: Long, val partial: Boolean)
+    private data class Measure(val key: String?, val modified: Long, val bytes: Long, val partial: Boolean)
     data class Snapshot(val sizes: Map<String,Long>, val partial: Set<String>)
     private val folders = LinkedHashMap<String,Map<String,Measure>>(16,.75f,true)
     private var count = 0
@@ -17,7 +17,7 @@ internal class SizeHistory(private val limit: Int = 32768) {
             if (!entry.directory) continue
             val name = entry.file.name
             val measure = saved[name] ?: continue
-            if (measure.modified != entry.modified) continue
+            if (measure.modified != entry.modified || measure.key != entry.localReceipt?.key) continue
             sizes[name] = measure.bytes
             if (measure.partial) partial += name
         }
@@ -30,13 +30,14 @@ internal class SizeHistory(private val limit: Int = 32768) {
             if (!entry.directory) continue
             val name = entry.file.name
             val bytes = sizes[name] ?: continue
-            rows[name] = Measure(entry.modified,bytes,name in partial)
-            if (rows.size > limit) return
+            rows[name] = Measure(entry.localReceipt?.key,entry.modified,bytes,name in partial)
+            if (rows.size > limit) break
         }
         synchronized(this) {
             if (cancelled.get()) return
             count -= folders.remove(path)?.size ?: 0
-            if (rows.isEmpty()) return
+            // An oversized refresh still supersedes this path's old totals.
+            if (rows.isEmpty() || rows.size > limit) return
             folders[path] = rows
             count += rows.size
             while (folders.size > 64 || count > limit)
