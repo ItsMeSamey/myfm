@@ -320,7 +320,13 @@ object Archives {
     internal fun compressGroup(files: List<File>, format: String, displayed: List<LocalFileReceipt>? = null,
             openOutput: (File)->GroupOutput = ::openAndroidGroupOutput): File {
         require(files.isNotEmpty() && format in writers)
-        if (displayed != null) check(displayed.size == files.size && files.zip(displayed).all { (file,receipt) -> LocalFileReceipt.read(file)==receipt }) { "Selected source changed" }
+        if (displayed != null) {
+            check(displayed.size == files.size) { "Selected source count changed" }
+            for (i in files.indices) {
+                val file = files[i]
+                check(LocalFileReceipt.read(file)==displayed[i]) { "Selected source changed: ${file.path}" }
+            }
+        }
         val parent = requireNotNull(files.first().absoluteFile.parentFile)
         require(parent.canonicalFile == parent && files.all { it.isAbsolute && it.parentFile == parent } &&
             files.map { it.name }.distinct().size == files.size) { "Select items in the same folder" }
@@ -336,9 +342,15 @@ object Archives {
             check(snapshot.put(item,stamp(item)) == null) { "Overlapping sources" }
             target(parent,item.relativeTo(parent).invariantSeparatorsPath)
         }
-        if (displayed != null) check(files.zip(displayed).all { (file,receipt) ->
-            snapshot[file]?.let { it.key==receipt.key && it.directory==receipt.directory && it.size==receipt.size && it.modified==receipt.modified } == true
-        }) { "Selected source changed during preflight" }
+        if (displayed != null) for (i in files.indices) {
+            val file = files[i]
+            val receipt = displayed[i]
+            val actual = snapshot[file]
+            check(actual != null && actual.key==receipt.key && actual.directory==receipt.directory &&
+                actual.size==receipt.size && actual.modified==receipt.modified) {
+                "Selected source changed during preflight: ${file.path}"
+            }
+        }
         val base = if (files.size == 1) files.first().name else "Archive"
         var index = 0
         var output: File

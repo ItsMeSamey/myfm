@@ -292,6 +292,41 @@ class SelectionModeActivityTest {
         action("Clear selection")?.let{tap(it,it.width/2f)}
     }
 
+    @Test fun selectedCompressionQueuesBehindRunningTaskAndReportsExactReplacedSource() = scenario { activity,deck,root ->
+        row(deck,"alpha.txt");row(deck,"zeta.txt")
+        val entered=CountDownLatch(1);val release=CountDownLatch(1)
+        val queueMethod=MainActivity::class.java.getDeclaredMethod("queueLocal",String::class.java,kotlin.jvm.functions.Function0::class.java).apply{isAccessible=true}
+        val queue=MainActivity::class.java.getDeclaredField("operations").apply{isAccessible=true}.get(activity) as FileOperationQueue
+        fun menu()=await("actual group menu"){observedModal(activity) as? ViewGroup}
+        try {
+            val blocker:()->Unit={entered.countDown();check(release.await(20,TimeUnit.SECONDS))}
+            queueMethod.invoke(activity,"Owned blocker",blocker)
+            assertTrue(entered.await(5,TimeUnit.SECONDS))
+            tap(row(deck,"alpha.txt"),25f);tap(row(deck,"zeta.txt"),140f)
+            val more=deck.page.descendants.first{it.isShown&&it.contentDescription=="Selected actions"}
+            assertTrue(more.performClick())
+            queueMenuClick(menu(),"Compress")
+            queueMenuClick(menu(),"zip")
+            assertEquals("Selected compression must queue exactly one owned task",1,queue.records().count{it.label=="Compress 2 items"})
+            val task=queue.records().single{it.label=="Compress 2 items"}
+            assertEquals(FileOperationQueue.State.QUEUED,task.state)
+            assertFalse(root.resolve("Archive.zip").exists())
+            // The prior task can legitimately change these paths before the
+            // queued archive starts. Its original selection must not be replaced.
+            val original=root.resolve("zeta.txt")
+            val retained=root.resolve("original-zeta.txt")
+            assertTrue(original.renameTo(retained));original.writeText("replacement")
+            release.countDown()
+            await("queued compression settles"){Unit.takeIf{!queue.busy}}
+            val failed=queue.records().single{it.id==task.id}
+            assertEquals(FileOperationQueue.State.FAILED,failed.state)
+            assertTrue(failed.error.orEmpty(),failed.error.orEmpty().contains(original.path))
+            assertFalse(root.resolve("Archive.zip").exists())
+            assertEquals("alpha",root.resolve("alpha.txt").readText())
+            assertEquals("zeta",retained.readText());assertEquals("replacement",original.readText())
+        } finally {release.countDown()}
+    }
+
     @Test fun confirmedLocalDeleteIsNotDroppedWhileAnotherWriteRuns() = scenario { activity,deck,root ->
         row(deck,"alpha.txt")
         val entered=java.util.concurrent.CountDownLatch(1);val release=java.util.concurrent.CountDownLatch(1)

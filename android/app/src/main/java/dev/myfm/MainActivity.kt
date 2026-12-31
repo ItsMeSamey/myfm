@@ -183,7 +183,7 @@ class MainActivity : ComponentActivity() {
             cancel.set(true)
             load?.cancel()
             entryMotion.close()
-            adapter.stopRemote(list)
+            adapter.stopPresentation(list)
             selection.close()
             boundPane = null
         }
@@ -381,7 +381,7 @@ class MainActivity : ComponentActivity() {
         // before making that surface visible.
         deck.onPaneWillShow = { i -> refreshVisiblePane(i) }
         deck.onOverview = {
-            browsers.forEach { it.adapter.stopRemote(it.list) }
+            browsers.forEach { it.adapter.stopPresentation(it.list) }
             fromBrowser = true
             dismissModal()
             remember()
@@ -540,10 +540,12 @@ class MainActivity : ComponentActivity() {
         val view = Guide(this,environment,page,panes.size) {
             (help?.parent as? ViewGroup)?.removeView(help)
             help = null
+            browser.list.post { browser.adapter.remoteVisible(browser.list) }
             syncBack()
             prefs.edit().putInt("intro",3).apply()
         }
         help = view
+        browsers.forEach { it.adapter.stopPresentation(it.list) }
         syncBack()
         view.previewTarget = { deck.overview.findViewWithTag<View>("guide-preview") }
         view.onPage = { syncGuideSurface() }
@@ -618,7 +620,7 @@ class MainActivity : ComponentActivity() {
         stopped = true
         peerRequests.retire()
         browsers.forEach {
-            it.adapter.stopRemote(it.list)
+            it.adapter.stopPresentation(it.list)
             if(it.boundPane?.device!=null)it.linkedReloadPending=true
         }
         recent.clear()
@@ -658,7 +660,7 @@ class MainActivity : ComponentActivity() {
     private fun select(i: Int) {
         dismissModal()
         remember()
-        browser.adapter.stopRemote(browser.list)
+        browser.adapter.stopPresentation(browser.list)
         index = i
         refreshVisiblePane(i)
         deck.select(i)
@@ -1181,7 +1183,7 @@ class MainActivity : ComponentActivity() {
         if (checkedLocal) {
             options += Action(Icon.Save,"Compress",guarded {
                 choose(Archives.writers.map { format -> Action(Icon.Save,format,guarded {
-                    write { Archives.compressGroup(local.map { it.file },format,local.map { requireNotNull(it.localReceipt) }) }
+                    queueLocal("Compress $label") { Archives.compressGroup(local.map { it.file },format,local.map { requireNotNull(it.localReceipt) }) }
                 }) },anchor,origin)
             })
             options += Action(Icon.Delete,"Move to Trash",guarded { queueLocal("Trash $label") { validateLocal(local); groupWork(local) { validateLocal(listOf(it)); SharedTrash.trash(this@MainActivity,it.file) } } })
@@ -1296,6 +1298,7 @@ class MainActivity : ComponentActivity() {
         }
         var remoteRow:Row?=null
         var thumbBound=false
+        var localThumbBound=false
         var metadataRow: Row? = null
         var countJob: Job? = null
         var countRequest: Any? = null
@@ -1393,9 +1396,7 @@ class MainActivity : ComponentActivity() {
             val receipt=e?.localReceipt
             // File/known-size/virtual rows never incur visibility or filesystem count work.
             if(!owner.localCountRoute || row.bytes>=0 || e==null || !e.directory || receipt==null || e.reader!=Mode.Local || e.document!=null)return
-            val rect=android.graphics.Rect()
-            val visible=activeRow(holder,row) && !stopped && preferences==null && help==null && owner.selectionReady &&
-                holder.group.parent===owner.list && holder.group.isAttachedToWindow && holder.group.isShown && holder.group.getGlobalVisibleRect(rect) && !rect.isEmpty
+            val visible=owner.selectionReady && presentationVisible(holder,row)
             if(!visible) { clearCount(holder);return }
             val key=FolderCountKey(e.file,receipt)
             val known=folderCounts.get(key)
@@ -1474,9 +1475,9 @@ class MainActivity : ComponentActivity() {
             if(data.isNotEmpty())notifyItemRangeChanged(0,data.size,selectionPayload)
         }
         fun submit(items: List<Row>, chart: Boolean = false) {
-            // Retire visible remote owners before changing the adapter snapshot,
+            // Retire visible thumbnail and count owners before changing the adapter snapshot,
             // not later when RecyclerView eventually rebinds its old holders.
-            stopRemote(owner.list)
+            stopPresentation(owner.list)
             maximum = if (chart) (items.maxOfOrNull { it.bytes } ?: 0L).coerceAtLeast(1) else 0L
             data = items
             dates.reset()
@@ -1490,13 +1491,33 @@ class MainActivity : ComponentActivity() {
             }
             holder.thumbBound=false
         }
+        // Visibility checks run synchronously on the main thread during scrolling.
+        private val visibleBounds = android.graphics.Rect()
+        private fun presentationVisible(holder: Cell, row: Row) =
+            !stopped && preferences==null && help==null && activeRow(holder,row) &&
+                holder.group.parent===owner.list && holder.group.isAttachedToWindow && holder.group.isShown &&
+                holder.group.getGlobalVisibleRect(visibleBounds) && !visibleBounds.isEmpty
+
+        private fun unbindLocal(holder:Cell) {
+            if(holder.localThumbBound) thumbnails.clear(holder.image)
+            // Keep an already rendered raster for the pane's static preview.
+            holder.localThumbBound=false
+        }
+        private fun updateLocal(holder:Cell) {
+            val row=holder.metadataRow ?: return
+            if(row.remote!=null)return
+            val entry=row.entry?.takeIf { direct && it.reader==Mode.Local && it.document==null && !it.directory }
+            if(entry==null && row.app==null)return
+            val visible=showThumbnails && presentationVisible(holder,row)
+            if(!visible) { unbindLocal(holder);return }
+            if(!holder.localThumbBound) {
+                holder.localThumbBound=true
+                thumbnails.bind(holder.image,entry,row.app)
+            }
+        }
         private fun updateRemote(holder:Cell) {
             val row=holder.remoteRow ?: return
-            val rect=android.graphics.Rect()
-            val visible=activeRow(holder,row) && showThumbnails && showRemoteThumbnails && !stopped &&
-                preferences==null && help==null && holder.group.parent===owner.list &&
-                holder.group.isAttachedToWindow && holder.group.isShown &&
-                holder.group.getGlobalVisibleRect(rect) && !rect.isEmpty
+            val visible=showThumbnails && showRemoteThumbnails && presentationVisible(holder,row)
             if(!visible) { unbindRemote(holder);return }
             if(!holder.thumbBound) { holder.thumbBound=true;thumbnails.bind(holder.image,remote=row.remote) }
         }
@@ -1504,15 +1525,21 @@ class MainActivity : ComponentActivity() {
             for(i in 0 until list.childCount)(list.getChildViewHolder(list.getChildAt(i)) as? Cell)?.let(::updateCount)
         }
         fun remoteVisible(list:RecyclerView) {
-            for(i in 0 until list.childCount)(list.getChildViewHolder(list.getChildAt(i)) as? Cell)?.let { updateRemote(it); updateCount(it) }
+            for(i in 0 until list.childCount)(list.getChildViewHolder(list.getChildAt(i)) as? Cell)?.let { updateRemote(it); updateLocal(it); updateCount(it) }
         }
         fun stopRemote(list:RecyclerView) {
             for(i in 0 until list.childCount)(list.getChildViewHolder(list.getChildAt(i)) as? Cell)?.let(::unbindRemote)
             stopCounts(list)
         }
-        override fun onViewAttachedToWindow(holder:Cell) { owner.scheduleFolderCounts(); holder.group.post { updateRemote(holder); updateCount(holder) } }
-        override fun onViewDetachedFromWindow(holder:Cell) { unbindRemote(holder);clearCount(holder) }
-        override fun onViewRecycled(holder: Cell) { thumbnails.clear(holder.image);holder.thumbBound=false;holder.remoteRow=null;clearCount(holder);holder.metadataRow=null }
+        fun stopPresentation(list:RecyclerView) {
+            for(i in 0 until list.childCount)(list.getChildViewHolder(list.getChildAt(i)) as? Cell)?.let {
+                unbindRemote(it);unbindLocal(it)
+            }
+            stopCounts(list)
+        }
+        override fun onViewAttachedToWindow(holder:Cell) { owner.scheduleFolderCounts(); holder.group.post { updateRemote(holder); updateLocal(holder); updateCount(holder) } }
+        override fun onViewDetachedFromWindow(holder:Cell) { unbindRemote(holder);unbindLocal(holder);clearCount(holder) }
+        override fun onViewRecycled(holder: Cell) { thumbnails.clear(holder.image);holder.thumbBound=false;holder.localThumbBound=false;holder.remoteRow=null;clearCount(holder);holder.metadataRow=null }
         override fun getItemCount() = data.size
         override fun onCreateViewHolder(parent: ViewGroup, type: Int) = Cell(RowTouchLayout()).also { holder ->
             holder.group.addOnLayoutChangeListener { _,left,_,right,_,oldLeft,_,oldRight,_ ->
@@ -1542,11 +1569,11 @@ class MainActivity : ComponentActivity() {
             trailing(holder,r,owner.screen.width)
             if(owner.localCountRoute && r.entry?.directory==true && r.bytes<0 && r.entry.localReceipt!=null)
                 owner.scheduleFolderCounts()
-            thumbnails.clear(image);thumbBound=false;remoteRow=r.takeIf { it.remote!=null }
+            thumbnails.clear(image);thumbBound=false;localThumbBound=false;remoteRow=r.takeIf { it.remote!=null }
             image.setImageDrawable(r.drawable())
             if(r.remote!=null) holder.group.post { updateRemote(holder) }
-            else if (showThumbnails) thumbnails.bind(image,r.entry?.takeIf { direct && it.reader == Mode.Local && it.document == null },r.app)
-            else thumbnails.clear(image)
+            else if (showThumbnails && (r.app!=null || r.entry?.let { direct && it.reader==Mode.Local && it.document==null && !it.directory }==true))
+                holder.group.post { updateLocal(holder) }
             bindSelected(holder,r)
             group.tap {
                 if (!activeRow(holder,r)) return@tap
@@ -1599,7 +1626,7 @@ class MainActivity : ComponentActivity() {
         dismissModal()
         if (preferences != null) return
         remember()
-        browser.adapter.stopRemote(browser.list)
+        browser.adapter.stopPresentation(browser.list)
         search.clearFocus()
         WindowInsetsControllerCompat(window,deck).hide(WindowInsetsCompat.Type.ime())
         deck.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -2250,7 +2277,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun paste(clips: List<Clip>, target: Any) {
-        val batch = PasteBatch(clips,if (clips.all { it.move }) "Move" else "Copy")
+        val batch = PasteBatch(clips,if (clips.all { it.move }) "Moved" else "Copied")
         write({ batch.run { pasteOne(it,target) } },{},{
             settlePaste(clips,batch,clips.any { it.move })
         })
@@ -2588,7 +2615,7 @@ class MainActivity : ComponentActivity() {
     private fun Browser.retirePendingListing() {
         cancel.set(true)
         load?.cancel()
-        adapter.stopRemote(list)
+        adapter.stopPresentation(list)
         adapter.clearFolderCounts()
         selectionReady=false
         list.isEnabled=false

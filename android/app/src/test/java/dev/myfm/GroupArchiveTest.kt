@@ -50,4 +50,35 @@ class GroupArchiveTest {
             assertNotNull(error);assertEquals("foreign replacement",root.resolve("Archive.zip").readText());assertTrue(root.resolve("retained-original.zip").isFile);assertEquals("alpha",a.readText());assertEquals("beta",b.readText())
         }finally{root.deleteRecursively()}
     }
+
+    @Test fun queuedCompressionRejectsReplacedReceiptBeforeCreatingOutput() {
+        val root = Files.createTempDirectory("myfm-queued-group").toFile().canonicalFile
+        try {
+            val first = root.resolve("alpha.txt").apply { writeText("alpha") }
+            val second = root.resolve("zeta.txt").apply { writeText("zeta") }
+            val files = listOf(first,second)
+            val displayed = files.map { requireNotNull(LocalFileReceipt.read(it)) }
+            val queue = FileOperationQueue()
+            val active = queue.enqueue("Earlier",{})
+            assertSame(active,queue.startNext())
+            val work = queue.enqueue("Compress 2 items",{
+                Archives.compressGroup(files,"zip",displayed,::hostOutput)
+            })
+            assertNull(queue.startNext())
+            val retained = root.resolve("retained")
+            assertTrue(second.renameTo(retained))
+            second.writeText("replacement")
+            queue.finish(active)
+            assertSame(work,queue.startNext())
+            val failure = assertThrows(IllegalStateException::class.java) { work.run() }
+            queue.finish(work,failure.message)
+            val record = queue.records().first()
+            assertEquals(FileOperationQueue.State.FAILED,record.state)
+            assertTrue(record.error.orEmpty().contains(second.path))
+            assertFalse(root.resolve("Archive.zip").exists())
+            assertEquals("zeta",retained.readText())
+            assertEquals("replacement",second.readText())
+            assertEquals("alpha",first.readText())
+        } finally { root.deleteRecursively() }
+    }
 }

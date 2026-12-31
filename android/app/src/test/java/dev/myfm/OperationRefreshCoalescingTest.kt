@@ -88,6 +88,104 @@ class OperationRefreshCoalescingTest {
     private fun jobs(a:MainActivity)=browsers(a).map{field<Job?>(it,"load")}
     private fun loaded(a:MainActivity)=browsers(a).all{field<RecyclerView>(it,"list").isEnabled && field<Job?>(it,"load")?.isActive!=true}
 
+    @Test fun legacyMixedBatchPartialPasteReportsFailedAndRetainsOnlyUncommittedSuffix()=scenario { a,deck,root,paths ->
+        await("initial real listings"){loaded(a)}
+        val archive=root.resolve("owned-paste.zip")
+        java.util.zip.ZipOutputStream(archive.outputStream()).use { out ->
+            for(name in listOf("first.txt","conflict.txt","later.txt")) {
+                out.putNextEntry(java.util.zip.ZipEntry(name))
+                out.write("archive:$name".toByteArray())
+                out.closeEntry()
+            }
+        }
+        val destination=paths[2]
+        val existing=destination.resolve("conflict.txt").apply { writeText("keep original") }
+        val source=ArchiveSource(archive.path)
+        val first=root.resolve("first.txt").apply { writeText("local first") }
+        val conflict=root.resolve("conflict.txt").apply { writeText("local conflict") }
+        val ctor=Class.forName("dev.myfm.MainActivity\$Clip").getDeclaredConstructor(
+            Any::class.java,String::class.java,Boolean::class.javaPrimitiveType,LocalFileReceipt::class.java)
+            .apply { isAccessible=true }
+        // A real mixed clipboard takes the legacy path even when the local
+        // prefix has exact receipts. The third archive item must not run;
+        // host Robolectric cannot load Android libarchive.
+        val clips=listOf(first,conflict).map { file ->
+            ctor.newInstance(file,file.name,false,requireNotNull(LocalFileReceipt.read(file)))
+        } + ctor.newInstance(ArchiveLocation(source,"later.txt"),"later.txt",false,null)
+        val clipField=a.javaClass.getDeclaredField("clipboard").apply { isAccessible=true }
+        // Android's one-pane selection cannot build this synthetic mixed
+        // clipboard via the UI, but its real Paste admission is exercised.
+        // The third archive member must not run (host has no libarchive JNI).
+        deck.onSwitch(2);main.idleFor(Duration.ofMillis(650))
+        val owner=browsers(a)[2]
+        await("destination listing ready"){field<Boolean>(owner,"selectionReady")&&
+            field<RecyclerView>(owner,"list").isEnabled&&"marker-0" in rowNames(a,2)}
+        a.javaClass.getDeclaredMethod("setClipboard",List::class.java)
+            .apply { isAccessible=true }.invoke(a,clips)
+        val paste=field<View>(owner,"pasteHeader")
+        await("actual visible Paste"){paste.isShown&&paste.isEnabled}
+        assertTrue(paste.performClick())
+        val queue=field<FileOperationQueue>(a,"operations")
+        await("actual mixed paste settled"){!queue.busy&&queue.records().isNotEmpty()}
+        val result=queue.records().single()
+        assertEquals(FileOperationQueue.State.FAILED,result.state)
+        assertTrue(result.error.orEmpty(),result.error.orEmpty().contains("Copied 1 of 3"))
+        assertTrue(result.error.orEmpty(),result.error.orEmpty().contains("conflict.txt"))
+        assertEquals("local first",destination.resolve("first.txt").readText())
+        assertEquals("keep original",existing.readText())
+        assertFalse(destination.resolve("later.txt").exists())
+        val remainder=clipField.get(a) as List<*>
+        assertEquals(2,remainder.size)
+        assertSame(clips[1],remainder[0]);assertSame(clips[2],remainder[1])
+    }
+
+    @Test fun localThumbnailDemandRetiresOnStopAndReadmitsOnlyVisiblePane()=lifecycleScenario { a,deck,_,_,c ->
+        await("initial listings"){loaded(a)}
+        // Existing loader's actual admission and cancellation, only suspend its
+        // owned coroutine dispatcher so no decode completes before lifecycle stop.
+        val queued=ArrayDeque<Runnable>()
+        val dispatcher=object:kotlinx.coroutines.CoroutineDispatcher() {
+            override fun dispatch(context:kotlin.coroutines.CoroutineContext,block:Runnable) { queued.addLast(block) }
+        }
+        val scope=kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob()+dispatcher)
+        val loader=Thumbnails(a,scope)
+        val delegate=a.javaClass.getDeclaredField("thumbnails\$delegate").apply{isAccessible=true}
+        val old=a.javaClass.getDeclaredMethod("getThumbnails").apply{isAccessible=true}.invoke(a) as Thumbnails
+        old.invalidate();delegate.set(a,lazyOf(loader))
+        val show=a.javaClass.getDeclaredField("showThumbnails").apply{isAccessible=true}
+        val prior=show.getBoolean(a);show.setBoolean(a,true)
+        try {
+            deck.onSwitch(2);main.idleFor(Duration.ofMillis(650))
+            val owner=browsers(a)[2];val list=field<RecyclerView>(owner,"list")
+            val adapter=field<RecyclerView.Adapter<*>>(owner,"adapter")
+            adapter.notifyDataSetChanged()
+            fun pending()=field<Map<*,*>>(loader,"pending")
+            fun bindings()=field<Map<*,*>>(loader,"bindings")
+            fun visibleImage():android.widget.ImageView? {
+                if(list.childCount!=1 || !list.isShown)return null
+                return field(list.getChildViewHolder(list.getChildAt(0)),"image")
+            }
+            await("real visible local thumbnail admitted"){visibleImage()?.let{bindings().containsKey(it)}==true}
+            val request=requireNotNull(bindings()[requireNotNull(visibleImage())])
+            val signal=field<android.os.CancellationSignal>(request,"signal")
+            assertFalse(signal.isCanceled)
+            c.pause().stop()
+            assertTrue("Stopped activity must cancel original decoder",signal.isCanceled)
+            assertTrue(pending().isEmpty());assertTrue(bindings().isEmpty())
+            // Retired work cannot mutate raster or launch decode while stopped.
+            while(queued.isNotEmpty())queued.removeFirst().run()
+            assertTrue(pending().isEmpty())
+            c.restart().resume()
+            await("visible original row readmitted"){pending().isNotEmpty()&&list.isEnabled}
+            assertEquals(1,pending().size);assertEquals(1,bindings().size)
+            assertNotSame(request,pending().values.single())
+        } finally {
+            loader.invalidate();scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            while(queued.isNotEmpty())queued.removeFirst().run()
+            delegate.set(a,lazyOf(old));show.setBoolean(a,prior)
+        }
+    }
+
     @Test fun twentySettlementsCoalesceHiddenPaneGenerations()=scenario { a,deck,root,paths ->
         await("twelve initial real listings"){loaded(a)}
         val queue=field<FileOperationQueue>(a,"operations")
