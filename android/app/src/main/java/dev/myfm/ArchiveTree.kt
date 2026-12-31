@@ -16,7 +16,10 @@ internal fun archivePath(raw: String): String {
 }
 
 internal class ArchiveIndex {
-    private val entries = LinkedHashMap<String,Entry>()
+    private val entries = HashMap<String,Entry>()
+    // Keep one reference per child in archive order. An explicit directory header
+    // can replace an inferred entry later without moving or duplicating its row.
+    private val children = HashMap<String,ArrayList<String>>()
     private var remaining = 4 * 1024 * 1024
 
     fun add(path: String, directory: Boolean, size: Long, modified: Long) {
@@ -27,6 +30,7 @@ internal class ArchiveIndex {
         if (old == null) {
             remaining -= path.length
             require(remaining >= 0 && entries.size < 50_000) { "Archive too large to browse" }
+            children.getOrPut(parent) { ArrayList(1) }.add(path)
         } else require(old.directory && directory) { "Conflicting archive entries" }
         entries[path] = Entry(File(path), directory, if (directory) 0 else size, modified)
     }
@@ -35,16 +39,11 @@ internal class ArchiveIndex {
 
     fun list(path: String): List<Entry> {
         require(path.isEmpty() || get(path).directory) { "Not an archive folder" }
-        val shown=entries.values.filter { it.file.parent.orEmpty() == path }
-        val direct=HashMap<String,Int>()
-        for(e in shown) if(e.directory)direct[e.file.path]=0
-        if(direct.isEmpty())return shown
-        // The archive index is already materialized. One pass for this shown parent, never one scan per row.
-        for(e in entries.values) {
-            val parent=e.file.parent.orEmpty()
-            direct[parent]?.let { direct[parent]=it+1 }
+        val keys = children[path] ?: return emptyList()
+        return keys.map { key ->
+            val entry = get(key)
+            if (entry.directory) entry.copy(directItems = children[key]?.size ?: 0) else entry
         }
-        return shown.map { e -> if(e.directory) e.copy(directItems=direct[e.file.path]) else e }
     }
 }
 

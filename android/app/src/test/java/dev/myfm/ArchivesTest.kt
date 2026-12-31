@@ -28,6 +28,25 @@ class ArchivesTest {
             assertThrows(IllegalArgumentException::class.java) { archivePath(path) }
     }
 
+    @Test fun interleavedHeadersPreserveOrderAndImmediateCounts() {
+        val index = ArchiveIndex()
+        index.add("z/first",false,1,1)
+        index.add("a",true,0,2)
+        index.add("z/nested/file",false,2,3)
+        index.add("top",false,3,4)
+        index.add("z",true,0,5)
+        index.add("z/last",false,4,6)
+        val root = index.list("")
+        assertEquals(listOf("z","a","top"),root.map { it.file.path })
+        assertEquals(listOf(3,0,null),root.map { it.directItems })
+        assertEquals(5L,root.first().modified)
+        assertTrue(index.list("a").isEmpty())
+        assertEquals(listOf("first","nested","last"),index.list("z").map { it.file.name })
+        assertEquals(1,index.list("z")[1].directItems)
+        assertThrows(IllegalArgumentException::class.java) { index.list("top") }
+        assertThrows(IllegalStateException::class.java) { index.list("missing") }
+    }
+
     @Test fun archivePathsStayInsideOutput() {
         val root = tmp.newFolder("out").canonicalFile
         Files.createSymbolicLink(root.resolve("link").toPath(), tmp.root.toPath())
