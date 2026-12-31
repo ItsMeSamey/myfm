@@ -22,6 +22,7 @@ data class Entry(val file: File, val directory: Boolean, val size: Long, val mod
 private const val LIST = 1
 private const val READ = 2
 private const val LIMIT = 256L * 1024 * 1024
+private val exportBudget = ExportBudget(LIMIT)
 private const val REQUEST = 763
 
 private fun children(dir: File) = dir.listFiles() ?: throw IOException("Cannot list $dir")
@@ -287,23 +288,17 @@ class Access(private val activity: Activity, private val lostShizuku: () -> Unit
             remote(mode, READ, file) { input ->
                 val size = input.readLong()
                 require(size in 0..LIMIT) { "Export limit is 256 MiB" }
-                val old = children(cache).sortedBy { it.lastModified() }
-                    .associateWith { it.walk().filter(File::isFile).sumOf(File::length) }
-                var used = old.values.sum()
-                for ((item, bytes) in old) {
-                    if (used + size <= LIMIT) break
-                    check(item.deleteRecursively()) { "Cannot clear export cache" }
-                    used -= bytes
-                }
-                check(folder.mkdir()) { "Cannot create export directory" }
-                target.outputStream().use { output ->
-                    val buffer = ByteArray(65536)
-                    var left = size
-                    while (left > 0) {
-                        val n = minOf(left, buffer.size.toLong()).toInt()
-                        input.readFully(buffer, 0, n)
-                        output.write(buffer, 0, n)
-                        left -= n
+                exportBudget.write(cache, size) {
+                    check(folder.mkdir()) { "Cannot create export directory" }
+                    target.outputStream().use { output ->
+                        val buffer = ByteArray(65536)
+                        var left = size
+                        while (left > 0) {
+                            val n = minOf(left, buffer.size.toLong()).toInt()
+                            input.readFully(buffer, 0, n)
+                            output.write(buffer, 0, n)
+                            left -= n
+                        }
                     }
                 }
             }
