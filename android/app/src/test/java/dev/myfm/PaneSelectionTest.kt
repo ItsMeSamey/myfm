@@ -212,13 +212,13 @@ class PaneSelectionTest {
         val a=file("A");val b=file("B");val c=file("C",true);val d=file("D")
         val selection=PaneSelection<Pane,FileSelectionKey,Item>();selection.bind(owner)
         selection.toggle(owner,c.key,c);val originalRevision=selection.revision
-        val visible=listOf(d,c,b,a).map { it.key to it }
-        assertTrue(selection.extend(owner,a.key,visible));assertEquals(listOf(c,b,a),selection.available(owner));assertTrue(selection.revision>originalRevision)
-        assertFalse(selection.extend(other,d.key,visible));assertFalse(selection.extend(owner,b.key,visible))
-        assertTrue(selection.extend(owner,d.key,visible));assertEquals(listOf(c,b,a,d),selection.available(owner))
+        val visible=listOf(d,c,b,a)
+        assertTrue(selection.extend(owner,3,visible) { it.key });assertEquals(listOf(c,b,a),selection.available(owner));assertTrue(selection.revision>originalRevision)
+        assertFalse(selection.extend(other,0,visible) { it.key });assertFalse(selection.extend(owner,2,visible) { it.key })
+        assertTrue(selection.extend(owner,0,visible) { it.key });assertEquals(listOf(c,b,a,d),selection.available(owner))
         selection.clear(owner);selection.toggle(owner,c.key,c)
         // Hidden anchor never refers to an old displayed position.
-        assertTrue(selection.extend(owner,a.key,listOf(d,b,a).map { it.key to it }));assertEquals(listOf(c,a),selection.available(owner))
+        assertTrue(selection.extend(owner,2,listOf(d,b,a)) { it.key });assertEquals(listOf(c,a),selection.available(owner))
         selection.toggle(owner,a.key,a);assertEquals(listOf(c),selection.available(owner));selection.bind(other);assertEquals(0,selection.size)
     }
     @Test fun replacedTrashReceiptCannotInheritSelectedPathOrRangeAnchor() {
@@ -229,6 +229,26 @@ class PaneSelectionTest {
         val changed=old.copy(key=old.key.copy(receipt="root|changed-info|replacement-leaf"))
         assertTrue(selection.reconcile(pane,snapshot(changed,sibling)){false})
         assertFalse(selection.contains(pane,changed.key));assertEquals(listOf(sibling),selection.available(pane))
-        assertTrue(selection.extend(pane,changed.key,listOf(sibling,changed).map{it.key to it}));assertEquals(listOf(sibling,changed),selection.available(pane))
+        assertTrue(selection.extend(pane,1,listOf(sibling,changed)) { it.key });assertEquals(listOf(sibling,changed),selection.available(pane))
+    }
+
+    @Test fun shortRangeSkipsHeadersAndNeverProjectsTheWholeListing() {
+        val pane = Any()
+        val selection = PaneSelection<Any,Int,Int>()
+        selection.bind(pane)
+        selection.toggle(pane,1,1)
+        val rows = List(100000) { it }
+        var calls = 0
+        fun key(row: Int): Int? { calls++; return row.takeUnless { it == 2 } }
+        assertFalse(selection.extend(pane,-1,rows,::key))
+        assertFalse(selection.extend(pane,2,rows,::key))
+        assertTrue(selection.extend(pane,4,rows,::key))
+        assertEquals(listOf(1,3,4),selection.available(pane))
+        assertTrue(calls < 12)
+        selection.clear(pane)
+        selection.toggle(pane,99995,99995)
+        calls = 0
+        assertTrue(selection.extend(pane,99998,rows,::key))
+        assertTrue(calls < 12)
     }
 }

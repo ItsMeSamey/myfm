@@ -90,9 +90,11 @@ internal class FilePullRefresh(
     }
 
     private fun retireGesture() {
+        if (admitted == null && !dragging) return
         if (dragging) parent?.requestDisallowInterceptTouchEvent(false)
         pointer = -1
         admitted = null
+        if (!dragging) return
         dragging = false
         fraction = 0f
         present()
@@ -117,7 +119,9 @@ internal class FilePullRefresh(
             dragging = true
             parent?.requestDisallowInterceptTouchEvent(true)
         }
-        fraction = ((dy-slop)/threshold).coerceIn(0f,1.25f)
+        val next = ((dy-slop)/threshold).coerceIn(0f,1.25f)
+        if (next == fraction) return true
+        fraction = next
         present()
         return true
     }
@@ -168,6 +172,7 @@ internal class FilePullRefresh(
         completion = null
         refreshing = null // The actual read belongs to the listing, not this indicator.
         retireGesture()
+        if (spinner != null) present()
         super.onDetachedFromWindow()
     }
 }

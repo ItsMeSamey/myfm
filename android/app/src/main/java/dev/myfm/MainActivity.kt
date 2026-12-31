@@ -1437,7 +1437,7 @@ class MainActivity : ComponentActivity() {
                     }
                     val key = row.selectionKey() ?: return true
                     if (owner.selection.contains(pane,key)) owner.groupActions(anchor,anchor.pressOrigin)
-                    else if (owner.selection.extend(pane,key,data.mapNotNull { r -> r.selectionKey()?.let { it to r } })) {
+                    else if (owner.selection.extend(pane,holder.bindingAdapterPosition,data) { it.selectionKey() }) {
                         selectionChanged()
                         owner.updateSelection()
                     }
@@ -2219,55 +2219,40 @@ class MainActivity : ComponentActivity() {
         if (moving && !queuedMoveClipboards.add(clips)) return
         val verb = if (clips.all { it.move }) "Move" else "Copy"
         val label = "$verb ${if (clips.size == 1) clips.first().name else "${clips.size} items"}"
-        var completed = 0
+        val batch = PasteBatch(clips,verb)
         fun release() {
             queuedMoveClipboards.remove(clips)
         }
         val queued = writing
         operations.enqueue(label,{
-            for (clip in clips) {
-                try {
-                    val observed = LocalFileReceipt.read(destination)
-                    // A preceding legitimate task can change directory mtime
-                    // or contents; only the original directory identity matters.
-                    check(observed?.key == exact.key && observed.directory &&
-                        destination.canonicalFile == destination.absoluteFile) { "Destination changed: ${destination.path}" }
-                    val original = clip.source as File
-                    check(LocalFileReceipt.read(original) == clip.receipt) { "Copied source changed: ${original.path}" }
-                    FileOps.paste(original,destination,clip.move)
-                    completed++
-                } catch (e: Exception) {
-                    if (e is CancellationException || clips.size == 1) throw e
-                    throw java.io.IOException("$verb $completed of ${clips.size}: ${e.message ?: "Operation failed"}",e)
-                }
+            batch.run { clip ->
+                val observed = LocalFileReceipt.read(destination)
+                // A preceding legitimate task can change directory mtime
+                // or contents; only the original directory identity matters.
+                check(observed?.key == exact.key && observed.directory &&
+                    destination.canonicalFile == destination.absoluteFile) { "Destination changed: ${destination.path}" }
+                val original = clip.source as File
+                check(LocalFileReceipt.read(original) == clip.receipt) { "Copied source changed: ${original.path}" }
+                FileOps.paste(original,destination,clip.move)
             }
         },settled={
             release()
-            if (completed > 0 && clipboard === clips && (completed != clips.size || moving))
-                clipboard = clips.drop(completed).takeIf { it.isNotEmpty() }
+            settlePaste(clips,batch,moving)
         },cancelled={ release() })
         if (queued) toast("Queued: $label")
         drainOperations()
     }
 
+    private fun settlePaste(clips: List<Clip>, batch: PasteBatch<Clip>, moving: Boolean) {
+        if (clipboard !== clips) return
+        val remaining = batch.remaining(moving)
+        if (remaining !== clips) clipboard = remaining
+    }
+
     private fun paste(clips: List<Clip>, target: Any) {
-        require(clips.isNotEmpty())
-        var completed = 0
-        var failure: Exception? = null
-        write({
-            for (clip in clips) {
-                try { pasteOne(clip,target); completed++ }
-                catch (e: Exception) {
-                    if (e is CancellationException || clips.size == 1) throw e
-                    failure = e
-                    break
-                }
-            }
-        },{
-            failure?.let { toast("${if(clips.all { it.move }) "Moved" else "Copied"} $completed of ${clips.size}: ${it.message ?: "Operation failed"}") }
-        },{
-            if (completed > 0 && clipboard === clips && (completed != clips.size || clips.any { it.move }))
-                clipboard = clips.drop(completed).takeIf { it.isNotEmpty() }
+        val batch = PasteBatch(clips,if (clips.all { it.move }) "Move" else "Copy")
+        write({ batch.run { pasteOne(it,target) } },{},{
+            settlePaste(clips,batch,clips.any { it.move })
         })
     }
 

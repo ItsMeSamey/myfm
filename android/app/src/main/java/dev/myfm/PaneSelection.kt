@@ -63,14 +63,26 @@ internal class PaneSelection<O : Any,K : Any,V : Any>(
     }
 
     /** Extend from the original selected key in the current displayed order, never from a stored position. */
-    fun extend(owner: O, key: K, rows: List<Pair<K,V>>): Boolean {
-        if (this.owner !== owner || items.isEmpty() || key in items) return false
-        val end = rows.indexOfFirst { it.first == key }
-        if (end < 0) return false
-        val start = rows.indexOfFirst { it.first == anchor }
+    fun extend(owner: O, end: Int, rows: List<V>, keyOf: (V) -> K?): Boolean {
+        if (this.owner !== owner || items.isEmpty() || end !in rows.indices) return false
+        val key = keyOf(rows[end]) ?: return false
+        if (key in items) return false
+        // The adapter revalidates the pressed row. Only the anchor needs a lookup.
+        // Search outward so a short range near the bottom is also cheap.
+        var left = end - 1
+        var right = end + 1
+        var start = -1
+        while (left >= 0 || right < rows.size) {
+            if (left >= 0 && keyOf(rows[left]) == anchor) { start = left; break }
+            if (right < rows.size && keyOf(rows[right]) == anchor) { start = right; break }
+            if (left >= 0) left--
+            if (right < rows.size) right++
+        }
         if (start < 0) anchor = key
-        for (i in minOf(if (start < 0) end else start,end)..maxOf(if (start < 0) end else start,end)) {
-            val (k,v) = rows[i]
+        val first = if (start < 0) end else start
+        for (i in minOf(first,end)..maxOf(first,end)) {
+            val v = rows[i]
+            val k = if (i == end) key else keyOf(v) ?: continue
             replace(k,Selected(v,eligible(owner,v)))
         }
         revision++
