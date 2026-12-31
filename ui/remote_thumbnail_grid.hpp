@@ -54,9 +54,12 @@ class RemoteThumbnailGrid : public QObject {
 public:
     explicit RemoteThumbnailGrid(QListView*v,QObject*owner):QObject(owner),view(v){
         RemoteThumbnailPreference::instance().observe(this,[this](bool yes){setEnabled(yes);});
+        // QListView already paints the newly exposed strip. Invalidate only
+        // when a result arrives or the listing changes. An extra viewport
+        // update here discards Qt's scroll reuse, even on local directories.
         auto prune=[this]{for(auto it=pending.begin();it!=pending.end();){
             if(!visible(it->index)){it->canceled->cancel();it=pending.erase(it);}else ++it;
-        }repaint();};
+        }};
         connect(v->verticalScrollBar(),&QScrollBar::valueChanged,this,prune);
         connect(v->horizontalScrollBar(),&QScrollBar::valueChanged,this,prune);
         connect(v->model(),&QAbstractItemModel::modelAboutToBeReset,this,[this]{listingReady=false;cancel();});

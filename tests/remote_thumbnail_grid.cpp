@@ -4,6 +4,7 @@
 #include <QApplication>
 #include <QBuffer>
 #include <QSemaphore>
+#include <QPaintEvent>
 #include <QStringListModel>
 #include <cassert>
 #include <cstdio>
@@ -22,12 +23,56 @@ LinkedDevices::ThumbnailData LinkedDevices::thumbnail(
     finished.release();
     return {png,{}};
 }
+// Compare the same view on the same platform, including platforms that
+// choose a full invalidation themselves. A thumbnail observer must not
+// increase the damaged region of an ordinary pixel scroll.
+static void checkScrollDamage(QApplication &app){
+    struct View final : QListView {
+        qint64 pixels=0;
+        void paintEvent(QPaintEvent *event) override {
+            for(const auto &r:event->region())pixels+=qint64(r.width())*r.height();
+            QListView::paintEvent(event);
+        }
+    };
+    QStringList rows;
+    for(int i=0;i<256;i++)rows.append(QString::number(i));
+    QStringListModel model(rows);
+    View view;
+    view.setModel(&model);
+    view.setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    view.setUniformItemSizes(true);
+    view.resize(640,360);
+    view.show();
+    app.processEvents();
+    auto scroll=[&]{
+        auto *bar=view.verticalScrollBar();
+        bar->setValue(0);app.processEvents();app.processEvents();
+        view.pixels=0;
+        for(int i=1;i<=32;i++){bar->setValue(i*8);app.processEvents();}
+        return view.pixels;
+    };
+    scroll(); // Establish the same focus and scrollbar state before each sample.
+    const auto baseline=scroll();
+    assert(baseline>0);
+    RemoteThumbnailGrid grid(&view,&view);
+    grid.setDirectory("/owned");
+    const auto local=scroll();
+    grid.setListing("device-files:/owned",{},{});const auto empty=scroll();
+    grid.setListing("device-files:/owned",{{"x","id"}},{{"x","version"}});
+    const auto remote=scroll();
+    grid.setEnabled(false);const auto disabled=scroll();
+    fprintf(stderr,"Scroll pixels stock=%lld local=%lld empty=%lld remote=%lld disabled=%lld\n",
+            baseline,local,empty,remote,disabled);
+    assert(local<=baseline&&empty<=baseline&&remote<=baseline&&disabled<=baseline);
+}
+
 int main(int argc,char**argv){
     QTemporaryDir home;
     assert(home.isValid());
     qputenv("XDG_CONFIG_HOME",home.path().toUtf8());
     qputenv("XDG_CACHE_HOME",home.path().toUtf8());
     QApplication app(argc,argv);
+    checkScrollDamage(app);
     QImage tile(16,16,QImage::Format_ARGB32);
     tile.fill(Qt::red);
     QBuffer buffer(&png);
@@ -76,12 +121,22 @@ int main(int argc,char**argv){
     releaseRead.release();
     assert(finished.tryAcquire(1,1000)&&cancelled==1);
     assert(!paint()&&started.tryAcquire(1,1000));
+    // The scroll observer must still revoke the original in-flight read.
+    assert(model.insertRows(2,100));
+    view.doItemsLayout();
+    view.scrollToBottom();
+    assert(!paint());
+    releaseRead.release();
+    assert(finished.tryAcquire(1,1000)&&cancelled==2);
+    app.processEvents();
+    view.scrollToTop();
+    assert(!paint()&&started.tryAcquire(1,1000));
     timer.restart();
     grid.reset();
     const auto elapsed=timer.elapsed();
     printf("destroy ms %lld\n",static_cast<long long>(elapsed));
     releaseRead.release();
-    assert(finished.tryAcquire(1,1000)&&cancelled==2);
+    assert(finished.tryAcquire(1,1000)&&cancelled==3);
     app.processEvents();
     return resumed && elapsed<200 ? 0 : 1;
 }
