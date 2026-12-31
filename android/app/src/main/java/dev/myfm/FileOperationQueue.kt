@@ -23,8 +23,12 @@ internal class FileOperationQueue {
     val busy get() = active != null || waiting.isNotEmpty()
     val hasRecords get() = busy || history.isNotEmpty()
 
+    // FIFO insertion assigns increasing IDs. Pause/resume never reorder the
+    // deque, and removing a job leaves the remaining IDs sorted.
+    private fun waitingIndex(id: Long) = waiting.binarySearch { it.id.compareTo(id) }
+
     fun record(id: Long): Record? {
-        val current = active?.takeIf { it.id == id } ?: waiting.firstOrNull { it.id == id }
+        val current = active?.takeIf { it.id == id } ?: waiting.getOrNull(waitingIndex(id))
         return if (current != null) Record(current.id,current.label,current.state)
             else history.firstOrNull { it.id == id }
     }
@@ -46,14 +50,15 @@ internal class FileOperationQueue {
     fun pause(id: Long): Boolean = change(id,State.QUEUED,State.PAUSED)
     fun resume(id: Long): Boolean = change(id,State.PAUSED,State.QUEUED)
     private fun change(id: Long, from: State, to: State): Boolean {
-        val item = waiting.firstOrNull { it.id == id && it.state == from } ?: return false
+        val item = waiting.getOrNull(waitingIndex(id)) ?: return false
+        if (item.state != from) return false
         paused += if (to == State.PAUSED) 1 else -1
         item.state = to
         return true
     }
 
     fun cancel(id: Long): Boolean {
-        val index = waiting.indexOfFirst { it.id == id }
+        val index = waitingIndex(id)
         if (index < 0) return false
         val item = waiting.removeAt(index)
         if (item.state == State.PAUSED) paused--
@@ -78,7 +83,7 @@ internal class FileOperationQueue {
         if (history.size > 32) history.removeLast()
     }
 
-    fun records(): List<Record> = buildList {
+    fun records(): List<Record> = buildList(waiting.size + history.size + if (active == null) 0 else 1) {
         active?.let { add(Record(it.id,it.label,State.RUNNING)) }
         for (item in waiting) add(Record(item.id,item.label,item.state))
         addAll(history)

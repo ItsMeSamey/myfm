@@ -1333,7 +1333,10 @@ class MainActivity : ComponentActivity() {
     private fun <T> groupWork(items: List<T>, action: (T)->Unit) {
         var completed = 0
         try { for (item in items) { action(item); completed++ } }
-        catch (e: Exception) { if(e is CancellationException) throw e; throw IllegalStateException("Completed $completed of ${items.size}: ${e.message ?: "Operation failed"}",e) }
+        catch (e: Exception) {
+            if (e.isOperationCancellation()) throw e
+            throw IllegalStateException("Completed $completed of ${items.size}: ${e.message ?: "Operation failed"}",e)
+        }
     }
 
     private inner class RowTouchLayout : LinearLayout(this@MainActivity) {
@@ -2717,15 +2720,17 @@ class MainActivity : ComponentActivity() {
                 try {
                     withContext(Dispatchers.IO) { task.run() }
                     task.done()
-                } catch (e: CancellationException) {
-                    // A transfer can cancel independently. Only cancellation of the
-                    // owning activity should stop later admitted work.
-                    interrupted = true
-                    failure = "Interrupted"
-                    currentCoroutineContext().ensureActive()
                 } catch (e: Exception) {
-                    failure = e.message ?: e.javaClass.simpleName
-                    toast("${task.label}: $failure")
+                    if (e.isOperationCancellation()) {
+                        // A provider can cancel independently. Only cancellation
+                        // of the owning activity should stop admitted successors.
+                        interrupted = true
+                        failure = "Interrupted"
+                        currentCoroutineContext().ensureActive()
+                    } else {
+                        failure = e.message ?: e.javaClass.simpleName
+                        toast("${task.label}: $failure")
+                    }
                 } finally {
                     try { task.settled() }
                     catch (e: Exception) { failure = failure ?: (e.message ?: e.javaClass.simpleName) }

@@ -294,14 +294,40 @@ class OperationRefreshCoalescingTest {
         } finally {release.countDown();scope.cancel()}
     }
 
-    @Test fun cancelledTransferSettlesPartialBatchAndDrainsAdmittedSuccessor()=scenario { a,_,root,_ ->
+    @Test fun cancelledTransferSettlesPartialBatchAndDrainsAdmittedSuccessor() =
+        interruptedBatch(kotlinx.coroutines.CancellationException("transfer cancelled"))
+
+    @Test fun platformCancellationPreservesPartialClipboardAndDrainsSuccessor() =
+        interruptedBatch(android.os.OperationCanceledException("provider cancelled"))
+
+    @Test fun groupPreservesDirectCancellationButReportsIncompleteCleanup()=scenario { a,_,_,_ ->
+        val group=a.javaClass.getDeclaredMethod("groupWork",List::class.java,Function1::class.java)
+            .apply { isAccessible=true }
+        fun failure(error:Exception):Throwable? {
+            val seen=mutableListOf<Int>()
+            val action:(Int)->Unit={ seen.add(it); if(it==2) throw error }
+            val result=assertThrows(java.lang.reflect.InvocationTargetException::class.java) {
+                group.invoke(a,listOf(1,2,3),action)
+            }
+            assertEquals(listOf(1,2),seen)
+            return result.cause
+        }
+        val cancel=android.os.OperationCanceledException()
+        assertSame(cancel,failure(cancel))
+        val cleanup=java.io.IOException("Check partial files",cancel)
+        val reported=requireNotNull(failure(cleanup))
+        assertSame(cleanup,reported.cause)
+        assertEquals("Completed 1 of 3: Check partial files",reported.message)
+    }
+
+    private fun interruptedBatch(interruption:RuntimeException)=scenario { a,_,root,_ ->
         await("initial listings"){loaded(a)}
         val queue=field<FileOperationQueue>(a,"operations")
         val batch=PasteBatch(listOf("copied","interrupted","later"),"Copy")
         var pending:List<String>?=null
         val first=queue.enqueue("first",{
             batch.run { name ->
-                if(name=="interrupted")throw kotlinx.coroutines.CancellationException("transfer cancelled")
+                if(name=="interrupted")throw interruption
                 root.resolve(name).writeText(name)
             }
         },settled={pending=batch.remaining(false)})

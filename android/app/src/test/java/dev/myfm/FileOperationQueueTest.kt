@@ -29,6 +29,30 @@ class FileOperationQueueTest {
         assertFalse(q.busy)
     }
 
+    @Test fun controlsResolveExactIdsAcrossWrappedDequeAndCancelledGaps() {
+        val q=FileOperationQueue()
+        val jobs=List(128){q.enqueue("same",{})}
+        repeat(100){assertSame(jobs[it],q.startNext());q.finish(jobs[it])}
+        val remaining=jobs.drop(100)+List(96){q.enqueue("same",{})}
+        val removed=remaining.filterIndexed { i,_ -> i%3==1 }
+        for(job in removed) {
+            assertTrue(q.cancel(job.id))
+            assertFalse(q.pause(job.id))
+            assertFalse(q.cancel(job.id))
+        }
+        val kept=remaining-removed.toSet()
+        for(job in kept.reversed()) {
+            assertTrue(q.pause(job.id))
+            assertEquals(FileOperationQueue.State.PAUSED,q.record(job.id)?.state)
+        }
+        assertNull(q.startNext())
+        for(job in kept.reversed())assertTrue(q.resume(job.id))
+        for(job in kept){assertSame(job,q.startNext());q.finish(job)}
+        assertFalse(q.busy)
+        assertNull(q.record(Long.MAX_VALUE))
+        assertFalse(q.cancel(Long.MIN_VALUE))
+    }
+
     @Test fun recordLookupTracksCurrentStateAndHistoryEviction() {
         val q=FileOperationQueue()
         assertFalse(q.hasRecords)

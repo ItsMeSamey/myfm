@@ -3,6 +3,11 @@ package dev.myfm
 import java.io.IOException
 import java.util.concurrent.CancellationException
 
+// Preserve direct cancellation across the batch and queue boundaries.
+// A wrapped failure (e.g. incomplete cleanup) still needs user attention.
+internal fun Exception.isOperationCancellation() =
+    this is CancellationException || this is android.os.OperationCanceledException
+
 /** One admitted clipboard snapshot. Only successful entries are consumed on partial failure. */
 internal class PasteBatch<T>(private val clips: List<T>, private val verb: String) {
     init { require(clips.isNotEmpty()) }
@@ -15,7 +20,7 @@ internal class PasteBatch<T>(private val clips: List<T>, private val verb: Strin
                 completed++
             }
         } catch (e: Exception) {
-            if (e is CancellationException || clips.size == 1) throw e
+            if (e.isOperationCancellation() || clips.size == 1) throw e
             throw IOException("$verb $completed of ${clips.size}: ${e.message ?: "Operation failed"}",e)
         }
     }
