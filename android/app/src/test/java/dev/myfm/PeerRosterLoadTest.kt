@@ -19,9 +19,15 @@ class PeerRosterLoadTest {
         val owner=PeerRosterLoad<List<Int>>(this)
         val started=CountDownLatch(1);val finish=CountDownLatch(1);val retired=CountDownLatch(1)
         val reads=AtomicInteger();val published=mutableListOf<Result<List<Int>>>()
+        val caller=Thread.currentThread()
+        val cancelThread=java.util.concurrent.atomic.AtomicReference<Thread>()
         val first=owner.refresh(false,{signal->
             reads.incrementAndGet()
-            signal.setOnCancelListener { retired.countDown() }
+            signal.setOnCancelListener {
+                cancelThread.set(Thread.currentThread())
+                retired.countDown()
+                finish.await(400,TimeUnit.MILLISECONDS)
+            }
             started.countDown();await(finish)
             listOf(1) // even an uncooperative original cannot publish after retirement
         },{ published.add(it) })
@@ -32,6 +38,7 @@ class PeerRosterLoadTest {
             assertSame(first,same)
             val next=owner.refresh(true,{reads.incrementAndGet();listOf(2)},{ published.add(it) })
             await(retired)
+            assertNotSame(caller,cancelThread.get())
             next.join()
             assertEquals(listOf(listOf(2)),published.map { it.getOrThrow() })
             finish.countDown();first.join()

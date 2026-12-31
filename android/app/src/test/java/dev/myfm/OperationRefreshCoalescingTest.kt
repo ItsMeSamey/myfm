@@ -90,6 +90,53 @@ class OperationRefreshCoalescingTest {
     private fun jobs(a:MainActivity)=browsers(a).map{field<Job?>(it,"load")}
     private fun loaded(a:MainActivity)=browsers(a).all{field<RecyclerView>(it,"list").isEnabled && field<Job?>(it,"load")?.isActive!=true}
 
+    @Test fun linkedRowClickImmediatelyShowsShellAndAllowsSwitchBeforeReply()=scenario { a,deck,_,_ ->
+        await("initial listings"){loaded(a)}
+        val owner=browsers(a)[0]
+        val list=field<RecyclerView>(owner,"list")
+        val parent=android.net.Uri.parse("content://dev.myfm.centeral/tree/test/document/root")
+        val child=parent.buildUpon().appendPath("child").build()
+        val cache=field<Lazy<ListingCache<android.net.Uri,RemoteEntry>>>(a,"recent\$delegate").value
+        kotlinx.coroutines.runBlocking {
+            cache.get(parent){listOf(RemoteEntry(child,"Child",true,-1,android.provider.DocumentsContract.Document.MIME_TYPE_DIR,0))}
+        }
+        val started=CountDownLatch(1)
+        val release=CountDownLatch(1)
+        val scope=kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO)
+        scope.launch {
+            cache.get(child) {
+                started.countDown()
+                check(release.await(10,TimeUnit.SECONDS))
+                listOf(RemoteEntry(child.buildUpon().appendPath("file").build(),"ready.txt",false,1,"text/plain",0))
+            }
+        }
+        try {
+            assertTrue(started.await(5,TimeUnit.SECONDS))
+            a.javaClass.getDeclaredMethod("browse",DevicePath::class.java).apply{isAccessible=true}
+                .invoke(a,DevicePath(parent,listOf(Location(parent,"Root",0))))
+            main.idleFor(Duration.ofMillis(650))
+            await("linked parent visible"){list.isShown && list.childCount==1 && "Child" in rowNames(a,0)}
+            val row=list.getChildAt(0)
+            val startedAt=System.nanoTime()
+            assertTrue(row.performClick())
+            val shellUs=(System.nanoTime()-startedAt)/1000
+            assertEquals("Child",field<android.widget.TextView>(owner,"title").text.toString())
+            assertTrue(field<View>(owner,"progress").isShown)
+            assertFalse(list.isEnabled)
+            assertEquals(0,list.adapter!!.itemCount)
+            assertTrue(jobs(a)[0]?.isActive==true)
+            println("Linked click to loading shell ${shellUs}us")
+            deck.onSwitch(2)
+            main.idleFor(Duration.ofMillis(650))
+            val sibling=field<RecyclerView>(browsers(a)[2],"list")
+            assertTrue(sibling.isShown && sibling.isEnabled)
+            assertTrue("marker-0" in rowNames(a,2))
+            release.countDown()
+            await("hidden linked result") {list.isEnabled && "ready.txt" in rowNames(a,0)}
+            assertTrue(sibling.isShown && "marker-0" in rowNames(a,2))
+        } finally { release.countDown();scope.cancel() }
+    }
+
     @Test fun pullRefreshReadmitsRetiredLinkedPaneOnlyWhenVisible()=scenario { a,deck,_,_ ->
         await("initial listings"){loaded(a)}
         val owner=browsers(a)[8]

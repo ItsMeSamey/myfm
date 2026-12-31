@@ -120,6 +120,8 @@ class RemoteThumbnailLifecycleTest {
         val originalReads = AtomicInteger()
         val started = CountDownLatch(1)
         val cancelled = CountDownLatch(1)
+        val releaseCancel = CountDownLatch(1)
+        val cancelThread = java.util.concurrent.atomic.AtomicReference<Thread>()
         val finished = CountDownLatch(1)
         val linked = object: Folders {
             override fun account(signal: CancellationSignal?) = error("No account request")
@@ -138,7 +140,11 @@ class RemoteThumbnailLifecycleTest {
                     assertEquals(entry.uri,Docs.buildDocumentUri(app.packageName+".centeral",id))
                     assertEquals("a".repeat(64),version)
                     val owner = requireNotNull(signal)
-                    owner.setOnCancelListener { cancelled.countDown() }
+                    owner.setOnCancelListener {
+                        cancelThread.set(Thread.currentThread())
+                        cancelled.countDown()
+                        releaseCancel.await(400,TimeUnit.MILLISECONDS)
+                    }
                     started.countDown()
                     assertTrue(cancelled.await(5,TimeUnit.SECONDS))
                     owner.throwIfCanceled()
@@ -161,14 +167,20 @@ class RemoteThumbnailLifecycleTest {
             shadowOf(Looper.getMainLooper()).idle()
             assertTrue(started.await(5,TimeUnit.SECONDS))
             // This is the actual settings disable/owner retirement path.
+            val begin = System.nanoTime()
             loader.invalidateRemote()
+            val elapsed = (System.nanoTime()-begin)/1000
+            println("Thumbnail cancellation caller ${elapsed}us")
             assertTrue(cancelled.await(5,TimeUnit.SECONDS))
+            assertNotSame("invalidateRemote took ${elapsed}us on caller",Thread.currentThread(),cancelThread.get())
+            releaseCancel.countDown()
             assertTrue(finished.await(5,TimeUnit.SECONDS))
             shadowOf(Looper.getMainLooper()).idle()
             assertSame(fallback,row.drawable)
             assertEquals(1,requested.get())
             assertEquals(0,originalReads.get())
         } finally {
+            releaseCancel.countDown()
             loader.invalidate()
             scope.cancel()
         }

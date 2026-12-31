@@ -7,7 +7,6 @@ import kotlinx.coroutines.*
  * explicit refresh or lifecycle retirement cancels the original signal. */
 internal class PeerRosterLoad<T>(private val scope: CoroutineScope) {
     private class Request {
-        val signal=CancellationSignal()
         lateinit var job:Job
     }
     private var current:Request?=null
@@ -22,13 +21,10 @@ internal class PeerRosterLoad<T>(private val scope: CoroutineScope) {
         original.job=scope.launch(start=CoroutineStart.LAZY) {
             try {
                 val result=try {
-                    Result.success(withContext(Dispatchers.IO) {
-                        original.signal.throwIfCanceled()
-                        read(original.signal).also { original.signal.throwIfCanceled() }
-                    })
+                    Result.success(providerRead(read))
                 } catch(cancelled:CancellationException){throw cancelled}
                   catch(failure:Exception){Result.failure(failure)}
-                if(current===original && !original.signal.isCanceled)publish(result)
+                if(current===original)publish(result)
             } finally {
                 if(current===original)current=null
             }
@@ -41,6 +37,5 @@ internal class PeerRosterLoad<T>(private val scope: CoroutineScope) {
         val original=current ?: return
         current=null
         original.job.cancel()
-        original.signal.cancel()
     }
 }

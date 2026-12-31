@@ -865,7 +865,10 @@ class MainActivity : ComponentActivity() {
                 else if (pruned) adapter.selectionChanged()
                 updateSelection()
                 val createAllowed = p.archive == null && (device == null || device.path.size > 1 &&
-                    (device.current.flags ?: withContext(Dispatchers.IO) { remote.stat(device.current.uri).flags }) and Doc.FLAG_DIR_SUPPORTS_CREATE != 0)
+                    (device.current.flags ?: providerRead { signal ->
+                        RemoteFiles(contentResolver,centeralAuthority=packageName+".centeral",
+                            queryCancellation=signal).stat(device.current.uri).flags
+                    }) and Doc.FLAG_DIR_SUPPORTS_CREATE != 0)
                 if (cancel !== token || token.get() || boundPane !== p) return@launch
                 val createReceipt = if (createAllowed && device == null && scoped == null &&
                     p.mode == Mode.Local && !p.trash && !p.apps && p.archive == null) withContext(Dispatchers.IO) {

@@ -58,6 +58,38 @@ class ListingCacheTest {
         } finally { finish.countDown() }
     }
 
+    @Test fun slowProviderCancellationCannotBlockReplacementListing() = runBlocking {
+        val caller=Thread.currentThread()
+        val cancelThread=AtomicReference<Thread>()
+        val start=CountDownLatch(1)
+        val cancelling=CountDownLatch(1)
+        val release=CountDownLatch(1)
+        val first=async(start=CoroutineStart.UNDISPATCHED) {
+            cache.get("a") { signal ->
+                signal.setOnCancelListener {
+                    cancelThread.set(Thread.currentThread())
+                    cancelling.countDown()
+                    release.await(400,TimeUnit.MILLISECONDS)
+                }
+                start.countDown()
+                await(release)
+                listOf(1)
+            }
+        }
+        try {
+            await(start)
+            val begin=System.nanoTime()
+            cache.clear()
+            val elapsed=(System.nanoTime()-begin)/1000
+            println("Linked cancellation caller ${elapsed}us")
+            await(cancelling)
+            assertNotSame("clear took ${elapsed}us on caller",caller,cancelThread.get())
+            assertEquals(listOf(2),cache.get("a"){listOf(2)})
+            first.join()
+            assertTrue(first.isCancelled)
+        } finally { release.countDown() }
+    }
+
     @Test fun retryAfterFailure() = runBlocking {
         assertTrue(runCatching { cache.get("a") { error("offline") } }.isFailure)
         assertEquals(listOf(1),cache.get("a") { listOf(1) })

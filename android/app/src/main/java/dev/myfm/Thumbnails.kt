@@ -37,6 +37,7 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope,
     private class Request(val key: Key) {
         val views = mutableSetOf<ImageView>()
         val signal = CancellationSignal()
+        @Volatile var started = false
         lateinit var job: Job
     }
     private val bindings = mutableMapOf<ImageView,Request>()
@@ -52,7 +53,10 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope,
         if (request.views.isEmpty()) {
             pending.remove(request.key)
             request.job.cancel()
-            request.signal.cancel()
+            // A queued decoder has no listener. Cancel it inline without posting
+            // one IO task per recycled offscreen row. Once started, cancellation
+            // can enter a provider and must leave the UI thread.
+            if (request.started) request.signal.cancelProvider() else request.signal.cancel()
         }
     }
 
@@ -123,6 +127,7 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope,
         request.job = scope.launch {
             val bitmap = try {
                 withContext(if (key.version != null) linkedWorker else workers) {
+                    request.started = true
                     ensureActive()
                     if (key.source is File && !key.source.isFile) null else decode(request.signal)
                 }

@@ -117,6 +117,6 @@ internal class ListingCache<K,V>(private val scope: CoroutineScope, private val 
 
     private fun retire(original: Read<V>) {
         original.result.cancel()
-        original.signal.cancel()
+        original.signal.cancelProvider()
     }
 }
