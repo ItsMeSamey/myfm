@@ -330,15 +330,22 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
    for offset in (0,12,40,120,240,480):
     for hold in (.025,.16):
      blank=(edge[0]-offset,edge[1]-offset)
+     # The prior popup may map before its button release reaches Qt.
+     # Capture both complete clicks and verify the replacement grab serial.
+     pair_start=len(log(tag))
      role=open_at(tag,point,f'prior item offset={offset} hold={hold}');start=len(log(tag));move(blank);button(273,True);time.sleep(hold);button(273,False)
      wait(lambda:destroyed(tag,start,role),'old popup retired',3)
      try:
       replacement=popup(tag,start,f'blank offset={offset} hold={hold}');escape(tag,replacement);ok=True
      except AssertionError:
       ok=False;key(1);time.sleep(.1)
-     wire=log(tag)[start:];down=list(re.finditer(r'wl_pointer[#@]\d+\.button\((\d+), [^,]+, 273, 1\)',wire));up=list(re.finditer(r'wl_pointer[#@]\d+\.button\((\d+), [^,]+, 273, 0\)',wire))
-     assert len(down)==len(up)==1,(offset,hold,wire)
-     results.append(dict(offset=offset,hold=hold,popup=ok,down=down[0].group(1),up=up[0].group(1)))
+     wire=log(tag)[pair_start:]
+     buttons=re.findall(r'wl_pointer[#@]\d+\.button\((\d+), [^,]+, 273, ([01])\)',wire)
+     assert [state for _,state in buttons]==['1','0','1','0'],(offset,hold,buttons,wire)
+     down,up=buttons[2][0],buttons[3][0]
+     if ok:
+      assert re.search(r'xdg_popup[#@]'+replacement+r'\.grab\(wl_seat[#@]\d+, '+down+r'\)',log(tag)[start:]),(offset,hold,wire)
+     results.append(dict(offset=offset,hold=hold,popup=ok,down=down,up=up))
    events=[json.loads(line) for line in (root/tag/'local-audit.jsonl').read_text().splitlines()];assert not any(e[0]=='scan' and e[1]!=str(route) for e in events),events
    print('ACTUAL_EDGE_MATRIX',json.dumps(results),flush=True);assert all(row['popup'] for row in results),results;d.stop(c)
   if 'live-topology' in a.cases:
