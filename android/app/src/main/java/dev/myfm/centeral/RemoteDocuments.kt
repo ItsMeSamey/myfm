@@ -166,9 +166,11 @@ class RemoteDocuments : ContentProvider() {
     override fun openFile(uri: Uri, mode: String) = openFile(uri, mode, null)
     override fun openFile(uri: Uri, mode: String, signal: CancellationSignal?): ParcelFileDescriptor {
         if (mode != "r") owner()
-        val (doc,folders) = id(uri)
+        val (doc,folders) = id(uri,signal=signal)
         if (!item.matches(doc)) throw FileNotFoundException()
+        signal?.throwIfCanceled()
         val row = folders.stat(doc, signal)
+        signal?.throwIfCanceled()
         if (row.getString("mime") == Doc.MIME_TYPE_DIR) throw FileNotFoundException()
         val size = row.optLong("size", -1)
         if (mode == "r" && size < 0) return stream(folders,doc, signal)
@@ -177,7 +179,7 @@ class RemoteDocuments : ContentProvider() {
         }
         val access = ParcelFileDescriptor.parseMode(mode) and ParcelFileDescriptor.MODE_READ_WRITE
         return app.getSystemService(StorageManager::class.java).openProxyFileDescriptor(access, handle, io)
-            .also { try { handle.prepare() } catch (e: Exception) { it.close(); throw e } }
+            .also { try { signal?.throwIfCanceled(); handle.prepare() } catch (e: Exception) { it.close(); throw e } }
     }
 
     private fun stream(folders:Folders,doc: String, signal: CancellationSignal?): ParcelFileDescriptor {
@@ -187,7 +189,9 @@ class RemoteDocuments : ContentProvider() {
             try {
                 var offset = 0L
                 while (true) {
+                    signal?.throwIfCanceled()
                     val block = folders.read(doc, offset, BLOCK, signal)
+                    signal?.throwIfCanceled()
                     if (block.isEmpty()) break
                     out.write(block)
                     offset += block.size

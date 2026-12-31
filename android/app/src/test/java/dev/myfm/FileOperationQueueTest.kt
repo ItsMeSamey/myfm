@@ -4,6 +4,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class FileOperationQueueTest {
+    @Test fun recordLookupTracksCurrentStateAndHistoryEviction() {
+        val q=FileOperationQueue()
+        assertFalse(q.hasRecords)
+        val first=q.enqueue("item",{})
+        assertTrue(q.hasRecords)
+        assertEquals(q.records().single(),q.record(first.id))
+        assertTrue(q.pause(first.id))
+        assertEquals(FileOperationQueue.State.PAUSED,q.record(first.id)?.state)
+        assertTrue(q.resume(first.id))
+        assertSame(first,q.startNext())
+        assertEquals(FileOperationQueue.State.RUNNING,q.record(first.id)?.state)
+        q.finish(first,"Interrupted",interrupted=true)
+        assertEquals(FileOperationQueue.State.CANCELLED,first.state)
+        assertEquals("Interrupted",q.record(first.id)?.error)
+        repeat(32){q.enqueue("next",{});q.finish(requireNotNull(q.startNext()))}
+        assertTrue(q.hasRecords)
+        assertFalse(q.busy)
+        assertNull(q.record(first.id))
+    }
+
     @Test fun fifoKeepsEveryAdmittedRequestAndExactResultAcrossPauseAndCancel() {
         val queue=FileOperationQueue()
         val calls=mutableListOf<String>()

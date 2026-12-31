@@ -107,6 +107,28 @@ class RemoteDocumentsTest {
     private fun partition() = JSONObject().put("device","nvme0n1p6").put("filesystem","xfs")
         .put("bytes",123456789012L).put("mounted",false).put("canUnmount",false)
 
+    @Test fun cancelledOpenNeverBindsStatsOrAdmitsTruncation() {
+        var binds=0
+        var stats=0
+        name="note"
+        val port=object:Folders by backend {
+            override fun bind(uri:android.net.Uri):Folders { binds++;backend.bind(uri);return this }
+            override fun stat(id:String,signal:CancellationSignal?):JSONObject {
+                stats++
+                return backend.stat(id,signal).also { signal?.cancel() }
+            }
+        }
+        provider.folders=port
+        try {
+            val cancelled=CancellationSignal().apply { cancel() }
+            assertThrows(android.os.OperationCanceledException::class.java){provider.openFile(noteUri,"wt",cancelled)}
+            assertEquals(0,binds);assertEquals(0,stats)
+            assertThrows(android.os.OperationCanceledException::class.java){provider.openFile(noteUri,"wt",CancellationSignal())}
+            assertEquals(1,binds);assertEquals(1,stats)
+            assertArrayEquals("old".toByteArray(),bytes)
+        } finally { provider.folders=backend }
+    }
+
     @Test fun deviceSelectorDisplayNameIsNotAFilePath(){
         deviceLabel="Phone/Tablet"
         assertEquals(deviceLabel,DeviceCatalog(app).all(tree).single().current.name)

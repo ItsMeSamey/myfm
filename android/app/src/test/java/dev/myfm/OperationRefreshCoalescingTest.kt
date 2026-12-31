@@ -8,6 +8,8 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -87,6 +89,76 @@ class OperationRefreshCoalescingTest {
     private fun dirty(a:MainActivity)=browsers(a).map{field<Boolean>(it,"operationReloadPending")}
     private fun jobs(a:MainActivity)=browsers(a).map{field<Job?>(it,"load")}
     private fun loaded(a:MainActivity)=browsers(a).all{field<RecyclerView>(it,"list").isEnabled && field<Job?>(it,"load")?.isActive!=true}
+
+    @Test fun pullRefreshReadmitsRetiredLinkedPaneOnlyWhenVisible()=scenario { a,deck,_,_ ->
+        await("initial listings"){loaded(a)}
+        val owner=browsers(a)[8]
+        val pane=field<Any>(owner,"boundPane")
+        val uri=android.net.Uri.parse("content://dev.myfm.centeral/tree/test/document/owned")
+        val device=DevicePath(uri,listOf(Location(uri,"Owned",0)))
+        pane.javaClass.getDeclaredField("device").apply{isAccessible=true}.set(pane,device)
+        val cache=field<Lazy<ListingCache<android.net.Uri,RemoteEntry>>>(a,"recent\$delegate").value
+        val started=CountDownLatch(1)
+        val cancelled=CountDownLatch(1)
+        val release=CountDownLatch(1)
+        val scope=kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO)
+        scope.launch {
+            cache.get(uri){signal->
+                signal.setOnCancelListener { cancelled.countDown() }
+                started.countDown()
+                check(release.await(5,TimeUnit.SECONDS))
+                emptyList()
+            }
+        }
+        try {
+            assertTrue(started.await(5,TimeUnit.SECONDS))
+            // Let the actual hidden browser join the in-flight transport.
+            a.javaClass.getDeclaredMethod("loadPane",owner.javaClass,pane.javaClass,
+                Boolean::class.javaPrimitiveType,Boolean::class.javaPrimitiveType)
+                .apply{isAccessible=true}.invoke(a,owner,pane,false,false)
+            val pending=requireNotNull(jobs(a)[8])
+            assertTrue(pending.isActive)
+            assertFalse(field<RecyclerView>(owner,"list").isEnabled)
+            a.javaClass.getDeclaredMethod("refreshListing",owner.javaClass).apply{isAccessible=true}.invoke(a,browsers(a)[0])
+            assertTrue(cancelled.await(5,TimeUnit.SECONDS))
+            release.countDown()
+            assertTrue("Retired linked read has no path back to a fresh listing",field(owner,"linkedReloadPending"))
+            assertSame(pending,jobs(a)[8])
+            // Seed a complete fresh observation, without contacting a device.
+            val entry=RemoteEntry(uri,"fresh.txt",false,12,"text/plain",0)
+            kotlinx.coroutines.runBlocking { cache.get(uri){listOf(entry)} }
+            deck.onPaneWillShow(8)
+            await("linked preview readmitted"){field<RecyclerView>(owner,"list").isEnabled && "fresh.txt" in rowNames(a,8)}
+            assertFalse(field(owner,"linkedReloadPending"))
+            val fresh=jobs(a)[8]
+            deck.onPaneWillShow(8)
+            assertSame(fresh,jobs(a)[8])
+        } finally {release.countDown();scope.cancel()}
+    }
+
+    @Test fun cancelledTransferSettlesPartialBatchAndDrainsAdmittedSuccessor()=scenario { a,_,root,_ ->
+        await("initial listings"){loaded(a)}
+        val queue=field<FileOperationQueue>(a,"operations")
+        val batch=PasteBatch(listOf("copied","interrupted","later"),"Copy")
+        var pending:List<String>?=null
+        val first=queue.enqueue("first",{
+            batch.run { name ->
+                if(name=="interrupted")throw kotlinx.coroutines.CancellationException("transfer cancelled")
+                root.resolve(name).writeText(name)
+            }
+        },settled={pending=batch.remaining(false)})
+        val second=queue.enqueue("second",{root.resolve("successor").writeText("done")})
+        a.javaClass.getDeclaredMethod("drainOperations").apply{isAccessible=true}.invoke(a)
+        await("drain returned"){field<Job?>(a,"operationDrain")?.isCompleted==true}
+        assertEquals(listOf("interrupted","later"),pending)
+        assertEquals("copied",root.resolve("copied").readText())
+        assertFalse(root.resolve("later").exists())
+        assertFalse("A worker cancellation stranded the remaining queue",queue.busy)
+        assertEquals("done",root.resolve("successor").readText())
+        val records=queue.records().associateBy { it.id }
+        assertEquals(FileOperationQueue.State.CANCELLED,records.getValue(first.id).state)
+        assertEquals(FileOperationQueue.State.COMPLETED,records.getValue(second.id).state)
+    }
 
     @Test fun legacyMixedBatchPartialPasteReportsFailedAndRetainsOnlyUncommittedSuffix()=scenario { a,deck,root,paths ->
         await("initial real listings"){loaded(a)}

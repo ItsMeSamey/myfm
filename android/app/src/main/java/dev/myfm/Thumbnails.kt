@@ -115,6 +115,7 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope,
     private fun load(view: ImageView, key: Key, decode: (CancellationSignal) -> Bitmap?) {
         cache.get(key)?.let { view.setImageBitmap(it); return }
         if ((misses.get(key) ?: 0L) > SystemClock.elapsedRealtime()) return
+        if (!scope.isActive) return
         val request = pending[key] ?: Request(key)
         request.views.add(view)
         bindings[view] = request
@@ -126,6 +127,11 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope,
                     if (key.source is File && !key.source.isFile) null else decode(request.signal)
                 }
             } catch (e: CancellationException) {
+                // The producer may retire while multiple rows are still bound.
+                // A late cancellation must not evict a replacement request.
+                if (pending.remove(key,request)) {
+                    for (target in request.views) bindings.remove(target,request)
+                }
                 throw e
             } catch (_: Exception) { null }
             if (pending[key] !== request) return@launch

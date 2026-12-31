@@ -651,7 +651,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
             for(i in panes.indices) if(i==index || deck.paneVisible(i))refreshVisiblePane(i,resumeAdmission=true)
-            if(browsers[index].linkedReloadPending)browsers[index].loadPane(panes[index],false)
         }
         stopped = false
         deck.post { intro(); browser.scheduleFolderCounts(); browser.adapter.remoteVisible(browser.list) }
@@ -664,8 +663,6 @@ class MainActivity : ComponentActivity() {
         index = i
         refreshVisiblePane(i)
         deck.select(i)
-        // Hidden linked panes are refreshed on demand, not all at resume.
-        if(browser.linkedReloadPending && current.device!=null)browser.loadPane(current,false)
         browser.scheduleFolderCounts()
         browser.list.post { browser.adapter.remoteVisible(browser.list) }
         markSelection()
@@ -732,12 +729,27 @@ class MainActivity : ComponentActivity() {
         browser.loadPane(current,scan,refreshArchive)
     }
 
+    private fun refreshLinkedCache(reloading: Browser? = null) {
+        // Clearing the shared cache cancels reads on other panes too. Retire
+        // their original callbacks before cancellation and retry on exposure.
+        for (owner in browsers) {
+            if (owner === reloading || owner.boundPane?.device == null || owner.load?.isActive != true) continue
+            owner.linkedReloadPending = true
+            owner.retirePendingListing()
+        }
+        recent.clear()
+        for (i in browsers.indices) {
+            val owner = browsers[i]
+            if (owner !== reloading && owner.linkedReloadPending && deck.paneVisible(i)) refreshVisiblePane(i)
+        }
+    }
+
     private fun refreshListing(owner: Browser): Job? {
         val pane = owner.boundPane ?: return null
         if (owner !== browsers.getOrNull(index) || pane !== panes.getOrNull(index) || deck.expanded) return null
         expireSizes()
-        recent.clear()
         thumbnails.invalidate()
+        refreshLinkedCache(owner)
         remember()
         reload(pane.apps,refreshArchive=true)
         return owner.load
@@ -806,7 +818,8 @@ class MainActivity : ComponentActivity() {
         val device = p.device
         val key = device?.current?.uri
         val sort=p.sort;val showHidden=hidden
-        val cached = key?.let(recent::peek)?.let { deviceRows(it,sort,showHidden) }
+        val cachedPage = key?.let(recent::peek)
+        val cached = cachedPage?.let { deviceRows(it,sort,showHidden) }
         fun display(data: List<Row>) {
             if (list.isEnabled && p === current) remember()
             rows = data
@@ -821,7 +834,12 @@ class MainActivity : ComponentActivity() {
             try {
                 val entries = if (key != null) recent.getMapped(key,{ signal ->
                     RemoteFiles(contentResolver,centeralAuthority=packageName+".centeral",queryCancellation=signal).list(key)
-                }) { observed -> withContext(reads) { deviceRows(observed,sort,showHidden) } }
+                }) { observed ->
+                    // A warm lease returns the same immutable observation. Reuse
+                    // its preview only after the cache revalidates the generation.
+                    if (cached != null && observed === cachedPage) cached
+                    else withContext(reads) { deviceRows(observed,sort,showHidden) }
+                }
                 else withContext(reads) {
                     // Opening nested archives can hold their index monitor; do not wait on UI.
                     if (refreshArchive) p.archive?.source?.refresh()
@@ -1889,7 +1907,7 @@ class MainActivity : ComponentActivity() {
                 })
             }
         }
-        if (operations.records().isNotEmpty()) items += Action(Icon.Save,"File operations",::showOperations)
+        if (operations.hasRecords) items += Action(Icon.Save,"File operations",::showOperations)
         items += Action(Icon.Settings,"Settings",::showPreferences)
         items += Action(Icon.Info,"How to use") { guide() }
         choose(items)
@@ -2076,8 +2094,8 @@ class MainActivity : ComponentActivity() {
             { deck.overview.takeIf { deck.expanded && preferences == null && help == null && modal == null } },
             { !scroll.canScrollVertically(-1) },{
                 expireSizes()
-                recent.clear()
                 thumbnails.invalidate()
+                refreshLinkedCache()
                 val disk = storage.refresh()
                 refreshLocations()
                 refreshPeers(force=true)
@@ -2608,7 +2626,8 @@ class MainActivity : ComponentActivity() {
         // A layout callback between stop and the next resume must not admit
         // a hidden read from an older scanner generation. The explicit
         // onResume pass already invalidated the shared scanner.
-        if(owner.operationReloadPending || owner.resumeReloadPending && (!stopped || resumeAdmission))
+        val visibleReload = owner.resumeReloadPending || owner.linkedReloadPending
+        if (owner.operationReloadPending || visibleReload && (!stopped || resumeAdmission))
             owner.loadPane(pane,false)
     }
 
@@ -2647,19 +2666,23 @@ class MainActivity : ComponentActivity() {
                 val marker = progress
                 marker.visibility = View.VISIBLE
                 var failure: String? = null
+                var interrupted = false
                 try {
                     withContext(Dispatchers.IO) { task.run() }
                     task.done()
                 } catch (e: CancellationException) {
+                    // A transfer can cancel independently. Only cancellation of the
+                    // owning activity should stop later admitted work.
+                    interrupted = true
                     failure = "Interrupted"
-                    throw e
+                    currentCoroutineContext().ensureActive()
                 } catch (e: Exception) {
                     failure = e.message ?: e.javaClass.simpleName
                     toast("${task.label}: $failure")
                 } finally {
                     try { task.settled() }
                     catch (e: Exception) { failure = failure ?: (e.message ?: e.javaClass.simpleName) }
-                    operations.finish(task,failure)
+                    operations.finish(task,failure,interrupted)
                     marker.visibility = View.INVISIBLE
                     recent.clear(); expireSizes()
                     if (!isDestroyed) refreshAfterOperation()
@@ -2684,7 +2707,7 @@ class MainActivity : ComponentActivity() {
                 FileOperationQueue.State.CANCELLED -> Icon.Close
             }
             Action(icon,"${task.label} · ${task.state.caption}") {
-                val currentRecord = operations.records().firstOrNull { it.id == task.id } ?: return@Action
+                val currentRecord = operations.record(task.id) ?: return@Action
                 var options = emptyList<Action>()
                 if (currentRecord.state == FileOperationQueue.State.QUEUED)
                     options = listOf(Action(Icon.Pause,"Pause") { operations.pause(task.id); showOperations() })

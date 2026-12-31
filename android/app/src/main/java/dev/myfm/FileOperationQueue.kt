@@ -17,14 +17,23 @@ internal class FileOperationQueue {
     private val history = ArrayDeque<Record>()
     private var active: Work? = null
     val busy get() = active != null || waiting.isNotEmpty()
+    val hasRecords get() = busy || history.isNotEmpty()
+
+    fun record(id: Long): Record? {
+        val current = active?.takeIf { it.id == id } ?: waiting.firstOrNull { it.id == id }
+        return if (current != null) Record(current.id,current.label,current.state)
+            else history.firstOrNull { it.id == id }
+    }
+
     fun enqueue(label: String, run: () -> Unit, done: () -> Unit = {}, settled: () -> Unit = {}, cancelled: () -> Unit = {}): Work =
         Work(++sequence,label,run,done,settled,cancelled).also(waiting::addLast)
 
     fun startNext(): Work? {
         if (active != null) return null
         // Pausing a queued item leaves it in its original position, but eligible later work can run.
-        val next = waiting.firstOrNull { it.state == State.QUEUED } ?: return null
-        waiting.remove(next)
+        val index = waiting.indexOfFirst { it.state == State.QUEUED }
+        if (index < 0) return null
+        val next = waiting.removeAt(index)
         next.state = State.RUNNING
         active = next
         return next
@@ -39,20 +48,26 @@ internal class FileOperationQueue {
     }
 
     fun cancel(id: Long): Boolean {
-        val item = waiting.firstOrNull { it.id == id } ?: return false
-        waiting.remove(item)
+        val index = waiting.indexOfFirst { it.id == id }
+        if (index < 0) return false
+        val item = waiting.removeAt(index)
         record(item,State.CANCELLED)
         item.cancelled()
         return true
     }
 
-    fun finish(work: Work, error: String? = null) {
+    fun finish(work: Work, error: String? = null, interrupted: Boolean = false) {
         check(active === work)
         active = null
-        record(work,if(error == null) State.COMPLETED else State.FAILED,error)
+        record(work,when {
+            interrupted -> State.CANCELLED
+            error != null -> State.FAILED
+            else -> State.COMPLETED
+        },error)
     }
 
     private fun record(work: Work, state: State, error: String? = null) {
+        work.state = state
         history.addFirst(Record(work.id,work.label,state,error))
         if (history.size > 32) history.removeLast()
     }

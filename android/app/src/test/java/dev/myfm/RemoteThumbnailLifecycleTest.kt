@@ -56,6 +56,7 @@ class RemoteThumbnailLifecycleTest {
                 try {
                     if(name=="first") { firstStarted.countDown();check(releaseFirst.await(5,TimeUnit.SECONDS)) }
                     if(name=="last") lastStarted.countDown()
+                    if(name=="cancelled") throw kotlinx.coroutines.CancellationException("Host retired request")
                     error("Opaque host response error; no implicit retry")
                 } finally { active.decrementAndGet() }
             }
@@ -89,6 +90,23 @@ class RemoteThumbnailLifecycleTest {
             main.idle()
             assertEquals("Opaque failures are not retried implicitly",listOf("first","last"),calls)
             assertTrue(scope.coroutineContext.job.children.none())
+            // A cancelled producer must not strand a coalesced subscriber or
+            // become a cached failure. Only new explicit demand retries it.
+            val interrupted=entry("cancelled")
+            loader.bind(view,remote=interrupted)
+            loader.bind(other,remote=interrupted)
+            fun awaitIdle() {
+                val end=System.nanoTime()+3_000_000_000L
+                while(scope.coroutineContext.job.children.any() && System.nanoTime()<end) {
+                    main.idle();Thread.sleep(5)
+                }
+                assertTrue(scope.coroutineContext.job.children.none())
+            }
+            awaitIdle()
+            assertEquals(1,calls.count { it=="cancelled" })
+            loader.bind(view,remote=interrupted)
+            awaitIdle()
+            assertEquals(2,calls.count { it=="cancelled" })
         }finally{releaseFirst.countDown();loader.invalidate();scope.cancel();file.delete()}
     }
 
