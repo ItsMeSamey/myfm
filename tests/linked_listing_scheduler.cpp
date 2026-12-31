@@ -18,6 +18,37 @@ int main(int argc,char**argv){
  assert(until([&]{return roster.has_value();}));
  assert(std::holds_alternative<Catalog>(*roster)&&std::get<Catalog>(*roster).roots.size()==1);
  assert(count("browse_wait")==1&&count("browse_open")==1&&stale==0);
+ // Complete pages can contain the same label under different handles.
+ // Projection must remain byte-identical and never publish a retired result.
+ const auto route=QStringLiteral("devices:/Owned");
+ auto pages=std::make_shared<TypedLinkedListing::PageAccumulator>();
+ for(int i=0;i<4096;++i)pages->entries.append({QString::number(i),QStringLiteral("file-%1").arg(i%2048),false,quint64(i)});
+ const auto expected=TypedLinkedListing::page(route,pages->snapshot());
+ // Exercise retirement within the count, alias and packet passes.
+ for(int stop:{3,19,35}){
+  int checks=0;
+  try{
+   (void)TypedLinkedListing::page(route,pages->snapshot(),[&]{return ++checks<stop;});
+   assert(false);
+  }catch(const Error &failure){assert(failure.message=="cancelled"&&checks==stop);}
+ }
+ const auto stopped=std::make_shared<LinkedDevices::ListingRead>();
+ stopped->cancel();
+ int replies=0;
+ current.projectDirectory(route,pages,stopped,[&](auto result){
+  assert(QThread::currentThread()==app.thread());
+  assert(std::get<QString>(result)=="cancelled");++replies;
+ });
+ current.projectDirectory(route,pages,std::make_shared<LinkedDevices::ListingRead>(),[&](auto result){
+  assert(QThread::currentThread()==app.thread());
+  const auto &actual=std::get<TypedLinkedListing::Listing>(result);
+  assert(actual.packet==expected.packet&&actual.byName==expected.byName&&actual.rows.size()==4096);
+  for(int i=0;i<actual.rows.size();++i)assert(actual.rows.at(i).handle==QString::number(i));
+  ++replies;
+ });
+ assert(replies==0&&until([&]{return replies==2;}));
+ assert(count("browse_open")==1&&count("list")==0);
  current.retire();
+ puts("LINKED_PROJECTION_PASS cancelled and fresh projection, 4096 exact handles, duplicate labels, no provider reads");
  puts("CURRENT_NATIVE_PANE_PASS 50 retired queued requests never enter API, original cancel exact, fresh current catalog");
 }

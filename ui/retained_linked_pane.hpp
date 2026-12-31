@@ -1,5 +1,6 @@
 #pragma once
 #include "retained_linked_browse.hpp"
+#include "typed_linked_listing.hpp"
 #include "local_linked_copy_stage.hpp"
 #include <atomic>
 #include <QElapsedTimer>
@@ -73,6 +74,15 @@ public:
     void open(Identity identity,QString operationState,Done<DirectoryReceipt> done){submit<DirectoryReceipt>([identity=std::move(identity),operationState=std::move(operationState)](Client&c,const Admission&a){return c.open(identity,[&]{return allocateOperation(operationState);},a);},std::move(done));}
     void list(DirectoryReceipt directory,QString cursor,Done<Page> done){submit<Page>([directory=std::move(directory),cursor=std::move(cursor)](Client&c,const Admission&a){return c.list(directory,cursor,a);},std::move(done));}
     void consumePage(quint64 request,Done<bool> done){submit<bool>([request](Client&c,const Admission&a){c.acknowledge(request,a);return true;},std::move(done));}
+    // Project the complete, acknowledged snapshot on this pane's existing
+    // worker. Alias collisions can span pages, so never authorize partial rows.
+    void projectDirectory(QString route,std::shared_ptr<const TypedLinkedListing::PageAccumulator> pages,
+                          std::shared_ptr<LinkedDevices::ListingRead> read,Done<TypedLinkedListing::Listing> done){
+        submit<TypedLinkedListing::Listing>([route=std::move(route),pages=std::move(pages),read=std::move(read)](Client&,const Admission& alive){
+            Admission admitted=alive;admitted.owners.append(read);
+            return TypedLinkedListing::page(route,pages->snapshot(),admitted);
+        },std::move(done));
+    }
     void stat(DirectoryReceipt parent,QString handle,Done<StatReceipt> done){submit<StatReceipt>([parent=std::move(parent),handle=std::move(handle)](Client&c,const Admission&a){return c.stat(parent,handle,a);},std::move(done));}
     void consumeStat(quint64 request,Done<bool> done){submit<bool>([request](Client&c,const Admission&a){c.acknowledgeStat(request,a);return true;},std::move(done));}
     // The entire explicit group is one worker turn. No list/Stat or another

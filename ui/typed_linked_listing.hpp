@@ -24,9 +24,12 @@ inline QString uniqueLabel(const QString &label,const QByteArray &id,QSet<QStrin
 }
 inline QString child(const QString &root,const QString &part){return root+(root=="devices:/"?QString():QStringLiteral("/"))+part;}
 inline QByteArray identityKey(const Identity &id){auto selection=id.selection;auto d=selection.value("descriptor").toObject();d.remove("export_revision");selection["descriptor"]=d;return QJsonDocument(selection).toJson(QJsonDocument::Compact);}
-inline Listing model(QList<Row> rows){
+inline Listing model(QList<Row> rows,const Admission &admitted={}){
     Listing out;out.rows=std::move(rows);require(quint64(out.rows.size())<=std::numeric_limits<quint32>::max(),"Linked model row bound");QByteArray arena;QDataStream data(&out.packet,QIODevice::WriteOnly);data.setByteOrder(QDataStream::LittleEndian);data<<quint32(out.rows.size());
-    for(int i=0;i<out.rows.size();++i){const auto &row=out.rows[i];
+    out.byName.reserve(out.rows.size());
+    for(int i=0;i<out.rows.size();++i){
+        if((i&255)==0&&!admitted())throw Error{"cancelled"};
+        const auto &row=out.rows.at(i);
         // The shared native model treats slash/dot names as unsafe local
         // paths. Use the already unique, human presentation route component
         // for its label; keep the original provider display name on Row.
@@ -92,10 +95,20 @@ struct PageAccumulator {
     }
     Page snapshot()const{return {last,directory,entries,nextCursor,{}};}
 };
-inline Listing page(const QString &route,const Page &page){
-    require(LinkedRouteOwner::route(route)&&page.failure.isEmpty(),"Unavailable linked directory");QHash<QString,int> counts;for(const auto&e:page.entries)++counts[e.name];QSet<QString> labels,aliases;QList<Row> rows;
-    for(const auto&e:page.entries){const auto key=e.handle.toUtf8();const auto name=uniqueLabel(e.name,key,labels,counts);auto part=alias(name);if(aliases.contains(part))part=fit(part," ("+shortHash(key)+")");require(!aliases.contains(part),"Ambiguous linked item route");aliases.insert(part);
+inline Listing page(const QString &route,const Page &page,const Admission &admitted={}){
+    require(LinkedRouteOwner::route(route)&&page.failure.isEmpty(),"Unavailable linked directory");
+    if(!admitted())throw Error{"cancelled"};
+    QHash<QString,int> counts;counts.reserve(page.entries.size());
+    for(qsizetype i=0;i<page.entries.size();++i){
+        if((i&255)==0&&!admitted())throw Error{"cancelled"};
+        ++counts[page.entries.at(i).name];
+    }
+    QSet<QString> labels,aliases;QList<Row> rows;
+    labels.reserve(page.entries.size());aliases.reserve(page.entries.size());rows.reserve(page.entries.size());
+    for(const auto&e:page.entries){
+        if((rows.size()&255)==0&&!admitted())throw Error{"cancelled"};
+        const auto key=e.handle.toUtf8();const auto name=uniqueLabel(e.name,key,labels,counts);auto part=alias(name);if(aliases.contains(part))part=fit(part," ("+shortHash(key)+")");require(!aliases.contains(part),"Ambiguous linked item route");aliases.insert(part);
         rows.append({e.directory?Row::Kind::Directory:Row::Kind::File,name,child(route,part),page.directory.selection.peer(),page.directory.selection,page.directory,e.handle,e.size,false,e.name});}
-    return model(std::move(rows));
+    return model(std::move(rows),admitted);
 }
 }

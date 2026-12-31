@@ -10,6 +10,7 @@ void deviceMutationWorker(QString op, QString detail, Work work, Done done) {
   [this,done=std::move(done)](QString error){if(!shuttingDown)done(std::move(error));});
 }
 void cancelDeviceListing(){
+ if(auto read=std::exchange(typedProjection,nullptr))read->cancel();
  cancelBroadListing();
  // The retained pane owns its source session, not this presentation scan.
  // Exact generation guards suppress stale UI commits; closing a tab retires

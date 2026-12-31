@@ -46,6 +46,7 @@ bool typedPasteAvailable(const QString&dest,const QMimeData*m)const{
 QHash<quint64,std::shared_ptr<TypedPaneState>> typedPanes;
 std::optional<TypedLinkedListing::CatalogRoutes> typedCatalog;
 TypedLinkedListing::Listing typedVisible;
+std::shared_ptr<LinkedDevices::ListingRead> typedProjection;
 std::optional<std::pair<QString,LinkedRouteOwner::Identity>> typedExplicitRoot;
 std::optional<std::pair<QString,QString>> typedExplicitPeer;
 using TypedCatalogOwner=std::pair<QString,QString>;
@@ -242,9 +243,23 @@ void typedListPage(const std::shared_ptr<TypedPaneState>&state,const TypedNaviga
    if(uncommitted&&self&&!self->typedCurrent(r)){self->retireUncommittedTypedRoot(state,pane);return;}
    if(failed){if(self&&!self->shuttingDown&&state->attached)self->typedFailure(r,error);if(error=="permission_lost"||error=="changed"||error=="unavailable"){pane->retire();state->pane.reset();state->directories.clear();state->history.clear();}finishTypedRead(self,state);return;}
    if(!self||self->shuttingDown||!state->attached||!self->typedCurrent(r)){finishTypedRead(self,state);return;}
-   if(!pages->nextCursor.isEmpty()){self->typedListPage(state,r,canonical,pages,pages->nextCursor,uncommitted);return;}
-   try{self->typedCommit(r,canonical,TypedLinkedListing::page(canonical,pages->snapshot()),state,pages->directory,uncommitted);}
-   catch(const RetainedLinkedBrowse::Error&e){if(self&&!self->shuttingDown&&state->attached)self->typedFailure(r,e.message);finishTypedRead(self,state);}
+   if(!pages->nextCursor.isEmpty()){
+    self->status->setText(tr("Loading… %1 items").arg(pages->entries.size()));
+    self->typedListPage(state,r,canonical,pages,pages->nextCursor,uncommitted);return;
+   }
+   auto read=self->typedProjection=std::make_shared<LinkedDevices::ListingRead>();
+   pane->projectDirectory(canonical,pages,read,[self,state,r,canonical,pane,read,directory=pages->directory,uncommitted](auto projected){
+    if(self&&self->typedProjection==read)self->typedProjection.reset();
+    if(!typedReadOwner(self,state,pane))return;
+    if(!self||self->shuttingDown||!state->attached){finishTypedRead(self,state);return;}
+    if(auto error=std::get_if<QString>(&projected)){
+     self->typedFailure(r,*error);
+     if(uncommitted)self->retireUncommittedTypedRoot(state,pane);else finishTypedRead(self,state);
+     return;
+    }
+    // typedCommit rechecks tab and generation before admitting the packet.
+    self->typedCommit(r,canonical,std::get<TypedLinkedListing::Listing>(std::move(projected)),state,directory,uncommitted);
+   });
   });
  });
 }
