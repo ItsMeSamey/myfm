@@ -143,12 +143,22 @@ static unsigned storage_access_flags(LIBMTP_mtpdevice_t*d,unsigned storage){
 }
 static unsigned normalize_parent(unsigned parent){return parent==0?LIBMTP_FILES_AND_FOLDERS_ROOT:parent;}
 static int session_list(LIBMTP_mtpdevice_t*d,unsigned storage,unsigned parent,int strict,session_emit_t emit,void*ctx){
- if(!storage){int r=LIBMTP_Get_Storage(d,LIBMTP_STORAGE_SORTBY_NOTSORTED);if(!r)for(LIBMTP_devicestorage_t*s=d->storage;s;s=s->next)if(emit(ctx,s->StorageDescription?s->StorageDescription:"Storage",s->MaxCapacity,0,1|storage_access_flags(d,s->id),s->id))return -1;return r;}
+ if(!storage){
+  int r=LIBMTP_Get_Storage(d,LIBMTP_STORAGE_SORTBY_NOTSORTED);
+  if(!r)for(LIBMTP_devicestorage_t*s=d->storage;s;s=s->next){
+   if(session_cancelled)return -2;
+   if(emit(ctx,s->StorageDescription?s->StorageDescription:"Storage",s->MaxCapacity,0,1|storage_access_flags(d,s->id),s->id))return -1;
+  }
+  return r;
+ }
  uint32_t*handles=NULL;int count=LIBMTP_Get_Children(d,storage,parent,&handles);
  if(count<0||(count>0&&!handles)||(strict&&count>100000)){free(handles);return -1;}
  for(int i=0;i<count;i++){
   if(session_cancelled){free(handles);return -2;}
   LIBMTP_file_t*f=LIBMTP_Get_Filemetadata(d,handles[i]);
+  /* A transport call can return valid metadata after SIGTERM. Do not
+   * start a preview frame for a listing the consumer has abandoned. */
+  if(session_cancelled){if(f)LIBMTP_destroy_file_t(f);free(handles);return -2;}
   if(!f||f->item_id!=handles[i]||!f->filename||
      (strict&&(f->storage_id!=storage||normalize_parent(f->parent_id)!=normalize_parent(parent)))){
    if(f)LIBMTP_destroy_file_t(f);free(handles);fputs("MTP child metadata missing/stale; listing not published\n",stderr);return -1;

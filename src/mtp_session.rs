@@ -29,6 +29,7 @@ const ERROR: u32 = 1;
 const LOST: u32 = 2;
 const PROGRESS: u32 = 3;
 const LISTING_BATCH: u32 = 4;
+const BATCH_ROWS: usize = 128;
 const MAX_TICKETS: usize = 1024;
 const MAX_NAME: usize = 1024;
 #[repr(C)]
@@ -169,7 +170,7 @@ extern "C" fn listing_emit(ctx:*mut c_void,name:*const c_char,size:u64,mtime:i64
     let len=c.rows.entries.len();
     // First row immediately; later batches bounded by count and time on
     // arriving rows. Never require a timer thread or concurrent MTP request.
-    if len-c.stream.first>=128 || c.stream.last.is_none_or(|t|now.duration_since(t)>=Duration::from_millis(40)){
+    if len-c.stream.first>=BATCH_ROWS || c.stream.last.is_none_or(|t|now.duration_since(t)>=Duration::from_millis(40)){
         c.stream.failed=write_listing_range(c.stream.out,c.stream.id,LISTING_BATCH,&c.rows,c.stream.first,len).is_err();
         if c.stream.failed{return 1;}
         c.stream.first=len;
@@ -187,10 +188,19 @@ fn write_listing_range(out:&mut dyn Write,id:u64,status:u32,rows:&Rows,first:usi
     out.write_all(&status.to_le_bytes())?;
     out.write_all(&(len as u32).to_le_bytes())?;
     out.write_all(&(entries.len() as u32).to_le_bytes())?;
-    for e in entries {
-        out.write_all(&e.size.to_le_bytes())?;
-        out.write_all(&e.mtime.to_le_bytes())?;
-        for n in [e.offset-start as u32,e.len,e.flags,e.reserved]{out.write_all(&n.to_le_bytes())?;}
+    // One bounded scratch block for both preview and terminal frames.
+    // Rebase offsets for each preview without copying the name arena.
+    let mut block = [0u8; 32 * BATCH_ROWS];
+    for chunk in entries.chunks(BATCH_ROWS) {
+        for (e, record) in chunk.iter().zip(block.chunks_exact_mut(32)) {
+            record[..8].copy_from_slice(&e.size.to_le_bytes());
+            record[8..16].copy_from_slice(&e.mtime.to_le_bytes());
+            record[16..20].copy_from_slice(&(e.offset - start as u32).to_le_bytes());
+            record[20..24].copy_from_slice(&e.len.to_le_bytes());
+            record[24..28].copy_from_slice(&e.flags.to_le_bytes());
+            record[28..].copy_from_slice(&e.reserved.to_le_bytes());
+        }
+        out.write_all(&block[..32 * chunk.len()])?;
     }
     out.write_all(names)?;
     out.flush()
@@ -812,27 +822,13 @@ fn response(
     message: &[u8],
     rows: Option<&Rows>,
 ) -> io::Result<()> {
-    let len = if let Some(r) = rows {
-        4 + 32 * r.entries.len() + r.names.len()
-    } else {
-        message.len()
-    };
+    if let Some(r) = rows {
+        return write_listing_range(out, id, status, r, 0, r.entries.len());
+    }
     out.write_all(&id.to_le_bytes())?;
     out.write_all(&status.to_le_bytes())?;
-    out.write_all(&(len as u32).to_le_bytes())?;
-    if let Some(r) = rows {
-        out.write_all(&(r.entries.len() as u32).to_le_bytes())?;
-        for e in &r.entries {
-            out.write_all(&e.size.to_le_bytes())?;
-            out.write_all(&e.mtime.to_le_bytes())?;
-            for n in [e.offset, e.len, e.flags, e.reserved] {
-                out.write_all(&n.to_le_bytes())?
-            }
-        }
-        out.write_all(&r.names)?;
-    } else {
-        out.write_all(message)?;
-    }
+    out.write_all(&(message.len() as u32).to_le_bytes())?;
+    out.write_all(message)?;
     out.flush()
 }
 fn protocol_output() -> io::Result<File> {
@@ -1161,6 +1157,39 @@ pub fn run(mount: &str) -> Result<(), String> {
         if retire_after_reply{break;}
     }
     Ok(())
+}
+
+#[test]
+fn listing_frames_preserve_offsets_and_values_across_blocks() {
+    let mut rows = Rows::default();
+    for i in 0..(2 * BATCH_ROWS + 1) {
+        let name = CString::new(format!("file-{i}")).unwrap();
+        assert_eq!(emit((&mut rows as *mut Rows).cast(), name.as_ptr(),
+            u64::MAX - i as u64, -42, 1, i as u32 + 10), 0);
+    }
+    for (first, end) in [(0, 0), (0, rows.entries.len()), (1, BATCH_ROWS + 1)] {
+        let mut bytes = Vec::new();
+        write_listing_range(&mut bytes, 71, LISTING_BATCH, &rows, first, end).unwrap();
+        let count = end - first;
+        assert_eq!(&bytes[..8], &71u64.to_le_bytes());
+        assert_eq!(&bytes[8..12], &LISTING_BATCH.to_le_bytes());
+        assert_eq!(&bytes[12..16], &((bytes.len() - 16) as u32).to_le_bytes());
+        assert_eq!(&bytes[16..20], &(count as u32).to_le_bytes());
+        let names = &bytes[20 + count * 32..];
+        let mut offset = 0;
+        for (i, record) in (first..end).zip(bytes[20..].chunks_exact(32)) {
+            let name = format!("file-{i}");
+            assert_eq!(&record[..8], &(u64::MAX - i as u64).to_le_bytes());
+            assert_eq!(&record[8..16], &(-42i64).to_le_bytes());
+            assert_eq!(&record[16..20], &(offset as u32).to_le_bytes());
+            assert_eq!(&record[20..24], &(name.len() as u32).to_le_bytes());
+            assert_eq!(&record[24..28], &1u32.to_le_bytes());
+            assert_eq!(&record[28..32], &(i as u32 + 10).to_le_bytes());
+            assert_eq!(&names[offset..offset + name.len()], name.as_bytes());
+            offset += name.len();
+        }
+        assert_eq!(offset, names.len());
+    }
 }
 
 #[cfg(test)]

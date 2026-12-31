@@ -30,3 +30,20 @@ with tempfile.TemporaryDirectory(dir=ROOT/'.tmp',prefix='mtp-stream-') as direct
                 w.reject_without_mutating('delete',object_uri(13))
                 assert not any(line.startswith('delete-attempt') for line in w.audit())
     print('MTP_NATIVE_STREAM first row before terminal, failed partial not admitted PASS')
+    # A cancellation delivered inside the blocking metadata call must
+    # suppress even the first preview frame, not just the terminal listing.
+    with Worker(work,library,'cancel-in-metadata') as w:
+        w.call('scan',ENDPOINT);w.call('scan',STORAGE)
+        request=w.send('scan',OWNED,listing=True)
+        actual,status,data=w.read()
+        assert 'metadata-cancel' in w.audit()
+        assert (actual,status)==(request,2),(actual,status,data)
+        assert w.proc.wait(timeout=3)==0 and not w.buffer and not w.proc.stdout.read()
+    print('MTP_NATIVE_STREAM cancellation inside metadata suppresses preview PASS')
+    with Worker(work,library,'cancel-in-storage') as w:
+        request=w.send('scan',ENDPOINT,listing=True)
+        actual,status,data=w.read()
+        assert 'storage-cancel' in w.audit()
+        assert (actual,status)==(request,2),(actual,status,data)
+        assert w.proc.wait(timeout=3)==0 and not w.buffer and not w.proc.stdout.read()
+    print('MTP_NATIVE_STREAM cancellation inside storage suppresses preview PASS')

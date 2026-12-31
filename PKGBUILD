@@ -84,6 +84,9 @@ check(){
  "$sandbox/linked_devices" || return 1
  c++ -std=c++20 -fPIC -Iui tests/remote_thumbnail_grid.cpp -o "$sandbox/remote_thumbnail_grid" $(pkg-config --cflags --libs Qt6Widgets Qt6Concurrent) || return 1
  "$sandbox/remote_thumbnail_grid" || return 1
+ cc -shared -fPIC tests/fixtures/mtp_rw_mock.c -o "$sandbox/mtp_rw_mock.so" || return 1
+ c++ -std=c++20 -fPIC -Iui -I"$frontend" tests/mtp_listing_qt.cpp -o "$sandbox/mtp_listing_qt" $(pkg-config --cflags --libs Qt6Widgets Qt6Concurrent) || return 1
+ "$sandbox/mtp_listing_qt" "$startdir/target/release/myfm" "$sandbox/mtp_rw_mock.so" || return 1
  c++ -std=c++20 -fPIC -I"$frontend" tests/linked_typed_route_owner.cpp -o "$sandbox/linked_typed_route_owner" $(pkg-config --cflags --libs Qt6Core) || return 1
  "$sandbox/linked_typed_route_owner" || return 1
  c++ -std=c++20 -fPIC -I"$frontend" tests/linked_typed_browse_adapter.cpp -o "$sandbox/linked_typed_browse_adapter" $(pkg-config --cflags --libs Qt6Core) || return 1

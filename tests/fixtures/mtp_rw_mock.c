@@ -4,6 +4,7 @@
  * names, so no-overwrite must be enforced by the real worker, not this mock. */
 #include <libmtp.h>
 #include <errno.h>
+#include <signal.h>
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -111,6 +112,7 @@ int LIBMTP_Get_Storage(LIBMTP_mtpdevice_t*d,int sort){
         a->id=7;a->StorageDescription="Fixture writable";a->MaxCapacity=1000000;a->FreeSpaceInBytes=900000;a->AccessCapability=0;
         b->id=8;b->StorageDescription="Fixture read-only";b->MaxCapacity=1000000;b->FreeSpaceInBytes=900000;b->AccessCapability=1;b->prev=a;
     }
+    if(mode("cancel-in-storage")){audit("storage-cancel");raise(SIGTERM);}
     if(drop_storage_change)d->storage->VolumeIdentifier="replacement-volume";
     if(drop_readonly)d->storage->AccessCapability=1;
     if(drop_free_change)d->storage->FreeSpaceInBytes=800000;
@@ -129,6 +131,7 @@ LIBMTP_file_t *LIBMTP_new_file_t(void){return calloc(1,sizeof(LIBMTP_file_t));}
 void LIBMTP_destroy_file_t(LIBMTP_file_t*f){free(f->filename);free(f);}
 LIBMTP_file_t *LIBMTP_Get_Filemetadata(LIBMTP_mtpdevice_t*d,uint32_t id){
     (void)d;external_change();struct object*x=find(id);if(!x)return NULL;
+    if(id==13&&mode("cancel-in-metadata")){audit("metadata-cancel");raise(SIGTERM);}
     if(id==14&&(mode("delayed-listing")||mode("failed-listing"))){
         const char*release=getenv("MYFM_MTP_RW_LIST_RELEASE");if(!release)abort();
         audit("listing-second-row-blocked");
