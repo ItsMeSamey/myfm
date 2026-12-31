@@ -484,7 +484,7 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
    dialog=wait(lambda:next(iter(set(d.windows())-original),None),'actual Properties toplevel',5)
    def actual_dialog():
     wire=log('usage-hardlinks')[action_start:]
-    top=re.search(r'xdg_toplevel[#@](\d+)\.set_title\("Properties"\)',wire)
+    top=re.search(r'xdg_toplevel[#@](\d+)\.set_title\("Properties — MyFm"\)',wire)
     if not top:return None
     xdg=re.search(r'xdg_surface[#@](\d+)\.get_toplevel\(new id xdg_toplevel[#@]'+top.group(1)+r'\)',wire)
     if not xdg:return None
