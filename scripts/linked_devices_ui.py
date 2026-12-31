@@ -38,7 +38,12 @@ after(' explicit GridDelegate(QObject*p):QStyledItemDelegate(p){','if(auto*v=qob
 # after a model reset. Source loads wait for their own accepted receipt.
 after(' std::function<void()> mimeRefillRequested;', '\n std::function<void()> resortApplied;')
 after('appliedSpec=spec;', 'if(!loading&&resortApplied)resortApplied();')
-after('gridDelegate=new GridDelegate(grid);', 'model.resortApplied=[this]{if(broadPage())gridDelegate->resumeRemoteResort();};')
+# Revision cancellation drops the normal load callback. Release the linked
+# pane's serialized navigation slot even for usage and tab transitions.
+replace(' void cancelPendingLoad(){if(sourceLoading){++revision;sourceLoading=false;}}',
+        ''' std::function<void()> sourceCancelled;
+ void cancelPendingLoad(){if(sourceLoading){++revision;sourceLoading=false;if(sourceCancelled)sourceCancelled();}}''')
+after('gridDelegate=new GridDelegate(grid);', 'model.sourceCancelled=[this]{retirePendingTypedModel(false);};model.resortApplied=[this]{if(broadPage())gridDelegate->resumeRemoteResort();};')
 # A remote render uses the same icon rectangle and falls back to ordinary glyphs.
 replace('if(thumb&&!thumb->isNull()){auto scaled=thumb->size();', 'if(remoteThumbnails&&remoteThumbnails->paint(p,ir,name,i)){}else if(thumb&&!thumb->isNull()){auto scaled=thumb->size();')
 # Public API in the GridDelegate before existing setDirectory.

@@ -115,16 +115,20 @@ void retireChangedPeerModel(){
  if(!typedPendingPeerModel)return;
  const auto &original=*typedPendingPeerModel;
  if((original.navigation.peer.isEmpty()||typedPeerAdmitted(original.navigation.peer))&&typedRootOwnerAdmitted(original.rootOwner))return;
+ retirePendingTypedModel(true);
+}
+void retirePendingTypedModel(bool ownerChanged){
+ if(!typedPendingPeerModel)return;
  auto retired=std::exchange(typedPendingPeerModel,std::nullopt).value();
  // Before Model::scheduleWork can apply: cancel exactly the current source
  // load by its existing revision gate. A superseded navigation must not
  // cancel a newer unrelated model. Model cancellation drops its completion.
- if(typedCurrent(retired.navigation))model.cancelPendingLoad();
+ if(ownerChanged&&typedCurrent(retired.navigation))model.cancelPendingLoad();
  // Finish on the next GUI turn, after the current catalog callback has
  // drained its original waiters; never reenter their shared queue here.
- QMetaObject::invokeMethod(this,[this,retired=std::move(retired)]{
+ QMetaObject::invokeMethod(this,[this,ownerChanged,retired=std::move(retired)]{
   if(shuttingDown||!retired.state->attached)return;
-  if(typedCurrent(retired.navigation))typedFailure(retired.navigation,retired.navigation.peer.isEmpty()
+  if(ownerChanged&&typedCurrent(retired.navigation))typedFailure(retired.navigation,retired.navigation.peer.isEmpty()
    ?QStringLiteral("Linked catalog owner changed. Refresh Devices."):typedPeerUnavailable(retired.navigation.peer));
   if(retired.uncommitted&&retired.pane)retireUncommittedTypedRoot(retired.state,retired.pane);else typedComplete(retired.state);
  },Qt::QueuedConnection);
@@ -178,7 +182,8 @@ void typedCommit(const TypedNavigation&r,QString canonical,TypedLinkedListing::L
   ? std::make_optional(std::make_pair(typedCatalog->catalog.account,typedCatalog->catalog.localDevice))
   : std::optional<TypedCatalogOwner>{};
  QPointer<Window> self(this);auto pane=state->pane;auto receipt=std::make_shared<TypedLinkedListing::Listing>(std::move(listing));
- if(!r.peer.isEmpty()||rootOwner)typedPendingPeerModel=TypedPendingPeerModel{r,state,pane,rootOwner,uncommitted};
+ // Reviewed directories also hold the pane's busy slot until parsing ends.
+ typedPendingPeerModel=TypedPendingPeerModel{r,state,pane,rootOwner,uncommitted};
  model.load(receipt->packet,[self,r,canonical=std::move(canonical),receipt,state,pane,directory,uncommitted,rootOwner](bool ok){
   if(!self)return;
   if(self->typedPendingPeerModel&&self->typedPendingPeerModel->navigation.generation==r.generation)self->typedPendingPeerModel.reset();if(!self->typedCurrent(r)){if(uncommitted&&pane)self->retireUncommittedTypedRoot(state,pane);else self->typedComplete(state);return;}
@@ -192,7 +197,7 @@ void typedCommit(const TypedNavigation&r,QString canonical,TypedLinkedListing::L
    self->typedFailure(r,peerChanged?self->typedPeerUnavailable(r.peer):QStringLiteral("Linked catalog owner changed. Refresh Devices."));
    if(uncommitted&&pane)self->retireUncommittedTypedRoot(state,pane);else self->typedComplete(state);return;
   }
-  if(!ok){self->typedFailure(r,"Invalid linked directory model");self->typedComplete(state);return;}
+  if(!ok){self->typedFailure(r,"Invalid linked directory model");if(uncommitted&&pane)self->retireUncommittedTypedRoot(state,pane);else self->typedComplete(state);return;}
   // Only an accepted current navigation may rewrite that same historical
   // slot's presentation alias. Unknown legacy history never binds by name.
   auto&window=*self;auto &tab=window.tabStates[window.activeTab];
@@ -474,8 +479,8 @@ public:
    connect(&model,&QAbstractItemModel::dataChanged,this,inspect);
    auto step=std::make_shared<std::function<void()>>();std::weak_ptr<std::function<void()>> weak=step;
    *step=[this,phase,invalid,weak]{
-    if(*phase==2){fprintf(stderr,"LINKED_OWNER_MODEL_PREAPPLY_RETIRED_BOTH_PASS\n");qApp->exit(*invalid?95:0);return;}
-    const bool rootPhase=*phase==1;
+    if(*phase==3){fprintf(stderr,"LINKED_OWNER_MODEL_PREAPPLY_RETIRED_BOTH_PASS\n");qApp->exit(*invalid?95:0);return;}
+    const bool rootPhase=*phase==1,cancelPhase=*phase==2;
     RetainedLinkedBrowse::Catalog old;old.version=2;old.account=QString(64,'a');old.localDevice=QString(64,'0');old.peers={{QString(64,'b'),"Old Fixture",false}};
     auto successor=old;successor.account=QString(64,'e');successor.localDevice=QString(64,'1');successor.peers[0].name="Successor Fixture";
     acceptTypedCatalog(++typedCatalogEpoch,TypedLinkedListing::CatalogRoutes::project(old));
@@ -487,19 +492,19 @@ public:
     auto blocker=QtConcurrent::run([started,gate]{started->release();gate->acquire();});
     if(!started->tryAcquire(1,5000)){gate->release();pool->setMaxThreadCount(threads);qApp->exit(97);return;}
     auto state=typedPane(activeTabIdentity());state->busy=true;
-    TypedNavigation r{target,activeTabIdentity(),++generation,false,true,-1,std::nullopt,rootPhase?QString():peer.peerAuthority};
+    TypedNavigation r{target,activeTabIdentity(),++generation,false,true,-1,std::nullopt,rootPhase||cancelPhase?QString():peer.peerAuthority};
     pending=target;model.setMutationAllowed(false);
     typedCommit(r,target,std::move(listing),state);
     const bool wasPending=typedPendingPeerModel.has_value();
-    acceptTypedCatalog(++typedCatalogEpoch,TypedLinkedListing::CatalogRoutes::project(successor));
+    if(cancelPhase){model.cancelPendingLoad();++generation;}else acceptTypedCatalog(++typedCatalogEpoch,TypedLinkedListing::CatalogRoutes::project(successor));
     const bool retiredBeforeRelease=!typedPendingPeerModel&&model.rowCount()==1&&model.file(0)=="owner-origin.bin";
     gate->release();const bool parsed=pool->waitForDone(5000);pool->setMaxThreadCount(threads);
     if(!wasPending||!retiredBeforeRelease||!parsed){qApp->exit(98);return;}
     auto next=weak.lock();if(!next){qApp->exit(99);return;}
-    QTimer::singleShot(100,this,[this,phase,invalid,next,state,rootPhase]{
+    QTimer::singleShot(100,this,[this,phase,invalid,next,state,rootPhase,cancelPhase]{
      if(*invalid||state->busy||typedPendingPeerModel||model.rowCount()!=1||model.file(0)!="owner-origin.bin"||
-        !status->text().contains(rootPhase?"Linked catalog owner changed":"Original linked device owner changed")){qApp->exit(99);return;}
-     fprintf(stderr,"LINKED_OWNER_MODEL_PREAPPLY_%s_PASS\n",rootPhase?"ROOT":"PEER");++*phase;(*next)();
+        (!cancelPhase&&!status->text().contains(rootPhase?"Linked catalog owner changed":"Original linked device owner changed"))){qApp->exit(99);return;}
+     fprintf(stderr,"LINKED_OWNER_MODEL_PREAPPLY_%s_PASS\n",cancelPhase?"CANCEL":rootPhase?"ROOT":"PEER");++*phase;(*next)();
     });
    };(*step)();
   });ready->start();
