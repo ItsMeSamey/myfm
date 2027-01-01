@@ -134,12 +134,18 @@ object SharedTrash {
         val folder = if (path.relative.isEmpty()) item.file else location(item.file,path.relative)
         require(folder.canonicalFile == folder && folder.isDirectory) { "Trash folder unavailable" }
         val children = folder.listFiles() ?: error("Cannot read Trash folder")
-        return children.mapNotNull { child -> runCatching {
+        class Child(val row: TrashItem, val directory: Boolean) {
+            val key = row.originalName.lowercase()
+        }
+        val entries = children.mapNotNull { child -> runCatching {
             val relative = child.relativeTo(item.file).invariantSeparatorsPath
-            require(location(item.file,relative) == child && (child.isDirectory || child.isFile))
+            require(location(item.file,relative) == child)
+            val directory = child.isDirectory
+            require(directory || child.isFile)
             val row = item.copy(file=child,originalName=child.name,original=location(item.original,relative),relative=relative)
-            runCatching { capture(row) }.getOrDefault(row)
-        }.getOrNull() }.sortedWith(compareByDescending<TrashItem> { it.file.isDirectory }.thenBy { it.originalName.lowercase() })
+            Child(runCatching { capture(row) }.getOrDefault(row), directory)
+        }.getOrNull() }
+        return entries.sortedWith(compareByDescending<Child> { it.directory }.thenBy { it.key }).map { it.row }
     }
     fun children(context: Context, path: TrashPath): List<TrashItem> {
         val root = roots(context).singleOrNull { it == path.volume } ?: error("Trash storage unavailable")
