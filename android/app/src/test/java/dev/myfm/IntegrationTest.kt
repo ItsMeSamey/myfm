@@ -31,7 +31,7 @@ class IntegrationTest {
 
     @Test fun deviceBreadcrumbsAreOpaque() {
         val owner = com.smallthingz.mysync.client.Identity("a".repeat(64),"b".repeat(64),"c".repeat(64))
-        val tree = Docs.buildTreeDocumentUri("dev.myfm.centeral",dev.myfm.centeral.linkedTreeId(owner))
+        val tree = Docs.buildTreeDocumentUri("app.itsmesamey.myfm.centeral",dev.myfm.centeral.linkedTreeId(owner))
         fun location(id: String, name: String) = Location(Docs.buildDocumentUriUsingTree(tree,id),name)
         val peer = owner.account + "_" + "d".repeat(64)
         val root = DevicePath(tree,listOf(location(peer,"Desktop")))

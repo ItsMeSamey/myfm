@@ -5,7 +5,7 @@ android {
     namespace 'dev.myfm'
     compileSdk = 37
     defaultConfig {
-        applicationId 'dev.myfm'
+        applicationId 'app.itsmesamey.myfm'
         minSdk 28
         targetSdk 35
         versionCode 29
@@ -26,6 +26,7 @@ android {
         }
     }
 }
+apply from: rootProject.file('release-signing.gradle')
 def mysyncClientAar = providers.gradleProperty("mysyncClientAar")
 if (!mysyncClientAar.isPresent() || !file(mysyncClientAar.get()).isFile())
     throw new GradleException("Provide the verified shared MySync Android client AAR with -PmysyncClientAar")

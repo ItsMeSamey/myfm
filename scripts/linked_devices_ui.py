@@ -286,8 +286,8 @@ replace('operationTasks.finish(next,false,"Synthetic terminal failure");\n  QApp
   while(isVisible()&&deviceDeadline.elapsed()<3000){QApplication::processEvents();QThread::msleep(1);}
   if(deviceReceipt->done!=1||deviceReceipt->error!=QStringLiteral("Synthetic linked-device failure"))return 16;
   QApplication::processEvents();""")
-# Keep the settings namespace, desktop ID and foreground bus lease stable.
-after('app.setApplicationName("myfm");', 'app.setApplicationDisplayName("MyFm");')
+# Keep the settings namespace and foreground bus lease stable.
+after('app.setApplicationName("myfm");', 'app.setApplicationDisplayName("MyFm");app.setDesktopFileName("itsmesamey.myfm");')
 replace('setWindowTitle("myfm");', 'setWindowTitle(QGuiApplication::applicationDisplayName());')
 replace('setWindowTitle(p.startsWith("mtp:/")?label+QStringLiteral(" — myfm"):QStringLiteral("myfm"))',
         'setWindowTitle((p.startsWith("mtp:/")?label+QStringLiteral(" — "):QString())+QGuiApplication::applicationDisplayName())')

@@ -2,7 +2,7 @@
 pkgname=itsmesamey.myfm
 conflicts=('myfm')
 pkgver=0.1.0
-pkgrel=123
+pkgrel=124
 pkgdesc='Lightweight Linux file manager with Rust filesystem backend and Qt interface'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myfm'
@@ -208,7 +208,7 @@ package(){
  install -Dm755 target/release/myfm "$pkgdir/usr/bin/myfm"
  install -Dm755 build/libmyfm_gui.so "$pkgdir/usr/lib/myfm/libmyfm_gui.so"
  install -Dm644 packaging/myfm-devices.service "$pkgdir/usr/lib/systemd/user/myfm-devices.service"
- install -Dm644 packaging/myfm.desktop "$pkgdir/usr/share/applications/myfm.desktop"
+ install -Dm644 packaging/myfm.desktop "$pkgdir/usr/share/applications/itsmesamey.myfm.desktop"
  install -Dm644 packaging/myfm-usage.desktop "$pkgdir/usr/share/applications/myfm-usage.desktop"
  install -Dm644 packaging/myfm.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myfm.svg"
  install -Dm644 packaging/myfm-usage.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myfm-usage.svg"

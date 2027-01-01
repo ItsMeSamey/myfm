@@ -22,9 +22,9 @@ if activity.count(needle)!=1 or activity.count('catalog.all(')!=1:
 activity=activity.replace(needle,'peerRequests.refresh(force,{ _ -> emptyList<DevicePath>() })')
 b=a/'build.gradle'
 s=b.read_text()
-if s.count("applicationId 'dev.myfm'")!=1 or s.count('    buildTypes {')!=1:
+if s.count("applicationId 'app.itsmesamey.myfm'")!=1 or s.count('    buildTypes {')!=1:
     parser.error('Review application ID and build types before preparing the owned fixture')
-s=s.replace("applicationId 'dev.myfm'","applicationId 'dev.myfm.ownedselection'")
+s=s.replace("applicationId 'app.itsmesamey.myfm'","applicationId 'app.itsmesamey.myfm.ownedselection'")
 s=s.replace("androidx.test.ext:junit:1.2.1","androidx.test.ext:junit:1.3.0").replace("androidx.test:runner:1.6.2","androidx.test:runner:1.7.0")
 s=s.replace('    buildTypes {','''    signingConfigs {
         debug {
@@ -35,11 +35,11 @@ s=s.replace('    buildTypes {','''    signingConfigs {
         }
     }
     buildTypes {''')
-build=s
+build=s.replace("apply from: rootProject.file('release-signing.gradle')", "")
 m=a/'src/main/AndroidManifest.xml'
 t=a/'src/main/java/app/smallthingz/trash/SharedTrash.kt';s=t.read_text();start=s.index('    private fun roots(context: Context): List<File> {');end=s.index('\n\n    private fun location',start)
 s=s[:start]+'''    private fun roots(context: Context): List<File> {
-        check(context.packageName == "dev.myfm.ownedselection")
+        check(context.packageName == "app.itsmesamey.myfm.ownedselection")
         val root = context.getSharedPreferences("owned-fixture",0).getString("root",null)?.let(::File) ?: return emptyList()
         val parents = listOfNotNull(context.getExternalFilesDir(null)?.canonicalFile,context.cacheDir.canonicalFile)
         check(root.parentFile in parents && root.canonicalFile == root && root.name.startsWith("Selection-"))

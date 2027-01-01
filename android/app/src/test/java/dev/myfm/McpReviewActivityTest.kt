@@ -126,12 +126,12 @@ class McpReviewActivityTest {
         pm.installPackage(fixture)
         pm.setApplicationIcon(pkg,android.graphics.drawable.ColorDrawable(android.graphics.Color.MAGENTA))
         val providerApp=android.content.pm.ApplicationInfo().apply {
-            packageName="com.smallthingz.centeral";enabled=true;uid=11236
+            packageName="app.itsmesamey.mysync";enabled=true;uid=11236
         }
         val provider=android.content.pm.PackageInfo().apply {
-            packageName="com.smallthingz.centeral";applicationInfo=providerApp
+            packageName="app.itsmesamey.mysync";applicationInfo=providerApp
             providers=arrayOf(android.content.pm.ProviderInfo().apply {
-                packageName="com.smallthingz.centeral";name="OwnedProvider";authority="com.smallthingz.centeral.ipc"
+                packageName="app.itsmesamey.mysync";name="OwnedProvider";authority="app.itsmesamey.mysync.ipc"
                 applicationInfo=providerApp;enabled=true;exported=true
             })
         }

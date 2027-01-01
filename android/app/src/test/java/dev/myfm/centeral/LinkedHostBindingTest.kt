@@ -39,13 +39,13 @@ import java.util.concurrent.atomic.AtomicInteger
 /** Actual Binder/Messenger framework entry against an owned synthetic
  * PackageManager+provider fixture. Native mode9 not faked or claimed. */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk=[35],manifest=Config.NONE,application=Application::class,packageName="dev.myfm")
+@Config(sdk=[35],manifest=Config.NONE,application=Application::class,packageName="app.itsmesamey.myfm")
 class LinkedHostBindingTest {
     private val app get()=RuntimeEnvironment.getApplication() as Application
     private val uid get()=(Process.myUid()/100_000)*100_000+12345
     private val identity=Identity("a".repeat(64),"b".repeat(64),"c".repeat(64))
     private val demand=Wire.Demand("d".repeat(32),identity)
-    private val pkg="com.smallthingz.centeral"
+    private val pkg="app.itsmesamey.mysync"
     private val authority="$pkg.ipc"
     private val opens=AtomicInteger()
     private lateinit var provider:Provider
@@ -64,7 +64,7 @@ class LinkedHostBindingTest {
         val info=PackageInfo().apply{
             packageName=pkg;applicationInfo=appInfo;providers=arrayOf(p)
             firstInstallTime=1;lastUpdateTime=2;setLongVersionCode(1)
-            requestedPermissions=arrayOf("com.smallthingz.centeral.permission.SYNC")
+            requestedPermissions=arrayOf("app.itsmesamey.mysync.permission.SYNC")
             requestedPermissionsFlags=intArrayOf(PackageInfo.REQUESTED_PERMISSION_GRANTED)
             signatures=signers
             signingInfo=SigningInfo().also{shadowOf(it).setSignatures(signers)}
@@ -93,6 +93,7 @@ class LinkedHostBindingTest {
         val receipt=Wire.receipt(Wire.result(demand,Wire.State.NoGrants,"No folders are shared on this device"))
         assertEquals(demand,receipt.demand);assertEquals(Wire.State.NoGrants,receipt.state)
         assertEquals("No folders are shared on this device",receipt.reason)
+        assertEquals("app.itsmesamey.myfm",Wire.intent().component?.packageName)
         assertEquals("dev.myfm.centeral.LinkedFolderHostService",Wire.intent().component?.className)
     }
     @Test fun actualInstalledProviderUidAndPinnedSignerRequired(){

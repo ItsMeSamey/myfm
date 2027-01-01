@@ -183,7 +183,7 @@ class OperationRefreshCoalescingTest {
         await("initial listings"){loaded(a)}
         val owner=browsers(a)[0]
         val list=field<RecyclerView>(owner,"list")
-        val parent=android.net.Uri.parse("content://dev.myfm.centeral/tree/test/document/root")
+        val parent=android.net.Uri.parse("content://app.itsmesamey.myfm.centeral/tree/test/document/root")
         val child=parent.buildUpon().appendPath("child").build()
         val cache=field<Lazy<ListingCache<android.net.Uri,RemoteEntry>>>(a,"recent\$delegate").value
         kotlinx.coroutines.runBlocking {
@@ -252,7 +252,7 @@ class OperationRefreshCoalescingTest {
         await("initial listings"){loaded(a)}
         val owner=browsers(a)[0]
         val list=field<RecyclerView>(owner,"list")
-        val uri=android.net.Uri.parse("content://dev.myfm.centeral/tree/test/document/interrupted")
+        val uri=android.net.Uri.parse("content://app.itsmesamey.myfm.centeral/tree/test/document/interrupted")
         val cache=field<Lazy<ListingCache<android.net.Uri,RemoteEntry>>>(a,"recent\$delegate").value
         val started=CountDownLatch(1)
         val release=CountDownLatch(1)
@@ -294,7 +294,7 @@ class OperationRefreshCoalescingTest {
         await("initial listings"){loaded(a)}
         val owner=browsers(a)[8]
         val pane=field<Any>(owner,"boundPane")
-        val uri=android.net.Uri.parse("content://dev.myfm.centeral/tree/test/document/owned")
+        val uri=android.net.Uri.parse("content://app.itsmesamey.myfm.centeral/tree/test/document/owned")
         val device=DevicePath(uri,listOf(Location(uri,"Owned",0)))
         pane.javaClass.getDeclaredField("device").apply{isAccessible=true}.set(pane,device)
         val cache=field<Lazy<ListingCache<android.net.Uri,RemoteEntry>>>(a,"recent\$delegate").value

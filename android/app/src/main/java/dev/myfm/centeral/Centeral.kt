@@ -19,7 +19,7 @@ import java.io.IOException
 import java.util.concurrent.ExecutionException
 
 internal const val BLOCK = 256*1024
-private val trust=ProviderTrust("com.smallthingz.centeral",
+private val trust=ProviderTrust("app.itsmesamey.mysync",
     "3866bc43d3dd58bc0cfa9c716a93aaa6f34abdfaa7315a3b924079397d1decfe")
 
 /** The linked tree is a capability presentation bound to the exact service

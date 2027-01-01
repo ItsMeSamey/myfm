@@ -1923,7 +1923,7 @@ class MainActivity : ComponentActivity() {
                 widgets.bindToggle(confirmDisk,enabled && secure)
             })
             widgets.bindToggle(confirmDisk,prefs.getBoolean("unlockDisks",false))
-            if (packageManager.resolveContentProvider("com.smallthingz.centeral.ipc",0)?.packageName == "com.smallthingz.centeral") {
+            if (packageManager.resolveContentProvider("app.itsmesamey.mysync.ipc",0)?.packageName == "app.itsmesamey.mysync") {
                 deviceAccessAnchor = connections.row("Device access",icon=glyph(Icon.Devices,muted)) {
                     deviceAccessAnchor?.let { deviceAccess(it) }
                 }
@@ -2532,7 +2532,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestCenteral() {
-        val target = packageManager.getLaunchIntentForPackage("com.smallthingz.centeral")
+        val target = packageManager.getLaunchIntentForPackage("app.itsmesamey.mysync")
         if (target == null) { toast("Install MySync"); return }
         runCatching { centeralAccess.launch(target) }.onFailure { toast("Cannot open MySync") }
     }

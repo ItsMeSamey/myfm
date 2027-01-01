@@ -30,7 +30,9 @@ internal data class SafHostGrant(val account:String, val shareId:String, val rev
         require(account.matches(Regex("[a-f0-9]{64}")) && shareId.matches(Regex("[a-zA-Z0-9_-]{1,128}")) && revision > 0)
         val authority = requireNotNull(tree.authority)
         require(authority!="dev.myfm.centeral" && authority!="com.smallthingz.centeral.ipc" &&
-            authority!="com.smallthingz.centeral.folders") { "Cannot reshare a linked device as local storage" }
+            authority!="com.smallthingz.centeral.folders" && authority!="app.itsmesamey.myfm.centeral" &&
+            authority!="app.itsmesamey.mysync.ipc" &&
+            authority!="app.itsmesamey.mysync.folders") { "Cannot reshare a linked device as local storage" }
         require(tree.scheme == "content" && Docs.isTreeUri(tree) &&
             tree == Docs.buildTreeDocumentUri(authority, Docs.getTreeDocumentId(tree)))
     }

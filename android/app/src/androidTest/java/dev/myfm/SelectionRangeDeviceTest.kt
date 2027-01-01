@@ -34,7 +34,7 @@ class SelectionRangeDeviceTest {
     private val runner=InstrumentationRegistry.getInstrumentation()
     private val app=runner.targetContext
     private lateinit var activeActivity: Activity
-    private fun onlyFixture(){org.junit.Assume.assumeTrue("Owned fixture only",app.packageName=="dev.myfm.ownedselection")}
+    private fun onlyFixture(){org.junit.Assume.assumeTrue("Owned fixture only",app.packageName=="app.itsmesamey.myfm.ownedselection")}
     private fun settle(){runner.waitForIdleSync();SystemClock.sleep(180)}
     private fun <T:Any> await(label:String,block:()->T?):T {
         val end=SystemClock.elapsedRealtime()+8000

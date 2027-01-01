@@ -35,7 +35,7 @@ cargo test --locked --manifest-path native/Cargo.toml
 ./gradlew :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
 ```
 
-Release APKs are unsigned. Keep distribution keys outside the repository. Use `./gradlew assembleDebug` for a local installable debug build.
+Use `./gradlew assembleDebug` for a local installable debug build.
 
 ## Coverage
 
@@ -93,3 +93,5 @@ The app includes selected Pictogrammers Material Design Icons from @mdi/svg 7.4.
 Android APIs decode local images, video frames, embedded audio covers, app and APK icons, PDF first pages and text snippets. Tracks without embedded art can use cover.jpg or folder.jpg in the album folder. The audio player uses the same artwork. Office, OpenDocument, Krita, OpenRaster, EPUB, CBZ, 3MF and app bundles can display embedded previews when available.
 
 Remote thumbnails require provider support. Two background workers share requests and a 6 MiB bitmap cache. Missing previews are cached for 30 seconds. Refresh clears the cache.
+
+Release builds use `~/.gradle/release.env` and `RELEASE_STORE_FILE` (default `~/.gradle/release.key`). Without the environment file, release APKs are unsigned.
