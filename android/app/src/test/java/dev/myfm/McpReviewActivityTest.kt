@@ -52,9 +52,26 @@ class OwnedMcpReviewInventory {
     }
 }
 
+/** Only this existing IPC inspection is substituted; no personal device/provider is contacted. */
+@Implements(className="dev.myfm.centeral.CenteralKt",isInAndroidSdk=false)
+class OwnedLinkedIdentityInspection {
+    companion object {
+        @Volatile var gate:java.util.concurrent.CountDownLatch?=null
+        @Volatile var started:java.util.concurrent.CountDownLatch?=null
+        @Volatile var finished:java.util.concurrent.CountDownLatch?=null
+        @JvmStatic @Implementation fun inspectLinkedIdentity(context:Context,signal:android.os.CancellationSignal?):com.smallthingz.mysync.client.Identity {
+            started?.countDown()
+            gate?.let { check(it.await(5,java.util.concurrent.TimeUnit.SECONDS)) }
+            finished?.countDown()
+            return com.smallthingz.mysync.client.Identity("1".repeat(64),"2".repeat(64),"3".repeat(64))
+        }
+    }
+}
+
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk=[35],qualifiers="w390dp-h844dp-mdpi",shadows=[OwnedMcpReviewInventory::class],
-    instrumentedPackages=["app.smallthingz.mcp.provider"])
+@org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+@Config(sdk=[35],qualifiers="w390dp-h844dp-mdpi",shadows=[OwnedMcpReviewInventory::class,OwnedLinkedIdentityInspection::class],
+    instrumentedPackages=["app.smallthingz.mcp.provider","dev.myfm.centeral"])
 class McpReviewActivityTest {
     private val main get()=shadowOf(Looper.getMainLooper())
     private fun <T:Any> await(label:String,read:()->T?):T {
@@ -69,13 +86,19 @@ class McpReviewActivityTest {
         val node=view.createAccessibilityNodeInfo()
         return node?.text?.toString() ?: node?.contentDescription?.toString()
     }
-    private fun click(root:ViewGroup,label:String) {
+    private fun click(root:ViewGroup,label:String):View {
         val row=await("menu/settings $label"){
             root.descendants.firstOrNull { text(it)==label }?.let { target ->
                 generateSequence(target){it.parent as? View}.firstOrNull { it.isClickable&&it.isEnabled }
             }
         }
+        if(row is smallthingz.ui.components.NativeSettingsRow) {
+            row.requestRectangleOnScreen(android.graphics.Rect(0,0,row.width,row.height),true)
+            main.idleFor(Duration.ofMillis(100))
+        }
+        assertOwnedPopupInputAnchor(row)
         assertTrue("Actual enabled row $label",row.performClick())
+        return row
     }
     private fun modeledWindowFocus(sheet:ReverbConfirmationSheet) {
         // Same host-only focus model as the shared UI's NativePermissionDialogTest.
@@ -88,6 +111,91 @@ class McpReviewActivityTest {
         sheet.window?.callback?.onWindowFocusChanged(true)
         await("shared sheet focused admission"){Unit.takeIf{sheet.canRespond}}
     }
+    @Test fun actualConnectionRowsAnchorSeparatelyAndRenderInstalledAppIdentity() {
+        val app=RuntimeEnvironment.getApplication()
+        val pm=shadowOf(app.packageManager)
+        val pkg="fixture.installed.app"
+        val signer=android.content.pm.Signature("fixture-signer".toByteArray())
+        val signatureInfo=android.content.pm.SigningInfo().apply { shadowOf(this).setSignatures(arrayOf(signer)) }
+        val fixture=android.content.pm.PackageInfo().apply {
+            packageName=pkg;firstInstallTime=1234L;signingInfo=signatureInfo
+            applicationInfo=android.content.pm.ApplicationInfo().apply {
+                packageName=pkg;uid=11235;enabled=true;nonLocalizedLabel="Owned fixture app"
+            }
+        }
+        pm.installPackage(fixture)
+        pm.setApplicationIcon(pkg,android.graphics.drawable.ColorDrawable(android.graphics.Color.MAGENTA))
+        val providerApp=android.content.pm.ApplicationInfo().apply {
+            packageName="com.smallthingz.centeral";enabled=true;uid=11236
+        }
+        val provider=android.content.pm.PackageInfo().apply {
+            packageName="com.smallthingz.centeral";applicationInfo=providerApp
+            providers=arrayOf(android.content.pm.ProviderInfo().apply {
+                packageName="com.smallthingz.centeral";name="OwnedProvider";authority="com.smallthingz.centeral.ipc"
+                applicationInfo=providerApp;enabled=true;exported=true
+            })
+        }
+        pm.installPackage(provider)
+        val digest=java.security.MessageDigest.getInstance("SHA-256").digest(signer.toByteArray())
+            .joinToString(""){"%02x".format(it)}
+        fun approvalKey(key:String):McpApproval =
+            McpApproval::class.java.getDeclaredConstructor(String::class.java,Long::class.javaPrimitiveType,List::class.java)
+                .apply{isAccessible=true}.newInstance(key,1L,listOf("copy_files"))
+        val current=approvalKey("11235:$pkg:1234:$digest")
+        val stale=approvalKey("11235:$pkg:1234:${"a".repeat(64)}")
+        OwnedMcpReviewInventory.rows.clear();OwnedMcpReviewInventory.rows+=listOf(current,stale)
+        OwnedMcpReviewInventory.readFail=false;OwnedMcpReviewInventory.fail=false
+        app.getSharedPreferences("browser",0).edit().clear().putInt("intro",3).commit()
+        app.getSharedPreferences("linked-folder-grants",0).edit().clear().commit()
+        val c=Robolectric.buildActivity(MainActivity::class.java).setup(Bundle().apply{putBoolean("settings",true)}).windowFocusChanged(true)
+        try {
+            val activity=c.get();val decor=activity.window.decorView;val dm=activity.resources.displayMetrics
+            decor.measure(View.MeasureSpec.makeMeasureSpec(dm.widthPixels,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(dm.heightPixels,View.MeasureSpec.EXACTLY))
+            decor.layout(0,0,dm.widthPixels,dm.heightPixels);main.idleFor(Duration.ofMillis(450))
+            val root=activity.findViewById<ViewGroup>(android.R.id.content)
+            val settings=root.getChildAt(1) as ViewGroup
+            val modal=MainActivity::class.java.getDeclaredField("modal").apply{isAccessible=true}
+            fun anchor(menu:View)=menu.javaClass.getDeclaredField("anchor").apply{isAccessible=true}.get(menu) as View
+            fun closeMenu(){MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity);main.idleFor(Duration.ofMillis(200))}
+            val deviceRow=click(settings,"Device access")
+            val folderMenu=await("actual device access menu"){modal.get(activity) as? ViewGroup}
+            assertSame(deviceRow,anchor(folderMenu));assertTrue(folderMenu.descendants.any{text(it)=="Read only"})
+            closeMenu()
+            val appsRow=click(settings,"Connected apps")
+            val appMenu=await("actual connected apps menu"){modal.get(activity) as? ViewGroup}
+            assertSame(appsRow,anchor(appMenu));assertNotSame(deviceRow,appsRow)
+            assertTrue(appMenu.descendants.any{text(it)=="Owned fixture app ($pkg)"})
+            assertTrue(appMenu.descendants.any{text(it)==pkg})
+            val color=android.graphics.Color.MAGENTA
+            assertEquals("Only current verified install gets the full-color PackageManager icon",1,
+                appMenu.descendants.filterIsInstance<android.widget.ImageView>().count{
+                    (it.drawable as? android.graphics.drawable.ColorDrawable)?.color==color && it.imageTintList==null
+                })
+            closeMenu()
+            // A delayed provider result from the first row must not replace a newer
+            // connected-app popup even when both rows belong to the same settings page.
+            val gate=java.util.concurrent.CountDownLatch(1)
+            val started=java.util.concurrent.CountDownLatch(1)
+            val finished=java.util.concurrent.CountDownLatch(1)
+            OwnedLinkedIdentityInspection.gate=gate;OwnedLinkedIdentityInspection.started=started
+            OwnedLinkedIdentityInspection.finished=finished
+            click(settings,"Device access")
+            assertTrue(started.await(5,java.util.concurrent.TimeUnit.SECONDS))
+            click(settings,"Connected apps")
+            val newer=await("newer actual app popup"){modal.get(activity) as? ViewGroup}
+            assertSame(appsRow,anchor(newer))
+            gate.countDown();assertTrue(finished.await(5,java.util.concurrent.TimeUnit.SECONDS))
+            repeat(20){main.runOneTask();Thread.sleep(5)}
+            assertSame("Late device-access response cannot replace newer popup",newer,modal.get(activity))
+            closeMenu()
+        }finally{
+            OwnedLinkedIdentityInspection.gate?.countDown()
+            OwnedLinkedIdentityInspection.gate=null;OwnedLinkedIdentityInspection.started=null;OwnedLinkedIdentityInspection.finished=null
+            c.pause().stop().destroy()
+            OwnedMcpReviewInventory.rows.clear()
+        }
+    }
+
     @Test fun recordedReviewAndOwnerRefreshAfterMockRevocation() {
         val a=approval("fixture.copy","copy_files");val b=approval("fixture.move","move_files")
         OwnedMcpReviewInventory.rows.clear();OwnedMcpReviewInventory.rows+=listOf(a,b)
@@ -96,7 +204,7 @@ class McpReviewActivityTest {
         OwnedMcpReviewInventory.revokeGate=null;OwnedMcpReviewInventory.revokeStarted=null
         val app=RuntimeEnvironment.getApplication()
         app.getSharedPreferences("browser",0).edit().clear().putInt("intro",3).commit()
-        val c=Robolectric.buildActivity(MainActivity::class.java).setup(Bundle().apply{putBoolean("settings",true)})
+        val c=Robolectric.buildActivity(MainActivity::class.java).setup(Bundle().apply{putBoolean("settings",true)}).windowFocusChanged(true)
         try {
             val activity=c.get();val decor=activity.window.decorView;val dm=activity.resources.displayMetrics
             decor.measure(View.MeasureSpec.makeMeasureSpec(dm.widthPixels,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(dm.heightPixels,View.MeasureSpec.EXACTLY));decor.layout(0,0,dm.widthPixels,dm.heightPixels)

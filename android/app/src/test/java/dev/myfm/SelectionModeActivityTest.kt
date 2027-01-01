@@ -28,6 +28,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowEnvironment
@@ -45,10 +47,28 @@ class OwnedSelectionEnvironment : ShadowEnvironment() {
     }
 }
 
+/** Real Robolectric window owner, not the legacy graphics shadow's non-visible WMS flag. */
+internal fun assertOwnedPopupInputAnchor(anchor:View) {
+    assertTrue("Actual input owner attached/shown/laid out/enabled",anchor.isAttachedToWindow&&anchor.isShown&&anchor.isLaidOut&&anchor.isEnabled)
+    assertEquals("Real native host window visibility",View.VISIBLE,anchor.windowVisibility)
+    assertTrue("Actual input owner visible bounds",anchor.width>0&&anchor.height>0&&anchor.getGlobalVisibleRect(android.graphics.Rect()))
+}
+
 @RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk=[35],qualifiers="w360dp-h800dp-mdpi",shadows=[OwnedSelectionEnvironment::class])
 class SelectionModeActivityTest {
     private val main get() = shadowOf(Looper.getMainLooper())
+    private var activeOwner:ActivityController<MainActivity>?=null
+    private fun focusVisibleOwner() {
+        val owner=requireNotNull(activeOwner)
+        owner.windowFocusChanged(true)
+        assertEquals(View.VISIBLE,owner.get().window.decorView.windowVisibility)
+    }
+    private fun clickOwned(anchor:View):Boolean {
+        assertOwnedPopupInputAnchor(anchor)
+        return anchor.performClick()
+    }
     private fun <T:Any> await(label:String,read:()->T?):T {
         val until=System.nanoTime()+5_000_000_000L
         while(System.nanoTime()<until){read()?.let{return it};repeat(8){main.runOneTask()};Thread.sleep(10)}
@@ -63,17 +83,19 @@ class SelectionModeActivityTest {
         OwnedSelectionEnvironment.owned=root;ShadowEnvironment.setExternalStorageDirectory(root.toPath());ShadowEnvironment.setExternalStorageState(Environment.MEDIA_MOUNTED)
         app.getSharedPreferences("browser",0).edit().clear().putInt("intro",3).putBoolean("showThumbnails",false).commit()
         val c=Robolectric.buildActivity(MainActivity::class.java).setup()
+        activeOwner=c
         try{
             val activity=c.get();val deck=activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as Panes
             val decor=activity.window.decorView;val dm=activity.resources.displayMetrics;val w=dm.widthPixels;val h=dm.heightPixels;decor.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.EXACTLY));decor.layout(0,0,w,h)
-            deck.show(false);main.idleFor(Duration.ofMillis(650));run(activity,deck,root)
-        }finally{c.pause().stop().destroy();OwnedSelectionEnvironment.owned=null;root.deleteRecursively()}
+            deck.show(false);main.idleFor(Duration.ofMillis(650));focusVisibleOwner();assertOwnedPopupInputAnchor(deck);run(activity,deck,root)
+        }finally{activeOwner=null;c.pause().stop().destroy();OwnedSelectionEnvironment.owned=null;root.deleteRecursively()}
     }
     private fun row(deck:Panes,name:String):ViewGroup=await("mounted row $name"){
         val list=deck.page.descendants.filterIsInstance<RecyclerView>().firstOrNull{it.isEnabled}
         list?.let{l->(0 until l.childCount).asSequence().map{l.getChildAt(it)}.filterIsInstance<ViewGroup>().firstOrNull{r->r.descendants.filterIsInstance<TextView>().any{it.text.toString()==name}}}
     }
     private fun tap(row:View,x:Float,hold:Long=30){
+        assertOwnedPopupInputAnchor(row)
         assertTrue("actual mounted row width",row.width>x&&row.height>0)
         val now=SystemClock.uptimeMillis();val y=row.height/2f
         val down=MotionEvent.obtain(now,now,MotionEvent.ACTION_DOWN,x,y,0);down.source=InputDevice.SOURCE_TOUCHSCREEN
@@ -270,7 +292,55 @@ class SelectionModeActivityTest {
         }
     }}
 
+    @Test fun actualOverflowRetainsCopyWhenDedicatedActionHidden() = scenario { activity,deck,_ ->
+        tap(row(deck,"alpha.txt"),25f)
+        val copy=deck.page.descendants.first{it.contentDescription=="Copy selected"&&it.isShown}
+        val more=deck.page.descendants.first{it.contentDescription=="Selected actions"&&it.isShown}
+        val rect=android.graphics.Rect()
+        assertTrue(copy.getGlobalVisibleRect(rect));assertEquals(copy.width,rect.width());assertEquals(copy.height,rect.height())
+        fun popupLabels():Set<String> {
+            val menu=await("actual group menu"){observedModal(activity) as? ViewGroup}
+            return (sequenceOf(menu)+menu.descendants).flatMap { view ->
+                val node=view.createAccessibilityNodeInfo()
+                sequenceOf(view.contentDescription?.toString(),node?.text?.toString(),node?.contentDescription?.toString()).filterNotNull()
+            }.toSet()
+        }
+        assertTrue(clickOwned(more))
+        val open=popupLabels()
+        assertTrue(open.contains("Move"));assertFalse(open.contains("Copy"))
+        MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity)
+        main.idleFor(Duration.ofMillis(200))
+        copy.visibility=View.INVISIBLE
+        assertTrue(clickOwned(more))
+        assertTrue("Overflow must retain hidden Copy",popupLabels().contains("Copy"))
+    }
+
     private fun observedModal(activity:MainActivity)=MainActivity::class.java.getDeclaredField("modal").apply{isAccessible=true}.get(activity)
+    /** Wait for the exact already-selected popup row's real window traversal, never replace its owner. */
+    private fun awaitMountedPopupInput(owner:Any,container:View,target:View) {
+        val activity=requireNotNull(activeOwner).get()
+        val root=container.rootView
+        assertSame("Exact admitted modal owner",owner,observedModal(activity))
+        assertSame("Exact popup target root",root,target.rootView)
+        assertTrue("Exact target is owned by modal container",generateSequence(target){it.parent as? View}.any{it===container})
+        await("actual mounted popup input owner"){
+            assertSame("Popup owner cannot be replaced during traversal",owner,observedModal(activity))
+            assertSame("Popup container root cannot be replaced during traversal",root,container.rootView)
+            assertSame("Popup input root cannot be replaced during traversal",root,target.rootView)
+            assertTrue("Popup target cannot be replaced during traversal",generateSequence(target){it.parent as? View}.any{it===container})
+            val admitted=android.view.inspector.WindowInspector.getGlobalWindowViews().any{it===root}
+            val bounds=android.graphics.Rect()
+            Unit.takeIf{
+                admitted&&root.isAttachedToWindow&&root.isShown&&root.isLaidOut&&root.windowVisibility==View.VISIBLE&&root.windowToken!=null&&
+                target.isAttachedToWindow&&target.isShown&&target.isLaidOut&&target.isEnabled&&target.windowVisibility==View.VISIBLE&&
+                target.windowToken===root.windowToken&&target.width>0&&target.height>0&&target.getGlobalVisibleRect(bounds)
+            }
+        }
+        assertOwnedPopupInputAnchor(target)
+        assertSame("Same admitted popup owner before original action",owner,observedModal(activity))
+        assertTrue("Actual mounted popup still in WindowInspector",android.view.inspector.WindowInspector.getGlobalWindowViews().any{it===root})
+        assertSame("Same mounted popup root before original action",root,target.rootView)
+    }
     private fun queueMenuClick(menu:ViewGroup,label:String) {
         val button=await("actual menu $label"){
             menu.descendants.firstOrNull {
@@ -278,12 +348,13 @@ class SelectionModeActivityTest {
                 node?.text?.toString()==label || node?.contentDescription?.toString()==label
             }?.let { target->generateSequence(target){it.parent as? View}.firstOrNull{it.isClickable&&it.isEnabled} }
         }
-        assertTrue(button.performClick())
+        awaitMountedPopupInput(menu,menu,button)
+        assertTrue(clickOwned(button))
     }
     private fun confirmLocalDelete(activity:MainActivity,deck:Panes,name:String) {
         fun action(label:String)=deck.page.descendants.firstOrNull { it.isShown&&it.contentDescription==label }
         tap(row(deck,name),25f)
-        val more=requireNotNull(action("Selected actions"));assertTrue(more.performClick())
+        val more=requireNotNull(action("Selected actions"));assertTrue(clickOwned(more))
         val menu=await("actual local actions"){observedModal(activity) as? ViewGroup};queueMenuClick(menu,"Delete")
         val sheet=await("actual delete confirmation"){observedModal(activity) as? smallthingz.ui.reverb.ReverbConfirmationSheet}
         val decor=requireNotNull(sheet.window).decorView
@@ -308,7 +379,7 @@ class SelectionModeActivityTest {
             assertTrue(entered.await(5,TimeUnit.SECONDS))
             tap(row(deck,"alpha.txt"),25f);tap(row(deck,"zeta.txt"),140f)
             val more=deck.page.descendants.first{it.isShown&&it.contentDescription=="Selected actions"}
-            assertTrue(more.performClick())
+            assertTrue(clickOwned(more))
             queueMenuClick(menu(),"Compress")
             queueMenuClick(menu(),"zip")
             assertEquals("Selected compression must queue exactly one owned task",1,queue.records().count{it.label=="Compress 2 items"})
@@ -346,12 +417,56 @@ class SelectionModeActivityTest {
         }finally{release.countDown()}
     }
 
+    /** Approved dedicated toolbar path, no duplicate action in overflow when shown. */
+    private fun openActiveTaskPanel(activity:MainActivity,deck:Panes,active:Int):OperationPanel {
+        val indicator=await("actual mounted active task indicator"){
+            deck.page.descendants.firstOrNull{it.isShown&&it.contentDescription=="File operations, $active active"&&it.isAttachedToWindow&&it.isLaidOut}
+        }
+        assertOwnedPopupInputAnchor(indicator)
+        val more=await("actual mounted overflow action"){
+            deck.page.descendants.firstOrNull{it.isShown&&it.contentDescription=="More options"&&it.isAttachedToWindow&&it.isLaidOut}
+        }
+        assertTrue(clickOwned(more))
+        val overflow=await("actual overflow while dedicated task indicator shown"){observedModal(activity) as? ViewGroup}
+        awaitMountedPopupInput(overflow,overflow,overflow)
+        assertTrue("Dedicated operation indicator remains shown",indicator.isShown)
+        assertFalse("Visible dedicated operation indicator must not be duplicated in overflow",
+            (sequenceOf(overflow)+overflow.descendants).any { view ->
+                val node=view.createAccessibilityNodeInfo()
+                view.contentDescription?.toString()=="File operations"||node?.text?.toString()=="File operations"||node?.contentDescription?.toString()=="File operations"
+            })
+        MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity)
+        main.idleFor(Duration.ofMillis(100))
+        focusVisibleOwner()
+        assertTrue(indicator.hasWindowFocus())
+        assertTrue(clickOwned(indicator))
+        val panel=await("actual inline task panel"){observedModal(activity) as? OperationPanel}
+        assertSame("Task panel anchored to exact dedicated indicator",indicator,panel.anchor)
+        awaitMountedPopupInput(panel,panel.scroll,panel.scroll)
+        return panel
+    }
+    private fun inlineTaskAction(panel:OperationPanel,label:String):View?=
+        panel.scroll.descendants.firstOrNull{it.isShown&&it.contentDescription==label}
+    private fun assertInlineTaskState(panel:OperationPanel,label:String,state:String) {
+        val status=await("actual inline $label state $state"){
+            panel.scroll.descendants.filterIsInstance<TextView>().firstOrNull{
+                it.isShown&&it.text.toString()==label&&it.contentDescription?.toString()=="$label, $state"
+            }
+        }
+        awaitMountedPopupInput(panel,panel.scroll,status)
+    }
+    private fun inlineTaskClick(panel:OperationPanel,label:String) {
+        val action=await("actual inline task action $label"){inlineTaskAction(panel,label)}
+        awaitMountedPopupInput(panel,panel.scroll,action)
+        assertTrue("Original task command through actual inline owner $label",clickOwned(action))
+        assertSame("Task command retains exact panel owner",panel,observedModal(requireNotNull(activeOwner).get()))
+    }
+
     @Test fun localQueueKeepsConfirmedOperationsAcrossPanesAndRejectsReplacedSource() =
         scenario(setup={ it.resolve("Download/marker.txt").writeText("marker") }) { activity,deck,root ->
             val entered=java.util.concurrent.CountDownLatch(1);val release=java.util.concurrent.CountDownLatch(1)
             val queueMethod=MainActivity::class.java.getDeclaredMethod("queueLocal",String::class.java,kotlin.jvm.functions.Function0::class.java).apply{isAccessible=true}
             val queue=MainActivity::class.java.getDeclaredField("operations").apply{isAccessible=true}.get(activity) as FileOperationQueue
-            fun menu()=await("actual task menu"){observedModal(activity) as? ViewGroup}
             try {
                 val first:()->Unit={entered.countDown();check(release.await(15,java.util.concurrent.TimeUnit.SECONDS))}
                 queueMethod.invoke(activity,"Owned blocker",first)
@@ -365,20 +480,22 @@ class SelectionModeActivityTest {
                 var cancelledRan=false
                 val pending:()->Unit={cancelledRan=true}
                 queueMethod.invoke(activity,"Owned cancel",pending)
-                val more=deck.page.descendants.first{it.isShown&&it.contentDescription=="More options"}
-                assertTrue(more.performClick());queueMenuClick(menu(),"File operations")
-                queueMenuClick(menu(),"Owned blocker · Running")
-                await("active operation shows information, not pause/cancel controls"){
-                    observedModal(activity) as? smallthingz.ui.reverb.ReverbInformationDetailsSheet
-                }
-                MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity)
-                main.idleFor(Duration.ofMillis(100))
-                assertTrue(more.performClick());queueMenuClick(menu(),"File operations")
-                queueMenuClick(menu(),"Delete alpha.txt · Queued");queueMenuClick(menu(),"Pause")
+                val panel=openActiveTaskPanel(activity,deck,4)
+                assertInlineTaskState(panel,"Owned blocker","Running")
+                assertNull("Running task has no pause control",inlineTaskAction(panel,"Pause Owned blocker"))
+                assertNull("Running task has no resume control",inlineTaskAction(panel,"Resume Owned blocker"))
+                assertNull("Running task has no cancel control",inlineTaskAction(panel,"Cancel Owned blocker"))
+                assertInlineTaskState(panel,"Delete alpha.txt","Queued")
+                inlineTaskClick(panel,"Pause Delete alpha.txt")
                 assertEquals(FileOperationQueue.State.PAUSED,queue.records().single{it.label=="Delete alpha.txt"}.state)
-                queueMenuClick(menu(),"Delete alpha.txt · Paused");queueMenuClick(menu(),"Resume")
+                assertInlineTaskState(panel,"Delete alpha.txt","Paused")
+                assertNull(inlineTaskAction(panel,"Pause Delete alpha.txt"))
+                inlineTaskClick(panel,"Resume Delete alpha.txt")
                 assertEquals(FileOperationQueue.State.QUEUED,queue.records().single{it.label=="Delete alpha.txt"}.state)
-                queueMenuClick(menu(),"Owned cancel · Queued");queueMenuClick(menu(),"Cancel queued operation")
+                assertInlineTaskState(panel,"Delete alpha.txt","Queued")
+                assertNull(inlineTaskAction(panel,"Resume Delete alpha.txt"))
+                assertInlineTaskState(panel,"Owned cancel","Queued")
+                inlineTaskClick(panel,"Cancel Owned cancel")
                 assertEquals(FileOperationQueue.State.CANCELLED,queue.records().single{it.label=="Owned cancel"}.state)
                 MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity)
                 main.idleFor(Duration.ofMillis(200))
@@ -401,6 +518,82 @@ class SelectionModeActivityTest {
             } finally {release.countDown()}
         }
 
+    @Test fun mountedTaskPanelKeepsInlineControlsAndCollapsedHistory() = scenario { activity,deck,_ ->
+        row(deck,"alpha.txt")
+        val queue=MainActivity::class.java.getDeclaredField("operations").apply{isAccessible=true}.get(activity) as FileOperationQueue
+        fun add(label:String)=queue.enqueue(label,{})
+        val finished=add("Finished fixture");assertSame(finished,queue.startNext());queue.finish(finished)
+        val failed=add("Failed fixture");assertSame(failed,queue.startNext());queue.finish(failed,"Exact fixture error")
+        val running=add("Running fixture");assertSame(running,queue.startNext())
+        val queued=add("Queued fixture")
+        val paused=add("Paused fixture");assertTrue(queue.pause(paused.id))
+        val refresh=MainActivity::class.java.getDeclaredMethod("refreshOperationsPresentation").apply{isAccessible=true}
+        refresh.invoke(activity);main.idleFor(Duration.ofMillis(100))
+        val indicator=await("mounted active task indicator"){
+            deck.page.descendants.firstOrNull{it.isShown&&it.contentDescription=="File operations, 3 active"}
+        }
+        // Public Robolectric ActivityController dispatches the actual window focus event.
+        focusVisibleOwner()
+        assertTrue(indicator.hasWindowFocus())
+        assertTrue(clickOwned(indicator))
+        val panel=await("actual task panel"){observedModal(activity) as? OperationPanel}
+        assertSame(indicator,panel.anchor)
+        fun text(value:String)=panel.scroll.descendants.filterIsInstance<TextView>().firstOrNull{it.isShown&&it.text.toString()==value}
+        fun action(label:String)=panel.scroll.descendants.firstOrNull{it.isShown&&it.contentDescription==label}
+        assertNotNull(text("Running fixture"));assertNull(action("Cancel Running fixture"));assertNull(action("Pause Running fixture"))
+        assertNotNull(action("Pause Queued fixture"));assertNotNull(action("Cancel Queued fixture"))
+        val pausedCancel=requireNotNull(action("Cancel Paused fixture"))
+        assertNotNull(action("Resume Paused fixture"))
+        assertNotNull(text("Failed fixture"));assertNull(text("Exact fixture error"));assertNull(text("Finished fixture"))
+        val disclose=requireNotNull(action("Show error for Failed fixture"))
+        awaitMountedPopupInput(panel,panel.scroll,disclose)
+        assertTrue(disclose.performClick())
+        assertSame(panel,observedModal(activity));assertNotNull(text("Exact fixture error"))
+        assertTrue(requireNotNull(action("Expand finished operations (1)")).performClick())
+        assertNotNull(text("Finished fixture"))
+        assertTrue(requireNotNull(action("Pause Queued fixture")).performClick())
+        assertEquals(FileOperationQueue.State.PAUSED,queue.record(queued.id)?.state)
+        assertNotNull(action("Resume Queued fixture"));assertNull(action("Pause Queued fixture"))
+        assertSame("Unchanged row retains its actual input owner",pausedCancel,action("Cancel Paused fixture"))
+        assertSame(panel,observedModal(activity))
+        assertTrue(requireNotNull(action("Cancel Queued fixture")).performClick())
+        assertEquals(FileOperationQueue.State.CANCELLED,queue.record(queued.id)?.state)
+        assertSame(panel,observedModal(activity))
+        MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity)
+    }
+
+    @Test fun staleCreateSheetCallbacksCannotRetireOrSubmitThroughNewOwner() = scenario { activity,deck,root ->
+        row(deck,"alpha.txt")
+        val queue=MainActivity::class.java.getDeclaredField("operations").apply{isAccessible=true}.get(activity) as FileOperationQueue
+        val dismiss=MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}
+        fun open():CreateObjectSheet {
+            val direct=deck.page.descendants.firstOrNull{it.isShown&&it.contentDescription=="New"}
+            if(direct!=null)assertTrue(clickOwned(direct)) else {
+                val more=requireNotNull(deck.page.descendants.firstOrNull{it.isShown&&it.contentDescription=="More options"})
+                assertTrue(clickOwned(more))
+                queueMenuClick(await("normal overflow"){observedModal(activity) as? ViewGroup},"New")
+            }
+            return await("actual creation sheet"){observedModal(activity) as? CreateObjectSheet}
+        }
+        val retired=open()
+        // Invoke the exact captured owner callbacks, modelling a delayed old sheet completion.
+        // no synthetic replacement modal or production callback is installed.
+        @Suppress("UNCHECKED_CAST")
+        val lateDismiss=CreateObjectSheet::class.java.getDeclaredField("onDismiss").apply{isAccessible=true}.get(retired) as ()->Unit
+        @Suppress("UNCHECKED_CAST")
+        val lateCreate=CreateObjectSheet::class.java.getDeclaredField("onCreate").apply{isAccessible=true}.get(retired) as (String,Boolean)->Unit
+        dismiss.invoke(activity);main.idleFor(Duration.ofMillis(650))
+        val current=open()
+        assertNotSame(retired,current)
+        lateDismiss()
+        assertSame("Retired dismiss must not close the current sheet",current,observedModal(activity))
+        lateCreate("stale-owned.txt",false)
+        assertSame("Retired submission must not close the current sheet",current,observedModal(activity))
+        assertFalse(queue.records().any{it.label=="Create stale-owned.txt"})
+        assertFalse(root.resolve("stale-owned.txt").exists())
+        dismiss.invoke(activity)
+    }
+
     @Test fun queuedLocalCreateRechecksDisplayedDestinationIdentity() = scenario { activity,deck,root ->
         row(deck,"alpha.txt")
         val started=java.util.concurrent.CountDownLatch(1);val release=java.util.concurrent.CountDownLatch(1)
@@ -409,23 +602,20 @@ class SelectionModeActivityTest {
         fun action(label:String)=deck.page.descendants.firstOrNull { it.isShown&&it.contentDescription==label }
         fun create(name:String) {
             val direct=action("New")
-            if(direct!=null) assertTrue(direct.performClick()) else {
-                assertTrue(requireNotNull(action("More options")).performClick())
+            if(direct!=null) assertTrue(clickOwned(direct)) else {
+                assertTrue(clickOwned(requireNotNull(action("More options"))))
                 queueMenuClick(await("normal overflow"){observedModal(activity) as? ViewGroup},"New")
             }
-            queueMenuClick(await("new menu"){observedModal(activity) as? ViewGroup},"File")
-            val sheet=await("actual file name sheet"){observedModal(activity) as? smallthingz.ui.reverb.ReverbRecordingRenameSheet}
-            fun field(name:String)=sheet.javaClass.getDeclaredField(name).apply{isAccessible=true}.get(sheet)
-            val dialog=field("dialog") as android.app.Dialog
+            val sheet=await("actual combined creation sheet"){observedModal(activity) as? CreateObjectSheet}
+            val dialog=sheet.dialog
             val decor=requireNotNull(dialog.window).decorView
             val attach=await("attached name sheet"){org.robolectric.util.ReflectionHelpers.getField<Any?>(decor,"mAttachInfo")}
             org.robolectric.util.ReflectionHelpers.setField(attach,"mHasWindowFocus",true)
             dialog.onWindowFocusChanged(true)
-            val fieldView=field("field")
-            val editor=fieldView.javaClass.getDeclaredField("editor").apply{isAccessible=true}.get(fieldView)
-                as smallthingz.ui.reverb.ReverbSingleLineInputView
-            assertTrue(editor.setTextFromSemantics(name))
-            val confirm=(field("confirm") as smallthingz.ui.reverb.ReverbSheetButton).accessibilitySemanticView
+            assertNull("A file creation sheet never creates panes",sheet.choices.choiceView("pane"))
+            assertTrue(requireNotNull(sheet.choices.choiceView("file")).performClick())
+            sheet.field.editor.setText(name)
+            val confirm=sheet.confirm.accessibilitySemanticView
             assertTrue(confirm.performClick())
             await("new operation admitted"){Unit.takeIf{queue.records().any{it.label=="Create $name"} }}
         }
@@ -446,6 +636,154 @@ class SelectionModeActivityTest {
             assertEquals(FileOperationQueue.State.FAILED,records.getValue("Create queued-download.txt").state)
             assertTrue(records.getValue("Create queued-download.txt").error.orEmpty().contains(download.path))
         } finally {release.countDown()}
+    }
+
+    @Test fun actualScopedPickerRejectsRetiredAndDuplicateResultsAndRetainsOnlyCurrentRequest() = scenario(
+        setup={root->require(root.resolve("Android/data/A").mkdirs());require(root.resolve("Android/data/B").mkdirs())}
+    ) { activity,deck,root ->
+        val resolver=activity.contentResolver
+        resolver.persistedUriPermissions.clear()
+        val authority="com.android.externalstorage.documents"
+        val provider=object:android.content.ContentProvider() {
+            override fun onCreate()=true
+            override fun query(uri:android.net.Uri,projection:Array<out String>?,selection:String?,selectionArgs:Array<out String>?,sortOrder:String?)=
+                android.database.MatrixCursor(requireNotNull(projection))
+            override fun getType(uri:android.net.Uri):String?=null
+            override fun insert(uri:android.net.Uri,values:android.content.ContentValues?):android.net.Uri?=null
+            override fun update(uri:android.net.Uri,values:android.content.ContentValues?,selection:String?,selectionArgs:Array<out String>?)=0
+            override fun delete(uri:android.net.Uri,selection:String?,selectionArgs:Array<out String>?)=0
+        }
+        provider.attachInfo(activity,android.content.pm.ProviderInfo().apply { this.authority=authority;grantUriPermissions=true })
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(authority,provider)
+        val shadow=shadowOf(activity)
+        fun tree(name:String)=android.provider.DocumentsContract.buildTreeDocumentUri(authority,"primary:Android/data/$name")
+        fun result(name:String)=android.content.Intent().setData(tree(name)).addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        fun go(name:String) {
+            val navigate=MainActivity::class.java.getDeclaredMethod("navigate",File::class.java,Mode::class.java,Boolean::class.javaPrimitiveType).apply{isAccessible=true}
+            navigate.invoke(activity,root.resolve("Android/data/$name"),Mode.Local,false)
+            main.idleFor(Duration.ofMillis(650))
+        }
+        fun launch(name:String):Int {
+            focusVisibleOwner()
+            val more=await("actual folder toolbar"){deck.page.descendants.firstOrNull{it.isShown&&it.contentDescription=="More options"}}
+            assertTrue(clickOwned(more))
+            queueMenuClick(await("actual folder overflow"){observedModal(activity) as? ViewGroup},"Folder access")
+            queueMenuClick(await("actual folder access menu"){observedModal(activity) as? ViewGroup},"Grant folder access")
+            val started=await("actual launched picker"){shadow.nextStartedActivityForResult}
+            assertEquals(android.content.Intent.ACTION_OPEN_DOCUMENT_TREE,started.intent.action)
+            assertEquals(android.provider.DocumentsContract.buildDocumentUri(authority,"primary:Android/data/$name"),
+                started.intent.getParcelableExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI,android.net.Uri::class.java))
+            return started.requestCode
+        }
+        fun deliver(code:Int,resultCode:Int,data:android.content.Intent?) {
+            activity.activityResultRegistry.dispatchResult(code,resultCode,data)
+            main.idleFor(Duration.ofMillis(200))
+        }
+        try {
+            go("A");val old=launch("A")
+            go("B");deliver(old,android.app.Activity.RESULT_OK,result("B"))
+            assertTrue("Retired A result cannot grant current B",resolver.persistedUriPermissions.isEmpty())
+            val cancelled=launch("B");deliver(cancelled,android.app.Activity.RESULT_CANCELED,null)
+            val current=launch("B");assertNotEquals(old,current);assertNotEquals(cancelled,current)
+            deliver(cancelled,android.app.Activity.RESULT_OK,result("B"))
+            deliver(old,android.app.Activity.RESULT_OK,result("B"))
+            assertTrue("Old request codes cannot consume current B",resolver.persistedUriPermissions.isEmpty())
+            deliver(current,android.app.Activity.RESULT_OK,result("B"))
+            await("actual B read grant persisted"){Unit.takeIf{resolver.persistedUriPermissions.any{it.uri==tree("B")&&it.isReadPermission}}}
+            deliver(current,android.app.Activity.RESULT_OK,result("A"))
+            assertEquals(listOf(tree("B")),resolver.persistedUriPermissions.map{it.uri})
+        } finally { resolver.persistedUriPermissions.clear() }
+    }
+
+    @Test fun scopedPickerRecreationRestoresOnlyExactSavedPaneRoute() {
+        val app=RuntimeEnvironment.getApplication()
+        val root=File(app.cacheDir,"owned-scoped-picker-rotation-${System.nanoTime()}").apply{check(mkdir())}.canonicalFile
+        check(root.resolve("Android/data/A").mkdirs());check(root.resolve("Download").mkdirs())
+        OwnedSelectionEnvironment.owned=root
+        ShadowEnvironment.setExternalStorageDirectory(root.toPath());ShadowEnvironment.setExternalStorageState(Environment.MEDIA_MOUNTED)
+        val prefs=app.getSharedPreferences("browser",0)
+        prefs.edit().clear().putInt("intro",3).commit()
+        val receipts=MainActivity::class.java.getDeclaredField("androidGrantReceipts").apply{isAccessible=true}
+        fun pending(activity:MainActivity)=(receipts.get(activity) as smallthingz.ui.components.NativeOneShotOwner<*>).pending
+        val state=android.os.Bundle()
+        var requestCode=0
+        val original=Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            val activity=original.get();val deck=activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as Panes
+            deck.show(false);main.idleFor(Duration.ofMillis(650))
+            val navigate=MainActivity::class.java.getDeclaredMethod("navigate",File::class.java,Mode::class.java,Boolean::class.javaPrimitiveType).apply{isAccessible=true}
+            navigate.invoke(activity,root.resolve("Android/data/A"),Mode.Local,false)
+            val type=MainActivity::class.java
+            val index=type.getDeclaredField("index").apply{isAccessible=true}.getInt(activity)
+            fun owned(name:String)=requireNotNull((type.getDeclaredField(name).apply{isAccessible=true}.get(activity) as List<*>)[index])
+            val browser=owned("browsers");val pane=owned("panes")
+            val launch=MainActivity::class.java.getDeclaredMethod("launchAndroidGrant",browser.javaClass,pane.javaClass,AndroidFolder::class.java).apply{isAccessible=true}
+            launch.invoke(activity,browser,pane,AndroidFolder.find(root,root.resolve("Android/data/A")))
+            requestCode=await("actual rotation picker"){shadowOf(activity).nextStartedActivityForResult}.requestCode
+            assertNotNull(pending(activity))
+            original.saveInstanceState(state)
+            assertNotNull(state.getBundle("pendingAndroidGrant")?.getString("request"))
+        } finally {original.pause().stop().destroy()}
+        val savedPanes=prefs.getString("panes",null)!!
+        val successor=Robolectric.buildActivity(MainActivity::class.java).setup(state)
+        try {
+            val activity=successor.get()
+            assertNotNull("Unchanged restored route owns the outstanding result",pending(activity))
+            activity.activityResultRegistry.dispatchResult(requestCode,android.app.Activity.RESULT_CANCELED,null)
+            assertNull("Cancellation consumes restored request",pending(activity))
+        } finally { successor.pause().stop().destroy() }
+        val changed=JSONArray(savedPanes)
+        changed.getJSONObject(state.getBundle("pendingAndroidGrant")!!.getInt("pane")).put("folderGrantRoute","different-route")
+        prefs.edit().putString("panes",changed.toString()).commit()
+        val unrelated=Robolectric.buildActivity(MainActivity::class.java).setup(state)
+        try {
+            assertNull("Same path but different pane route must not adopt a pending picker",pending(unrelated.get()))
+        } finally {unrelated.pause().stop().destroy();OwnedSelectionEnvironment.owned=null;root.deleteRecursively()}
+    }
+
+    @Test fun nativeVisibleOwnerRejectsInvisibleWindowAndOpensThroughDecor() = scenario { activity,deck,_ ->
+        row(deck,"alpha.txt")
+        val more=deck.page.descendants.first{it.isShown&&it.contentDescription=="More options"}
+        assertOwnedPopupInputAnchor(more)
+        val decor=activity.window.decorView
+        decor.visibility=View.INVISIBLE
+        try {
+            await("actual invisible native host window"){Unit.takeIf{more.windowVisibility==View.INVISIBLE}}
+            assertEquals(View.INVISIBLE,more.windowVisibility)
+            // Direct attempted invocation deliberately bypasses hit-testing only for rejection.
+            more.performClick()
+            assertNull("An actually invisible window cannot create a popup",observedModal(activity))
+        } finally {decor.visibility=View.VISIBLE}
+        await("actual visible native host traversal"){Unit.takeIf{more.windowVisibility==View.VISIBLE&&more.isShown&&more.isLaidOut}}
+        focusVisibleOwner()
+        assertOwnedPopupInputAnchor(more)
+        val a=IntArray(2);val r=IntArray(2);more.getLocationOnScreen(a);decor.getLocationOnScreen(r)
+        val x=a[0]-r[0]+more.width/2f;val y=a[1]-r[1]+more.height/2f
+        val now=SystemClock.uptimeMillis()
+        val down=MotionEvent.obtain(now,now,MotionEvent.ACTION_DOWN,x,y,0).apply{source=InputDevice.SOURCE_TOUCHSCREEN}
+        try{assertTrue("Real decor down hits visible action",decor.dispatchTouchEvent(down))}finally{down.recycle()}
+        val up=MotionEvent.obtain(now,now+20,MotionEvent.ACTION_UP,x,y,0).apply{source=InputDevice.SOURCE_TOUCHSCREEN}
+        try{assertTrue("Real decor up reaches visible action",decor.dispatchTouchEvent(up))}finally{up.recycle()}
+        val menu=await("real visible native popup"){observedModal(activity) as? ViewGroup}
+        awaitMountedPopupInput(menu,menu,menu)
+        assertTrue(menu.isAttachedToWindow)
+        assertSame("Visible gesture retains exact original anchor",more,menu.javaClass.getDeclaredField("anchor").apply{isAccessible=true}.get(menu))
+        println("ACTUAL_NATIVE_HOST_WINDOW_INVISIBLE_REJECTION_VISIBLE_DECOR_POPUP_PASS")
+        MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity)
+    }
+
+    @Test fun explicitRetiredPopupAnchorMustNotFallBackToAnotherToolbar() = scenario { activity,deck,_ ->
+        row(deck,"alpha.txt")
+        val more=deck.page.descendants.first{it.isShown&&it.contentDescription=="More options"}
+        assertTrue(clickOwned(more))
+        val current=await("real existing toolbar popup"){observedModal(activity)}
+        val detached=View(activity)
+        val choose=MainActivity::class.java.getDeclaredMethod("choose",List::class.java,View::class.java,smallthingz.ui.components.NativeMenuOrigin::class.java).apply{isAccessible=true}
+        var ran=false
+        choose.invoke(activity,listOf(Triple(smallthingz.ui.icons.MaterialRoundedIcon.Info,"Retired action",{ran=true})),detached,null)
+        assertSame("Retired anchor cannot replace a live popup",current,observedModal(activity))
+        assertFalse(ran)
+        MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity)
     }
 
     @Test fun readableEmptyScopedFolderCanPullToRefreshWithoutPermissionPrompt() = scenario(
@@ -494,7 +832,7 @@ class SelectionModeActivityTest {
         tap(row(deck,"bundle.zip"),140f);assertFalse(row(deck,"bundle.zip").isSelected)
         tap(row(deck,"bundle.zip"),140f);assertTrue(row(deck,"bundle.zip").isSelected)
         val modal=MainActivity::class.java.getDeclaredField("modal").apply { isAccessible=true }
-        val group=row(deck,"Folder");val now=SystemClock.uptimeMillis();val y=group.height/2f
+        val group=row(deck,"Folder");assertOwnedPopupInputAnchor(group);val now=SystemClock.uptimeMillis();val y=group.height/2f
         val down=MotionEvent.obtain(now,now,MotionEvent.ACTION_DOWN,140f,y,0);down.source=InputDevice.SOURCE_TOUCHSCREEN
         try{assertTrue(group.dispatchTouchEvent(down))}finally{down.recycle()}
         // Real popup has a continuous frame owner. Do not idle an entire virtual-time interval while open.
@@ -569,7 +907,7 @@ class SelectionModeActivityTest {
             switch(-1);tap(row(deck,"Folder"),25f);tap(row(deck,"zeta.txt"),140f)
             assertTrue(row(deck,"Folder").isSelected);assertTrue(row(deck,"zeta.txt").isSelected)
             val more=toolbar("Selected actions")
-            assertTrue(more.performClick())
+            assertTrue(clickOwned(more))
             val modal=MainActivity::class.java.getDeclaredField("modal").apply{isAccessible=true}
             val menu=await("actual group menu"){modal.get(activity) as? ViewGroup}
             val move=await("actual Move action") {
@@ -579,7 +917,8 @@ class SelectionModeActivityTest {
                 }?.let { label -> generateSequence(label) { it.parent as? View }
                     .firstOrNull { it.isClickable && it.isEnabled } }
             }
-            assertTrue("Actual enabled Move menu row",move.performClick())
+            awaitMountedPopupInput(menu,menu,move)
+            assertTrue("Actual enabled Move menu row",clickOwned(move))
             assertNull(action("Clear selection"))
             MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity)
             main.idleFor(Duration.ofMillis(200))
@@ -636,7 +975,7 @@ class SelectionModeActivityTest {
             fun switch(offset:Int){deck.onSwitch(offset);main.idleFor(Duration.ofMillis(650))}
             try {
                 tap(row(deck,"alpha.txt"),25f);tap(row(deck,"zeta.txt"),140f)
-                assertTrue(requireNotNull(action("Selected actions")).performClick())
+                assertTrue(clickOwned(requireNotNull(action("Selected actions"))))
                 queueMenuClick(await("actual group menu"){observedModal(activity) as? ViewGroup},"Move")
                 MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity)
                 main.idleFor(Duration.ofMillis(200))
@@ -678,7 +1017,7 @@ class SelectionModeActivityTest {
             val second=root.resolve("zeta.txt");val originalReceipt=requireNotNull(LocalFileReceipt.read(second))
             try {
                 tap(row(deck,"alpha.txt"),25f);tap(row(deck,"zeta.txt"),140f)
-                assertTrue(requireNotNull(action("Selected actions")).performClick())
+                assertTrue(clickOwned(requireNotNull(action("Selected actions"))))
                 queueMenuClick(await("actual group menu"){observedModal(activity) as? ViewGroup},"Move")
                 MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity)
                 main.idleFor(Duration.ofMillis(200))
@@ -723,7 +1062,7 @@ class SelectionModeActivityTest {
             fun press(label:String){val v=await("actual $label"){action(label)};tap(v,v.width/2f)}
             try{
                 tap(row(deck,"alpha.txt"),25f)
-                assertTrue(requireNotNull(action("Selected actions")).performClick())
+                assertTrue(clickOwned(requireNotNull(action("Selected actions"))))
                 queueMenuClick(await("actual single selection menu"){observedModal(activity) as? ViewGroup},"Move")
                 MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity)
                 main.idleFor(Duration.ofMillis(200))
@@ -733,10 +1072,9 @@ class SelectionModeActivityTest {
                 val first=queue.records().single{it.label=="Move alpha.txt"}
                 assertEquals(FileOperationQueue.State.QUEUED,first.state)
                 assertNull(action("Paste"))
-                assertTrue(requireNotNull(action("More options")).performClick())
-                queueMenuClick(await("operations menu"){observedModal(activity) as? ViewGroup},"File operations")
-                queueMenuClick(await("queued move menu"){observedModal(activity) as? ViewGroup},"Move alpha.txt · Queued")
-                queueMenuClick(await("operation actions"){observedModal(activity) as? ViewGroup},"Cancel queued operation")
+                val panel=openActiveTaskPanel(activity,deck,2)
+                assertInlineTaskState(panel,"Move alpha.txt","Queued")
+                inlineTaskClick(panel,"Cancel Move alpha.txt")
                 assertEquals(FileOperationQueue.State.CANCELLED,queue.records().single{it.id==first.id}.state)
                 MainActivity::class.java.getDeclaredMethod("dismissModal").apply{isAccessible=true}.invoke(activity)
                 main.idleFor(Duration.ofMillis(200))

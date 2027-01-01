@@ -22,6 +22,8 @@ import smallthingz.ui.components.NativeMenuAction
 import smallthingz.ui.components.NativeMenuActionRole
 import smallthingz.ui.components.NativeMenuOrigin
 import smallthingz.ui.components.NativePopupMenu
+import smallthingz.ui.components.NativeOneShotOwner
+import smallthingz.ui.components.NativeOwnedActivityResult
 import smallthingz.ui.platform.AndroidUiFrameClock
 import smallthingz.ui.scroll.NativeVerticalScrollState
 import smallthingz.ui.reverb.ReverbEnvironment
@@ -74,7 +76,10 @@ object Scanner {
 
 private data class Pane(var dir: File, var mode: Mode = Mode.Local, var apps: Boolean = false,
                         var query: String = "", var scroll: Int = 0, var sort: Int = 0, var offset: Int = 0, var analysis: Boolean = false, val device: DevicePath? = null,
-                        val archive: ArchiveLocation? = null, val previous: Pane? = null, val trash: Boolean = false, val trashPath: TrashPath? = null)
+                        val archive: ArchiveLocation? = null, val previous: Pane? = null, val trash: Boolean = false, val trashPath: TrashPath? = null) {
+    // A grant route belongs to this pane instance; data-class copy must not inherit it.
+    var folderGrantRoute: String? = null
+}
 private data class Row(val name: String, val info: String, val bytes: Long, val icon: Icon,
                        val entry: Entry? = null, val app: AppUsage? = null, val remote: RemoteEntry? = null, val discarded: TrashItem? = null, val folder: Boolean = false, val partial: Boolean = false, val approximate: Boolean = false)
 private typealias Action = Triple<Icon,String,()->Unit>
@@ -84,7 +89,10 @@ class MainActivity : ComponentActivity() {
     private val colors get() = environment.palette
     private val widgets by lazy { ReverbApplicationWidgets(this,environment.theme) }
     private var modal: AutoCloseable? = null
-    private fun dismissModal() { val old = modal; modal = null; old?.close() }
+    private fun dismissModal() {
+        val old = modal; modal = null; old?.close()
+        if(old is OperationPanel)refreshOperationsPresentation()
+    }
     private val ink get() = colors.ink
     private val muted get() = colors.muted
     private val home = Environment.getExternalStorageDirectory()
@@ -163,6 +171,11 @@ class MainActivity : ComponentActivity() {
         var localCountRoute = false
         var countAdmission: Runnable? = null
         lateinit var searchAction: View
+        lateinit var moreAction: View
+        val operationIndicator = this@MainActivity.iconAction(Icon.FormatListBulleted,"File operations",ink) {
+            if (this@Browser === browser && header.isShown) showOperations(operationIndicatorAnchor())
+        }.apply { isVisible = false }
+        private fun operationIndicatorAnchor(): View = operationIndicator
         var rows = emptyList<Row>()
         var scanStatus = ""
         var scanDetail = ""
@@ -214,6 +227,7 @@ class MainActivity : ComponentActivity() {
             top.addView(pasteHeader,dp(48),dp(48))
             top.addView(newHeader,dp(48),dp(48))
             top.addView(emptyTrashHeader,dp(48),dp(48))
+            top.addView(operationIndicator,dp(48),dp(48))
             position.setPadding(dp(12))
             position.scaleType = ImageView.ScaleType.CENTER
             position.contentDescription = "Panes"
@@ -223,7 +237,7 @@ class MainActivity : ComponentActivity() {
             top.addOnLayoutChangeListener { _,left,_,right,_,oldLeft,_,oldRight,_ ->
                 if (right-left != oldRight-oldLeft) updatePaste()
             }
-            top.control(getDrawable(R.drawable.more)!!,"More options") { tools() }
+            moreAction = top.control(getDrawable(R.drawable.more)!!,"More options") { tools() }
             screen.addView(FrameLayout(this@MainActivity).apply {
                 addView(top)
                 addView(searchHeader)
@@ -346,6 +360,7 @@ class MainActivity : ComponentActivity() {
     private var showRemoteThumbnails = true
     private var waiting = false
     private val operations = FileOperationQueue()
+    private var lastCreateDirectory: Boolean? = null
     private var operationDrain: Job? = null
     private val writing get() = operations.hasRunnableWork
     private val connected = mutableSetOf(Mode.Local).apply { if (localRootEnabled) add(Mode.Root) }
@@ -406,7 +421,9 @@ class MainActivity : ComponentActivity() {
         repeat(saved.length()) {
             val p = saved.getJSONObject(it)
             panes += Pane(File(p.getString("dir")),Mode.valueOf(p.getString("mode")),
-                p.getBoolean("apps"),p.getString("q"),p.getInt("scroll"),p.optInt("sort"),p.optInt("offset"),p.optBoolean("analysis"),DevicePath.decode(p.optJSONArray("device") ?: p.optJSONArray("mount")),ArchiveLocation.decode(p.optJSONArray("archive")),trash=p.optBoolean("trash"),trashPath=TrashPath.decode(p.optJSONArray("trashPath")))
+                p.getBoolean("apps"),p.getString("q"),p.getInt("scroll"),p.optInt("sort"),p.optInt("offset"),p.optBoolean("analysis"),DevicePath.decode(p.optJSONArray("device") ?: p.optJSONArray("mount")),ArchiveLocation.decode(p.optJSONArray("archive")),trash=p.optBoolean("trash"),trashPath=TrashPath.decode(p.optJSONArray("trashPath"))).apply {
+                folderGrantRoute=p.optString("folderGrantRoute").takeIf{it.isNotEmpty()}
+            }
         }
         if (panes.isEmpty()) panes.addAll(listOf(Pane(home),Pane(File(home,"Download"))))
         index = prefs.getInt("index",0).coerceIn(panes.indices)
@@ -454,6 +471,7 @@ class MainActivity : ComponentActivity() {
         else if (savedInstanceState?.getBoolean("settings") == true) showPreferences()
         if (savedInstanceState?.containsKey("guide") == true) guide(savedInstanceState.getInt("guide"))
         syncBack()
+        restoreAndroidGrant(savedInstanceState?.getBundle("pendingAndroidGrant"))
     }
 
     private val content get() = findViewById<FrameLayout>(android.R.id.content)
@@ -570,6 +588,12 @@ class MainActivity : ComponentActivity() {
     private val resumed get() = lifecycle.currentState == Lifecycle.State.RESUMED
     override fun onSaveInstanceState(outState: Bundle) {
         pendingShare?.let { outState.putBundle("pendingLinkedShare",it.save()) }
+        pendingAndroidGrant?.takeIf(::ownsAndroidGrant)?.let { receipt ->
+            outState.putBundle("pendingAndroidGrant",Bundle().apply {
+                putString("request",receipt.request);putInt("pane",index);putString("folder",receipt.folder.id)
+                putString("root",receipt.folder.root)
+            })
+        }
         outState.putBoolean("settings",preferences != null)
         outState.putBoolean("devices",preferences?.devices == true)
         outState.putBoolean("home",deck.expanded)
@@ -655,9 +679,10 @@ class MainActivity : ComponentActivity() {
         }
     }
     private fun save() {
+        pendingAndroidGrant?.takeUnless(::ownsAndroidGrant)?.let { it.retired=true;it.pane.folderGrantRoute=null }
         val state = JSONArray()
         for (p in panes) state.put(JSONObject().put("dir",p.dir.path).put("mode",p.mode.name)
-            .put("trash",p.trash).put("trashPath",p.trashPath?.encode()).put("apps",p.apps).put("q",p.query).put("scroll",p.scroll).put("sort",p.sort).put("offset",p.offset).put("analysis",p.analysis).put("device",p.device?.encode()).put("archive",p.archive?.encode()))
+            .put("trash",p.trash).put("trashPath",p.trashPath?.encode()).put("apps",p.apps).put("q",p.query).put("scroll",p.scroll).put("sort",p.sort).put("offset",p.offset).put("analysis",p.analysis).put("device",p.device?.encode()).put("archive",p.archive?.encode()).put("folderGrantRoute",p.folderGrantRoute))
         prefs.edit().putString("panes",state.toString()).putInt("index",index).apply()
     }
     override fun onStop() {
@@ -699,8 +724,9 @@ class MainActivity : ComponentActivity() {
         stopped = false
         deck.post { intro(); browser.scheduleFolderCounts(); browser.adapter.remoteVisible(browser.list) }
     }
-    override fun onDestroy() { peerRequests.retire(); transitions.close(); dismissModal(); browsers.forEach { it.close() }; access.close(); super.onDestroy() }
+    override fun onDestroy() { if(androidGrantBinding.isInitialized())androidGrantBinding.value.close();peerRequests.retire(); transitions.close(); dismissModal(); browsers.forEach { it.close() }; access.close(); super.onDestroy() }
     private fun select(i: Int) {
+        if (i!=index) pendingAndroidGrant?.let { it.retired=true;it.pane.folderGrantRoute=null }
         dismissModal()
         remember()
         browser.adapter.stopPresentation(browser.list)
@@ -936,8 +962,11 @@ class MainActivity : ComponentActivity() {
                     localCreateReceipt = null
                     updateSelection()
                     if (scoped != null && e is ScopedFolderReadFailure) {
-                        if (e.accessDenied) permission("Allow folder access: "+requireNotNull(e.message)) { folderOptions(scoped,empty) }
-                        else permission(requireNotNull(e.message)) { reload(refreshArchive=true) }
+                        fun stillCurrent()=loadingBrowser===browser && boundPane===p && cancel===token && !token.get() && !deck.expanded
+                        if (e.accessDenied) permission("Allow folder access: "+requireNotNull(e.message)) {
+                            if(stillCurrent())folderOptions(scoped,empty)
+                        }
+                        else permission(requireNotNull(e.message)) { if(stillCurrent())reload(refreshArchive=true) }
                     } else if (device!=null && e is LinkedIdentityChanged) {
                         // The old opaque handles belong to a retired owner.
                         // Offer a fresh roster and explicit selection, never
@@ -1152,6 +1181,10 @@ class MainActivity : ComponentActivity() {
         newHeader.isVisible = emptyLocal && (!eligible || both)
         emptyTrashHeader.isVisible = emptyTrash
         val direct = eligible || newHeader.isVisible || emptyTrash
+        val ownsTaskPanel=(modal as? OperationPanel)?.anchor===operationIndicator
+        // A narrow header can retain existing direct file commands; task history remains
+        // available in overflow, and an open panel keeps its exact original anchor.
+        operationIndicator.isVisible=ownsTaskPanel || (operations.busy && width>=dp(if(direct)400 else 340))
         searchAction.isVisible = !direct || width >= dp(350)
         val size = dp(if (width >= dp(400)) 64 else 48)
         for (action in listOf(pasteHeader,pasteSearch)) if (action.layoutParams?.width != null && action.layoutParams.width != size)
@@ -1239,7 +1272,16 @@ class MainActivity : ComponentActivity() {
         fun stillCurrent() = this === browser && p === current && selectionReady && list.isEnabled && !deck.expanded && selection.revision == revision
         fun guarded(block: () -> Unit): () -> Unit = { if (stillCurrent()) block() else toast("Selection changed") }
         val options = mutableListOf<Action>()
-        if (canCopySelection()) options += Action(Icon.ContentCopy,"Copy",guarded { copySelection() })
+        val copyBounds = android.graphics.Rect()
+        val visibleToolbarCopy = anchor === selectionMore && selectionCopy.isEnabled &&
+            selectionCopy.isShown && selectionCopy.isAttachedToWindow &&
+            selectionCopy.width > 0 && selectionCopy.height > 0 &&
+            selectionCopy.getGlobalVisibleRect(copyBounds) &&
+            copyBounds.width() == selectionCopy.width && copyBounds.height() == selectionCopy.height
+        // A row context menu retains Copy. Toolbar overflow omits it only while the
+        // equivalent dedicated action is fully visible; clipped/hidden controls must not strand it.
+        if (canCopySelection() && !visibleToolbarCopy)
+            options += Action(Icon.ContentCopy,"Copy",guarded { copySelection() })
         val local = selected.mapNotNull { r -> r.entry?.takeIf { p.archive == null && p.mode == Mode.Local && it.reader == Mode.Local && it.document == null } }
         val trash = selected.mapNotNull { it.discarded?.takeIf { item -> item.receipt != null } }
         val docs = selected.mapNotNull { it.remote?.takeIf { d -> !d.bin && d.partition == null } }
@@ -1583,7 +1625,9 @@ class MainActivity : ComponentActivity() {
             if(row.remote!=null)return
             val entry=row.entry?.takeIf { direct && it.reader==Mode.Local && it.document==null && !it.directory }
             if(entry==null && row.app==null)return
-            val visible=showThumbnails && presentationVisible(holder,row)
+            // App identity is not a media preview. Keep the same visible-row ownership,
+            // but never hide installed application icons with the file thumbnail setting.
+            val visible=(row.app!=null || showThumbnails) && presentationVisible(holder,row)
             if(!visible) { unbindLocal(holder);return }
             if(!holder.localThumbBound) {
                 holder.localThumbBound=true
@@ -1647,7 +1691,7 @@ class MainActivity : ComponentActivity() {
             thumbnails.clear(image);thumbBound=false;localThumbBound=false;remoteRow=r.takeIf { it.remote!=null }
             image.setImageDrawable(r.drawable())
             if(r.remote!=null) holder.group.post { updateRemote(holder) }
-            else if (showThumbnails && (r.app!=null || r.entry?.let { direct && it.reader==Mode.Local && it.document==null && !it.directory }==true))
+            else if (r.app!=null || (showThumbnails && r.entry?.let { direct && it.reader==Mode.Local && it.document==null && !it.directory }==true))
                 holder.group.post { updateLocal(holder) }
             bindSelected(holder,r)
             group.tap {
@@ -1752,6 +1796,10 @@ class MainActivity : ComponentActivity() {
         private val body = line(true)
         private val advanced = mutableMapOf<Mode,NativeToggleRow>()
         private val permissions = mutableListOf<() -> Unit>()
+        private var deviceAccessAnchor: View? = null
+        private var connectionRequest: Any? = null
+        fun beginConnectionRequest(): Any = Any().also { connectionRequest = it }
+        fun ownsConnectionRequest(request: Any): Boolean = connectionRequest === request
 
         private fun section(label: String) = SettingsSection(context,colors,appearance.groupSurfaces.settingsGroup).also {
             body.addView(widgets.sectionLabel(label,body.childCount > 0))
@@ -1813,12 +1861,19 @@ class MainActivity : ComponentActivity() {
                     if (devices) peerLoad else null
                 }).apply { addView(scroll,FrameLayout.LayoutParams(-1,-1)); attachIndicator() })
 
-            if (!devices) buildSettings(bar)
+            if (!devices) buildSettings()
         }
 
-        fun openDeviceAccess() = deviceAccess(getChildAt(0),prompt=false)
+        fun openDeviceAccess() {
+            val row = deviceAccessAnchor ?: return
+            if (preferences !== this || !row.isAttachedToWindow || !row.isShown) return
+            // Returning from the explicit folder picker may restore a different scroll offset.
+            // Bring the actual originating settings row into view, never anchor to its header.
+            row.requestRectangleOnScreen(android.graphics.Rect(0,0,row.width,row.height),true)
+            row.post { if (preferences === this && modal == null) deviceAccess(row,prompt=false) }
+        }
 
-        private fun buildSettings(bar: View) {
+        private fun buildSettings() {
             val browsing = section("Browsing")
             lateinit var files: NativeToggleRow
             files = browsing.append(widgets.toggle("Hidden files") { value ->
@@ -1833,8 +1888,8 @@ class MainActivity : ComponentActivity() {
                 showThumbnails = value
                 widgets.bindToggle(previews,value)
                 prefs.edit().putBoolean("thumbnails",value).apply()
-                thumbnails.invalidate()
-                browsers.forEach { it.adapter.notifyDataSetChanged() }
+                thumbnails.invalidateMedia()
+                browsers.forEach { if (it.boundPane?.apps != true) it.adapter.notifyDataSetChanged() }
             })
             widgets.bindToggle(previews,showThumbnails)
             lateinit var remotePreviews:NativeToggleRow
@@ -1868,21 +1923,94 @@ class MainActivity : ComponentActivity() {
                 widgets.bindToggle(confirmDisk,enabled && secure)
             })
             widgets.bindToggle(confirmDisk,prefs.getBoolean("unlockDisks",false))
-            if (packageManager.resolveContentProvider("com.smallthingz.centeral.ipc",0)?.packageName == "com.smallthingz.centeral")
-                connections.row("Device access",icon=glyph(Icon.Devices,muted)) { deviceAccess(bar) }
-            connections.row("Connected apps",icon=glyph(Icon.Devices,muted)) { approvals(bar) }
+            if (packageManager.resolveContentProvider("com.smallthingz.centeral.ipc",0)?.packageName == "com.smallthingz.centeral") {
+                deviceAccessAnchor = connections.row("Device access",icon=glyph(Icon.Devices,muted)) {
+                    deviceAccessAnchor?.let { deviceAccess(it) }
+                }
+            }
+            lateinit var connectedApps: smallthingz.ui.components.NativeSettingsRow
+            connectedApps = connections.row("Connected apps",icon=glyph(Icon.Devices,muted)) { approvals(connectedApps) }
         }
     }
 
-    private val grantAndroid = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val tree = result.data?.data ?: return@registerForActivityResult
-        val folder = current.androidFolder() ?: return@registerForActivityResult
-        if (result.resultCode != RESULT_OK) return@registerForActivityResult
+    private inner class AndroidGrant(val owner:Browser,val pane:Pane,val folder:AndroidFolder) {
+        lateinit var request:String
+        var retired=false
+    }
+    private val androidGrantReceipts=NativeOneShotOwner<AndroidGrant>("android-folder")
+    private val pendingAndroidGrant get()=androidGrantReceipts.pending?.owner
+    private val androidGrantBinding=lazy {
+        NativeOwnedActivityResult(activityResultRegistry,androidGrantReceipts,::finishAndroidGrant)
+    }
+
+    private fun ownsAndroidGrant(receipt:AndroidGrant):Boolean = !receipt.retired &&
+        receipt.pane.folderGrantRoute==receipt.request && browsers.getOrNull(index)===receipt.owner &&
+        panes.getOrNull(index)===receipt.pane && receipt.owner.boundPane===receipt.pane &&
+        receipt.pane.androidFolder()==receipt.folder && !deck.expanded && preferences==null
+
+    private fun launchAndroidGrant(owner:Browser,pane:Pane,folder:AndroidFolder) {
+        if(pendingAndroidGrant!=null || !resumed || isFinishing || owner!==browser || pane!==current ||
+            owner.boundPane!==pane || pane.androidFolder()!=folder || deck.expanded || preferences!=null)return
+        val target=AndroidGrant(owner,pane,folder)
+        val receipt=androidGrantReceipts.begin(target) ?: return
+        target.request=receipt.key
+        pane.folderGrantRoute=receipt.key
+        // Save the exact route nonce in the existing pane checkpoint, before
+        // exposing an external picker. A copied/reopened pane has no nonce.
+        save()
+        try {
+            if(!androidGrantBinding.value.bind(receipt,ActivityResultContracts.StartActivityForResult()){folder.picker()}) {
+                androidGrantReceipts.take(receipt)
+                retireAndroidGrant(target)
+                toast("Folder chooser request is already active")
+            }
+        } catch(e:RuntimeException) {
+            androidGrantReceipts.take(receipt)
+            retireAndroidGrant(target)
+            toast("Cannot open folder chooser: "+scopedFailureDetail(e))
+        }
+    }
+
+    private fun restoreAndroidGrant(state:Bundle?) {
+        val request=state?.getString("request") ?: return
+        val folder=current.androidFolder() ?: return
+        if(state.getInt("pane",-1)!=index || current.folderGrantRoute!=request ||
+            folder.id!=state.getString("folder") || folder.root!=state.getString("root") ||
+            deck.expanded || preferences!=null || browser.boundPane!==current)return
+        val target=AndroidGrant(browser,current,folder).also { it.request=request }
+        val receipt=androidGrantReceipts.restore(request,target) ?: return
+        try {
+            if(!androidGrantBinding.value.bind(receipt,ActivityResultContracts.StartActivityForResult())) {
+                androidGrantReceipts.take(receipt);retireAndroidGrant(target)
+            }
+        } catch(e:RuntimeException) {
+            androidGrantReceipts.take(receipt);retireAndroidGrant(target)
+            toast("Cannot restore folder chooser: "+scopedFailureDetail(e))
+        }
+    }
+
+    private fun retireAndroidGrant(receipt:AndroidGrant) {
+        receipt.retired=true
+        if(receipt.pane.folderGrantRoute==receipt.request)receipt.pane.folderGrantRoute=null
+        save()
+    }
+
+    private fun finishAndroidGrant(receipt:AndroidGrant,result:androidx.activity.result.ActivityResult) {
+        // The shared registry owner has already consumed this exact receipt,
+        // including cancellation and duplicate protection. Admit only our original SAF route.
+        val owns=ownsAndroidGrant(receipt)
+        retireAndroidGrant(receipt)
+        if(result.resultCode!=RESULT_OK || !owns)return
+        val data=result.data ?: run { toast("Folder chooser returned no folder");return }
+        val tree=data.data ?: run { toast("Folder chooser returned no folder");return }
+        if(data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION==0){toast("Folder chooser returned no read access");return}
+        if(!receipt.folder.covers(tree)){toast("Select the requested folder or its Android storage parent");return}
         lifecycleScope.launch {
             try {
-                withContext(Dispatchers.IO) { folder.retain(contentResolver,tree) }
+                withContext(Dispatchers.IO) { receipt.folder.retain(contentResolver,tree) }
                 reloadAll()
-            } catch (e: Exception) { if (e !is CancellationException) toast("Grant folder access: "+scopedFailureDetail(e)) }
+            } catch(e:CancellationException) { throw e }
+            catch(e:Exception) { toast("Grant folder access: "+scopedFailureDetail(e)) }
         }
     }
 
@@ -1905,15 +2033,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun folderOptions(folder: AndroidFolder, anchor: View) {
+        val owner=browser;val pane=current
+        fun live()=owner===browser && pane===current && owner.boundPane===pane && pane.androidFolder()==folder && !deck.expanded
+        if(!live())return
         choose(listOf(
             Action(Icon.Folder,"Open in Files") {
-                runCatching { startActivity(folder.filesIntent()) }.onFailure { toast("Files unavailable") }
+                if(live())
+                    runCatching { startActivity(folder.filesIntent()) }.onFailure { toast("Cannot open Files: "+scopedFailureDetail(it)) }
             },
             Action(Icon.GppMaybe,"Grant folder access") {
-                runCatching { grantAndroid.launch(folder.picker()) }.onFailure { toast("Picker unavailable") }
+                launchAndroidGrant(owner,pane,folder)
             },
-            Action(Icon.Devices,"Shizuku") { if (Mode.Shizuku in connected) reload() else setAccess(Mode.Shizuku,true) },
-            Action(Icon.GppMaybe,"Root") { if (Mode.Root in connected) reload() else setAccess(Mode.Root,true) }
+            Action(Icon.Devices,"Shizuku") { if(live()) { if (Mode.Shizuku in connected) reload() else setAccess(Mode.Shizuku,true) } },
+            Action(Icon.GppMaybe,"Root") { if(live()) { if (Mode.Root in connected) reload() else setAccess(Mode.Root,true) } }
         ),anchor)
     }
 
@@ -1949,7 +2081,12 @@ class MainActivity : ComponentActivity() {
     private fun tools() {
         val items = mutableListOf<Action>()
         val folder = current.androidFolder()
-        if (folder != null) items += Action(Icon.GppMaybe,"Folder access") { folderOptions(folder,title) }
+        if (folder != null) {
+            val owner=browser;val pane=current;val anchor=owner.title
+            items += Action(Icon.GppMaybe,"Folder access") {
+                if(owner===browser && pane===current && owner.boundPane===pane)folderOptions(folder,anchor)
+            }
+        }
         if (folder == null && !current.trash && !current.apps && current.mode == Mode.Local && current.archive == null) {
             val device = current.device
             val owner = browser
@@ -1976,7 +2113,8 @@ class MainActivity : ComponentActivity() {
                 })
             }
         }
-        if (operations.hasRecords) items += Action(Icon.Save,"File operations",::showOperations)
+        if (operations.hasRecords && !browser.operationIndicator.isShown)
+            items += Action(Icon.Save,"File operations") { showOperations(browser.moreAction) }
         items += Action(Icon.Settings,"Settings",::showPreferences)
         items += Action(Icon.Info,"How to use") { guide() }
         choose(items)
@@ -2198,22 +2336,29 @@ class MainActivity : ComponentActivity() {
         switch(panes.lastIndex)
     }
 
-    private fun choose(options: List<Action>, anchor: View = header.getChildAt(header.childCount-1), origin: NativeMenuOrigin? = null) {
+    private fun choose(options: List<Action>, anchor: View = browser.moreAction,
+                       origin: NativeMenuOrigin? = null) {
+        chooseNative(options.map { (icon,name,action) ->
+            val role = if (icon == Icon.Delete) NativeMenuActionRole.DESTRUCTIVE else NativeMenuActionRole.MUTED_ICON
+            NativeMenuAction(name,icon,role,onClick=action)
+        },MenuIcons,anchor,origin)
+    }
+
+    private fun <I> chooseNative(options: List<NativeMenuAction<I>>, icons: smallthingz.ui.components.NativeMenuIcons<I>,
+                                 anchor: View, origin: NativeMenuOrigin? = null) {
+        if (!anchor.isShown || !anchor.isAttachedToWindow ||
+                !anchor.getGlobalVisibleRect(android.graphics.Rect())) return
         dismissModal()
         val theme = environment.theme
-        lateinit var menu: NativePopupMenu<Icon>
-        val target = if (anchor.isShown && anchor.isAttachedToWindow) anchor else if (browser.selectionBar.isShown) browser.selectionMore else searchHeader
-        menu = NativePopupMenu(target,theme.density,appearance.typography,theme.fontResolver,colors,
+        lateinit var menu: NativePopupMenu<I>
+        menu = NativePopupMenu(anchor,theme.density,appearance.typography,theme.fontResolver,colors,
             NativeVerticalScrollState(),AndroidUiFrameClock(Choreographer.getInstance()),lifecycleScope,
-            MenuIcons,appearance.modals.anchoredPanel,{ menu.expanded(false) },{
+            icons,appearance.modals.anchoredPanel,{ menu.expanded(false) },{
                 if (modal === menu) dismissModal()
             })
         modal = menu
-        if (target === anchor) menu.setOrigin(origin)
-        menu.bindActions(options.map { (icon,name,action) ->
-            val role = if (icon == Icon.Delete) NativeMenuActionRole.DESTRUCTIVE else NativeMenuActionRole.MUTED_ICON
-            NativeMenuAction(name,icon,role) { if (menu.acceptAction()) action() }
-        })
+        menu.setOrigin(origin)
+        menu.bindActions(options.map { action -> action.copy(onClick={ if (modal===menu && menu.acceptAction()) action.onClick() }) })
         menu.show()
     }
 
@@ -2273,10 +2418,13 @@ class MainActivity : ComponentActivity() {
         val receipt = owner.localCreateReceipt
         fun currentTarget() = owner === browser && p === current && owner.cancel === token &&
             owner.createTarget() == target && !deck.expanded
-        fun createObject(directory: Boolean) {
+        fun createObject(name: String,directory: Boolean) {
             if (!currentTarget()) return toast("Destination changed")
-            ask(if (directory) "Folder" else "File") { name ->
-                if (!currentTarget()) return@ask toast("Destination changed")
+            if (lastCreateDirectory != directory) {
+                lastCreateDirectory=directory
+                if(prefs.getBoolean("createDirectory",true)!=directory)
+                    prefs.edit().putBoolean("createDirectory",directory).apply()
+            }
                 when (target) {
                     is File -> {
                         val exact = requireNotNull(receipt)
@@ -2293,11 +2441,18 @@ class MainActivity : ComponentActivity() {
                     }
                     else -> error("Destination unavailable")
                 }
-            }
         }
         if (!currentTarget()) return
-        choose(listOf(Action(Icon.Folder,"Folder") { createObject(true) },Action(Icon.Edit,"File") { createObject(false) },
-            Action(Icon.Add,"Pane") { if (currentTarget()) addPane(Pane(home)) else toast("Destination changed") }))
+        dismissModal()
+        val initial=lastCreateDirectory ?: prefs.getBoolean("createDirectory",true)
+        lateinit var sheet:CreateObjectSheet
+        sheet=CreateObjectSheet(deck,environment,initial,{if(modal===sheet)dismissModal()}) { name,directory ->
+            if(modal===sheet) {
+                dismissModal()
+                createObject(name,directory)
+            }
+        }
+        modal=sheet;sheet.show()
     }
     private fun browse(device: DevicePath) {
         if (deck.expanded) {
@@ -2405,13 +2560,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun deviceAccess(anchor: View, prompt: Boolean = true) {
+        val page = preferences ?: return
+        fun rowVisible() = preferences === page && resumed && !transitions.isOutgoing(page) && anchor.isAttachedToWindow &&
+            anchor.isShown && anchor.getGlobalVisibleRect(android.graphics.Rect()) && modal == null
+        if (!rowVisible()) return
+        val request = page.beginConnectionRequest()
+        fun visible() = rowVisible() && page.ownsConnectionRequest(request)
         lifecycleScope.launch {
             val loaded=try { withContext(Dispatchers.IO) {
                 val owner=inspectLinkedIdentity(this@MainActivity)
                 owner to shareRegistry.list(owner)
             }}catch(e:CancellationException){throw e}
-            catch(e:Exception){if(anchor.isShown){if(prompt)requestCenteral()else toast(e.message?:"MySync unavailable")};return@launch}
-            if(!anchor.isShown)return@launch
+            catch(e:Exception){if(visible()){if(prompt)requestCenteral()else toast(e.message?:"MySync unavailable")};return@launch}
+            if(!visible())return@launch
             val (owner,shares)=loaded
             fun request(write:Boolean){
                 if(pendingShare!=null)return
@@ -2433,9 +2594,9 @@ class MainActivity : ComponentActivity() {
                             try { withContext(Dispatchers.IO){
                                 exactLinkedIdentity(owner,inspectLinkedIdentity(this@MainActivity))
                                 shareRegistry.remove(owner,item)
-                            };if(anchor.isShown)deviceAccess(anchor,prompt=false)}
+                            };if(visible())deviceAccess(anchor,prompt=false)}
                             catch(e:CancellationException){throw e}
-                            catch(e:Exception){if(anchor.isShown)toast(e.message?:"Cannot revoke folder access")}
+                            catch(e:Exception){if(visible())toast(e.message?:"Cannot revoke folder access")}
                         }
                     })
                 modal=sheet;sheet.show()
@@ -2446,13 +2607,16 @@ class MainActivity : ComponentActivity() {
 
     private fun approvals(anchor: View) {
         val owner = preferences ?: return
-        fun visible() = preferences === owner && resumed && !transitions.isOutgoing(owner) &&
-            anchor.isAttachedToWindow && anchor.isShown && modal == null
-        if (!visible()) return
+        fun rowVisible() = preferences === owner && resumed && !transitions.isOutgoing(owner) &&
+            anchor.isAttachedToWindow && anchor.isShown && anchor.getGlobalVisibleRect(android.graphics.Rect()) && modal == null
+        if (!rowVisible()) return
+        val request = owner.beginConnectionRequest()
+        fun visible() = rowVisible() && owner.ownsConnectionRequest(request)
         lifecycleScope.launch {
             val clients = try {
                 withContext(Dispatchers.IO) {
                     McpProviderService.approvedClients(this@MainActivity,MyFmProvider::class.java)
+                        .map { approvedAppPresentation(this@MainActivity,it) }
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
@@ -2461,8 +2625,9 @@ class MainActivity : ComponentActivity() {
             }
             if (!visible()) return@launch
             if (clients.isEmpty()) return@launch toast("No connected apps")
-            choose(clients.map { client ->
-                Action(Icon.Info,client.packageName) {
+            chooseNative(clients.map { presentation ->
+                val client = presentation.approval
+                NativeMenuAction(presentation.label,presentation.icon,ownerKey=client.installationKey) {
                     dismissModal()
                     if (visible()) {
                         val scopes = client.scopeNames.joinToString("\n",transform=::recordedMcpScopeLabel)
@@ -2486,7 +2651,7 @@ class MainActivity : ComponentActivity() {
                         sheet.show()
                     }
                 }
-            },anchor)
+            },ApprovedAppMenuIcons,anchor)
         }
     }
 
@@ -2729,12 +2894,25 @@ class MainActivity : ComponentActivity() {
         for(i in panes.indices)if(i==index || deck.paneVisible(i))refreshOperationPane(i)
     }
 
+    private fun refreshOperationsPresentation() {
+        val snapshot=operations.records()
+        val active=snapshot.count{it.state==FileOperationQueue.State.RUNNING ||
+            it.state==FileOperationQueue.State.QUEUED || it.state==FileOperationQueue.State.PAUSED}
+        for(owner in browsers){
+            (owner.operationIndicator as NativeToolbarContentAction).setDescription(
+                if(active==0)"File operations" else "File operations, $active active")
+            owner.updatePaste()
+        }
+        (modal as? OperationPanel)?.bind(snapshot)
+    }
+
     private fun drainOperations() {
-        browsers.forEach { it.updatePaste() }
+        refreshOperationsPresentation()
         if (operationDrain?.isActive == true) return
         operationDrain = lifecycleScope.launch {
             while (isActive && !isDestroyed) {
                 val task = operations.startNext() ?: break
+                refreshOperationsPresentation()
                 val owner = browser
                 owner.beginTask()
                 var failure: String? = null
@@ -2757,6 +2935,7 @@ class MainActivity : ComponentActivity() {
                     try { task.settled() }
                     catch (e: Exception) { failure = failure ?: (e.message ?: e.javaClass.simpleName) }
                     operations.finish(task,failure,interrupted)
+                    refreshOperationsPresentation()
                     owner.endTask()
                     recent.clear(); expireSizes()
                     if (!isDestroyed) refreshAfterOperation()
@@ -2765,40 +2944,32 @@ class MainActivity : ComponentActivity() {
             // End of the eligible drain (including paused-only work): each
             // still-hidden generation is rebuilt once, not once per task.
             if(!isDestroyed)for(i in panes.indices)refreshOperationPane(i)
-            browsers.forEach { it.updatePaste() }
+            refreshOperationsPresentation()
         }
     }
 
-    private fun showOperations() {
-        val records = operations.records()
-        if (records.isEmpty()) return
-        choose(records.map { task ->
-            val icon = when (task.state) {
-                FileOperationQueue.State.RUNNING, FileOperationQueue.State.QUEUED -> Icon.Save
-                FileOperationQueue.State.PAUSED -> Icon.Pause
-                FileOperationQueue.State.COMPLETED -> Icon.Check
-                FileOperationQueue.State.FAILED -> Icon.Info
-                FileOperationQueue.State.CANCELLED -> Icon.Close
-            }
-            Action(icon,"${task.label} · ${task.state.caption}") {
-                val currentRecord = operations.record(task.id) ?: return@Action
-                var options = emptyList<Action>()
-                if (currentRecord.state == FileOperationQueue.State.QUEUED)
-                    options = listOf(Action(Icon.Pause,"Pause") { operations.pause(task.id); showOperations() })
-                if (currentRecord.state == FileOperationQueue.State.PAUSED)
-                    options = listOf(Action(Icon.PlayArrow,"Resume") { operations.resume(task.id); drainOperations(); showOperations() })
-                if (options.isNotEmpty()) {
-                    choose(options + Action(Icon.Close,"Cancel queued operation") {
-                        operations.cancel(task.id); drainOperations(); showOperations()
-                    })
-                } else {
-                    dismissModal()
-                    val detail = ReverbInformationDetailsSheet(deck,environment.theme,currentRecord.label,
-                        currentRecord.error ?: currentRecord.state.caption,"Close",::dismissModal)
-                    modal = detail; detail.show()
+    private fun showOperations(anchor: View) {
+        if (!anchor.isAttachedToWindow || !anchor.isShown || operations.records().isEmpty()) return
+        dismissModal()
+        lateinit var panel: OperationPanel
+        panel=OperationPanel(anchor,environment,{ modal===panel && anchor.isShown && anchor.isAttachedToWindow },{ id,command ->
+            if(modal===panel){
+                val current=operations.record(id)
+                when(command){
+                    OperationPanel.Command.PAUSE -> if(current?.state==FileOperationQueue.State.QUEUED)operations.pause(id)
+                    OperationPanel.Command.RESUME -> if(current?.state==FileOperationQueue.State.PAUSED){operations.resume(id);drainOperations()}
+                    OperationPanel.Command.CANCEL -> if(current?.state in setOf(FileOperationQueue.State.QUEUED,FileOperationQueue.State.PAUSED)){
+                        operations.cancel(id);drainOperations()
+                    }
                 }
+                refreshOperationsPresentation()
             }
+        },{
+            if(modal===panel){modal=null;refreshOperationsPresentation()}
         })
+        modal=panel
+        panel.bind(operations.records())
+        panel.show()
     }
     private fun scanDetails(message: String) {
         if(message.isBlank())return

@@ -14,7 +14,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.IOException
 
-data class AppUsage(val name: String, val id: String, val bytes: Long, val data: Long, val cache: Long)
+data class AppUsage(val name: String, val id: String, val bytes: Long, val data: Long, val cache: Long,
+                    val iconSource: String = "")
 
 object AppSizes {
     @Suppress("DEPRECATION")
@@ -81,7 +82,7 @@ object AppSizes {
             val data = stats.dataBytes.coerceAtLeast(0)
             val cache = stats.cacheBytes.coerceIn(0, data)
             val total = stats.appBytes.coerceAtLeast(0) + data
-            results += AppUsage(app.loadLabel(pm).toString(), id, total, data - cache, cache)
+            results += AppUsage(app.loadLabel(pm).toString(), id, total, data - cache, cache, app.sourceDir.orEmpty())
         }
         job.ensureActive()
         if (results.isEmpty()) throw IOException("No app sizes available")

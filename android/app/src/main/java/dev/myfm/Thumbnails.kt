@@ -34,6 +34,8 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope,
     // serial, without occupying either local decode lane or a dedicated thread.
     private val linkedWorker by lazy(LazyThreadSafetyMode.NONE) { Dispatchers.IO.limitedParallelism(1) }
     private data class Key(val source: Any, val bytes: Long, val modified: Long = 0, val version:String?=null)
+    // Package install source changes with replacement; usage/stat changes are not icon changes.
+    private data class InstalledIcon(val packageName: String, val sourceDir: String)
     private class Request(val key: Key) {
         val views = mutableSetOf<ImageView>()
         val signal = CancellationSignal()
@@ -66,6 +68,13 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope,
         misses.evictAll()
     }
 
+    /** Media-preview preference changes must not evict installed app identity or cancel its load. */
+    fun invalidateMedia() {
+        bindings.filterValues { it.key.source !is InstalledIcon }.keys.toList().forEach(::clear)
+        cache.snapshot().keys.filter { it.source !is InstalledIcon }.forEach { cache.remove(it) }
+        misses.snapshot().keys.filter { it.source !is InstalledIcon }.forEach { misses.remove(it) }
+    }
+
     fun invalidateRemote() {
         bindings.filterValues { it.key.version != null }.keys.toList().forEach(::clear)
         cache.snapshot().keys.filter { it.version!=null }.forEach { cache.remove(it) }
@@ -95,7 +104,7 @@ internal class Thumbnails(context: Context, private val scope: CoroutineScope,
                     else DocumentsContract.getDocumentThumbnail(appContext.contentResolver,remote.uri,Point(side,side),signal)
                 }
             }
-            app != null -> load(view,Key(app.id,app.bytes - app.data)) {
+            app != null -> load(view,Key(InstalledIcon(app.id,app.iconSource),0)) {
                 appContext.packageManager.getApplicationIcon(app.id).toBitmap(side,side)
             }
             entry != null && !entry.directory -> {

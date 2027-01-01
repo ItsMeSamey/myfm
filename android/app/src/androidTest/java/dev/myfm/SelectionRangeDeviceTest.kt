@@ -10,6 +10,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
 import androidx.core.view.descendants
+import androidx.core.graphics.drawable.toBitmap
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -232,14 +233,107 @@ class SelectionRangeDeviceTest {
             assertSame("Popup anchored to actual overflow button",selectedButton,anchor(toolbarMenu))
             val menuRect=bounds(toolbarMenu);val buttonRect=bounds(selectedButton);val tolerance=(5*app.resources.displayMetrics.density).toInt()
             assertTrue("Actual right aligned popup $menuRect vs $buttonRect",kotlin.math.abs(menuRect.right-buttonRect.right)<=tolerance)
-            val expected=labels(toolbarMenu);assertTrue(expected.containsAll(listOf("Copy","Move","Compress")));closeMenu()
+            val copy=toolbar(activity,"Copy selected");assertTrue(copy.isEnabled)
+            val copyRect=bounds(copy);assertEquals(copy.width,copyRect.width());assertEquals(copy.height,copyRect.height())
+            val expected=labels(toolbarMenu);assertTrue(expected.containsAll(listOf("Move","Compress")));assertFalse("Copy already shown on toolbar",expected.contains("Copy"));closeMenu()
             // Holding an unselected row when multiple items are selected must keep the selected set.
             val folder=row(activity,"Folder");val rowRect=bounds(folder);val x=rowRect.left+rowRect.width()*.55f;val y=rowRect.exactCenterY();touch(x,y,650)
-            val held=popup();assertSame(folder,anchor(held));assertEquals(expected,labels(held));assertTrue(selected(activity,"alpha.txt"));assertTrue(selected(activity,"zeta.txt"));assertFalse(selected(activity,"Folder"))
+            val held=popup();assertSame(folder,anchor(held));assertEquals(expected+"Copy",labels(held));assertTrue(selected(activity,"alpha.txt"));assertTrue(selected(activity,"zeta.txt"));assertFalse(selected(activity,"Folder"))
             val origin=held.javaClass.getDeclaredField("origin").apply{isAccessible=true}.get(held) as smallthingz.ui.components.NativeMenuOrigin
             assertEquals(x-rowRect.left,origin.x,tolerance.toFloat());assertEquals(y-rowRect.top,origin.y,tolerance.toFloat())
             val heldRect=bounds(held);assertTrue("Actual row menu position differs from header",heldRect!=menuRect)
             closeMenu()
+        }finally{runner.runOnMainSync{activity.finish()};settle();root.deleteRecursively()}
+    }
+
+    @Test fun physicalTaskPanelInlineActionsAndFinishedDisclosure() {
+        val root=ownedUiRoot();files(root);val activity=launch(root,root.resolve("Other").apply{mkdir()})
+        try{
+            row(activity,"alpha.txt")
+            val queue=MainActivity::class.java.getDeclaredField("operations").apply{isAccessible=true}.get(activity) as FileOperationQueue
+            val refresh=MainActivity::class.java.getDeclaredMethod("refreshOperationsPresentation").apply{isAccessible=true}
+            lateinit var waiting:FileOperationQueue.Work
+            lateinit var paused:FileOperationQueue.Work
+            runner.runOnMainSync{
+                fun add(label:String)=queue.enqueue(label,{})
+                val done=add("Owned finished");assertSame(done,queue.startNext());queue.finish(done)
+                val failed=add("Owned failed");assertSame(failed,queue.startNext());queue.finish(failed,"Owned precise error")
+                val running=add("Owned running");assertSame(running,queue.startNext())
+                waiting=add("Owned queued");paused=add("Owned paused");assertTrue(queue.pause(paused.id))
+                refresh.invoke(activity)
+            }
+            val indicator=toolbar(activity,"File operations, 3 active")
+            hit(indicator)
+            val panel=await("actual anchored operation panel"){modal(activity) as? OperationPanel}
+            assertSame(indicator,panel.anchor)
+            fun action(label:String):View=await("visible operation control $label"){
+                panel.scroll.descendants.firstOrNull{it.isShown&&it.contentDescription==label&&visible(it)}
+            }
+            fun rendered(label:String):Boolean {
+                var result=false;runner.runOnMainSync{result=panel.scroll.descendants.filterIsInstance<TextView>().any{
+                    it.isShown&&it.text.toString()==label}}
+                return result
+            }
+            runner.runOnMainSync{
+                assertFalse(panel.scroll.descendants.any{it.isShown&&it.contentDescription=="Cancel Owned running"})
+                assertFalse(panel.scroll.descendants.any{it.isShown&&it.contentDescription=="Pause Owned running"})
+            }
+            assertFalse(rendered("Owned precise error"));assertFalse(rendered("Owned finished"))
+            hit(action("Show error for Owned failed"));assertTrue(rendered("Owned precise error"))
+            hit(action("Hide error for Owned failed"));assertFalse(rendered("Owned precise error"))
+            fun state(id:Long):FileOperationQueue.State?{
+                var result:FileOperationQueue.State?=null;runner.runOnMainSync{result=queue.record(id)?.state};return result
+            }
+            val pausedCancel=action("Cancel Owned paused")
+            hit(action("Pause Owned queued"));assertEquals(FileOperationQueue.State.PAUSED,state(waiting.id))
+            assertSame(pausedCancel,action("Cancel Owned paused"))
+            hit(action("Resume Owned queued"));assertEquals(FileOperationQueue.State.QUEUED,state(waiting.id))
+            hit(action("Cancel Owned queued"));assertEquals(FileOperationQueue.State.CANCELLED,state(waiting.id))
+            assertSame(panel,modal(activity))
+            // The finished row follows the active rows; its actual scroll viewport owns reveal.
+            runner.runOnMainSync{panel.scroll.fullScroll(View.FOCUS_DOWN)}
+            hit(action("Expand finished operations (2)"));assertTrue(rendered("Owned finished"))
+            closeMenu()
+        }finally{runner.runOnMainSync{activity.finish()};settle();root.deleteRecursively()}
+    }
+
+    @Test fun physicalInstalledAppIconWithFileThumbnailsOff() {
+        val root=ownedUiRoot();files(root);val activity=launch(root,root.resolve("Other").apply{mkdir()})
+        try {
+            row(activity,"alpha.txt")
+            assertFalse(app.getSharedPreferences("browser",0).getBoolean("thumbnails",true))
+            val browser=MainActivity::class.java.getDeclaredMethod("getBrowser").apply{isAccessible=true}.invoke(activity)
+            val adapter=browser.javaClass.getDeclaredField("adapter").apply{isAccessible=true}.get(browser)
+            val list=browser.javaClass.getDeclaredField("list").apply{isAccessible=true}.get(browser) as RecyclerView
+            val rowClass=Class.forName("dev.myfm.Row")
+            val ctor=rowClass.declaredConstructors.single{it.parameterCount==11}.apply{isAccessible=true}
+            val submit=adapter.javaClass.getDeclaredMethod("submit",List::class.java,Boolean::class.javaPrimitiveType).apply{isAccessible=true}
+            val data=adapter.javaClass.getDeclaredField("data").apply{isAccessible=true}
+            lateinit var original:List<*>
+            runner.runOnMainSync {
+                original=(data.get(adapter) as List<*>).toList()
+                val usage=AppUsage("Owned installed app",app.packageName,1,0,0,app.applicationInfo.sourceDir)
+                val installed=ctor.newInstance(usage.name,"",usage.bytes,smallthingz.ui.icons.MaterialRoundedIcon.FormatListBulleted,
+                    null,usage,null,null,false,false,false)
+                submit.invoke(adapter,listOf(installed),false)
+            }
+            val mounted=visibleRow(activity,"Owned installed app")
+            val holder=await("installed app holder"){list.getChildViewHolder(mounted)}
+            val image=holder.javaClass.getDeclaredField("image").apply{isAccessible=true}.get(holder) as android.widget.ImageView
+            val bound=holder.javaClass.getDeclaredField("localThumbBound").apply{isAccessible=true}
+            val bitmap=await("real installed icon despite thumbnails off"){
+                (image.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.takeIf{bound.getBoolean(holder)}
+            }
+            val expected=app.packageManager.getApplicationIcon(app.packageName).toBitmap(bitmap.width,bitmap.height)
+            assertTrue("Installed row renders PackageManager icon",expected.sameAs(bitmap))
+            val update=adapter.javaClass.getDeclaredMethod("updateLocal",holder.javaClass).apply{isAccessible=true}
+            runner.runOnMainSync {
+                submit.invoke(adapter,original,false)
+                assertFalse("Replacement retires actual app icon owner before rebind",bound.getBoolean(holder))
+                update.invoke(adapter,holder)
+                assertFalse("Late callback cannot re-admit original app row",bound.getBoolean(holder))
+            }
+            row(activity,"alpha.txt")
         }finally{runner.runOnMainSync{activity.finish()};settle();root.deleteRecursively()}
     }
 
@@ -471,19 +565,34 @@ class SelectionRangeDeviceTest {
     private fun sheetButton(label:String) {
         fun modal():Any?=MainActivity::class.java.getDeclaredField("modal").apply{isAccessible=true}.get(activeActivity)
         val button=await("actual sheet $label button") {
-            val sheet=modal() as? smallthingz.ui.reverb.ReverbRecordingRenameSheet ?: return@await null
-            fun get(name:String)=sheet.javaClass.getDeclaredField(name).apply{isAccessible=true}.get(sheet)
-            val title=get("title") as String;val cancel=get("cancelLabel") as String
-            assertTrue("Actual sheet label $title / $cancel",label==title||label==cancel)
-            val dialog=get("dialog") as android.app.Dialog
-            val view=get(if(label==cancel)"cancel" else "confirm") as View
+            val sheet=modal() ?: return@await null
+            val (dialog,view)=when(sheet){
+                is CreateObjectSheet -> {
+                    assertTrue(label=="Cancel"||label=="Create")
+                    sheet.dialog to if(label=="Cancel")sheet.cancel else sheet.confirm
+                }
+                is smallthingz.ui.reverb.ReverbRecordingRenameSheet -> {
+                    fun get(name:String)=sheet.javaClass.getDeclaredField(name).apply{isAccessible=true}.get(sheet)
+                    val title=get("title") as String;val cancel=get("cancelLabel") as String
+                    assertTrue("Actual sheet label $title / $cancel",label==title||label==cancel)
+                    (get("dialog") as android.app.Dialog) to (get(if(label==cancel)"cancel" else "confirm") as View)
+                }
+                else -> return@await null
+            }
             val bounds=Rect()
             if(!dialog.isShowing || view.rootView!==dialog.window?.decorView?.rootView || !view.isShown || !view.getGlobalVisibleRect(bounds) || bounds.isEmpty)null
             else view
         }
         android.util.Log.i("MyFMOwnedSelection","Physical rename/create sheet button $label ${button.width}x${button.height}")
         hit(button)
-        await("actual sheet dismissed") { if(modal() !is smallthingz.ui.reverb.ReverbRecordingRenameSheet) true else null }
+        await("actual sheet dismissed") { if(modal() !is smallthingz.ui.reverb.ReverbRecordingRenameSheet && modal() !is CreateObjectSheet) true else null }
+    }
+
+    private fun chooseCreateKind(id:String) {
+        val sheet=await("actual combined creation sheet"){modal(activeActivity) as? CreateObjectSheet}
+        assertNull("File creation never exposes pane creation",sheet.choices.choiceView("pane"))
+        val choice=await("visible creation type $id"){sheet.choices.choiceView(id)?.takeIf{visible(it)}}
+        hit(choice)
     }
 
     private fun assertPopupActions(present:Set<String>,absent:Set<String>) {
@@ -510,7 +619,7 @@ class SelectionRangeDeviceTest {
             val alpha=row(activity,"alpha.txt");val amount=android.text.format.Formatter.formatShortFileSize(activity,5L)
             await("file size below name"){alpha.descendants.filterIsInstance<TextView>().firstOrNull{it.isShown&&it.text.toString()==amount}}
             val folder=row(activity,"Folder");await("direct count"){folder.descendants.filterIsInstance<TextView>().firstOrNull{it.isShown&&it.text.toString()=="1 item"}}
-            hit(alpha,true);hit(toolbar(activity,"Selected actions"));assertPopupActions(setOf("Rename","Open with","Copy","Compress"),setOf("Install","Extract"))
+            hit(alpha,true);hit(toolbar(activity,"Selected actions"));assertPopupActions(setOf("Rename","Open with","Compress"),setOf("Install","Extract","Copy"))
             menu("Rename");editActualSheet("renamed.txt");sheetButton("Rename");row(activity,"renamed.txt");assertEquals("alpha",root.resolve("renamed.txt").readText());assertFalse(root.resolve("alpha.txt").exists())
             hit(row(activity,"renamed.txt"),true);hit(toolbar(activity,"Selected actions"));menu("Rename");editActualSheet("wrong.txt")
             root.resolve("renamed.txt").writeText("changed after prompt")
@@ -522,12 +631,12 @@ class SelectionRangeDeviceTest {
             assertEquals("archive",root.resolve("bundle/inside.txt").readText())
             row(activity,"bundle"); var selectedClear:View?=null;runner.runOnMainSync{selectedClear=deck(activity).page.descendants.firstOrNull{it.isShown&&it.contentDescription=="Clear selection"}};selectedClear?.let{hit(it)}
             hit(row(activity,"owned-test.apk"),true);hit(toolbar(activity,"Selected actions"));assertPopupActions(setOf("Install","Rename","Open with"),emptySet());runner.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);settle();hit(toolbar(activity,"Clear selection"))
-            hit(row(activity,"Folder"),true);hit(row(activity,"bundle.zip"));hit(toolbar(activity,"Selected actions"));assertPopupActions(setOf("Copy","Compress"),setOf("Rename","Open with","Extract","Open in new pane"));runner.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);settle();hit(toolbar(activity,"Clear selection"))
-            swipe(activity,1);hit(toolbar(activity,"New"));menu("Folder");editActualSheet("cancelled");sheetButton("Cancel");assertFalse(dest.resolve("cancelled").exists())
-            hit(toolbar(activity,"New"));menu("Folder");editActualSheet("created");sheetButton("Folder");row(activity,"created");assertTrue(dest.resolve("created").isDirectory)
-            hit(row(activity,"created"));hit(toolbar(activity,"New"));menu("File");editActualSheet("new.txt");sheetButton("File");row(activity,"new.txt");assertTrue(dest.resolve("created/new.txt").isFile)
+            hit(row(activity,"Folder"),true);hit(row(activity,"bundle.zip"));hit(toolbar(activity,"Selected actions"));assertPopupActions(setOf("Compress"),setOf("Copy","Rename","Open with","Extract","Open in new pane"));runner.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);settle();hit(toolbar(activity,"Clear selection"))
+            swipe(activity,1);hit(toolbar(activity,"New"));chooseCreateKind("folder");editActualSheet("cancelled");sheetButton("Cancel");assertFalse(dest.resolve("cancelled").exists())
+            hit(toolbar(activity,"New"));chooseCreateKind("folder");editActualSheet("created");sheetButton("Create");row(activity,"created");assertTrue(dest.resolve("created").isDirectory)
+            hit(row(activity,"created"));hit(toolbar(activity,"New"));chooseCreateKind("file");editActualSheet("new.txt");sheetButton("Create");row(activity,"new.txt");assertTrue(dest.resolve("created/new.txt").isFile)
             dest.resolve("created/new.txt").writeText("keep existing")
-            hit(toolbar(activity,"More options"));menu("New");menu("File");editActualSheet("new.txt");sheetButton("File");settledWrite();assertEquals("keep existing",dest.resolve("created/new.txt").readText())
+            hit(toolbar(activity,"More options"));menu("New");chooseCreateKind("file");editActualSheet("new.txt");sheetButton("Create");settledWrite();assertEquals("keep existing",dest.resolve("created/new.txt").readText())
         }finally{runner.runOnMainSync{activity.finish()};settle();root.deleteRecursively()}
     }
 
@@ -559,6 +668,137 @@ class SelectionRangeDeviceTest {
             val returned=row(activity,"Folder");await("count after overview return"){returned.descendants.filterIsInstance<TextView>().firstOrNull{it.isShown&&it.text.toString()=="1 item"}}
             assertFalse(observed.get())
         }finally{runner.runOnMainSync{activity.finish()};settle();root.deleteRecursively()}
+    }
+
+    /** Real file-list taps, viewer window focus, two-pointer Android dispatch,
+     * and actual keyboard/save actions. No direct Preview.open or viewer intent. */
+    @androidx.test.filters.SdkSuppress(minSdkVersion=29)
+    @Test fun physicalBrowserImagePdfTextAndArchiveRoutes(){
+        val root=ownedUiRoot()
+        var launched:Activity?=null
+        val opened=mutableSetOf<DocumentViewer>()
+        try{
+        val other=root.resolve("Other").apply{check(mkdir())}
+        val image=root.resolve("photo.png")
+        val picture=android.graphics.Bitmap.createBitmap(900,450,android.graphics.Bitmap.Config.ARGB_8888)
+        try{picture.eraseColor(android.graphics.Color.BLUE);image.outputStream().use{check(picture.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it))}}
+        finally{picture.recycle()}
+        val pdf=root.resolve("document.pdf")
+        val doc=android.graphics.pdf.PdfDocument()
+        try{
+            for(i in 0..1){
+                val page=doc.startPage(android.graphics.pdf.PdfDocument.PageInfo.Builder(if(i==0)300 else 600,600,i+1).create())
+                page.canvas.drawColor(if(i==0)android.graphics.Color.RED else android.graphics.Color.GREEN);doc.finishPage(page)
+            }
+            pdf.outputStream().use(doc::writeTo)
+        }finally{doc.close()}
+        val text=root.resolve("note.txt").apply{writeText("owned Ω")}
+        val initial=text.readBytes()
+        val archive=root.resolve("bundle.zip")
+        ZipOutputStream(archive.outputStream()).use{z->z.putNextEntry(ZipEntry("inside.txt"));z.write("owned archive member".toByteArray());z.closeEntry()}
+        val archiveBefore=archive.readBytes()
+        val activity=launchPanes(listOf(pane(root),pane(other)),nativeOpen=true).also{launched=it}
+        fun focusedViews()=android.view.inspector.WindowInspector.getGlobalWindowViews().filterIsInstance<ViewGroup>()
+            .filter{it.hasWindowFocus()}.flatMap{it.descendants.toList()}.filter(::visible)
+        fun control(label:String)=await("viewer control $label"){focusedViews().firstOrNull{it.contentDescription==label}}
+        fun surface(file:File,isImage:Boolean,count:Int,aspect:Float):DocumentSurface{
+            hit(visibleRow(activity,file.name))
+            return await("real viewer for "+file.name){
+                val v=focusedViews().filterIsInstance<DocumentSurface>().singleOrNull()?:return@await null
+                val owner=v.context as? DocumentViewer?:error("Document surface not in DocumentViewer")
+                opened.add(owner)
+                assertEquals(file.canonicalPath,File(requireNotNull(owner.intent.data?.path)).canonicalPath)
+                assertEquals(if(isImage)"image" else "pdf",owner.intent.getStringExtra("kind"))
+                if(v.window.image==isImage&&v.window.pages==count&&v.window.measured(0)&&
+                    kotlin.math.abs(v.window.aspect(0)-aspect)<.001f)v else null
+            }
+        }
+        fun magnify(view:DocumentSurface){
+            val r=bounds(view);val centerX=r.exactCenterX();val touchY=r.top+r.height()*.37f
+            val props=Array(2){i->MotionEvent.PointerProperties().apply{id=i;toolType=MotionEvent.TOOL_TYPE_FINGER}}
+            val down=SystemClock.uptimeMillis()
+            fun send(action:Int,count:Int,radius:Float){
+                val coords=Array(2){i->MotionEvent.PointerCoords().apply{
+                    x=centerX+(2*i-1)*r.width()*radius;y=touchY
+                    pressure=1f;size=.1f
+                }}
+                val e=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,count,props,coords,0,0,1f,1f,0,0,InputDevice.SOURCE_TOUCHSCREEN,0)
+                try{runner.sendPointerSync(e)}finally{e.recycle()}
+            }
+            send(MotionEvent.ACTION_DOWN,1,.055f)
+            send(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),2,.055f)
+            for(i in 1..16){SystemClock.sleep(22);send(MotionEvent.ACTION_MOVE,2,.055f+.022f*i)}
+            send(MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),2,.407f)
+            send(MotionEvent.ACTION_UP,1,.407f);settle()
+            await("native pinch magnifies"){if(view.window.zoom>1.5f && view.hasWindowFocus())true else null}
+        }
+        fun returned(file:File){awaitVisibleStage(activity,"browser resumed "+file.name){
+            if(activity.hasWindowFocus()&&!deck(activity).expanded)true else null
+        };visibleRow(activity,file.name)}
+        fun closeAndReturn(file:File){hit(control("Close"));returned(file)}
+            val img=surface(image,true,1,.5f)
+            magnify(img);hit(control("Fit image"))
+            await("image reset"){if(img.window.zoom==1f)true else null}
+            closeAndReturn(image)
+            val pages=surface(pdf,false,2,2f)
+            magnify(pages);hit(control("Fit page"))
+            hit(control("Next page"))
+            await("real second PDF page"){
+                if(pages.window.first==1&&pages.window.measured(1)&&kotlin.math.abs(pages.window.aspect(1)-1f)<.001f)true else null
+            }
+            hit(control("Previous page"))
+            await("real first PDF page"){if(pages.window.first==0)true else null}
+            closeAndReturn(pdf)
+
+            hit(visibleRow(activity,text.name))
+            val editor=await("actual local editor"){
+                val v=focusedViews().filterIsInstance<android.widget.EditText>().singleOrNull{it.contentDescription=="Document text"}?:return@await null
+                val owner=v.context as? DocumentViewer?:error("Editor not in DocumentViewer")
+                opened.add(owner);assertEquals(text.canonicalPath,File(requireNotNull(owner.intent.data?.path)).canonicalPath)
+                assertEquals("text",owner.intent.getStringExtra("kind"))
+                assertTrue(owner.intent.getBooleanExtra("editable",false))
+                if(v.text.toString()=="owned Ω")v else null
+            }
+            assertFalse(control("Save").isEnabled)
+            hit(editor)
+            runner.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_MOVE_END)
+            runner.sendStringSync(" edited")
+            await("actual typed edit"){if(editor.text.toString()=="owned Ω edited")true else null}
+            assertArrayEquals(initial,text.readBytes())
+            hit(control("Save"))
+            await("actual exact persisted bytes"){
+                if(text.readBytes().contentEquals("owned Ω edited".toByteArray())&&
+                    focusedViews().firstOrNull{it.contentDescription=="Save"}?.isEnabled==false)true else null
+            }
+            closeAndReturn(text)
+            // Re-enter through the browser, not a retained editor instance.
+            hit(visibleRow(activity,text.name))
+            await("reopened persisted editor"){
+                val v=focusedViews().filterIsInstance<android.widget.EditText>().singleOrNull{it.contentDescription=="Document text"}?:return@await null
+                opened.add(v.context as DocumentViewer)
+                if(v.text.toString()=="owned Ω edited")true else null
+            }
+            closeAndReturn(text)
+
+            // A true ZIP navigates to its member list, not a viewer or PDF.
+            hit(visibleRow(activity,archive.name));val member=visibleRow(activity,"inside.txt")
+            runner.runOnMainSync{assertTrue(activity.hasWindowFocus());assertTrue(focusedViews().none{it is DocumentSurface})}
+            hit(member)
+            await("archive member read-only editor"){
+                val v=focusedViews().filterIsInstance<android.widget.EditText>().singleOrNull{it.contentDescription=="Document text"}?:return@await null
+                val owner=v.context as DocumentViewer;opened.add(owner)
+                assertFalse(owner.intent.getBooleanExtra("editable",false))
+                if(v.text.toString()=="owned archive member" &&
+                    focusedViews().none{it.contentDescription=="Save"} &&
+                    focusedViews().any{it.contentDescription=="Save as"})true else null
+            }
+            hit(control("Close"));returned(File("inside.txt"))
+            assertArrayEquals(archiveBefore,archive.readBytes())
+            assertArrayEquals("owned Ω edited".toByteArray(),text.readBytes())
+        }finally{
+            runner.runOnMainSync{opened.forEach{if(!it.isDestroyed)it.finish()};launched?.finish()}
+            settle();root.deleteRecursively()
+        }
     }
 
 }

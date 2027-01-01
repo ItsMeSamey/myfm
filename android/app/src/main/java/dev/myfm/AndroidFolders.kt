@@ -45,7 +45,7 @@ internal data class AndroidFolder(val id: String, val root: String) {
 
     fun covers(tree: Uri): Boolean {
         if (tree.scheme != "content" || tree.authority != STORAGE || !Docs.isTreeUri(tree)) return false
-        val key = Docs.getTreeDocumentId(tree)
+        val key = try { Docs.getTreeDocumentId(tree) } catch(_:IllegalArgumentException) { return false }
         return (key == root || key.startsWith("$root/")) && (id == key || id.startsWith("$key/")) &&
             tree == Docs.buildTreeDocumentUri(STORAGE,key)
     }
@@ -97,6 +97,7 @@ internal fun scopedFailureDetail(error: Throwable): String {
         is AccessDeniedException, is SecurityException -> "Access denied"
         is NoSuchFileException -> "Folder not found"
         is NotDirectoryException -> "Not a directory"
+        is android.content.ActivityNotFoundException -> "No folder chooser or Files application available"
         is RemoteException -> "Reader service error"
         else -> null
     }

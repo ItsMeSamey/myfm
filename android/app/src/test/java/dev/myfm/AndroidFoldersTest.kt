@@ -31,6 +31,9 @@ class AndroidFoldersTest {
             assertFalse(folder.covers(tree(id)))
         for (name in listOf("Android/database","Android/media","Android/obb/../data","Downloads/Android/data"))
             assertNull(AndroidFolder.find(home,home.resolve(name)))
+        assertFalse(folder.covers(android.net.Uri.parse("content://com.android.externalstorage.documents/tree")))
+        assertFalse(folder.covers(android.net.Uri.parse("content://com.android.externalstorage.documents/tree/primary%3AAndroid%2Fdata/document/other")))
+        assertFalse(folder.covers(tree("primary:Android/data/example-other")))
         val obb = AndroidFolder.find(home,File("/storage/CAFE-1234/Android/obb"))!!
         assertEquals("CAFE-1234:Android/obb",obb.id)
         assertTrue(obb.covers(tree(obb.id)))
