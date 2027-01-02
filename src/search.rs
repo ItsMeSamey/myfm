@@ -130,6 +130,10 @@ fn scan_with_ranker<'q>(
     // every rejected filename. Directory iterators own their opened paths.
     let mut path = root.to_path_buf();
     let match_full_glob = is_glob && query.contains('/');
+    // Only an explicitly absolute fuzzy query may inspect the fixed
+    // search-root prefix. Ordinary search ranks the path within the root,
+    // otherwise an ancestor matching the query makes every child a hit.
+    let match_absolute_fuzzy = !is_glob && Path::new(query).is_absolute();
     while !stack.is_empty() {
         if cancelled() {
             return None;
@@ -191,8 +195,18 @@ fn scan_with_ranker<'q>(
             } else {
                 None
             }
-        } else {
+        } else if match_absolute_fuzzy {
             ranker.as_mut().unwrap().rank(name, full)
+        } else {
+            // Borrow the actual path suffix; do not allocate or normalize
+            // the result path, and never guess by scoring the root prefix.
+            match path.strip_prefix(root).ok().and_then(Path::to_str) {
+                Some(relative) => ranker.as_mut().unwrap().rank(name, relative),
+                None => {
+                    result.name_errors += 1;
+                    None
+                }
+            }
         };
         if let Some(rank) = rank {
             // Count observed matches independently of bounded top-K storage.
@@ -324,6 +338,32 @@ pub fn session(root: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fuzzy_search_excludes_fixed_root_ancestor_but_keeps_path_queries() {
+        let root = tempfile::Builder::new().prefix("needle-root-").tempdir().unwrap();
+        let sub = root.path().join("sub");
+        let other = root.path().join("other");
+        fs::create_dir(&sub).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(sub.join("needle.txt"), b"").unwrap();
+        fs::write(other.join("other.txt"), b"").unwrap();
+        std::os::unix::fs::symlink("sub", root.path().join("alias")).unwrap();
+        let input = root.path().join(".");
+        let only = |query: &str, expected: &Path| {
+            let actual = scan(&input, query, || false).unwrap();
+            assert_eq!(actual.scanned, 5);
+            assert_eq!(actual.matched, 1, "{query}: {:?}", actual.rows);
+            assert_eq!(actual.rows.len(), 1);
+            assert_eq!(Path::new(&actual.rows[0].0), expected);
+            assert!(!actual.rows[0].1 && !actual.incomplete());
+        };
+        only("needle", &sub.join("needle.txt"));
+        only("sub/needle", &sub.join("needle.txt"));
+        only(other.join("other.txt").to_str().unwrap(), &other.join("other.txt"));
+        // Explicit slash globs retain the original absolute-path fallback.
+        only("*sub/needle.txt", &sub.join("needle.txt"));
+    }
 
     #[test]
     fn ranking_budget_reports_only_observed_matches() {
