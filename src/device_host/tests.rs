@@ -10,10 +10,19 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        // A real device grant refuses hidden absolute path components.
+        // A checkout/build root may intentionally live under .tmp, so the
+        // synthetic shared root must not inherit the caller's build path.
+        let parent = Path::new("/tmp");
+        let parent_meta = disk::symlink_metadata(parent).unwrap();
+        assert!(parent_meta.is_dir() && parent_meta.permissions().mode() & 0o1000 != 0);
         let temp = tempfile::Builder::new()
             .prefix("myfm-device-native-")
-            .tempdir_in(std::env::current_dir().unwrap())
+            .tempdir_in(parent)
             .unwrap();
+        let meta = disk::symlink_metadata(temp.path()).unwrap();
+        assert!(meta.is_dir() && meta.uid() == unsafe { libc::getuid() }
+            && meta.permissions().mode() & 0o077 == 0);
         let home = temp.path().join("home");
         let root = home.join("Shared");
         disk::create_dir_all(&root).unwrap();
@@ -291,6 +300,14 @@ fn protected_names_and_unknown_queries_never_mutate() {
     assert!(fs::confined_name(".git", true).is_err());
     assert!(fs::confined_name("PAẞWORDS", true).is_err());
     let mut f = Fixture::new();
+    // Explicitly prove the policy that denied fixtures placed in a hidden
+    // checkout ancestor: changing fixture custody never relaxes real grants.
+    let hidden_home = f._temp.path().join(".hidden-grant").join("home");
+    let hidden_root = hidden_home.join("Shared");
+    disk::create_dir_all(&hidden_root).unwrap();
+    let mut hidden_host = DeviceHost::new(hidden_home, &"b".repeat(64), false, false).unwrap();
+    assert!(hidden_host.update("grant-write", hidden_root.to_str().unwrap(), None).is_err());
+    assert!(hidden_host.grants().unwrap().is_empty());
     let root = f.root();
     assert!(f.query("unknown", &root, json!({})).is_err());
     assert!(f.query("mount", &root, json!({})).unwrap()["ok"] == false);
