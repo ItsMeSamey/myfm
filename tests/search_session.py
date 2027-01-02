@@ -1,12 +1,14 @@
 import json,pathlib,select,subprocess,tempfile,time
 root=pathlib.Path(__file__).resolve().parents[1]
 core=root/'target/qa/myfm'
-# Deliberately match the parent path for the fuzzy query; all 2,505
-# rows are real ranked matches even when the basename does not match.
-with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='rpt-') as d:
+# Deliberately match a directory within the selected search root.
+# Its 2,505 children and the directory itself are real ranked matches;
+# the fixed selected-root name must never make every child a match.
+with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='ancestor-only-') as d:
  p=pathlib.Path(d)
- for n in ['report.txt','Report.txt','unrelated.bin','日本語.txt','plot.csv']: (p/n).touch()
- for i in range(2500): (p/f'item-{i:05}.log').touch()
+ nested=p/'rpt';nested.mkdir()
+ for n in ['report.txt','Report.txt','unrelated.bin','日本語.txt','plot.csv']: (nested/n).touch()
+ for i in range(2500): (nested/f'item-{i:05}.log').touch()
  proc=subprocess.Popen([core,"--core",'search-session',p],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,bufsize=1)
  def result(id,query):
   proc.stdin.write(json.dumps({'id':id,'q':query})+'\n');proc.stdin.flush()
@@ -17,14 +19,18 @@ with tempfile.TemporaryDirectory(dir=root/'.tmp',prefix='rpt-') as d:
     if o.get('id')==id:return o
   raise AssertionError('session timeout')
  try:
+  ancestor=result(0,'ancestor-only')
+  assert ancestor['indexed']==ancestor['scanned']==2506 and ancestor['matched']==0 and not ancestor['results'],ancestor
+  assert not ancestor['incomplete'] and not ancestor['truncated'] and not ancestor['results_limited'],ancestor
   one=result(1,'rpt')
   assert any(x['path'].endswith('report.txt') for x in one['results'])
-  assert one['indexed']==one['scanned']==one['matched']==2505
+  assert one['indexed']==one['scanned']==one['matched']==2506,one
   assert len(one['results'])==500 and one['truncated'] and one['results_limited'] and not one['incomplete']
   assert not one['query_limited'] and not one['ranking_limited'] and one['depth_skipped']==one['errors']==0
+  print('SEARCH_SESSION_ROOT_RELATIVE_PASS ancestor matched=0; nested matched=2506; retained top-K=500',flush=True)
   (p/'fresh-report.txt').touch()
   fresh=result(2,'fresh-report')
-  assert fresh['scanned']==2506 and any(x['path'].endswith('fresh-report.txt') for x in fresh['results'])
+  assert fresh['scanned']==2507 and any(x['path'].endswith('fresh-report.txt') for x in fresh['results']),fresh
   (p/'fresh-report.txt').unlink()
   two=result(2,'Rpt')
   assert [pathlib.Path(x['path']).name for x in two['results']]==['Report.txt']
