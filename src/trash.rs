@@ -416,16 +416,15 @@ pub fn change(op: &str, file: &str) -> Result<(), String> {
         .ok_or("Trash item not found")?;
     change_entry(op, &entry)
 }
-// Destructive operations detach both reviewed objects into a private directory
-// before removing anything. The live Trash names may be reused by another
-// application while a dialog is open: never delete an object by name alone.
+// Review the normal Trash payload and metadata together. Keep both in the
+// normal Trash namespace until an actual payload mutation succeeds.
 fn checked_delete_entry(entry: &Value) -> Result<(), String> {
-    checked_delete_entry_after_detach(entry, || {})
+    checked_delete_entry_at_boundary(entry, || {})
 }
 // Boundary callback is monomorphized to a no-op in production; the private
 // unit test replaces metadata at this exact point without racing a thread.
-fn checked_delete_entry_after_detach(entry:&Value, after_detach:impl FnOnce()) -> Result<(),String> {
-    checked_trash_entry_after_detach(entry,None,after_detach)
+fn checked_delete_entry_at_boundary(entry:&Value, before_mutation:impl FnOnce()) -> Result<(),String> {
+    checked_trash_entry_at_boundary(entry,None,before_mutation)
 }
 pub fn undo_restore(stored:&str, expected:&str, expected_info:&str, original:&str)->Result<(),String>{
     let entry=items().into_iter().find(|e|e["file"].as_str()==Some(stored)&&e["identity"].as_str()==Some(expected)&&e["info_identity"].as_str()==Some(expected_info)&&e["original"].as_str()==Some(original))
@@ -438,7 +437,7 @@ pub fn undo_restore(stored:&str, expected:&str, expected_info:&str, original:&st
     let handle=browse_open(libc::AT_FDCWD,parent,true,false).map_err(|e|format!("Cannot open original directory: {e}"))?;
     let target=held_path(&handle).join(dst.file_name().ok_or("Missing original filename")?);
     if fs::symlink_metadata(&target).is_ok(){return Err("Original path already exists; undo refused".into());}
-    checked_trash_entry_after_detach(&entry,Some((&target,dst)),||{})
+    checked_trash_entry_at_boundary(&entry,Some((&target,dst)),||{})
 }
 // The ordinary Restore may create missing original directories, unlike
 // undo. Resolve each existing component without following symlinks, retain
@@ -556,18 +555,19 @@ fn restore_checked_entry(entry:&Value)->Result<(),String>{
     transfer_info_identity(entry,Some(info))?;
     let mut destination=prepare_restore_destination(&original)?;
     let target=held_path(&destination.parent).join(destination.original.file_name().unwrap());
-    checked_trash_entry_after_detach(entry,Some((&target,&destination.original)),||{})?;
+    checked_trash_entry_at_boundary(entry,Some((&target,&destination.original)),||{})?;
     destination.created.keep=true;Ok(())
 }
-fn checked_trash_entry_after_detach(entry:&Value, restore:Option<(&Path,&Path)>, after_detach:impl FnOnce()) -> Result<(),String> {
-    checked_trash_entry_guarded(entry,restore,after_detach,||Ok(()))
+fn checked_trash_entry_at_boundary(entry:&Value, restore:Option<(&Path,&Path)>, before_mutation:impl FnOnce()) -> Result<(),String> {
+    checked_trash_entry_guarded(entry,restore,before_mutation,||Ok(()))
 }
-fn checked_trash_entry_guarded(entry:&Value,restore:Option<(&Path,&Path)>,after_detach:impl FnOnce(),verify_destination:impl Fn()->Result<(),String>)->Result<(),String>{
-    checked_trash_entry_progress(entry,restore,after_detach,verify_destination,None)
+fn checked_trash_entry_guarded(entry:&Value,restore:Option<(&Path,&Path)>,before_mutation:impl FnOnce(),verify_destination:impl Fn()->Result<(),String>)->Result<(),String>{
+    checked_trash_entry_progress(entry,restore,before_mutation,verify_destination,None)
 }
-fn checked_trash_entry_progress(entry:&Value,restore:Option<(&Path,&Path)>,after_detach:impl FnOnce(),verify_destination:impl Fn()->Result<(),String>,progress:Option<&mut crate::delete::DeleteProgress<'_>>)->Result<(),String>{
-
-    use std::os::fd::AsRawFd;
+fn checked_trash_entry_progress(entry:&Value,restore:Option<(&Path,&Path)>,before_mutation:impl FnOnce(),verify_destination:impl Fn()->Result<(),String>,progress:Option<&mut crate::delete::DeleteProgress<'_>>)->Result<(),String>{
+    checked_trash_entry_boundaries(entry,restore,before_mutation,||{},verify_destination,progress)
+}
+fn checked_trash_entry_boundaries(entry:&Value,restore:Option<(&Path,&Path)>,before_mutation:impl FnOnce(),after_payload:impl FnOnce(),verify_destination:impl Fn()->Result<(),String>,progress:Option<&mut crate::delete::DeleteProgress<'_>>)->Result<(),String>{
     let stored=Path::new(entry["file"].as_str().ok_or("Invalid Trash item")?);
     let info=Path::new(entry["info"].as_str().ok_or("Invalid Trash metadata")?);
     let expected=entry["identity"].as_str().filter(|v|!v.is_empty()).ok_or("Missing Trash identity")?;
@@ -584,7 +584,7 @@ fn checked_trash_entry_progress(entry:&Value,restore:Option<(&Path,&Path)>,after
     let files=crate::delete::open_child(&root,std::ffi::OsStr::new("files"))?;
     let infos=crate::delete::open_child(&root,std::ffi::OsStr::new("info"))?;
     // User-owned directories may be readable but cannot allow another
-    // account to replace entries in the transaction. Private stage is 0700.
+    // account to replace entries in the transaction.
     let owned=|f:&fs::File|f.metadata().is_ok_and(|m|m.is_dir()&&m.uid()==unsafe{libc::geteuid()}&&m.mode()&0o022==0);
     if !owned(&root)||!owned(&files)||!owned(&infos){return Err("Trash directories are not safely owned; no deletion".into());}
     let object=crate::delete::open_child(&files,leaf)?;
@@ -595,70 +595,68 @@ fn checked_trash_entry_progress(entry:&Value,restore:Option<(&Path,&Path)>,after
     let source=held_path(&files).join(leaf);let source_info=held_path(&infos).join(info_leaf);
     if object_meta.is_dir(){crate::delete::guard_mounts(&source)?;}
     verify_destination()?;
-    let object_stamp=detached_stamp(&object_meta);let info_stamp=detached_stamp(&info_meta);
-    let mut pattern=std::ffi::CString::new(held_path(&root).join(".myfm-delete-XXXXXX").as_os_str().as_bytes()).map_err(|e|e.to_string())?.into_bytes_with_nul();
-    if unsafe{libc::mkdtemp(pattern.as_mut_ptr().cast())}.is_null(){return Err(io::Error::last_os_error().to_string());}
-    pattern.pop();let created=PathBuf::from(std::ffi::OsString::from_vec(pattern));
-    let stage_name=created.file_name().ok_or("Invalid Trash staging name")?.to_owned();
-    let recovery=root_path.join(&stage_name);
-    let stage=crate::delete::open_child(&root,&stage_name)?;
-    if !stage.metadata().is_ok_and(|m|m.is_dir()&&m.uid()==unsafe{libc::geteuid()}&&m.mode()&0o077==0){return Err(format!("Trash stage changed; inspect {}",recovery.display()));}
-    struct EmptyStage<'a>{root:&'a fs::File,dir:&'a fs::File,name:&'a std::ffi::OsStr}
-    impl Drop for EmptyStage<'_>{fn drop(&mut self){
-        let current=crate::delete::open_child(self.root,self.name).and_then(|f|f.metadata().map_err(|e|e.to_string()));
-        if current.ok().zip(self.dir.metadata().ok()).is_some_and(|(a,b)|(a.dev(),a.ino())==(b.dev(),b.ino())) {
-            if let Ok(name)=std::ffi::CString::new(self.name.as_bytes()){unsafe{libc::unlinkat(self.root.as_raw_fd(),name.as_ptr(),libc::AT_REMOVEDIR);}}
-        }
-    }}
-    let _cleanup=EmptyStage{root:&root,dir:&stage,name:&stage_name};
-    let payload=held_path(&stage).join("payload");let staged_info=held_path(&stage).join("info");
+    let object_stamp=detached_stamp(&object_meta);
     let current_matches=|p:&Path,id:&str|fs::symlink_metadata(p).is_ok_and(|m|browse_identity(&m)==id);
-    let detached_matches=|p:&Path,stamp|fs::symlink_metadata(p).is_ok_and(|m|detached_stamp(&m)==stamp);
-    // After any detach, never publish a payload back beside live metadata:
-    // even a checked name can be replaced between verification and rename.
-    // Paired restoration is not atomic across files/ and info/. Preserve
-    // the private recovery stage, including any remaining partial payload,
-    // instead of associating an old payload with a different original path.
-    let retain=|reason:&str|format!("{reason}; remaining detached entries retained for recovery at {} (not automatically restored)",recovery.display());
-    if !current_matches(&source,expected)||!current_matches(&source_info,expected_info){return Err("Trash item or metadata changed since confirmation; no deletion".into());}
+    let pinned_matches=|f:&fs::File,id:&str|f.metadata().is_ok_and(|m|browse_identity(&m)==id);
+    let absent=|p:&Path|fs::symlink_metadata(p).is_err_and(|e|e.kind()==io::ErrorKind::NotFound);
+    let same_dir=|a:&fs::File,b:&fs::File|owned(a)&&owned(b)&&
+        a.metadata().ok().zip(b.metadata().ok()).is_some_and(|(x,y)|(x.dev(),x.ino())==(y.dev(),y.ino()));
+    let visible_trash=||browse_open(libc::AT_FDCWD,root_path,true,false).is_ok_and(|visible_root|
+        same_dir(&root,&visible_root)&&
+        crate::delete::open_child(&visible_root,std::ffi::OsStr::new("files")).is_ok_and(|f|same_dir(&files,&f))&&
+        crate::delete::open_child(&visible_root,std::ffi::OsStr::new("info")).is_ok_and(|f|same_dir(&infos,&f)));
+    let reviewed_pair=||visible_trash()&&current_matches(&source,expected)&&pinned_matches(&object,expected)&&
+        current_matches(&source_info,expected_info)&&pinned_matches(&metadata,expected_info);
+    // No private stage: an interrupted or incomplete delete leaves its
+    // surviving payload at the normal Trash name, with its metadata.
+    // Descriptor-relative checks reject changed names immediately before
+    // mutation; Linux does not offer compare-inode-and-unlink/rename atomics.
+    before_mutation();
     verify_destination()?;
-    rename_noreplace(&source,&payload).map_err(|e|format!("Trash item retained: {e}"))?;
-    if !detached_matches(&payload,object_stamp)||!object.metadata().is_ok_and(|m|detached_stamp(&m)==object_stamp){return Err(retain("Trash item changed during detach; no deletion"));}
-    after_detach();
-    if !current_matches(&source_info,expected_info){return Err(retain("Trash metadata changed during detach; no deletion"));}
-    if let Err(e)=rename_noreplace(&source_info,&staged_info){return Err(retain(&format!("Cannot detach Trash metadata: {e}")));}
-    if !detached_matches(&staged_info,info_stamp)||!metadata.metadata().is_ok_and(|m|detached_stamp(&m)==info_stamp)||!detached_matches(&payload,object_stamp){return Err(retain("Trash item or metadata changed during detach; no deletion"));}
-    // The root rename changes ctime. Check the exact detached inode again
-    // when calling the existing descriptor-anchored, mount-guarded remover.
-    let staged_meta=fs::symlink_metadata(&payload).map_err(|e|retain(&e.to_string()))?;
-    if detached_stamp(&staged_meta)!=object_stamp{return Err(retain("Staged Trash item changed; no deletion"));}
-    let staged_identity=browse_identity(&staged_meta);
+    if !reviewed_pair(){return Err("Trash item or metadata changed since confirmation; no deletion or restoration".into());}
     let completed=if let Some((target,original))=restore {
-        // Destination conflicts are still no-replace at publication time.
-        // The exact original path was recorded at trash time, not obtained
-        // from mutable metadata at undo time. Both members are now detached.
         let visible_parent=||target.parent().and_then(|p|fs::metadata(p).ok()).zip(original.parent().and_then(|p|browse_open(libc::AT_FDCWD,p,true,false).ok()).and_then(|f|f.metadata().ok())).is_some_and(|(a,b)|(a.dev(),a.ino())==(b.dev(),b.ino()));
-        verify_destination().map_err(|e|retain(&e))?;
-        if !visible_parent(){return Err(retain("Original directory changed; no restoration"));}
-        if let Err(e)=rename_noreplace(&payload,target){return Err(retain(&format!("Could not restore to {}: {e}",original.display())));}
-        if !visible_parent()||!detached_matches(target,object_stamp)||!object.metadata().is_ok_and(|m|detached_stamp(&m)==object_stamp){
-            return Err(retain(&format!("Restored path changed; inspect {}",original.display())));
+        if !visible_parent(){return Err("Original directory changed; Trash item retained, no restoration".into());}
+        verify_destination()?;
+        if !reviewed_pair(){return Err("Trash item or metadata changed before restoration; no restoration".into());}
+        rename_noreplace(&source,target).map_err(|e|format!("Could not restore to {}: {e}; Trash item retained",original.display()))?;
+        // Rename changes ctime. The selected inode/type/content stamp must
+        // still match the exact target. Never delete or replace a new object.
+        let restored_matches=||fs::symlink_metadata(target).is_ok_and(|m|detached_stamp(&m)==object_stamp)&&
+            object.metadata().is_ok_and(|m|detached_stamp(&m)==object_stamp);
+        if !restored_matches(){return Err("Restored path changed during rename; no data removed by recovery; inspect original and Trash".into());}
+        if !visible_parent()||verify_destination().is_err(){
+            // Only the exact moved payload may return to its ordinary Trash
+            // name, with the exact still-reviewed metadata. Never pair old
+            // data beside replacement metadata, never overwrite a new item.
+            if visible_trash()&&absent(&source)&&current_matches(&source_info,expected_info)&&
+                pinned_matches(&metadata,expected_info)&&restored_matches()&&
+                rename_noreplace(target,&source).is_ok()&&
+                fs::symlink_metadata(&source).is_ok_and(|m|detached_stamp(&m)==object_stamp) {
+                return Err("Original directory changed; exact item returned to normal Trash".into());
+            }
+            return Err(format!("Original directory changed after restoration; data retained at its moved location; inspect {} and normal Trash metadata",original.display()));
         }
-        verify_destination().map_err(|e|retain(&e))?;
         "Trash item restored"
     }else{
-        // Count only the user payload, not private recovery directories or
-        // the paired .trashinfo housekeeping file. The displayed root is
-        // the exact Trash item, never its internal temporary stage path.
-        let result=if let Some(progress)=progress{crate::delete::remove_checked_progress(&payload,Some(&staged_identity),stored,progress)}else{crate::delete::remove_checked(&payload,Some(&staged_identity))};
-        if let Err(e)=result{return Err(retain(&format!("Trash deletion incomplete: {e}")));}
+        // Generic checked deletion uses opened parent descriptors, mount
+        // fencing and exact root identity, retaining partial directories in
+        // place. Count only real payload entries, never .trashinfo.
+        if !reviewed_pair(){return Err("Trash item or metadata changed before deletion; no deletion".into());}
+        let result=if let Some(progress)=progress{crate::delete::remove_checked_progress(&source,Some(expected),stored,progress)}else{crate::delete::remove_checked(&source,Some(expected))};
+        if let Err(e)=result{return Err(format!("Trash deletion incomplete: {e}; remaining entries retained in normal Trash"));}
         "Trash item deleted"
     };
-    if !detached_matches(&staged_info,info_stamp){return Err(format!("{completed}; metadata changed, retained for recovery at {}",recovery.display()));}
-    let staged_meta=fs::symlink_metadata(&staged_info).map_err(|e|format!("{completed}; metadata retained at {}: {e}",recovery.display()))?;
-    if detached_stamp(&staged_meta)!=info_stamp{return Err(format!("{completed}; changed metadata retained at {}",recovery.display()));}
-    let staged_identity=browse_identity(&staged_meta);
-    crate::delete::remove_checked(&staged_info,Some(&staged_identity)).map_err(|e|format!("{completed}; metadata retained at {}: {e}",recovery.display()))
+    after_payload();
+    // The payload is gone from its normal Trash name. Remove only the exact
+    // reviewed metadata and only while that source name is still absent.
+    // A crash/failure here leaves normal .trashinfo, never hidden payload.
+    // Do not sweep orphan metadata automatically: other Trash clients may
+    // have just published metadata for a new payload.
+    if !visible_trash()||!absent(&source)||!current_matches(&source_info,expected_info)||!pinned_matches(&metadata,expected_info){
+        return Err(format!("{completed}; Trash name or metadata changed; metadata retained in normal Trash"));
+    }
+    crate::delete::remove_checked(&source_info,Some(expected_info)).map_err(|e|format!("{completed}; metadata retained in normal Trash: {e}"))
 }
 
 // One bounded, immutable confirmation snapshot sent on stdin; no ARG_MAX
@@ -1778,7 +1776,7 @@ mod checked_archive_trash_tests {
 mod checked_trash_delete_tests {
     use super::*;
     #[test]
-    fn trash_undo_late_conflict_retains_exact_detached_pair(){
+    fn trash_undo_late_conflict_retains_exact_normal_pair(){
         let work=std::env::current_dir().unwrap().join(".tmp");fs::create_dir_all(&work).unwrap();
         let fixture=TransferStage::new(&work).unwrap();let trash=fixture.path.join("Trash");
         let files=trash.join("files");let infos=trash.join("info");
@@ -1787,33 +1785,30 @@ mod checked_trash_delete_tests {
         let target=fixture.path.join("original");
         fs::write(&stored,b"reviewed payload").unwrap();fs::write(&info,b"reviewed origin").unwrap();
         let entry=json!({"file":stored,"info":info,"identity":browse_identity(&fs::symlink_metadata(&stored).unwrap()),"info_identity":browse_identity(&fs::symlink_metadata(&info).unwrap())});
-        let error=checked_trash_entry_after_detach(&entry,Some((&target,&target)),||{
-            assert!(!stored.exists());fs::write(&target,b"independent file").unwrap();
+        let error=checked_trash_entry_at_boundary(&entry,Some((&target,&target)),||{
+            assert!(stored.exists());fs::write(&target,b"independent file").unwrap();
         }).unwrap_err();
-        assert_eq!(fs::read(&target).unwrap(),b"independent file");assert!(!stored.exists()&&!info.exists());
-        let stages:Vec<_>=fs::read_dir(&trash).unwrap().map(|e|e.unwrap().path()).filter(|p|p.file_name().unwrap().to_string_lossy().starts_with(".myfm-delete-")).collect();
-        assert_eq!(stages.len(),1);
-        assert_eq!(fs::read(stages[0].join("payload")).unwrap(),b"reviewed payload");
-        assert_eq!(fs::read(stages[0].join("info")).unwrap(),b"reviewed origin");
-        assert!(error.contains(stages[0].to_str().unwrap()),"{error}");
+        assert_eq!(fs::read(&target).unwrap(),b"independent file");
+        assert_eq!(fs::read(&stored).unwrap(),b"reviewed payload");assert_eq!(fs::read(&info).unwrap(),b"reviewed origin");
+        assert_eq!(fs::read_dir(&trash).unwrap().count(),2);
+        assert!(error.contains("Trash item retained"),"{error}");
     }
     #[test]
-    fn trash_post_detach_metadata_replacement_never_republishes_payload(){
+    fn trash_metadata_replacement_before_mutation_preserves_payload(){
         let work=std::env::current_dir().unwrap().join(".tmp");fs::create_dir_all(&work).unwrap();
         let fixture=TransferStage::new(&work).unwrap();let trash=fixture.path.join("Trash");
         let files=trash.join("files");let infos=trash.join("info");fs::create_dir(&trash).unwrap();fs::create_dir(&files).unwrap();fs::create_dir(&infos).unwrap();
         let stored=files.join("owned");let info=infos.join("owned.trashinfo");let old_info=infos.join("original-held");
         fs::write(&stored,b"reviewed payload").unwrap();fs::write(&info,b"reviewed origin").unwrap();
         let entry=json!({"file":stored,"info":info,"identity":browse_identity(&fs::symlink_metadata(&stored).unwrap()),"info_identity":browse_identity(&fs::symlink_metadata(&info).unwrap())});
-        let error=checked_delete_entry_after_detach(&entry,||{
-            assert!(!stored.exists());
+        let error=checked_delete_entry_at_boundary(&entry,||{
+            assert!(stored.exists());
             fs::rename(&info,&old_info).unwrap();fs::write(&info,b"replacement origin").unwrap();
         }).unwrap_err();
-        assert!(!stored.exists(),"a detached payload must never be published next to replacement metadata");
+        assert_eq!(fs::read(&stored).unwrap(),b"reviewed payload");
         assert_eq!(fs::read(&info).unwrap(),b"replacement origin");assert_eq!(fs::read(&old_info).unwrap(),b"reviewed origin");
-        let stages:Vec<_>=fs::read_dir(&trash).unwrap().map(|e|e.unwrap().path()).filter(|p|p.file_name().unwrap().to_string_lossy().starts_with(".myfm-delete-")).collect();
-        assert_eq!(stages.len(),1);assert_eq!(fs::read(stages[0].join("payload")).unwrap(),b"reviewed payload");
-        assert!(!stages[0].join("info").exists());assert!(error.contains("no deletion")&&error.contains(stages[0].to_str().unwrap()),"{error}");
+        assert_eq!(fs::read_dir(&trash).unwrap().count(),2);
+        assert!(error.contains("no deletion"),"{error}");
     }
 }
 
@@ -1830,26 +1825,87 @@ mod checked_trash_restore_tests {
     fn receipt(stored:&Path,info:&Path,original:&Path)->Value{json!({"file":stored,"info":info,"identity":browse_identity(&stored.symlink_metadata().unwrap()),"info_identity":browse_identity(&info.symlink_metadata().unwrap()),"original":original})}
     fn recovery(trash:&Path)->Vec<PathBuf>{fs::read_dir(trash).unwrap().map(|e|e.unwrap().path()).filter(|p|p.file_name().unwrap().to_string_lossy().starts_with(".myfm-delete-")).collect()}
     #[test]
+    fn post_delete_name_reuse_preserves_new_payload_and_normal_metadata(){
+        let(fixture,trash,stored,info)=fixture();let entry=receipt(&stored,&info,&fixture.path.join("original"));
+        let error=checked_trash_entry_boundaries(&entry,None,||{},||{
+            assert!(!stored.exists());fs::write(&stored,b"new independent payload").unwrap();
+        },||Ok(()),None).unwrap_err();
+        assert_eq!(fs::read(&stored).unwrap(),b"new independent payload");
+        assert_eq!(fs::read(&info).unwrap(),b"reviewed origin");
+        assert!(error.contains("metadata retained in normal Trash"));
+        assert_eq!(fs::read_dir(&trash).unwrap().count(),2);
+    }
+    #[test]
+    fn post_restore_metadata_replacement_preserves_new_metadata_and_exact_restored_payload(){
+        let(fixture,trash,stored,info)=fixture();let original=fixture.path.join("target");let entry=receipt(&stored,&info,&original);
+        let saved_info=trash.join("info/old-review");
+        let error=checked_trash_entry_boundaries(&entry,Some((&original,&original)),||{},||{
+            assert!(!stored.exists());assert_eq!(fs::read(&original).unwrap(),b"reviewed payload");
+            fs::rename(&info,&saved_info).unwrap();fs::write(&info,b"unrelated replacement metadata").unwrap();
+        },||Ok(()),None).unwrap_err();
+        assert_eq!(fs::read(&original).unwrap(),b"reviewed payload");
+        assert_eq!(fs::read(&info).unwrap(),b"unrelated replacement metadata");
+        assert_eq!(fs::read(&saved_info).unwrap(),b"reviewed origin");
+        assert!(error.contains("Trash item restored"));assert_eq!(fs::read_dir(&trash).unwrap().count(),2);
+    }
+    #[test]
+    fn interrupted_delete_after_real_payload_removal_leaves_only_normal_info(){
+        if let Some(path)=std::env::var_os("MYFM_TEST_EXACT_TRASH_CRASH_FIXTURE"){
+            let root=PathBuf::from(path);
+            assert!(root.is_absolute()&&root.file_name().unwrap().to_string_lossy().starts_with(".myfm-trash-transfer-"));
+            assert_eq!(fs::read(root.join("crash-marker")).unwrap(),b"MyFM owned synthetic crash");
+            let trash=root.join("Trash");let stored=trash.join("files/owned");let info=trash.join("info/owned.trashinfo");
+            assert_eq!(fs::read(&stored).unwrap(),b"reviewed payload");assert_eq!(fs::read(&info).unwrap(),b"reviewed origin");
+            let entry=receipt(&stored,&info,&root.join("target"));
+            let _=checked_trash_entry_boundaries(&entry,None,||{},||std::process::exit(73),||Ok(()),None);
+            panic!("real checked payload boundary did not execute");
+        }
+        let(fixture,trash,stored,info)=fixture();
+        fs::write(fixture.path.join("crash-marker"),b"MyFM owned synthetic crash").unwrap();
+        let status=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","trash::checked_trash_restore_tests::interrupted_delete_after_real_payload_removal_leaves_only_normal_info","--nocapture"])
+            .env("MYFM_TEST_EXACT_TRASH_CRASH_FIXTURE",&fixture.path).status().unwrap();
+        assert_eq!(status.code(),Some(73));
+        assert!(!stored.exists());assert_eq!(fs::read(&info).unwrap(),b"reviewed origin");
+        assert_eq!(fs::read_dir(&trash).unwrap().count(),2);
+    }
+    #[test]
+    fn incomplete_recursive_delete_preserves_normal_payload_and_metadata(){
+        // Ordinary makepkg runs unprivileged. Root has no equivalent POSIX
+        // permission failure; this fixture requires that actual admission.
+        assert_ne!(unsafe{libc::geteuid()},0,"ordinary unprivileged permission-failure witness required");
+        let(fixture,trash,stored,info)=fixture();fs::remove_file(&stored).unwrap();
+        fs::create_dir(&stored).unwrap();let locked=stored.join("locked");fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("retained"),b"reviewed descendant").unwrap();
+        fs::set_permissions(&locked,fs::Permissions::from_mode(0o500)).unwrap();
+        let entry=receipt(&stored,&info,&fixture.path.join("target"));let result=checked_delete_entry(&entry);
+        fs::set_permissions(&locked,fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.unwrap_err().contains("Trash deletion incomplete"));
+        assert_eq!(fs::read(locked.join("retained")).unwrap(),b"reviewed descendant");
+        assert_eq!(fs::read(&info).unwrap(),b"reviewed origin");
+        assert_eq!(fs::read_dir(&trash).unwrap().count(),2);
+    }
+    #[test]
     fn stale_source_after_parent_preparation_cleans_only_its_empty_chain(){
         let(fixture,trash,stored,info)=fixture();let original=fixture.path.join("missing/deep/target");let entry=receipt(&stored,&info,&original);
         let destination=prepare_restore_destination(&original).unwrap();assert!(original.parent().unwrap().is_dir());
         fs::rename(&stored,fixture.path.join("held-old")).unwrap();fs::write(&stored,b"fresh occupant").unwrap();
-        let target=held_path(&destination.parent).join("target");assert!(checked_trash_entry_after_detach(&entry,Some((&target,&original)),||{}).is_err());
+        let target=held_path(&destination.parent).join("target");assert!(checked_trash_entry_at_boundary(&entry,Some((&target,&original)),||{}).is_err());
         drop(destination);assert!(!fixture.path.join("missing").exists());assert!(recovery(&trash).is_empty());assert_eq!(fs::read(&stored).unwrap(),b"fresh occupant");assert_eq!(fs::read(&info).unwrap(),b"reviewed origin");
     }
     #[test]
-    fn swapped_parent_after_detach_never_publishes_to_hidden_or_replacement_path(){
+    fn swapped_parent_before_restore_retains_normal_pair(){
         let(fixture,trash,stored,info)=fixture();let original=fixture.path.join("missing/deep/target");let entry=receipt(&stored,&info,&original);
         let destination=prepare_restore_destination(&original).unwrap();let target=held_path(&destination.parent).join("target");
         let moved=fixture.path.join("independent-old-parent");let replacement=fixture.path.join("missing");
-        let err=checked_trash_entry_after_detach(&entry,Some((&target,&original)),||{
+        let err=checked_trash_entry_at_boundary(&entry,Some((&target,&original)),||{
             fs::rename(&replacement,&moved).unwrap();fs::create_dir(&replacement).unwrap();fs::create_dir(replacement.join("deep")).unwrap();fs::write(replacement.join("sentinel"),b"outside unchanged").unwrap();
         }).unwrap_err();
         drop(destination);assert!(!original.exists());assert!(!moved.join("deep/target").exists());assert_eq!(fs::read(replacement.join("sentinel")).unwrap(),b"outside unchanged");assert!(replacement.join("deep").is_dir());
-        let stages=recovery(&trash);assert_eq!(stages.len(),1);assert_eq!(fs::read(stages[0].join("payload")).unwrap(),b"reviewed payload");assert_eq!(fs::read(stages[0].join("info")).unwrap(),b"reviewed origin");assert!(err.contains("Original directory changed"));
+        assert!(recovery(&trash).is_empty());assert_eq!(fs::read(&stored).unwrap(),b"reviewed payload");assert_eq!(fs::read(&info).unwrap(),b"reviewed origin");assert!(err.contains("Original directory changed"));
     }
     #[test]
-    fn virtual_move_guard_retains_exact_pair_when_destination_renamed_after_detach(){
+    fn virtual_move_guard_retains_exact_pair_when_destination_renamed_before_restore(){
         let(fixture,trash,stored,info)=fixture();let dest=fixture.path.join("chosen");fs::create_dir(&dest).unwrap();
         let stamp=dest.symlink_metadata().unwrap();
         let record=json!({"kind":"trash","op":"move","destination":{"path":dest,"dev":stamp.dev().to_string(),"ino":stamp.ino().to_string(),"mode":stamp.mode().to_string(),"mount":mount_id(&fs::File::open(&dest).unwrap()).unwrap().to_string()},"sources":[{"stored":stored,"root":"r","relative":"","leaf":"l","name":"owned","info":"i"}]});
@@ -1859,7 +1915,7 @@ mod checked_trash_restore_tests {
             fs::rename(&dest,&retired).unwrap();fs::create_dir(&dest).unwrap();fs::write(dest.join("sentinel"),b"unrelated replacement").unwrap();
         },||pinned.check()).unwrap_err();
         assert!(!visible.exists()&&!retired.join("owned").exists());assert_eq!(fs::read(dest.join("sentinel")).unwrap(),b"unrelated replacement");
-        let stages=recovery(&trash);assert_eq!(stages.len(),1);assert_eq!(fs::read(stages[0].join("payload")).unwrap(),b"reviewed payload");assert_eq!(fs::read(stages[0].join("info")).unwrap(),b"reviewed origin");assert!(err.contains("Drop destination changed")&&err.contains("retained for recovery"),"{err}");
+        assert!(recovery(&trash).is_empty());assert_eq!(fs::read(&stored).unwrap(),b"reviewed payload");assert_eq!(fs::read(&info).unwrap(),b"reviewed origin");assert!(err.contains("Drop destination changed"),"{err}");
     }
     #[test]
     fn virtual_move_late_conflict_retains_second_pair_without_reverting_first(){
@@ -1873,14 +1929,14 @@ mod checked_trash_restore_tests {
         let second_visible=dest.join("second");let second_target=held_path(&pinned.handle).join("second");let second_entry=receipt(&second,&second_info,&second_visible);
         let err=checked_trash_entry_guarded(&second_entry,Some((&second_target,&second_visible)),||fs::write(&second_visible,b"independent conflict").unwrap(),||pinned.check()).unwrap_err();
         assert_eq!(fs::read(&second_visible).unwrap(),b"independent conflict");assert_eq!(fs::read(dest.join("owned")).unwrap(),b"reviewed payload");
-        let stages=recovery(&trash);assert_eq!(stages.len(),1);assert_eq!(fs::read(stages[0].join("payload")).unwrap(),b"second payload");assert_eq!(fs::read(stages[0].join("info")).unwrap(),b"second origin");assert!(err.contains("retained for recovery"));
+        assert!(recovery(&trash).is_empty());assert_eq!(fs::read(&second).unwrap(),b"second payload");assert_eq!(fs::read(&second_info).unwrap(),b"second origin");assert!(err.contains("Trash item retained"));
     }
     #[test]
     fn late_conflict_retains_reviewed_pair_and_does_not_remove_nonempty_created_parent(){
         let(fixture,trash,stored,info)=fixture();let original=fixture.path.join("missing/deep/target");let entry=receipt(&stored,&info,&original);
         let destination=prepare_restore_destination(&original).unwrap();let target=held_path(&destination.parent).join("target");
-        let err=checked_trash_entry_after_detach(&entry,Some((&target,&original)),||fs::write(&original,b"independent file").unwrap()).unwrap_err();
-        drop(destination);assert_eq!(fs::read(&original).unwrap(),b"independent file");let stages=recovery(&trash);assert_eq!(stages.len(),1);assert_eq!(fs::read(stages[0].join("payload")).unwrap(),b"reviewed payload");assert_eq!(fs::read(stages[0].join("info")).unwrap(),b"reviewed origin");assert!(err.contains("Could not restore"));
+        let err=checked_trash_entry_at_boundary(&entry,Some((&target,&original)),||fs::write(&original,b"independent file").unwrap()).unwrap_err();
+        drop(destination);assert_eq!(fs::read(&original).unwrap(),b"independent file");assert!(recovery(&trash).is_empty());assert_eq!(fs::read(&stored).unwrap(),b"reviewed payload");assert_eq!(fs::read(&info).unwrap(),b"reviewed origin");assert!(err.contains("Could not restore"));
     }
 }
 
