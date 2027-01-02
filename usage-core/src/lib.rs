@@ -680,6 +680,10 @@ impl Arena {
         Ok(())
     }
     fn find(&self, parent: Id, name: &[u8]) -> Option<Id> {
+        self.find_with_linear_prefix::<16>(parent, name)
+    }
+    #[inline]
+    fn find_with_linear_prefix<const LINEAR_PREFIX: usize>(&self, parent: Id, name: &[u8]) -> Option<Id> {
         let d = self.directory(parent);
         if d.state == Listing::Done {
             d.children
@@ -687,6 +691,23 @@ impl Arena {
                 .ok()
                 .map(|i| d.children[i])
         } else {
+            // Reading keeps the sorted old prefix established by prepare().
+            // Detach adjusts work.prior; replacement retains the same name
+            // slot; newly observed/external children append after it. Find
+            // the first equal prefix entry, preserving old linear order
+            // even in synthetic duplicate-name states, then scan only the
+            // appended suffix. For small sorted prefixes, preserve the old
+            // linear route; no new index, allocation, or mutation.
+            if d.children.len() > LINEAR_PREFIX && d.state == Listing::Reading {
+                if let Some(work) = d.work.as_ref().filter(|w| w.prior > LINEAR_PREFIX && w.prior <= d.children.len()) {
+                    let (prior, appended) = d.children.split_at(work.prior);
+                    let first = prior.partition_point(|&id| self.name(id) < name);
+                    if let Some(&id) = prior.get(first).filter(|&&id| self.name(id) == name) {
+                        return Some(id);
+                    }
+                    return appended.iter().copied().find(|&id| self.name(id) == name);
+                }
+            }
             d.children.iter().copied().find(|&id| self.name(id) == name)
         }
     }
@@ -4597,6 +4618,147 @@ mod tests {
             link,
             notreg: false,
             membership: Membership::default(),
+        }
+    }
+    // Exact prior general lookup, including the unchanged Done path.
+    fn old_general_find(a: &Arena,parent: Id,name: &[u8])->Option<Id> {
+        let d=a.directory(parent);
+        if d.state==Listing::Done {
+            d.children.binary_search_by(|&id| a.name(id).cmp(name)).ok().map(|i|d.children[i])
+        } else {
+            d.children.iter().copied().find(|&id|a.name(id)==name)
+        }
+    }
+    fn lookup_fixture(prior:usize,suffix:usize)->(Arena,Id) {
+        let mut a=Arena::new(Budget::fixed(MAX_CACHE));
+        let root=a.allocate(NONE,b"",fake_meta(1,1,true,false,1)).unwrap();a.root=Some(root);
+        for i in (0..prior).rev() {
+            let name=format!("old{i:06}");
+            let id=a.allocate(root,name.as_bytes(),fake_meta(1,2+i as u64,false,false,1)).unwrap();
+            a.add_child(root,id,false);
+        }
+        a.prepare(root);
+        for i in (0..suffix).rev() {
+            let name=format!("new{i:06}");
+            let id=a.allocate(root,name.as_bytes(),fake_meta(1,1_000_000+i as u64,false,false,1)).unwrap();
+            a.add_child(root,id,i%2==0);
+        }
+        (a,root)
+    }
+    #[test]
+    fn reading_sorted_prefix_general_lookup_preserves_first_and_mutations() {
+        let (mut a,root)=lookup_fixture(64,16);
+        // Start a fresh sorted prefix including raw-byte and synthetic equal
+        // names. Filesystem enumerators are unique; duplicate cases here
+        // exercise exact old first-slot behavior rather than assume it.
+        a.reset_listing(root);
+        for (i,n) in [b"old000005".as_slice(),b"old000005",b"\xffraw",b"\x80",b"a"].into_iter().enumerate() {
+            let id=a.allocate(root,n,fake_meta(1,2_000_000+i as u64,false,false,1)).unwrap();a.add_child(root,id,false);
+        }
+        let compare=|a:&Arena| {
+            for i in 0..70 {
+                for n in [format!("old{i:06}"),format!("new{i:06}")] {
+                    assert_eq!(a.find(root,n.as_bytes()),old_general_find(a,root,n.as_bytes()));
+                }
+            }
+            for n in [b"\xffraw".as_slice(),b"\x80",b"a",b"zz",b"",b"old000005"] {
+                assert_eq!(a.find(root,n),old_general_find(a,root,n));
+            }
+        };
+        compare(&a); // Unknown exact fallback
+        a.prepare(root);compare(&a);
+        for (i,n) in [b"old000005".as_slice(),b"later",b"later",b"\xffnew"].into_iter().enumerate() {
+            let id=a.allocate(root,n,fake_meta(1,3_000_000+i as u64,false,false,1)).unwrap();a.add_child(root,id,i%2==0);
+        }
+        let later=a.find(root,b"later");assert_eq!(later,old_general_find(&a,root,b"later"));
+        assert_eq!(a.find(root,b"\xffnew"),old_general_find(&a,root,b"\xffnew"));
+        compare(&a); // prefix duplicate before appended duplicate
+        let first=a.find(root,b"old000005").unwrap();
+        let old_token=a.token(first);
+        let (new,token)=a.replace_child(root,first,None,b"old000005",fake_meta(1,4_000_000,false,false,2)).unwrap();
+        assert_eq!(token,old_token);assert!(a.live(old_token).is_none());
+        assert_eq!(a.find(root,b"old000005"),Some(new));compare(&a);
+        let prior=a.directory(root).work.as_ref().unwrap().prior;
+        a.detach(new).unwrap();assert_eq!(a.directory(root).work.as_ref().unwrap().prior,prior-1);compare(&a);
+        a.detach(later.unwrap()).unwrap();assert_eq!(a.find(root,b"later"),old_general_find(&a,root,b"later"));
+        a.edit_directory(root,|d|d.work=None);a.set_state(root,Listing::Error,1);compare(&a);
+        a.reset_listing(root);a.prepare(root);compare(&a);
+        a.edit_directory(root,|d|d.work=None);a.sort_children(root);a.set_state(root,Listing::Done,0);compare(&a);
+    }
+    // Real allocation calls/bytes attributable only to the measured thread.
+    // Test builds only. The constant TLS cell has no heap allocation; ordinary
+    // release binaries retain the existing allocator and no counters.
+    #[cfg(target_os="linux")]
+    mod lookup_alloc_measure {
+        use std::{alloc::{GlobalAlloc,Layout,System},cell::Cell};
+        thread_local!{static COUNTS:Cell<Option<(u64,u64)>>=const{Cell::new(None)};}
+        pub struct Counter;
+        fn record(size:usize) {
+            let _=COUNTS.try_with(|c|if let Some((n,b))=c.get(){c.set(Some((n+1,b+size as u64)));});
+        }
+        unsafe impl GlobalAlloc for Counter {
+            unsafe fn alloc(&self,l:Layout)->*mut u8 {record(l.size());unsafe{System.alloc(l)}}
+            unsafe fn alloc_zeroed(&self,l:Layout)->*mut u8 {record(l.size());unsafe{System.alloc_zeroed(l)}}
+            unsafe fn realloc(&self,p:*mut u8,l:Layout,n:usize)->*mut u8 {record(n);unsafe{System.realloc(p,l,n)}}
+            unsafe fn dealloc(&self,p:*mut u8,l:Layout){unsafe{System.dealloc(p,l)}}
+        }
+        #[global_allocator] static ALLOCATOR:Counter=Counter;
+        pub fn start(){COUNTS.with(|c|{assert!(c.get().is_none());c.set(Some((0,0)));});}
+        pub fn finish()->(u64,u64){COUNTS.with(|c|c.replace(None).unwrap())}
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore = "ordinary release paired CPU/wall/allocation benchmark"]
+    fn reading_sorted_prefix_general_lookup_paired_benchmark() {
+        fn cpu_ns()->u128 {
+            let mut tp=libc::timespec{tv_sec:0,tv_nsec:0};
+            assert_eq!(unsafe{libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID,&mut tp)},0);
+            tp.tv_sec as u128*1_000_000_000+tp.tv_nsec as u128
+        }
+        for (prior,suffix) in [(0,128),(16,8),(32,8),(64,8),(128,8),(16_384,128),(100_000,128)] {
+            let (a,root)=lookup_fixture(prior,suffix);
+            let queries:Vec<Vec<u8>>=(0..1024).map(|i|match i%8 {
+                0|1|2|3|4 if prior!=0=>format!("old{:06}",(i*7919+prior/2)%prior).into_bytes(),
+                5|6 if suffix!=0=>format!("new{:06}",(i*31)%suffix).into_bytes(),
+                _=>format!("miss{i:06}").into_bytes(),
+            }).collect();
+            for q in &queries {
+                let old=old_general_find(&a,root,q);
+                assert_eq!(a.find(root,q),old);
+                assert_eq!(a.find_with_linear_prefix::<16>(root,q),old);
+                assert_eq!(a.find_with_linear_prefix::<32>(root,q),old);
+                assert_eq!(a.find_with_linear_prefix::<64>(root,q),old);
+            }
+            let estimated=a.estimate();
+            let run=|variant:usize| {
+                let wall=std::time::Instant::now();let cpu=cpu_ns();
+                lookup_alloc_measure::start();
+                let mut sum=0u64;
+                for q in &queries {
+                    let q=std::hint::black_box(q.as_slice());
+                    let result=match variant {
+                        0=>old_general_find(&a,root,q),
+                        16=>a.find_with_linear_prefix::<16>(root,q),
+                        32=>a.find_with_linear_prefix::<32>(root,q),
+                        64=>a.find(root,q),
+                        _=>unreachable!(),
+                    };
+                    sum=sum.wrapping_add(std::hint::black_box(result.map_or(0,|id|u64::from(id)+1)));
+                }
+                let alloc=lookup_alloc_measure::finish();
+                let cpu=cpu_ns()-cpu;let wall=wall.elapsed().as_nanos();
+                assert_eq!(alloc,(0,0));assert_eq!(a.estimate(),estimated);
+                (sum,cpu,wall,alloc)
+            };
+            // Rotate the threshold order between paired rounds, alternating A/B.
+            for pair in 0..6 {
+                for offset in 0..3 {
+                let threshold=[16,32,64][(pair+offset)%3];
+                let (old,new)=if pair%2==0{(run(0),run(threshold))}else{let n=run(threshold);(run(0),n)};
+                assert_eq!(old.0,new.0);
+                eprintln!("MYFM_USAGE_GENERAL_FIND threshold={threshold} prior={prior} suffix={suffix} queries=1024 pair={pair} order={} old_cpu_ns={} new_cpu_ns={} old_wall_ns={} new_wall_ns={} old_alloc_calls={} new_alloc_calls={} old_requested_bytes={} new_requested_bytes={} arena_capacity_bytes={estimated} digest={}",if pair%2==0{"AB"}else{"BA"},old.1,new.1,old.2,new.2,old.3.0,new.3.0,old.3.1,new.3.1,old.0);
+                }
+            }
         }
     }
     // Keep the superseded exact traversal only as a comparison oracle.
