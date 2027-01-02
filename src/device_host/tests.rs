@@ -18,6 +18,7 @@ impl Fixture {
         assert!(parent_meta.is_dir() && parent_meta.permissions().mode() & 0o1000 != 0);
         let temp = tempfile::Builder::new()
             .prefix("myfm-device-native-")
+            .permissions(disk::Permissions::from_mode(0o700))
             .tempdir_in(parent)
             .unwrap();
         let meta = disk::symlink_metadata(temp.path()).unwrap();
