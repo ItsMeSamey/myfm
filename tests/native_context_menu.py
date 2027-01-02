@@ -9,6 +9,20 @@ import argparse,json,os,pathlib,re,shlex,stat,subprocess,time,urllib.parse,zipfi
 from native_myfm_dnd import Desktop,wait,WORKER
 
 
+
+def usage_wire_order(wire,role):
+ # The old Escape helper only waited for a destroy after its log snapshot.
+ # It could pass even when the exact popup died before the delivered release
+ # or Escape. Require actual same-role grab serial and delivered input order.
+ press=re.search(r'wl_pointer[#@]\d+\.button\((\d+), [^,]+, 273, 1\)',wire)
+ release=re.search(r'wl_pointer[#@]\d+\.button\([^,]+, [^,]+, 273, 0\)',wire)
+ escape=re.search(r'wl_keyboard[#@]\d+\.key\([^,]+, [^,]+, 1, 1\)',wire)
+ destroy=re.search(r'xdg_popup[#@]'+re.escape(role)+r'\.destroy\(',wire)
+ if not all((press,release,escape,destroy)):return False
+ grab=re.search(r'xdg_popup[#@]'+re.escape(role)+r'\.grab\([^,]+, '+press.group(1)+r'\)',wire)
+ return bool(grab and press.start()<grab.start()<destroy.start() and press.start()<release.start()<escape.start()<destroy.start())
+
+
 def run(a):
  root=a.root;assert root.is_absolute() and root.resolve()==root and root.is_dir() and not any(root.iterdir())
  assert stat.S_IMODE(root.stat().st_mode)==0o700 and root.stat().st_uid==os.getuid()
@@ -125,6 +139,15 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
   start=len(log(tag));key(1);wait(lambda:destroyed(tag,start,role),'Escape removes actual popup',3);time.sleep(.08)
  def repeat_blank(tag,point):
   for n in range(3):escape(tag,open_at(tag,point,'blank-'+str(n),stationary=n>0))
+ def repeat_usage_blank(tag,point):
+  for n in range(3):
+   start=len(log(tag));role=open_at(tag,point,'blank-'+str(n),stationary=n>0)
+   # A prior spontaneous destroy must never count as an Escape outcome.
+   assert not destroyed(tag,start,role),('Usage popup retired before Escape',role,log(tag)[start:])
+   escape(tag,role)
+   wire=log(tag)[start:]
+   assert usage_wire_order(wire,role),('Usage popup release/Escape/destroy out of order',role,wire)
+   print('NATIVE_USAGE_ORDERED_RELEASE_ESCAPE_DESTROY',n,role,flush=True)
  try:
   if 'jitter' in a.cases:
    # Actual native popup chrome overlaps the original source by a few
@@ -456,7 +479,80 @@ os.execv(os.environ['MYFM_MTP_RW_REAL_CORE'],[os.environ['MYFM_MTP_RW_REAL_CORE'
    try:key(22)
    finally:d.ipc('key',code=42,pressed=False);d.ipc('key',code=29,pressed=False)
    audit=root/'usage/local-audit.jsonl';wait(lambda:audit.exists() and any('usage-session' in line for line in audit.read_text().splitlines()),'actual analysis session',5)
-   time.sleep(.6);repeat_blank('usage',geometry(c,'target'));assert not any(route.iterdir());d.stop(c)
+   time.sleep(.6);repeat_usage_blank('usage',geometry(c,'target'));assert not any(route.iterdir());d.stop(c)
+  if 'usage-owner-lifecycle' in a.cases:
+   # Actual original app, private compositor and real input; no synthetic
+   # setter calls. Explicit structural owner transitions must retire its
+   # popup even though passive raw exposure alone does not.
+   tag='usage-owner-lifecycle';route=root/'usage-owner-lifecycle-route';route.mkdir()
+   c=client(tag,route);d.ipc('focus',id=c[1]);wait(lambda:re.search(r'wl_keyboard[#@]\d+\.enter\([^,]+, wl_surface[#@]\d+,',log(tag)),'actual lifecycle Usage focus',3)
+   d.ipc('key',code=29,pressed=True);d.ipc('key',code=42,pressed=True)
+   try:key(22)
+   finally:d.ipc('key',code=42,pressed=False);d.ipc('key',code=29,pressed=False)
+   audit=root/tag/'local-audit.jsonl';wait(lambda:audit.exists() and any('usage-session' in line for line in audit.read_text().splitlines()),'actual lifecycle analysis session',5)
+   time.sleep(.6)
+   def held_owner(label):
+    start=len(log(tag));role=open_at(tag,geometry(c,'target'),label)
+    assert not destroyed(tag,start,role),('Usage lifecycle popup retired before explicit owner change',label,role,log(tag)[start:])
+    return role,len(log(tag))
+   # The current MyWM isolation policy deliberately parks ordinary popup
+   # focus across a workspace switch when all physical buttons are up.
+   # This is not explicit app owner retirement. Verify real status and no
+   # new hidden physical key delivery, restore exactly the same role, then
+   # its own Escape must close it using the strict ordered native wire.
+   status=d.ipc('status');assert status['retain_workspace_focus'] and status['bank']=='normal' and status['slot']==1,status
+   invocation=len(log(tag));role,start=held_owner('actual workspace park')
+   d.ipc('workspace',bank='normal',slot=2)
+   def parked():
+    info=d.ipc('status')
+    return info if info['retain_workspace_focus'] and info['bank']=='normal' and info['slot']==2 and c[1] not in d.windows() else None
+   park=wait(parked,'actual isolated workspace parked original window',3)
+   hidden=len(log(tag));assert c[0].poll() is None and not destroyed(tag,start,role)
+   key(57);time.sleep(.12) # harmless distinct Space on empty private workspace
+   d.ipc('workspace',bank='normal',slot=1)
+   def restored():
+    info=d.ipc('status')
+    return info if info['retain_workspace_focus'] and info['bank']=='normal' and info['slot']==1 and c[1] in d.windows() else None
+   restore=wait(restored,'actual isolated workspace restored original window',3)
+   parked_wire=log(tag)[hidden:]
+   assert not re.search(r'wl_keyboard[#@]\d+\.key\(',parked_wire),('hidden physical key delivered to parked owner',parked_wire)
+   assert not destroyed(tag,start,role) and not re.search(r'get_popup\(new id xdg_popup[#@]\d+',log(tag)[start:]),('parked role replaced or retired',role,log(tag)[start:])
+   escape(tag,role);wire=log(tag)[invocation:]
+   assert not re.search(r'wl_keyboard[#@]\d+\.key\([^,]+, [^,]+, 57, [01]\)',log(tag)[hidden:]),('hidden distinct Space reached original after restore',role,log(tag)[hidden:])
+   assert usage_wire_order(wire,role),('restored same popup did not close on actual Escape',role,wire)
+   print('NATIVE_USAGE_OWNER_WORKSPACE_PARK_PASS',role,'slot',park['slot'],'restored',restore['slot'],flush=True)
+   role,start=held_owner('actual minimize')
+   d.ipc('minimize',id=c[1])
+   wait(lambda:c[1] not in d.windows() and destroyed(tag,start,role),'actual minimize retires exact Usage popup',3)
+   assert c[0].poll() is None
+   wire=log(tag)[start:];done=re.search(r'xdg_popup[#@]'+re.escape(role)+r'\.popup_done\(',wire);gone=destroyed(tag,start,role)
+   assert done and gone and done.start()<gone.start(),('actual minimize popup_done before owner destroy',role,wire)
+   print('NATIVE_USAGE_OWNER_MINIMIZE_PASS',role,flush=True)
+   d.ipc('focus',id=c[1]);wait(lambda:c[1] in d.windows(),'actual minimize restore',3)
+   # Open in File Tab is the second ordinary blank context action; use real
+   # keyboard traversal (no guessed screen pixels) and actual worker route.
+   role,start=held_owner('actual pane action')
+   before=len(audit.read_text().splitlines());key(108);key(108);key(28)
+   wait(lambda:destroyed(tag,start,role) and any(json.loads(line)[:2]==['scan',str(route)] for line in audit.read_text().splitlines()[before:]),'actual blank Open in File Tab and old panel popup retirement',5)
+   assert not any(route.iterdir())
+   wire=log(tag)[start:];enter=re.search(r'wl_keyboard[#@]\d+\.key\([^,]+, [^,]+, 28, 1\)',wire);gone=destroyed(tag,start,role)
+   assert enter and gone and enter.start()<gone.start(),('actual pane action key before owner destroy',role,wire)
+   print('NATIVE_USAGE_OWNER_PANE_ACTION_PASS',role,flush=True)
+   d.ipc('key',code=29,pressed=True)
+   try:key(17)
+   finally:d.ipc('key',code=29,pressed=False)
+   # The real close-tab shortcut returns to the original analysis owner.
+   wait(lambda:c[0].poll() is None and c[1] in d.windows(),'actual previous analysis owner restored',3)
+   time.sleep(.15);role,start=held_owner('actual window retirement')
+   d.ipc('close',id=c[1])
+   wait(lambda:c[0].poll() is not None and c[1] not in d.windows(),'actual native window natural retirement',5)
+   assert c[0].returncode==0,('window retirement not natural success',c[0].returncode)
+   wire=log(tag)[start:]
+   close=re.search(r'xdg_toplevel[#@]\d+\.close\(',wire)
+   gone=destroyed(tag,start,role)
+   assert close and gone and close.start()<gone.start(),('actual owner close did not retire exact popup role',role,wire)
+   print('NATIVE_USAGE_OWNER_WINDOW_RETIRE_PASS',role,flush=True)
+   assert not any(route.iterdir())
   if 'usage-hardlinks' in a.cases:
    # Actual packaged worker and native UI, no external files. The exact
    # same inode is visible from different immediate rows; after F5 the
@@ -728,4 +824,4 @@ if __name__=='__main__':
  p=argparse.ArgumentParser()
  for name in ('root','gui','core','wm','weston'):p.add_argument('--'+name,type=pathlib.Path,required=True)
  for name in ('pid','mnt','net'):p.add_argument('--parent-'+name,required=True)
- p.add_argument('--client-scale',type=int,choices=(1,2),default=1);p.add_argument('--cases',nargs='+',choices=('sidebar-archive','ime-fixed','ime-repro','edge-matrix','live-topology','jitter','first-stalled-client','outside-stalled-client','prolonged','after-band','mixed-left-release','keyboard-action','fast-right','held-right-release','right-submenu','right-edge-repeat','right-action','local','empty','trash','mtp','usage','usage-refresh','usage-refresh-scroll','usage-selection','usage-hardlinks','cross','reentry'),default=['jitter','prolonged','first-stalled-client','outside-stalled-client','local','empty','trash','mtp','usage','cross','reentry','right-action','right-submenu','held-right-release','fast-right','right-edge-repeat','keyboard-action','mixed-left-release','after-band']);run(p.parse_args())
+ p.add_argument('--client-scale',type=int,choices=(1,2),default=1);p.add_argument('--cases',nargs='+',choices=('sidebar-archive','ime-fixed','ime-repro','edge-matrix','live-topology','jitter','first-stalled-client','outside-stalled-client','prolonged','after-band','mixed-left-release','keyboard-action','fast-right','held-right-release','right-submenu','right-edge-repeat','right-action','local','empty','trash','mtp','usage','usage-owner-lifecycle','usage-refresh','usage-refresh-scroll','usage-selection','usage-hardlinks','cross','reentry'),default=['jitter','prolonged','first-stalled-client','outside-stalled-client','local','empty','trash','mtp','usage','cross','reentry','right-action','right-submenu','held-right-release','fast-right','right-edge-repeat','keyboard-action','mixed-left-release','after-band']);run(p.parse_args())
