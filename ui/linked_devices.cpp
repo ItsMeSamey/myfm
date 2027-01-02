@@ -296,8 +296,8 @@ ThumbnailData thumbnail(const QString &id,const QString &version,const std::shar
     if(!u32(16)||!u32(20)||u32(16)>128||u32(20)>128)return {};
     return receipt;
 }
-static Node fresh(const Node &node) {
-    auto now=node.remote() ? parse(call({{"op","stat"},{"id",node.id}}),up(node.path)) : local(node.path);
+static Node fresh(const Node &node,const std::shared_ptr<ListingRead>&read={}) {
+    auto now=node.remote() ? parse(read?listingRequest({{"op","stat"},{"id",node.id}},read).object():call({{"op","stat"},{"id",node.id}}),up(node.path)) : local(node.path);
     require(now.id==node.id && now.dir==node.dir && now.name==node.name,"Item replaced: "+node.path);
     return now;
 }
@@ -328,7 +328,7 @@ static void erase(const Node &node) {
     } else require(node.dir?QDir().rmdir(node.path):QFile::remove(node.path),"Cannot remove "+node.path);
 }
 
-static QByteArray stream(const Node &source,const Node *target=nullptr,qint64 *streamed=nullptr) {
+static QByteArray stream(const Node &source,const Node *target=nullptr,qint64 *streamed=nullptr,const std::shared_ptr<ListingRead>&read={}) {
     QFile input(source.path),output;
     if (!source.remote()) {
         require(fresh(source).size==source.size && input.open(QIODevice::ReadOnly),"Cannot read "+source.path);
@@ -340,11 +340,12 @@ static QByteArray stream(const Node &source,const Node *target=nullptr,qint64 *s
     QCryptographicHash hash(QCryptographicHash::Sha256);
     qint64 offset=0;
     while (source.size<0 || offset<source.size) {
+        require(!read||read->admitted(),"Linked file open cancelled");
         const auto count=source.size<0?qint64(block):qMin<qint64>(block,source.size-offset);
 #ifdef MYFM_DEVICE_TEST
         const auto bytes=source.remote() ? request({{"op","read"},{"id",source.id},{"offset",offset},{"length",count}}):input.read(count);
 #else
-        const auto frame=source.remote()?nativeRequest({{"op","read"},{"id",source.id},{"offset",offset},{"length",count}}):NativeFolder::Frame{};
+        const auto frame=source.remote()?nativeRequest({{"op","read"},{"id",source.id},{"offset",offset},{"length",count}},{},read):NativeFolder::Frame{};
         // Raw slice remains borrowed from the original receipt through
         // hash/write; no intermediate hex or block copy.
         const auto bytes=source.remote()?frame.raw():input.read(count);
@@ -361,7 +362,8 @@ static QByteArray stream(const Node &source,const Node *target=nullptr,qint64 *s
         offset+=bytes.size();
     }
     if (output.isOpen()) require(output.flush() && !::fsync(output.handle()),"Failed to save file.");
-    require(fresh(source).size==source.size,"Source size changed.");
+    require(!read||read->admitted(),"Linked file open cancelled");
+    require(fresh(source,read).size==source.size,"Source size changed.");
     if (streamed) *streamed=offset;
     return hash.result();
 }
@@ -478,6 +480,30 @@ QString transfer(const QStringList &sources,const QString &destination,bool move
     } catch (const UnknownMutation&e) {return e.reason;} catch (const QString &e) {return e;}
 }
 
+// One expressly selected regular broad-grant file, in an empty private
+// temporary directory owned by the caller. Obsolete reads never launch.
+QString previewFile(const QString &source,const QString &expectedId,const QString &destination,const std::shared_ptr<ListingRead>&read) {
+#ifndef MYFM_DEVICE_TEST
+    NativeScope original;
+#endif
+    try {
+        require(read&&read->admitted()&&sharedInside(source)&&!expectedId.isEmpty(),"Original linked file unavailable.");
+        const auto item=lookup(source,nullptr,{},read);
+        require(item.id==expectedId&&!item.dir&&!item.trashed&&!item.trash()&&component(item.name),
+                "Original linked file changed or unavailable.");
+        const auto target=local(destination);
+        require(target.dir&&children(target).isEmpty(),"Private preview directory unavailable.");
+        require(read->admitted(),"Linked file open cancelled");
+        const auto file=create(target,item.name,false);
+        qint64 bytes=0;
+        const auto hash=stream(item,&file,&bytes,read);
+        const auto verified=fresh(file);
+        require((item.size<0||bytes==item.size)&&verified.size==bytes&&stream(verified,nullptr,nullptr,read)==hash,
+                "Linked file preview verification failed.");
+        require(read->admitted(),"Linked file open cancelled");
+        return {};
+    } catch(const UnknownMutation&e){return e.reason;}catch(const QString&e){return e;}
+}
 QString changeItems(const QStringList &paths,const QString &operation,const QHash<QString,QString> &expected) {
 #ifndef MYFM_DEVICE_TEST
     NativeScope original;

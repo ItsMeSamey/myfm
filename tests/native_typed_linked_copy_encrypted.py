@@ -55,7 +55,7 @@ def main():
         def click(point,button=272,count=1):
             w=d.windows()[ident];x,y=point;d.ipc('pointer',x=w['rect'][0]+x,y=w['rect'][1]+y);time.sleep(.04)
             for _ in range(count):d.ipc('button',code=button,pressed=True);time.sleep(.045);d.ipc('button',code=button,pressed=False);time.sleep(.08)
-        def row(o,kind=None,name=None):return next((r for r in o['rows'] if (kind is None or r['kind']==kind) and (name is None or r['name']==name)),None)
+        def row(o,kind=None,name=None):return next((r for r in o['rows'] if (kind is None or r['kindName']==kind) and (name is None or r['name']==name)),None)
         def activate(o,entry):
             require(entry and len(entry['point'])==2,'visible actual linked row');w=d.windows()[ident];require(list(w['rect'][2:])==[o['width'],o['height']],'matching actual Qt/compositor geometry');click(entry['point'],count=2)
         time.sleep(.5);mod(29,20) # second ordinary local tab; linked tab can later close while GUI remains alive
@@ -63,30 +63,29 @@ def main():
         for code in (32,18,47,23,46,18,31):key(code) # devices
         mod(42,39);key(53);key(28) # :/ Enter
         expect_wake=os.environ.get('MYFM_UI_EXPECT_WAKE')=='1';peer_kind=1 if expect_wake else 0
-        roots=obs(lambda o:o['path']=='devices:/' and row(o,peer_kind) is not None,'actual linked catalog root')
-        if expect_wake:
-            require(len(roots['rows'])==1 and roots['rows'][0]['kind']==1 and roots['pane']==0,'one connected peer initially without reviewed root catalog lease')
-            place=next((x for x in roots['sidebar'] if x['name']==roots['rows'][0]['name']),None)
-            require(place and place['selectable'] and 'Connected' in place['tip'] and len(place['point'])==2,'connected sleeping peer selectable from native sidebar')
-            click(place['point']) # sole user-selected peer Open: no extra F5
-        else:activate(roots,row(roots,0))
-        peer=obs(lambda o:o['path']!='devices:/' and row(o,2) is not None,'actual reviewed export row')
-        activate(peer,row(peer,2));opened=obs(lambda o:len(o['rows'])==70 and o['pane']>0 and row(o,3,'owned-dir') is not None,'actual 70 reviewed root rows')
+        roots=obs(lambda o:o['path']==str(local) and any(x['kind']==peer_kind for x in o['sidebar']),'actual sidebar roster, local page retained')
+        require(not roots['rows'] and all(x['route']!='devices:/' for x in roots['sidebar']),'no redundant Devices page or row')
+        place=next((x for x in roots['sidebar'] if x['kind']==peer_kind),None)
+        require(place and place['selectable'] and len(place['point'])==2,'actual selectable sidebar peer')
+        if expect_wake:require(len(roots['sidebar'])==1 and roots['pane']==0 and 'Connected' in place['tip'],'one connected peer initially without reviewed root catalog lease')
+        click(place['point']) # sole user-selected peer Open: no extra F5
+        peer=obs(lambda o:o['path']!='devices:/' and row(o,'reviewed-export') is not None,'actual reviewed export row')
+        activate(peer,row(peer,'reviewed-export'));opened=obs(lambda o:len(o['rows'])==70 and o['pane']>0 and row(o,'directory','owned-dir') is not None,'actual 70 reviewed root rows')
         original=opened['pane'];catalog=opened['catalog'];root_path=opened['path'];require(operation.is_file(),'actual GUI durable operation state')
-        activate(opened,row(opened,3,'owned-dir'));nested=obs(lambda o:o['path']!=root_path and row(o,4,'owned-nested.bin') is not None,'actual retained nested child')
+        activate(opened,row(opened,'directory','owned-dir'));nested=obs(lambda o:o['path']!=root_path and row(o,'file','owned-nested.bin') is not None,'actual retained nested child')
         require(nested['pane']==original and nested['catalog']==catalog,'nested route reopened requester/catalog')
         mod(56,105);back=obs(lambda o:o['path']==root_path and len(o['rows'])==70,'actual Back to reviewed root');require(back['pane']==original and back['catalog']==catalog,'Back reopened requester/catalog')
-        file=row(back,4,'owned-source.bin');require(file is not None,'actual selected source file')
+        file=row(back,'file','owned-source.bin');require(file is not None,'actual selected source file')
         if not file['point']:
             visible=next(r for r in back['rows'] if r['point']);click(visible['point']);key(107) # End scroll actual grid
-            back=obs(lambda o:o['path']==root_path and (r:=row(o,4,'owned-source.bin')) is not None and r['point'],'actual selected file visible');file=row(back,4,'owned-source.bin')
+            back=obs(lambda o:o['path']==root_path and (r:=row(o,'file','owned-source.bin')) is not None and r['point'],'actual selected file visible');file=row(back,'file','owned-source.bin')
         log=root/'linked-ui.log';before=log.stat().st_size;click(file['point'],button=273)
         wait(lambda:b'get_popup(' in log.read_bytes()[before:],'actual native Properties context popup',4);key(102);key(108);key(28) # Home, Down, Enter: exact current Copy, Properties, Refresh menu
         inspected=obs(lambda o:'owned-source.bin' in o['status'] and '70001 bytes' in o['status'],'actual exact Stat receipt');require(inspected['pane']==original and inspected['catalog']==catalog,'Stat reopened requester/catalog')
         # The original retained session and its displayed file receipt are
         # copied by genuine native input. Neither a second Open nor a new
         # selection by display label is needed after the source tab closes.
-        file=row(inspected,4,'owned-source.bin');require(file and file['point'],'actual selected source file still visible')
+        file=row(inspected,'file','owned-source.bin');require(file and file['point'],'actual selected source file still visible')
         click(file['point']);mod(29,46)
         copied=obs(lambda o:'Copied 1 linked file' in o['status'],'actual original linked clipboard admitted')
         require(copied['pane']==original and copied['catalog']==catalog,'Copy reopened original session')

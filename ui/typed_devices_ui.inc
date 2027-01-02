@@ -90,9 +90,8 @@ static QString typedPeerEmptyStatus(RetainedLinkedBrowse::PeerReadiness state,co
 }
 void typedPeerSidebar(){
  if(!linkedRoot)return;
- QHash<QString,QTreeWidgetItem*> existing;QTreeWidgetItem*all=nullptr;
- for(int i=0;i<linkedRoot->childCount();++i){auto*item=linkedRoot->child(i);const auto id=item->data(0,typedPeerIdentityRole).toString();if(id.isEmpty()&&item->data(0,Qt::UserRole)==LinkedDevices::root)all=item;else if(!id.isEmpty())existing.insert(id,item);}
- if(!all){all=new QTreeWidgetItem;all->setText(0,"Devices");all->setData(0,Qt::UserRole,LinkedDevices::root);setSidebarIcon(all,"folder-remote",style()->standardIcon(QStyle::SP_DriveNetIcon));linkedRoot->insertChild(0,all);}
+ QHash<QString,QTreeWidgetItem*> existing;
+ for(int i=0;i<linkedRoot->childCount();++i){auto*item=linkedRoot->child(i);const auto id=item->data(0,typedPeerIdentityRole).toString();if(!id.isEmpty())existing.insert(id,item);}
  // Preserve actual item/selection identity on mere readiness refresh. Never
  // collapse distinct connected identities just because their display names match.
  if(typedCatalog)for(const auto &row:typedCatalog->peers.rows){
@@ -413,13 +412,50 @@ void typedNavigatePeer(const QString&route,const QString&peer,bool newTab=false)
  if(!typedPeerAdmitted(peer)){status->setText(typedPeerUnavailable(peer));return;}
  typedExplicitPeer=std::make_pair(route,peer);if(newTab)addTab(route);else navigate(route,true,true);typedExplicitPeer.reset();
 }
+void openTypedFile(const TypedLinkedListing::Row&row){
+ auto state=typedPanes.value(activeTabIdentity());const auto name=row.actualName;
+ if(remotePreviewRead||!state||!state->pane||!state->pane->available()||state->busy||!state->owner||!row.parent||!remotePreviewName(name)){
+  showOperationError("Original linked file unavailable or busy");return;
+ }
+ auto lease=std::make_shared<QTemporaryDir>();if(!lease->isValid()){showOperationError("Cannot create private linked file preview");return;}
+ auto destination=VirtualDropPin::capture(lease->path());if(!destination){showOperationError("Private preview destination unavailable");return;}
+ const auto task=operationTasks.begin("Open linked file",name,1,"items");if(!task)return;
+ auto read=std::make_shared<LinkedDevices::ListingRead>();remotePreviewRead=read;state->busy=true;
+ operationTasks.setCancelHandler(task,[read]{return read->cancel();},"Cancel open");
+ const auto pane=state->pane;const auto tab=activeTabIdentity(),gen=generation;const auto original=path;QPointer<Window> self(this);
+ pane->copyLocal({{*row.parent,{row.handle,name,false,row.size}}},destination->receipt(),core,read,
+ [self,task](qsizetype done,quint64 bytes,quint64 total){if(self&&!self->shuttingDown){if(total)self->operationTasks.progress(task,bytes,total,"bytes");else self->operationTasks.progress(task,done,1,"items");}},
+ [self,state,pane,row,name,destination,lease,read,task,tab,gen,original](auto result){
+  QString error;bool usable=true,cancelledKnown=false;
+  if(auto message=std::get_if<QString>(&result)){error=*message;usable=false;}
+  else{
+   const auto &out=std::get<RetainedLinkedBrowse::LocalCopyBatchResult>(result);error=out.error;usable=out.sourceUsable;cancelledKnown=out.cancelledKnown;
+   if(error.isEmpty()){
+    if(!out.selectionUsable||out.committed.size()!=1)error="Linked file open outcome unconfirmed";
+    else{
+     const auto &r=out.committed.first();
+     if(r.identity.selection!=row.parent->selection||r.identity.session!=row.parent->session||r.identity.guard!=row.parent->guard||r.identity.item!=row.handle||
+        !r.sourceCleanupConfirmed||!r.localJournalSettled||r.bytes!=r.identity.size||(row.size&&r.bytes!=*row.size))
+       error="Original linked file copy receipt changed";
+    }
+   }
+  }
+  if(!usable)pane->retire();
+  const bool exactOwner=state->pane==pane&&state->attached;
+  if(state->pane==pane){if(!usable){state->pane.reset();state->owner.reset();state->directories.clear();state->history.clear();}finishTypedRead(self,state);}
+  if(!self||self->shuttingDown)return;
+  if(!exactOwner&&error.isEmpty())error="Original linked file owner changed";
+  self->finishRemotePreview(read,task,tab,gen,original,lease,name,error,cancelledKnown);
+ });
+}
 void typedActivateRow(const QString &label,bool newTab=false){
  const auto rowIndex=typedVisible.byName.constFind(label);if(rowIndex==typedVisible.byName.cend())return;const auto row=typedVisible.rows.value(*rowIndex);
  using K=TypedLinkedListing::Row::Kind;
  if(row.kind==K::Peer||row.kind==K::Setup){typedNavigatePeer(row.route,row.peerAuthority,newTab);return;}
  if(row.kind==K::Export&&row.selection){typedNavigateExport(row.route,*row.selection,newTab);return;}
  if(row.kind==K::DeviceFiles){openBroadPeer(row,newTab);return;}
- if(row.kind!=K::Directory||!row.parent){status->setText("Use Properties to inspect this file.");return;}
+ if(row.kind==K::File){if(!newTab)openTypedFile(row);return;}
+ if(row.kind!=K::Directory||!row.parent){showOperationError("Original linked item unavailable");return;}
  auto state=typedPanes.value(activeTabIdentity());if(!state||!state->pane||state->busy)return;const auto tab=activeTabIdentity(),gen=generation;auto pane=state->pane;QPointer<Window> self(this);
  pane->child(*row.parent,row.handle,[self,state,pane,row,tab,gen,newTab](auto result){
   if(!self||self->shuttingDown||self->activeTabIdentity()!=tab||self->generation!=gen||state->pane!=pane)return;
@@ -555,7 +591,7 @@ public:
   connect(timer,&QTimer::timeout,this,[this,timer,ticks,proof,observeTasks]{
    if(shuttingDown||++*ticks>2400){timer->stop();return;}
    const bool linked=LinkedDevices::inside(path)&&stableRows()&&view&&view->isVisible();
-   if(!linked&&!observeTasks)return;
+   if(!linked&&!observeTasks&&(!side||!side->isVisible()||!linkedRoot))return;
    QJsonArray rows;const auto *broad=linked?broadPage():nullptr;
    if(linked)for(int i=0;i<model.rowCount();++i){
     const auto name=model.file(i);const auto rect=view->visualRect(model.index(i,0));QJsonArray point;
@@ -573,9 +609,9 @@ public:
      rows.append(QJsonObject{{"name",name},{"kind",int(row.kind)},{"kindName",kind},{"point",point}});
     }
    }
-   QJsonArray sidebar;if(linked&&linkedRoot)for(int i=0;i<linkedRoot->childCount();++i){auto*item=linkedRoot->child(i);const auto rect=side->visualItemRect(item);QJsonArray point;
+   QJsonArray sidebar;if(linkedRoot&&side&&side->isVisible())for(int i=0;i<linkedRoot->childCount();++i){auto*item=linkedRoot->child(i);const auto rect=side->visualItemRect(item);QJsonArray point;
     if(rect.isValid()&&side->viewport()->rect().contains(rect.center())){const auto p=side->viewport()->mapTo(this,rect.center());point={p.x(),p.y()};}
-    sidebar.append(QJsonObject{{"name",item->text(0)},{"route",item->data(0,Qt::UserRole).toString()},{"tip",item->toolTip(0)},{"selectable",bool(item->flags()&Qt::ItemIsSelectable)},{"point",point}});
+    sidebar.append(QJsonObject{{"name",item->text(0)},{"route",item->data(0,Qt::UserRole).toString()},{"kind",typedCatalog&&typedCatalog->peerAt(item->data(0,Qt::UserRole).toString())?int(typedCatalog->peerAt(item->data(0,Qt::UserRole).toString())->kind):-1},{"tip",item->toolTip(0)},{"selectable",bool(item->flags()&Qt::ItemIsSelectable)},{"point",point}});
    }
    const auto state=typedPanes.value(activeTabIdentity());const auto serial=state?state->openedSerial:0;
    QJsonObject snapshot{{"width",width()},{"height",height()},{"path",path},{"rows",rows},{"sidebar",sidebar},{"status",status->text()},{"pane",qint64(serial)},{"catalog",qint64(typedCatalogAccepted)},{"back",backAction->isEnabled()},{"broad",broad!=nullptr},{"broadWritable",broad&&broad->visible.writable}};

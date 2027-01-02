@@ -21,6 +21,10 @@ inline QThreadPool *workers(){
  return pool;
 }
 
+// Remote previews do their final native association only on a completed
+// transfer callback, never by waiting on another job from either worker.
+inline QThreadPool *previewWorkers(bool remote){return remote?workers():QThreadPool::globalInstance();}
+
 template<class Work,class Done>
 quint64 start(QObject *owner,OperationTasks &tasks,QString title,QString detail,Work work,Done done){
  const auto task=tasks.begin(std::move(title),std::move(detail));

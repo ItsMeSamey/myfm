@@ -19,7 +19,7 @@ for name in linked_listing_read linked_listing_scheduler linked_native_reviewed 
   libdir="$out";lib="$out/libmysync.so.1"
   if [[ "$name" == linked_provider_absent ]];then libdir="$(dirname "$library")";lib="$library";fi
   inputs=("$out/linked-devices.o"); extra=()
-  if [[ "$name" == linked_copy_names ]];then extra=("-L$out" "-lcopy-name-proof");fi
+  if [[ "$name" == linked_copy_names ]];then read -r -a gio <<< "$(pkg-config --cflags --libs gio-2.0)"; extra=("-L$out" "-lcopy-name-proof" "${gio[@]}");fi
   if [[ "$name" == linked_native_reviewed ]];then inputs=();fi
   c++ -std=c++20 -O1 -fPIC -I"$source/ui" -I"$frontend" "$source/tests/$name.cpp" "${inputs[@]}" -L"$libdir" -lmysync "${extra[@]}" $(pkg-config --cflags --libs Qt6Core Qt6Concurrent) -o "$out/$name"
   readelf -d "$out/$name" | grep -F '[libmysync.so.1]'

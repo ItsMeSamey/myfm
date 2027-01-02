@@ -36,9 +36,11 @@ MyFM frontend source. No checked-in duplicate or fallback UI is kept.
 
 ## Devices and the Linux CLI
 
-Open **Linked devices** in the sidebar and choose an available reviewed folder. A connected device without reviewed shares requires setup in Centeral on that device.
+Open **Linked devices** in the sidebar and choose a connected device or its reviewed folder. Entering `devices:/` focuses and refreshes the existing sidebar rather than opening a separate catalog page. A connected device without reviewed shares can still show Device files; review sharing in MySync on that device for reviewed folders.
 
-Install Centeral with `/usr/bin/centeral-folders` on Linux. MyFM uses the retained typed folder connection without mounting a drive.
+Open a remote regular file to fetch a verified private preview and launch its usual local file application. The Tasks control reports the transfer and supports cancellation. Preview changes are not uploaded to the remote file; use Copy/Paste to keep a local copy. Executable previews are not run directly.
+
+Install MySync on Linux. MyFM uses its native typed folder connection without a separate helper executable or mounting a drive.
 
 Select one or more regular files in a reviewed linked folder and choose **Copy** (Ctrl+C). Navigate to an existing local directory and choose **Paste** (Ctrl+V). Closing the source tab does not discard the original clipboard selection while MyFM remains open. The operation retains its original reviewed connection until completion or clipboard replacement; existing destination files are not overwritten.
 

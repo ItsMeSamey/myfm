@@ -7,6 +7,7 @@ struct BroadPane {
 };
 struct BroadNavigation{QString route;quint64 tab,generation;bool record;int cursor;LinkedDevices::Folder owner;};
 QHash<quint64,BroadPane> broadPanes;
+std::optional<QHash<QString,LinkedDevices::Folder>> pendingBroadTab;
 QPointer<QFutureWatcher<LinkedDevices::Listing>> broadWatcher;
 std::shared_ptr<LinkedDevices::ListingRead> broadRead;
 std::optional<BroadNavigation> broadQueued;
@@ -68,7 +69,7 @@ void openBroadPeer(const TypedLinkedListing::Row&row,bool newTab){
  const auto *peer=typedCatalog->connectedPeerAuthority(row.peerAuthority);
  if(!peer||row.handle!=typedCatalog->catalog.account+"_"+peer->peer)return;
  const auto route=LinkedDevices::child(LinkedDevices::sharedRoot,peer->route.section('/',-1));
- if(newTab)addTab(LinkedDevices::root);
+ if(newTab){pendingBroadTab=QHash<QString,LinkedDevices::Folder>{{route,{row.handle,false}}};addTab(route);pendingBroadTab.reset();return;}
  auto &state=broadPanes[activeTabIdentity()];state.folders.insert(route,{row.handle,false});
  navigate(route,true,true);
 }
@@ -89,16 +90,30 @@ void broadHighlightPeer(){
 }
 void broadUp(){
  if(path.count('/')>1){navigate(LinkedDevices::up(path));return;}
- const auto *peer=broadCurrentPeer();if(peer)typedNavigatePeer(peer->route,peer->peerAuthority);else navigate(LinkedDevices::root);
+ const auto *peer=broadCurrentPeer();if(peer)typedNavigatePeer(peer->route,peer->peerAuthority);else linkedUpToLocal();
+}
+void openBroadFile(const QString&label,const QString&route,const QString&id){
+ if(id.isEmpty()||!remotePreviewName(label)){showOperationError("Original linked file unavailable");return;}
+ if(remotePreviewRead){showOperationError("A linked file is already opening");return;}
+ auto lease=std::make_shared<QTemporaryDir>();if(!lease->isValid()){showOperationError("Cannot create private linked file preview");return;}
+ const auto task=operationTasks.begin("Open linked file",label);if(!task)return;
+ auto read=std::make_shared<LinkedDevices::ListingRead>();remotePreviewRead=read;
+ operationTasks.setCancelHandler(task,[read]{return read->cancel();},"Cancel open");
+ const auto tab=activeTabIdentity(),gen=generation;const auto original=path;QPointer<Window> self(this);
+ auto *watch=new QFutureWatcher<QString>(this);
+ connect(watch,&QFutureWatcherBase::finished,this,[self,watch,read,lease,label,task,tab,gen,original]{
+  QString error;try{error=watch->result();}catch(...){error="Linked file open failed unexpectedly";}
+  watch->deleteLater();if(!self||self->shuttingDown)return;
+  self->finishRemotePreview(read,task,tab,gen,original,lease,label,error,!read->admitted());
+ });
+ watch->setFuture(QtConcurrent::run(DeviceMutationTask::workers(),[read,lease,route,id]{return LinkedDevices::previewFile(route,id,lease->path(),read);}));
 }
 void activateBroadDevice(const QString&label,bool newTab=false){
  const auto *state=broadPage();if(!state)return;const auto route=LinkedDevices::child(path,label);
  const auto folder=state->visible.folders.value(route);
- if(folder.id.isEmpty()){status->setText("Copy this device file to a local folder to open it.");return;}
- if(newTab){const auto old=activeTabIdentity();const auto receipts=state->folders;addTab(LinkedDevices::root);
-  auto &target=broadPanes[activeTabIdentity()];target.folders=receipts;
-  if(activeTabIdentity()!=old)navigate(route);
- }else navigate(route);
+ if(folder.id.isEmpty()){if(state->visible.trash){showOperationError("Restore this item before opening it");return;}if(!newTab)openBroadFile(label,route,state->visible.ids.value(route));return;}
+ if(newTab){pendingBroadTab=state->folders;addTab(route);pendingBroadTab.reset();}
+ else navigate(route);
 }
 struct BroadClipboardData{QStringList paths;QHash<QString,QString> ids;bool moving=false;};
 static constexpr const char *broadClipboardMime="application/x-myfm-native-device-files";

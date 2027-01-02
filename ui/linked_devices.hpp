@@ -50,23 +50,32 @@ ThumbnailData thumbnail(const QString &id,const QString &version,const std::shar
 class ListingRead final {
     mutable std::mutex mutex;
     std::atomic_bool stopped{false};
+    bool terminalLaunch=false; // protected by mutex, no subsequent cancellation admission
     void *token=nullptr;
     void (*cancelToken)(void*)=nullptr;
 public:
     bool admitted()const{return !stopped.load(std::memory_order_acquire);}
     bool attach(void *original,void (*stop)(void*)){
-        std::lock_guard lock(mutex);if(!admitted()||token)return false;
+        std::lock_guard lock(mutex);if(!admitted()||token||terminalLaunch)return false;
         token=original;cancelToken=stop;return true;
     }
     void detach(void *original){std::lock_guard lock(mutex);if(token==original){token=nullptr;cancelToken=nullptr;}}
+    // The UI may cancel a private preview until its native default launch is
+    // admitted. Cancel and launch commit share one lock: a successful cancel
+    // cannot be followed by launch, and a committed launch is too late to cancel.
+    bool beginTerminalLaunch(){
+        std::lock_guard lock(mutex);if(!admitted()||token||terminalLaunch)return false;
+        terminalLaunch=true;return true;
+    }
     bool cancel(){
-        std::lock_guard lock(mutex);if(stopped.exchange(true,std::memory_order_acq_rel))return false;
+        std::lock_guard lock(mutex);if(terminalLaunch||stopped.exchange(true,std::memory_order_acq_rel))return false;
         if(token)cancelToken(token);return true;
     }
 };
 Listing list(const QString &path, const Folder &hint = {}, const std::shared_ptr<ListingRead>& read = {}, bool exactOwner=false);
 QString transfer(const QStringList &sources, const QString &destination, bool move,
                  const QHash<QString,QString> &expected = {});
+QString previewFile(const QString &source,const QString &expectedId,const QString &destination,const std::shared_ptr<ListingRead>& read);
 QString changeItems(const QStringList &paths, const QString &operation,
                     const QHash<QString,QString> &expected = {});
 QString change(const QString &folder, const QString &id, const QString &operation, const QString &name);
