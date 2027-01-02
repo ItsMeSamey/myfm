@@ -120,7 +120,11 @@ pub fn move_record_checked(path:&str,expected:Option<&str>)->Result<Option<(Stri
     Ok(Some((result.0,result.1)))
 }
 fn move_in(path: &Path, expected: &str, candidates:Vec<(PathBuf,Option<PathBuf>)>) -> Result<(String,String,String),String> {
-    use std::{io::Write, os::{fd::AsRawFd, unix::fs::OpenOptionsExt}};
+    move_in_boundaries(path,expected,candidates,||{},||{})
+}
+fn move_in_boundaries(path:&Path,expected:&str,candidates:Vec<(PathBuf,Option<PathBuf>)>,
+    before_rename:impl FnOnce(),after_rename:impl FnOnce())->Result<(String,String,String),String>{
+    use std::{io::{Read,Seek,SeekFrom,Write},os::{fd::AsRawFd,unix::fs::OpenOptionsExt}};
     if !path.is_absolute() || path.components().any(|c|matches!(c,std::path::Component::ParentDir)) {
         return Err("Invalid checked Trash source".into());
     }
@@ -139,13 +143,14 @@ fn move_in(path: &Path, expected: &str, candidates:Vec<(PathBuf,Option<PathBuf>)
         let Ok(files)=crate::delete::open_child(&handle,std::ffi::OsStr::new("files")) else{continue;};
         let Ok(info)=crate::delete::open_child(&handle,std::ffi::OsStr::new("info")) else{continue;};
         if !owner_controlled(&files)||!owner_controlled(&info)||mount_id(&files).ok()!=Some(mount)||mount_id(&info).ok()!=Some(mount){continue;}
+        let is_home=volume.is_none();
         let original_path=if let Some(volume)=volume{
             let Ok(relative)=path.strip_prefix(&volume) else{continue;};
             if relative.as_os_str().is_empty(){continue;} relative.to_path_buf()
         }else{path.to_path_buf()};
-        destination=Some((root,files,info,original_path));break;
+        destination=Some((root,handle,files,info,original_path,is_home));break;
     }
-    let (root,files,info,original_path)=destination.ok_or("No existing private Trash directory on this mount; source retained")?;
+    let (root,root_handle,files,info,original_path,is_home)=destination.ok_or("No existing private Trash directory on this mount; source retained")?;
     let mut escaped=String::new();
     for &b in original_path.as_os_str().as_bytes(){
         if b.is_ascii_alphanumeric()||matches!(b,b'/'|b'-'|b'_'|b'.'|b'~'){escaped.push(char::from(b));}
@@ -159,66 +164,117 @@ fn move_in(path: &Path, expected: &str, candidates:Vec<(PathBuf,Option<PathBuf>)
         if n==0{return Err("Cannot format Trash deletion time".into());}
         std::str::from_utf8(&out[..n]).map_err(|e|e.to_string())?.to_owned()
     };
-    // Stage via held source parent. Never recursively remove this stage: at
-    // most known metadata and the detached item may be present.
-    let mut pattern=std::ffi::CString::new(held_path(&parent).join(".myfm-checked-trash-XXXXXX").as_os_str().as_bytes()).map_err(|e|e.to_string())?.into_bytes_with_nul();
-    if unsafe{libc::mkdtemp(pattern.as_mut_ptr().cast())}.is_null(){return Err(io::Error::last_os_error().to_string());}
-    pattern.pop();
-    let stage_path=PathBuf::from(std::ffi::OsString::from_vec(pattern));
-    let stage_name=stage_path.file_name().ok_or("Missing Trash staging name")?.to_owned();
-    let stage=crate::delete::open_child(&parent,&stage_name)?;
-    if !private_dir(&stage)||mount_id(&stage)?!=mount{return Err("Trash staging directory changed; source retained".into());}
-    let stage_base=held_path(&stage);
-    let payload=stage_base.join("payload");let metadata_path=stage_base.join("info");
-    let real_recovery=parent_path.join(&stage_name).join("payload");
-    // All publication names are unique; the original filename is encoded in
-    // the .trashinfo Path, not trusted as an unbounded storage filename.
-    let fallback=stage_name.to_string_lossy().trim_start_matches('.').to_owned();
-    let unique=name.to_str().filter(|n|n.len()<=245 && !held_path(&files).join(n).symlink_metadata().is_ok() && !held_path(&info).join(format!("{n}.trashinfo")).symlink_metadata().is_ok()).unwrap_or(&fallback).to_owned();
-    let target=held_path(&files).join(&unique);
-    let target_info=held_path(&info).join(format!("{unique}.trashinfo"));
+    // Freedesktop Trash reserves the normal info name first with O_EXCL.
+    // The only payload move is directly from its original name into files/.
+    // Process interruption before that atomic rename leaves the original in
+    // place; interruption after it leaves a normal Trash pair.
+    let absent=|p:&Path|match fs::symlink_metadata(p){
+        Ok(_)=>Ok(false),
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(true),
+        Err(e)=>Err(format!("Cannot verify Trash filename absence: {e}")),
+    };
+    let same_dir=|a:&fs::File,b:&fs::File|a.metadata().ok().zip(b.metadata().ok())
+        .is_some_and(|(x,y)|x.is_dir()&&y.is_dir()&&(x.dev(),x.ino())==(y.dev(),y.ino()));
+    let visible_parent=||browse_open(libc::AT_FDCWD,parent_path,true,false)
+        .is_ok_and(|current|same_dir(&parent,&current)&&mount_id(&current).ok()==Some(mount));
+    let visible_trash=||browse_open(libc::AT_FDCWD,&root,true,false).is_ok_and(|current|
+        same_dir(&root_handle,&current)&&safe_root(&current,is_home)&&mount_id(&current).ok()==Some(mount)&&
+        crate::delete::open_child(&current,std::ffi::OsStr::new("files")).is_ok_and(|f|same_dir(&files,&f)&&owner_controlled(&f)&&mount_id(&f).ok()==Some(mount))&&
+        crate::delete::open_child(&current,std::ffi::OsStr::new("info")).is_ok_and(|f|same_dir(&info,&f)&&owner_controlled(&f)&&mount_id(&f).ok()==Some(mount)));
     let source=held_path(&parent).join(name);
-    let meta_file=fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&metadata_path).map_err(|e|e.to_string())?;
-    (&meta_file).write_all(format!("[Trash Info]\nPath={escaped}\nDeletionDate={date}\n").as_bytes()).map_err(|e|e.to_string())?;
-    meta_file.sync_all().map_err(|e|e.to_string())?;
-    let info_stamp=detached_stamp(&meta_file.metadata().map_err(|e|e.to_string())?);
-    let clean_stage=||{
-        // Delete only the metadata inode we wrote, then an empty stage.
-        if fs::symlink_metadata(&metadata_path).is_ok_and(|m|detached_stamp(&m)==info_stamp){let _=fs::remove_file(&metadata_path);}
-        if let Ok(current)=crate::delete::open_child(&parent,&stage_name){
-            if current.metadata().ok().zip(stage.metadata().ok()).is_some_and(|(a,b)|(a.dev(),a.ino())==(b.dev(),b.ino())){
-                if let Ok(n)=std::ffi::CString::new(stage_name.as_bytes()){unsafe{libc::unlinkat(parent.as_raw_fd(),n.as_ptr(),libc::AT_REMOVEDIR);}}
+    let source_matches=||visible_parent()&&fs::symlink_metadata(&source).is_ok_and(|m|browse_identity(&m)==expected)&&
+        original.metadata().is_ok_and(|m|browse_identity(&m)==expected);
+    if !source_matches()||!visible_trash(){return Err("Source or Trash changed; source retained".into());}
+    let mut reserved=None;
+    for attempt in 0..16{
+        let unique=if attempt==0{
+            if let Some(n)=name.to_str().filter(|n|n.len()<=245){n.to_owned()}else{
+                continue
             }
-        }
-    };
-    if !fs::symlink_metadata(&source).is_ok_and(|m|browse_identity(&m)==expected){clean_stage();return Err("Source changed before Trash; nothing moved".into());}
-    if let Err(e)=rename_noreplace(&source,&payload){clean_stage();return Err(format!("Source retained: {e}"));}
-    let rollback=|message:&str|->String{
-        if rename_noreplace(&payload,&source).is_ok(){clean_stage();format!("{message}; source restored")}
-        else{format!("{message}; source retained for recovery at {}",real_recovery.display())}
-    };
-    if !fs::symlink_metadata(&payload).is_ok_and(|m|detached_stamp(&m)==stamp)||!original.metadata().is_ok_and(|m|detached_stamp(&m)==stamp){
-        return Err(rollback("Source changed during detach"));
+        }else{
+            let mut nonce=[0u8;16];fs::File::open("/dev/urandom").and_then(|mut f|f.read_exact(&mut nonce)).map_err(|e|e.to_string())?;
+            let mut text=String::from("myfm-");use std::fmt::Write as _;for byte in nonce{let _=write!(text,"{byte:02x}");}text
+        };
+        let target=held_path(&files).join(&unique);
+        if !absent(&target)?{continue;}
+        let info_name=format!("{unique}.trashinfo");let target_info=held_path(&info).join(&info_name);
+        let meta_file=match fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW|libc::O_CLOEXEC).open(&target_info){
+            Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>continue,
+            Err(e)=>return Err(format!("Cannot reserve Trash metadata: {e}; source retained")),
+        };
+        reserved=Some((unique,target,target_info,meta_file));break;
     }
-    if let Err(e)=rename_noreplace(&metadata_path,&target_info){return Err(rollback(&format!("Cannot publish Trash metadata: {e}")));}
-    // Metadata is visible first; Trash listings ignore it until the matching
-    // file arrives. On publication failure remove only our metadata inode.
-    let clear_info=||{
-        if fs::symlink_metadata(&target_info).is_ok_and(|m|detached_stamp(&m)==info_stamp){let _=fs::remove_file(&target_info);}
+    let (unique,target,target_info,meta_file)=reserved.ok_or("Cannot reserve a unique normal Trash name; source retained")?;
+    let own_metadata=||meta_file.metadata().ok().filter(|m|m.is_file()).map(|m|browse_identity(&m));
+    let exact_metadata=|identity:&str|own_metadata().as_deref()==Some(identity)&&
+        fs::symlink_metadata(&target_info).is_ok_and(|m|m.is_file()&&browse_identity(&m)==identity);
+    let clean_info=|id:&str|->bool{
+        visible_trash()&&absent(&target).ok()==Some(true)&&exact_metadata(id)&&
+            crate::delete::remove_checked(&target_info,Some(id)).is_ok()
     };
-    if !fs::symlink_metadata(&payload).is_ok_and(|m|detached_stamp(&m)==stamp){clear_info();return Err(rollback("Source changed before Trash publication"));}
-    if let Err(e)=rename_noreplace(&payload,&target){clear_info();return Err(rollback(&format!("Cannot publish Trash file: {e}")));}
-    // Never remove a substituted object in Trash. The private stage and
-    // private Trash directories prevent other accounts swapping entries;
-    // same-account races are detected by the held inode where possible.
-    if !fs::symlink_metadata(&target).is_ok_and(|m|detached_stamp(&m)==stamp){
-        let real=root.join("files").join(&unique);
-        clean_stage();return Err(format!("Trash publication changed; inspect {} for recovery",real.display()));
+    let retained=|message:&str,id:Option<&str>|->String{
+        if id.is_some_and(|id|clean_info(id)){format!("{message}; no source payload moved by MyFM")}
+        else{format!("{message}; no source payload moved by MyFM, ordinary Trash metadata left untouched; inspect normal Trash")}
+    };
+    let created_id=own_metadata().ok_or_else(||retained("Cannot identify reserved Trash metadata",None))?;
+    if !visible_trash()||absent(&target).ok()!=Some(true)||!exact_metadata(&created_id){
+        return Err(retained("Trash name changed after metadata reservation",Some(&created_id)));
     }
-    let id=super::undo::identity(&target)?;
-    let info_id=super::undo::identity(&target_info)?;
+    let expected_text=format!("[Trash Info]\nPath={escaped}\nDeletionDate={date}\n");
+    if let Err(e)=(&meta_file).write_all(expected_text.as_bytes()){
+        // A failed partial write has no sealed complete metadata identity.
+        // Leave the ordinary orphan rather than guess at its current owner.
+        return Err(retained(&format!("Cannot write Trash metadata: {e}"),None));
+    }
+    let info_id=own_metadata().ok_or_else(||retained("Cannot identify written Trash metadata",None))?;
+    let mut readback=Vec::new();
+    if (&meta_file).seek(SeekFrom::Start(0)).and_then(|_|(&meta_file).take(expected_text.len() as u64+1).read_to_end(&mut readback)).is_err()||
+        readback.as_slice()!=expected_text.as_bytes()||!exact_metadata(&info_id){
+        return Err(retained("Trash metadata changed while writing",None));
+    }
+    if let Err(e)=meta_file.sync_all(){return Err(retained(&format!("Cannot synchronize Trash metadata: {e}"),Some(&info_id)));}
+    // Persist the metadata directory entry before any payload mutation.
+    let info_directory=match fs::File::open(held_path(&info)){
+        Ok(f) if same_dir(&info,&f)=>f,_=>return Err(retained("Cannot reopen exact Trash metadata directory",Some(&info_id))),
+    };
+    if let Err(e)=info_directory.sync_all(){return Err(retained(&format!("Cannot synchronize Trash metadata directory: {e}"),Some(&info_id)));}
+    let source_name=std::ffi::CString::new(name.as_bytes()).map_err(|_|retained("Invalid source filename",Some(&info_id)))?;
+    let target_name=std::ffi::CString::new(unique.as_bytes()).map_err(|_|retained("Invalid Trash filename",Some(&info_id)))?;
+    before_rename();
+    if meta.is_dir(){crate::delete::guard_mounts(&source).map_err(|e|retained(&e,Some(&info_id)))?;}
+    if !source_matches()||!visible_trash()||!exact_metadata(&info_id)||absent(&target).ok()!=Some(true){
+        return Err(retained("Source or Trash publication changed before move",Some(&info_id)));
+    }
+    // Linux has no compare-inode-and-rename primitive. Recheck the held
+    // source immediately before the descriptor-relative no-replace move;
+    // never mutate an unexpected inode during recovery.
+    if unsafe{libc::renameat2(parent.as_raw_fd(),source_name.as_ptr(),files.as_raw_fd(),target_name.as_ptr(),libc::RENAME_NOREPLACE)}!=0{
+        return Err(retained(&format!("Cannot publish Trash file: {}",io::Error::last_os_error()),Some(&info_id)));
+    }
+    after_rename();
     let real=root.join("files").join(&unique);
-    clean_stage();
+    let moved_matches=||fs::symlink_metadata(&target).is_ok_and(|m|detached_stamp(&m)==stamp)&&
+        original.metadata().is_ok_and(|m|detached_stamp(&m)==stamp);
+    if !moved_matches(){
+        return Err(format!("Trash publication changed; no recovery mutation performed; inspect {}",real.display()));
+    }
+    if !visible_trash()||!exact_metadata(&info_id){
+        // Only the exact originally selected inode may be returned to its
+        // still-visible empty original name, without replacing anything.
+        if visible_parent()&&absent(&source).ok()==Some(true)&&moved_matches()&&
+            unsafe{libc::renameat2(files.as_raw_fd(),target_name.as_ptr(),parent.as_raw_fd(),source_name.as_ptr(),libc::RENAME_NOREPLACE)}==0&&
+            fs::symlink_metadata(&source).is_ok_and(|m|detached_stamp(&m)==stamp){
+            let _=clean_info(&info_id);
+            return Err("Trash metadata or directory changed after move; exact source restored".into());
+        }
+        return Err(format!("Trash publication changed after move; data retained at its moved location; inspect {}",real.display()));
+    }
+    let id=original.metadata().map_err(|e|e.to_string()).map(|m|browse_identity(&m))?;
+    if !visible_parent()||!visible_trash()||!exact_metadata(&info_id)||
+        !fs::symlink_metadata(&target).is_ok_and(|m|browse_identity(&m)==id&&detached_stamp(&m)==stamp){
+        return Err(format!("Trash publication changed during receipt; data retained at its moved location; inspect {}",real.display()));
+    }
     Ok((real.to_str().ok_or("Invalid Trash path")?.to_owned(),id,info_id))
 }
 
@@ -1769,6 +1825,123 @@ mod checked_archive_trash_tests {
         assert!(move_in(&a,&expected,candidates.clone()).is_err());assert_eq!(fs::read(&a).unwrap(),b"second");
         let (second,_,_)=move_in(&a,&current,candidates).unwrap();assert_ne!(second,file);
         assert_eq!(fs::read(second).unwrap(),b"second");assert_eq!(fs::read(file).unwrap(),b"archive");
+    }
+}
+
+#[cfg(test)]
+mod direct_trash_move_tests {
+    use super::*;
+    fn fixture()->(TransferStage,PathBuf,PathBuf) {
+        let work=std::env::current_dir().unwrap().join(".tmp");fs::create_dir_all(&work).unwrap();
+        let fixture=TransferStage::new(&work).unwrap();let trash=fixture.path.join("Trash");
+        for p in [&trash,&trash.join("files"),&trash.join("info")]{fs::create_dir(p).unwrap();fs::set_permissions(p,fs::Permissions::from_mode(0o700)).unwrap();}
+        let source=fixture.path.join("owned");fs::write(&source,b"reviewed payload").unwrap();
+        (fixture,trash,source)
+    }
+    fn id(path:&Path)->String {browse_identity(&fs::symlink_metadata(path).unwrap())}
+    fn no_private_payload(root:&Path){
+        assert!(fs::read_dir(root).unwrap().all(|r|!r.unwrap().file_name().to_string_lossy().starts_with(".myfm-checked-trash-")));
+        assert_eq!(fs::read_dir(root.join("Trash")).unwrap().count(),2);
+    }
+    #[test]
+    fn interrupted_move_before_or_after_single_normal_rename(){
+        if let Some(path)=std::env::var_os("MYFM_TEST_EXACT_TRASH_MOVE_CRASH_FIXTURE"){
+            let root=PathBuf::from(path);
+            assert!(root.is_absolute()&&root.file_name().unwrap().to_string_lossy().starts_with(".myfm-trash-transfer-"));
+            let m=fs::symlink_metadata(&root).unwrap();assert!(m.is_dir()&&m.uid()==unsafe{libc::geteuid()}&&m.mode()&0o077==0);
+            let mode=fs::read_to_string(root.join("crash-marker")).unwrap();assert!(matches!(mode.as_str(),"before"|"after"));
+            let trash=root.join("Trash");let source=root.join("owned");
+            assert_eq!(fs::read(&source).unwrap(),b"reviewed payload");let expected=id(&source);
+            let _=move_in_boundaries(&source,&expected,vec![(trash,None)],
+                ||if mode=="before"{std::process::exit(73)},||if mode=="after"{std::process::exit(74)});
+            panic!("actual normal Trash move crash boundary did not execute");
+        }
+        for(mode,code)in [("before",73),("after",74)]{
+            let(fixture,trash,source)=fixture();let original=fs::symlink_metadata(&source).unwrap();
+            fs::write(fixture.path.join("crash-marker"),mode).unwrap();
+            let status=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","trash::direct_trash_move_tests::interrupted_move_before_or_after_single_normal_rename","--nocapture"])
+                .env("MYFM_TEST_EXACT_TRASH_MOVE_CRASH_FIXTURE",&fixture.path).status().unwrap();
+            assert_eq!(status.code(),Some(code));no_private_payload(&fixture.path);
+            let target=trash.join("files/owned");let info=trash.join("info/owned.trashinfo");
+            let text=fs::read_to_string(&info).unwrap();assert_eq!(decode(text.lines().find_map(|l|l.strip_prefix("Path=")).unwrap()).unwrap(),source);
+            if mode=="before"{assert_eq!(fs::read(&source).unwrap(),b"reviewed payload");assert!(!target.exists());assert!(items_from(vec![(trash,None)]).is_empty());}
+            else{assert!(!source.exists());assert_eq!(fs::read(&target).unwrap(),b"reviewed payload");
+                let moved=fs::symlink_metadata(&target).unwrap();assert_eq!((moved.dev(),moved.ino()),(original.dev(),original.ino()));
+                let rows=items_from(vec![(trash,None)]);assert_eq!(rows.len(),1);assert_eq!(rows[0]["original"],json!(source));}
+        }
+    }
+    #[test]
+    fn existing_normal_info_or_payload_reserves_a_distinct_name(){
+        for part in ["info","files"]{
+            let(fixture,trash,source)=fixture();
+            let old=trash.join(part).join(if part=="info"{"owned.trashinfo"}else{"owned"});
+            fs::write(&old,b"unrelated existing entry").unwrap();
+            let (moved,_,_)=move_in(&source,&id(&source),vec![(trash.clone(),None)]).unwrap();
+            assert_ne!(Path::new(&moved).file_name(),Some(std::ffi::OsStr::new("owned")));
+            assert_eq!(fs::read(&old).unwrap(),b"unrelated existing entry");assert_eq!(fs::read(&moved).unwrap(),b"reviewed payload");assert!(!source.exists());no_private_payload(&fixture.path);
+        }
+    }
+    #[test]
+    fn before_move_source_replacement_cleans_only_its_exact_info(){
+        let(fixture,trash,source)=fixture();let retained=fixture.path.join("retained");let expected=id(&source);
+        let e=move_in_boundaries(&source,&expected,vec![(trash.clone(),None)],||{
+            fs::rename(&source,&retained).unwrap();fs::write(&source,b"replacement").unwrap();
+        },||panic!("must not move source replacement")).unwrap_err();
+        assert!(e.contains("changed before move"),"{e}");assert_eq!(fs::read(&source).unwrap(),b"replacement");
+        assert_eq!(fs::read(&retained).unwrap(),b"reviewed payload");assert!(!trash.join("info/owned.trashinfo").exists());assert!(!trash.join("files/owned").exists());no_private_payload(&fixture.path);
+    }
+    #[test]
+    fn before_move_metadata_replacement_or_target_conflict_is_not_cleaned(){
+        for replace_metadata in [true,false]{
+            let(fixture,trash,source)=fixture();let expected=id(&source);
+            let info=trash.join("info/owned.trashinfo");let target=trash.join("files/owned");
+            let retained=trash.join("info/foreign-old");
+            let e=move_in_boundaries(&source,&expected,vec![(trash.clone(),None)],||{
+                if replace_metadata{fs::rename(&info,&retained).unwrap();fs::write(&info,b"foreign metadata").unwrap();}
+                else{fs::write(&target,b"foreign payload").unwrap();}
+            },||panic!("must not move into changed Trash")).unwrap_err();
+            assert!(e.contains("metadata left untouched"),"{e}");assert_eq!(fs::read(&source).unwrap(),b"reviewed payload");
+            if replace_metadata{assert_eq!(fs::read(&info).unwrap(),b"foreign metadata");assert!(retained.exists());assert!(!target.exists());}
+            else{assert_eq!(fs::read(&target).unwrap(),b"foreign payload");assert!(info.is_file());}
+            no_private_payload(&fixture.path);
+        }
+    }
+    #[test]
+    fn post_move_changed_metadata_restores_only_exact_selected_inode(){
+        let(fixture,trash,source)=fixture();let expected=id(&source);let original=fs::symlink_metadata(&source).unwrap();
+        let info=trash.join("info/owned.trashinfo");let target=trash.join("files/owned");
+        let e=move_in_boundaries(&source,&expected,vec![(trash.clone(),None)],||{},||{
+            assert!(!source.exists());assert_eq!(fs::read(&target).unwrap(),b"reviewed payload");
+            fs::write(&info,b"changed same-inode metadata").unwrap();
+        }).unwrap_err();
+        assert!(e.contains("exact source restored"),"{e}");let restored=fs::symlink_metadata(&source).unwrap();
+        assert_eq!((restored.dev(),restored.ino()),(original.dev(),original.ino()));assert_eq!(fs::read(&source).unwrap(),b"reviewed payload");
+        assert_eq!(fs::read(&info).unwrap(),b"changed same-inode metadata");assert!(!target.exists());no_private_payload(&fixture.path);
+    }
+    #[test]
+    fn post_move_replaced_target_never_moves_or_deletes_foreign_inode(){
+        let(fixture,trash,source)=fixture();let expected=id(&source);
+        let target=trash.join("files/owned");let retained=trash.join("files/retained-owned");
+        let e=move_in_boundaries(&source,&expected,vec![(trash.clone(),None)],||{},||{
+            fs::rename(&target,&retained).unwrap();fs::write(&target,b"foreign payload").unwrap();
+        }).unwrap_err();
+        assert!(e.contains("no recovery mutation performed"),"{e}");assert!(!source.exists());
+        assert_eq!(fs::read(&target).unwrap(),b"foreign payload");assert_eq!(fs::read(&retained).unwrap(),b"reviewed payload");
+        assert!(trash.join("info/owned.trashinfo").is_file());no_private_payload(&fixture.path);
+    }
+    #[test]
+    fn real_permission_failure_keeps_original_and_no_hidden_payload(){
+        assert_ne!(unsafe{libc::geteuid()},0);
+        for metadata in [true,false]{
+            let(fixture,trash,source)=fixture();let expected=id(&source);
+            let denied=if metadata{trash.join("info")}else{fixture.path.clone()};
+            fs::set_permissions(&denied,fs::Permissions::from_mode(0o500)).unwrap();
+            let result=move_in(&source,&expected,vec![(trash.clone(),None)]);
+            fs::set_permissions(&denied,fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(result.is_err());assert_eq!(fs::read(&source).unwrap(),b"reviewed payload");
+            assert!(!trash.join("files/owned").exists());assert!(!trash.join("info/owned.trashinfo").exists());no_private_payload(&fixture.path);
+        }
     }
 }
 
